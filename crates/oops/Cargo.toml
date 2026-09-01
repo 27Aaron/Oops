@@ -1,0 +1,21 @@
+[package]
+name = "oops"
+description = "Lightweight, low-memory terminal coding agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "oops"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+oops-agent.workspace = true
+oops-proto.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
