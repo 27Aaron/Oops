@@ -109,6 +109,30 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
         None => None,
     };
 
+    let bash_timeout_secs = match env_get("OOPS_BASH_TIMEOUT_SECS") {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<u64>()
+                .map_err(|_| ProtoError::InvalidConfig {
+                    field: "bash_timeout_secs",
+                    reason: "must be a positive integer",
+                })?,
+        ),
+        None => None,
+    };
+
+    let bash_max_output_bytes = match env_get("OOPS_BASH_MAX_OUTPUT_BYTES") {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<usize>()
+                .map_err(|_| ProtoError::InvalidConfig {
+                    field: "bash_max_output_bytes",
+                    reason: "must be a positive integer",
+                })?,
+        ),
+        None => None,
+    };
+
     Ok(ConfigLayer {
         provider,
         base_url,
@@ -116,6 +140,8 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
         api_key,
         timeout_secs,
         max_response_bytes,
+        bash_timeout_secs,
+        bash_max_output_bytes,
         system_prompt: None,
     })
 }

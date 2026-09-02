@@ -33,6 +33,12 @@ impl Workspace {
         Ok(Self { root: canonical })
     }
 
+    /// Returns the canonicalized workspace root path.
+    #[must_use]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Resolves an existing file path strictly inside the canonicalized workspace root.
     ///
     /// Rejects `..` traversal, symlink escapes outside the workspace, and directories.
