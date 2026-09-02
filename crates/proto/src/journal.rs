@@ -1,6 +1,18 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{EntryId, SessionId, TurnId};
+use crate::{EntryId, SessionId, ToolCallId, TurnId};
+
+/// Durable tool call record stored inside an assistant journal entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedToolCall {
+    /// Identifier assigned to the tool call by the provider.
+    pub id: ToolCallId,
+    /// Stable tool name requested by the model.
+    pub name: String,
+    /// Raw JSON arguments string supplied by the model.
+    pub arguments_json: String,
+}
 
 /// Durable append-only JSONL record representing a node in a session journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,12 +44,28 @@ pub enum JournalPayload {
         /// Prompt text submitted by the user.
         content: String,
     },
-    /// Final assistant response text persisted before `TurnCompleted`.
+    /// Assistant step output (text and/or tool calls) persisted before continuing or completing.
     AssistantMessage {
         /// Identifier of the turn that produced this response.
         turn_id: TurnId,
-        /// Full accumulated assistant response text.
+        /// Accumulated assistant text for this model step.
         content: String,
+        /// Tool calls requested by the assistant in this step.
+        #[serde(default)]
+        tool_calls: Vec<RecordedToolCall>,
+    },
+    /// Result of executing (or rejecting/denying) a tool call.
+    ToolResult {
+        /// Identifier of the active turn.
+        turn_id: TurnId,
+        /// Identifier matching the originating [`RecordedToolCall`].
+        tool_call_id: ToolCallId,
+        /// Name of the tool that was invoked.
+        tool_name: String,
+        /// Whether the tool succeeded.
+        ok: bool,
+        /// Bounded textual result returned to the model.
+        output: String,
     },
     /// Durable marker indicating a turn completed cleanly.
     TurnCompleted {
@@ -62,18 +90,34 @@ mod tests {
         let entry = JournalEntry {
             id: EntryId::parse("entry-2").expect("valid entry id"),
             parent_id: Some(EntryId::parse("entry-1").expect("valid parent id")),
-            payload: JournalPayload::UserMessage {
+            payload: JournalPayload::AssistantMessage {
                 turn_id: TurnId::parse("turn-1").expect("valid turn id"),
-                content: "hello".to_string(),
+                content: String::new(),
+                tool_calls: vec![RecordedToolCall {
+                    id: ToolCallId::parse("call-1").expect("valid call id"),
+                    name: "read".to_string(),
+                    arguments_json: r#"{"path":"README.md"}"#.to_string(),
+                }],
             },
         };
 
         let json = serde_json::to_string(&entry).expect("serialize journal entry");
         assert!(json.contains("\"parent_id\":\"entry-1\""));
-        assert!(json.contains("\"type\":\"user_message\""));
+        assert!(json.contains("\"type\":\"assistant_message\""));
 
         let decoded: JournalEntry = serde_json::from_str(&json).expect("deserialize journal entry");
         assert_eq!(decoded, entry);
+    }
+
+    #[test]
+    fn assistant_message_without_tool_calls_remains_backwards_compatible() {
+        let legacy = r#"{"id":"e2","parent_id":"e1","payload":{"type":"assistant_message","turn_id":"t1","content":"hi"}}"#;
+        let decoded: JournalEntry =
+            serde_json::from_str(legacy).expect("deserialize legacy assistant_message");
+        assert!(matches!(
+            decoded.payload,
+            JournalPayload::AssistantMessage { tool_calls, .. } if tool_calls.is_empty()
+        ));
     }
 
     #[test]
