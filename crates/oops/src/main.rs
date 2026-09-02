@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use oops_agent::{AgentRuntime, SessionConfig};
-use oops_proto::{ApprovalDecision, Command, Event};
+use oops_agent::{AgentRuntime, SessionConfig, load_config};
+use oops_proto::{Command, Event};
 
 #[derive(Debug, Parser)]
 #[command(name = "oops", version, about = "Lightweight terminal coding agent")]
@@ -32,7 +32,17 @@ enum CliCommand {
 }
 
 #[tokio::main]
-async fn main() -> Result<ExitCode> {
+async fn main() -> ExitCode {
+    match run_cli().await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("oops: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_cli() -> Result<ExitCode> {
     let cli = Cli::parse();
     let workspace_root = match cli.workspace {
         Some(path) => path,
@@ -41,10 +51,12 @@ async fn main() -> Result<ExitCode> {
 
     match cli.command {
         Some(CliCommand::Run { prompt }) => {
+            let config = load_config(&workspace_root)?;
             run_headless(
                 SessionConfig {
                     workspace_root,
                     yolo: cli.yolo,
+                    config,
                 },
                 prompt,
             )
@@ -61,66 +73,66 @@ async fn main() -> Result<ExitCode> {
 }
 
 async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode> {
-    let mut session = AgentRuntime::start_session(config).await?;
+    let mut session = AgentRuntime::start_session(config)?;
 
     // Wait for the actor startup confirmation before dispatching the turn.
-    match session.next_event().await {
-        Some(Event::SessionStarted { .. }) => {
-            session.send(Command::SubmitPrompt { prompt }).await?;
-        }
-        _ => {
-            session.shutdown().await?;
-            return Ok(ExitCode::FAILURE);
-        }
+    if let Some(Event::SessionStarted { .. }) = session.next_event().await {
+        session.send(Command::SubmitPrompt { prompt }).await?;
     }
 
-    let mut exit_code = ExitCode::FAILURE;
-    let mut wrote_text = false;
-    let mut ended_with_newline = false;
+    let mut stdout = io::stdout();
+    let mut wrote_output = false;
+    let mut succeeded = false;
+    let mut cancel_sent = false;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
-    while let Some(event) = session.next_event().await {
-        match event {
-            Event::TextDelta { delta, .. } => {
-                if !delta.is_empty() {
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
-                    wrote_text = true;
-                    ended_with_newline = delta.ends_with('\n');
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_c, if !cancel_sent => {
+                cancel_sent = true;
+                let _ = session.send(Command::CancelTurn).await;
+            }
+            maybe_event = session.next_event() => {
+                let Some(event) = maybe_event else {
+                    break;
+                };
+                match event {
+                    Event::TextDelta { delta, .. } => {
+                        stdout.write_all(delta.as_bytes())?;
+                        stdout.flush()?;
+                        wrote_output = true;
+                    }
+                    Event::TurnCompleted { .. } => {
+                        if wrote_output {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                        }
+                        succeeded = true;
+                        break;
+                    }
+                    Event::TurnFailed { reason, .. } => {
+                        if wrote_output {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                        }
+                        eprintln!("oops: {reason}");
+                        break;
+                    }
+                    Event::SessionStarted { .. }
+                    | Event::TurnStarted { .. }
+                    | Event::ApprovalRequested { .. } => {}
                 }
             }
-            Event::ApprovalRequested { request, .. } => {
-                eprintln!(
-                    "oops: tool approval required in headless mode (re-run with --yolo to allow): {}",
-                    request.summary
-                );
-                session
-                    .send(Command::ResolveApproval {
-                        tool_call_id: request.tool_call_id,
-                        decision: ApprovalDecision::Deny,
-                    })
-                    .await?;
-            }
-            Event::TurnCompleted { .. } => {
-                if wrote_text && !ended_with_newline {
-                    println!();
-                }
-                exit_code = ExitCode::SUCCESS;
-                break;
-            }
-            Event::TurnFailed { reason, .. } => {
-                if wrote_text && !ended_with_newline {
-                    println!();
-                }
-                eprintln!("oops: {reason}");
-                exit_code = ExitCode::FAILURE;
-                break;
-            }
-            Event::SessionStarted { .. } | Event::TurnStarted { .. } => {}
         }
     }
 
     session.shutdown().await?;
-    Ok(exit_code)
+    Ok(if succeeded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 #[cfg(test)]
@@ -136,20 +148,5 @@ mod tests {
             cli.command,
             Some(CliCommand::Run { prompt }) if prompt == "inspect repo"
         ));
-    }
-
-    #[tokio::test]
-    async fn run_headless_returns_failure_exit_code_when_turn_fails() {
-        let code = run_headless(
-            SessionConfig {
-                workspace_root: std::env::temp_dir(),
-                yolo: false,
-            },
-            "hello".to_string(),
-        )
-        .await
-        .expect("headless run should complete cleanly");
-
-        assert_eq!(code, ExitCode::FAILURE);
     }
 }

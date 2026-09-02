@@ -1,11 +1,16 @@
-//! Shared contracts for Oops: validated IDs, event/command messages, and error categories.
+//! Shared contracts for Oops: validated IDs, configuration, event/command messages, and error categories.
 
 mod command;
+mod config;
 mod error;
 mod event;
 mod id;
 
 pub use command::{ApprovalDecision, Command};
+pub use config::{
+    Config, ConfigLayer, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
+    DEFAULT_SYSTEM_PROMPT, DEFAULT_TIMEOUT_SECS, ProviderKind, SecretString,
+};
 pub use error::ProtoError;
 pub use event::{ApprovalRequest, Event, ToolKind};
 pub use id::{SessionId, ToolCallId, TurnId};

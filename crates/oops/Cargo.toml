@@ -18,4 +18,4 @@ anyhow.workspace = true
 clap.workspace = true
 oops-agent.workspace = true
 oops-proto.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
