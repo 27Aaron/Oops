@@ -16,6 +16,10 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
 oops-agent.workspace = true
 oops-proto.workspace = true
+ratatui.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+unicode-width.workspace = true
