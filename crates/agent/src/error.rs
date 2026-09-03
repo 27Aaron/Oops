@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use oops_proto::{ProtoError, ProviderKind, SessionId};
+use oops_proto::{ProtoError, SessionId};
 use thiserror::Error;
 
 /// Typed errors returned across the `oops-agent` public seam.
@@ -36,13 +36,6 @@ pub enum AgentError {
     /// Configuration failed protocol/domain validation.
     #[error(transparent)]
     ConfigValidation(#[from] ProtoError),
-
-    /// Selected provider protocol is not implemented yet.
-    #[error("provider `{provider:?}` is not supported yet")]
-    UnsupportedProvider {
-        /// Unimplemented provider variant.
-        provider: ProviderKind,
-    },
 
     /// Requested session journal does not exist.
     #[error("session `{session_id}` not found")]

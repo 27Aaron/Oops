@@ -46,7 +46,13 @@ pub fn load_config_with(
         layers.push(layer);
     }
 
-    layers.push(read_env_layer(env_get)?);
+    let file_provider = layers
+        .iter()
+        .rev()
+        .find_map(|layer| layer.provider)
+        .unwrap_or_default();
+
+    layers.push(read_env_layer(file_provider, env_get)?);
     Ok(Config::resolve(layers)?)
 }
 
@@ -71,16 +77,25 @@ fn read_optional_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, AgentErr
     Ok(Some(layer))
 }
 
-fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLayer, ProtoError> {
+fn read_env_layer(
+    fallback_provider: ProviderKind,
+    env_get: impl Fn(&str) -> Option<String>,
+) -> Result<ConfigLayer, ProtoError> {
     let provider = match env_get("OOPS_PROVIDER") {
         Some(raw) => Some(ProviderKind::parse(&raw)?),
         None => None,
     };
+    let effective_provider = provider.unwrap_or(fallback_provider);
 
-    let base_url = env_get("OPENAI_BASE_URL");
+    let (base_url, raw_api_key) = match effective_provider {
+        ProviderKind::Anthropic => (env_get("ANTHROPIC_BASE_URL"), env_get("ANTHROPIC_API_KEY")),
+        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => {
+            (env_get("OPENAI_BASE_URL"), env_get("OPENAI_API_KEY"))
+        }
+    };
     let model = env_get("MODEL");
 
-    let api_key = match env_get("OPENAI_API_KEY") {
+    let api_key = match raw_api_key {
         Some(raw) => Some(SecretString::new(raw)?),
         None => None,
     };
@@ -143,6 +158,7 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
         bash_timeout_secs,
         bash_max_output_bytes,
         system_prompt: None,
+        providers: Default::default(),
     })
 }
 
@@ -227,5 +243,29 @@ max_response_bytes = 2048
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn load_config_uses_anthropic_env_and_default_base_url_when_anthropic_selected() {
+        let dir = TempDir::new().expect("temp dir");
+        let repo_cfg = dir.path().join(".oops").join("config.toml");
+        std::fs::create_dir_all(repo_cfg.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&repo_cfg, "provider = \"anthropic\"\n").expect("write");
+
+        let env = HashMap::from([
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("MODEL", "anthropic-test-model"),
+        ]);
+        let cfg = load_config_with(None, dir.path(), |k| env.get(k).map(|v| (*v).to_string()))
+            .expect("load anthropic config");
+
+        assert_eq!(cfg.provider, ProviderKind::Anthropic);
+        assert_eq!(cfg.base_url, oops_proto::DEFAULT_ANTHROPIC_BASE_URL);
+        assert_eq!(cfg.model, "anthropic-test-model");
+        assert_eq!(
+            cfg.api_key.as_ref().map(SecretString::expose),
+            Some("sk-ant-secret")
+        );
+        assert!(!format!("{cfg:?}").contains("sk-ant-secret"));
     }
 }
