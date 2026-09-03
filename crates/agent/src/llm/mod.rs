@@ -1,4 +1,6 @@
+mod http_support;
 mod openai_chat;
+mod openai_responses;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -12,6 +14,7 @@ use crate::AgentError;
 use crate::tools::ToolDefinition;
 
 pub use openai_chat::OpenAiChatProvider;
+pub use openai_responses::OpenAiResponsesProvider;
 
 /// Normalized tool call requested by a model completion step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +91,7 @@ pub trait Provider: Send + Sync {
 pub fn build_provider(config: &Config) -> Result<Arc<dyn Provider>, AgentError> {
     match config.provider {
         ProviderKind::OpenaiChat => Ok(Arc::new(OpenAiChatProvider::new(config)?)),
+        ProviderKind::OpenaiResponses => Ok(Arc::new(OpenAiResponsesProvider::new(config)?)),
         other => Err(AgentError::UnsupportedProvider { provider: other }),
     }
 }
