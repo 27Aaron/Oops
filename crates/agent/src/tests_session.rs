@@ -460,4 +460,200 @@ async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data()
         err,
         AgentError::CorruptedJournal { session_id, line: 2, .. } if session_id == broken_id
     ));
+
+    // Self-referential parent_id (parent_id == id) must be rejected.
+    let self_ref_id = SessionId::parse("sess-self-ref").expect("valid id");
+    let self_ref_path = journal_path(dir.path(), &self_ref_id);
+    let self_ref_bytes = concat!(
+        "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"sess-self-ref\",\"model\":\"m\"}}\n",
+        "{\"id\":\"e2\",\"parent_id\":\"e2\",\"payload\":{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}\n"
+    );
+    std::fs::write(&self_ref_path, self_ref_bytes).expect("write self-ref journal");
+    let mut self_ref_cfg = test_session_config(dir.path());
+    self_ref_cfg.resume_session = Some(self_ref_id.clone());
+    let err = AgentRuntime::start_session_with_provider(self_ref_cfg, ScriptedProvider::ok(&[]))
+        .await
+        .err()
+        .expect("self-referential parent_id must fail");
+    assert!(matches!(
+        err,
+        AgentError::CorruptedJournal { session_id, line: 2, .. } if session_id == self_ref_id
+    ));
+
+    // Duplicate `session_created` after the root record must be rejected.
+    let dup_root_id = SessionId::parse("sess-dup-root").expect("valid id");
+    let dup_root_path = journal_path(dir.path(), &dup_root_id);
+    let dup_root_bytes = concat!(
+        "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"sess-dup-root\",\"model\":\"m\"}}\n",
+        "{\"id\":\"e2\",\"parent_id\":\"e1\",\"payload\":{\"type\":\"session_created\",\"session_id\":\"sess-dup-root\",\"model\":\"m\"}}\n"
+    );
+    std::fs::write(&dup_root_path, dup_root_bytes).expect("write dup-root journal");
+    let mut dup_root_cfg = test_session_config(dir.path());
+    dup_root_cfg.resume_session = Some(dup_root_id.clone());
+    let err = AgentRuntime::start_session_with_provider(dup_root_cfg, ScriptedProvider::ok(&[]))
+        .await
+        .err()
+        .expect("duplicate session_created must fail");
+    assert!(matches!(
+        err,
+        AgentError::CorruptedJournal { session_id, line: 2, .. } if session_id == dup_root_id
+    ));
+}
+
+#[tokio::test]
+async fn concurrent_prompt_emits_command_rejected_without_disrupting_active_turn() {
+    let dir = TempDir::new().expect("temp dir");
+    let started = Arc::new(Notify::new());
+    let cancelled = Arc::new(Notify::new());
+    let provider = Arc::new(BlockingProvider {
+        started: Arc::clone(&started),
+        cancelled: Arc::clone(&cancelled),
+    });
+
+    let mut handle =
+        AgentRuntime::start_session_with_provider(test_session_config(dir.path()), provider)
+            .await
+            .expect("start session");
+    let _ = handle.next_event().await; // SessionStarted
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "first".to_string(),
+        })
+        .await
+        .expect("send first");
+
+    let active_turn_id = match handle.next_event().await {
+        Some(Event::TurnStarted { turn_id }) => turn_id,
+        other => panic!("expected TurnStarted, got {other:?}"),
+    };
+    let _ = handle.next_event().await; // TextDelta("partial")
+    started.notified().await;
+
+    // Submitting a second prompt while busy must reject via CommandRejected without cancelling turn 1.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "second".to_string(),
+        })
+        .await
+        .expect("send concurrent");
+    assert!(matches!(
+        handle.next_event().await,
+        Some(Event::CommandRejected { reason }) if reason.contains("already in progress")
+    ));
+
+    // Active turn is still running and responds to CancelTurn with its original turn_id.
+    handle.send(Command::CancelTurn).await.expect("cancel");
+    cancelled.notified().await;
+    assert_eq!(
+        handle.next_event().await,
+        Some(Event::TurnFailed {
+            turn_id: active_turn_id,
+            reason: "turn cancelled".to_string(),
+        })
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed() {
+    use oops_proto::ToolCallId;
+
+    use crate::actor::SessionActor;
+    use crate::journal::SessionJournal;
+    use crate::llm::ToolCallRequest;
+    use crate::permission::PermissionGate;
+    use crate::workspace::Workspace;
+
+    struct SingleToolProvider;
+    impl Provider for SingleToolProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            Box::pin(async move {
+                let _ = tx
+                    .send(ProviderEvent::ToolCall(ToolCallRequest {
+                        id: ToolCallId::parse("call-jfail").expect("id"),
+                        name: "read".to_string(),
+                        arguments_json: r#"{"path":"hello.txt"}"#.to_string(),
+                    }))
+                    .await;
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::write(ws.path().join("hello.txt"), "hi\n").expect("write");
+
+    let session_id = SessionId::generate();
+    let mut journal = SessionJournal::create(sessions.path(), &session_id, "test-model")
+        .await
+        .expect("create journal");
+    journal.set_fail_on_tool_result(true);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (event_tx, mut event_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+
+    let actor = SessionActor {
+        session_id: session_id.clone(),
+        config: SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: true,
+            config: Config::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+        },
+        workspace: Workspace::new(ws.path()).await.expect("workspace"),
+        permissions: PermissionGate::new(true),
+        provider: Arc::new(SingleToolProvider),
+        journal,
+        history: Vec::new(),
+        cmd_rx,
+        event_tx,
+        cancel: cancel.clone(),
+    };
+    let task = tokio::spawn(actor.run());
+
+    let _ = event_rx.recv().await; // SessionStarted
+    cmd_tx
+        .send(Command::SubmitPrompt {
+            prompt: "read file".to_string(),
+        })
+        .await
+        .expect("submit");
+
+    let mut saw_tool_completed = false;
+    let mut saw_turn_failed = false;
+    while let Some(ev) = event_rx.recv().await {
+        match ev {
+            Event::ToolCallCompleted { .. } => saw_tool_completed = true,
+            Event::TurnFailed { reason, .. } => {
+                assert!(reason.contains("journal IO error"));
+                saw_turn_failed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_tool_completed,
+        "must not emit ToolCallCompleted when ToolResult failed to persist"
+    );
+    assert!(saw_turn_failed);
+
+    cancel.cancel();
+    task.await.expect("join actor");
+
+    // Resuming the journal must not contain the failed turn's orphaned tool call.
+    let (_reopened, replayed_history) = SessionJournal::open_existing(sessions.path(), &session_id)
+        .await
+        .expect("reopen journal");
+    assert!(replayed_history.is_empty());
 }

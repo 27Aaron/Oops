@@ -158,7 +158,7 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                         succeeded = true;
                         break;
                     }
-                    Event::TurnFailed { reason, .. } => {
+                    Event::TurnFailed { reason, .. } | Event::CommandRejected { reason } => {
                         if wrote_output {
                             writeln!(stdout)?;
                             stdout.flush()?;

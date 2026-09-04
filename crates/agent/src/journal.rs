@@ -45,6 +45,8 @@ pub(crate) struct SessionJournal {
     path: PathBuf,
     file: fs::File,
     head_id: Option<EntryId>,
+    #[cfg(test)]
+    fail_on_tool_result: bool,
 }
 
 impl SessionJournal {
@@ -76,6 +78,8 @@ impl SessionJournal {
             path,
             file,
             head_id: None,
+            #[cfg(test)]
+            fail_on_tool_result: false,
         };
 
         journal
@@ -86,6 +90,11 @@ impl SessionJournal {
             .await?;
 
         Ok(journal)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_on_tool_result(&mut self, fail: bool) {
+        self.fail_on_tool_result = fail;
     }
 
     /// Validates an existing JSONL journal, reconstructs completed conversation turns,
@@ -123,6 +132,8 @@ impl SessionJournal {
                 path,
                 file,
                 head_id: Some(head_id),
+                #[cfg(test)]
+                fail_on_tool_result: false,
             },
             history,
         ))
@@ -130,6 +141,14 @@ impl SessionJournal {
 
     /// Appends a single JSONL record and flushes + syncs it durably before returning.
     pub(crate) async fn append(&mut self, payload: JournalPayload) -> Result<EntryId, AgentError> {
+        #[cfg(test)]
+        if self.fail_on_tool_result && matches!(payload, JournalPayload::ToolResult { .. }) {
+            return Err(AgentError::JournalIo {
+                path: self.path.clone(),
+                source: std::io::Error::other("injected tool_result write failure"),
+            });
+        }
+
         let id = EntryId::generate();
         let entry = JournalEntry {
             id: id.clone(),
@@ -193,7 +212,7 @@ fn parse_and_replay(
                 message: err.to_string(),
             })?;
 
-        if !seen_ids.insert(entry.id.clone()) {
+        if seen_ids.contains(&entry.id) {
             return Err(AgentError::CorruptedJournal {
                 session_id: expected_session_id.clone(),
                 line: line_no,
@@ -230,6 +249,13 @@ fn parse_and_replay(
                 }
             }
         } else {
+            if matches!(entry.payload, JournalPayload::SessionCreated { .. }) {
+                return Err(AgentError::CorruptedJournal {
+                    session_id: expected_session_id.clone(),
+                    line: line_no,
+                    message: "duplicate `session_created` entry".to_string(),
+                });
+            }
             let Some(parent_id) = &entry.parent_id else {
                 return Err(AgentError::CorruptedJournal {
                     session_id: expected_session_id.clone(),
@@ -245,6 +271,8 @@ fn parse_and_replay(
                 });
             }
         }
+
+        seen_ids.insert(entry.id.clone());
 
         match entry.payload {
             JournalPayload::SessionCreated { .. } => {}
