@@ -12,6 +12,7 @@ use crate::tools::{PreparedCommand, PreparedTool, ToolOutcome};
 
 const MAX_BASH_TIMEOUT_MS: u64 = 300_000;
 const SUMMARY_PREVIEW_LIMIT: usize = 80;
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,17 +102,21 @@ pub(crate) async fn execute(
     let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let pipe_cancel = CancellationToken::new();
+    let deadline = tokio::time::Instant::now() + prepared.timeout;
 
     let max_bytes = prepared.max_output_bytes;
+    let stdout_cancel = pipe_cancel.clone();
     let stdout_task = tokio::spawn(async move {
         match stdout_pipe {
-            Some(pipe) => read_bounded(pipe, max_bytes).await,
+            Some(pipe) => read_bounded(pipe, max_bytes, stdout_cancel).await,
             None => CapturedStream::default(),
         }
     });
+    let stderr_cancel = pipe_cancel.clone();
     let stderr_task = tokio::spawn(async move {
         match stderr_pipe {
-            Some(pipe) => read_bounded(pipe, max_bytes).await,
+            Some(pipe) => read_bounded(pipe, max_bytes, stderr_cancel).await,
             None => CapturedStream::default(),
         }
     });
@@ -124,25 +129,44 @@ pub(crate) async fn execute(
 
     let wait_outcome = tokio::select! {
         () = cancel.cancelled() => WaitOutcome::Cancelled,
-        () = tokio::time::sleep(prepared.timeout) => WaitOutcome::TimedOut,
+        () = tokio::time::sleep_until(deadline) => WaitOutcome::TimedOut,
         status = child.wait() => WaitOutcome::Exited(status),
     };
 
     match wait_outcome {
         WaitOutcome::Exited(Ok(status)) => {
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
-            let code = status.code().unwrap_or(-1);
-            let output = format_command_output(format!("exit_code: {code}"), &stdout, &stderr);
-            ToolOutcome {
-                ok: status.success(),
-                output,
+            match drain_pipes(stdout_task, stderr_task, &pipe_cancel, deadline, &cancel).await {
+                PipeDrainOutcome::Completed(stdout, stderr) => {
+                    let code = status.code().unwrap_or(-1);
+                    let output =
+                        format_command_output(format!("exit_code: {code}"), &stdout, &stderr);
+                    ToolOutcome {
+                        ok: status.success(),
+                        output,
+                    }
+                }
+                PipeDrainOutcome::TimedOut(stdout, stderr) => {
+                    platform::kill_process_tree(child_pid);
+                    let output = format_command_output(
+                        format!("command timed out after {}ms", prepared.timeout.as_millis()),
+                        &stdout,
+                        &stderr,
+                    );
+                    ToolOutcome { ok: false, output }
+                }
+                PipeDrainOutcome::Cancelled => {
+                    platform::kill_process_tree(child_pid);
+                    ToolOutcome {
+                        ok: false,
+                        output: "command cancelled".to_string(),
+                    }
+                }
             }
         }
         WaitOutcome::Exited(Err(err)) => {
             terminate_and_reap(&mut child, child_pid).await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
+            pipe_cancel.cancel();
+            let _ = tokio::join!(stdout_task, stderr_task);
             ToolOutcome {
                 ok: false,
                 output: format!("failed waiting for `bash` process: {err}"),
@@ -150,25 +174,98 @@ pub(crate) async fn execute(
         }
         WaitOutcome::TimedOut => {
             terminate_and_reap(&mut child, child_pid).await;
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
-            let output = format_command_output(
-                format!("command timed out after {}ms", prepared.timeout.as_millis()),
-                &stdout,
-                &stderr,
-            );
-            ToolOutcome { ok: false, output }
+            let grace_deadline = tokio::time::Instant::now() + PIPE_DRAIN_GRACE;
+            match drain_pipes(
+                stdout_task,
+                stderr_task,
+                &pipe_cancel,
+                grace_deadline,
+                &cancel,
+            )
+            .await
+            {
+                PipeDrainOutcome::Completed(stdout, stderr)
+                | PipeDrainOutcome::TimedOut(stdout, stderr) => {
+                    let output = format_command_output(
+                        format!("command timed out after {}ms", prepared.timeout.as_millis()),
+                        &stdout,
+                        &stderr,
+                    );
+                    ToolOutcome { ok: false, output }
+                }
+                PipeDrainOutcome::Cancelled => ToolOutcome {
+                    ok: false,
+                    output: "command cancelled".to_string(),
+                },
+            }
         }
         WaitOutcome::Cancelled => {
             terminate_and_reap(&mut child, child_pid).await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
+            pipe_cancel.cancel();
+            let _ = tokio::join!(stdout_task, stderr_task);
             ToolOutcome {
                 ok: false,
                 output: "command cancelled".to_string(),
             }
         }
     }
+}
+
+enum PipeDrainOutcome {
+    Completed(CapturedStream, CapturedStream),
+    TimedOut(CapturedStream, CapturedStream),
+    Cancelled,
+}
+
+async fn drain_pipes(
+    mut stdout_task: tokio::task::JoinHandle<CapturedStream>,
+    mut stderr_task: tokio::task::JoinHandle<CapturedStream>,
+    pipe_cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> PipeDrainOutcome {
+    let mut stdout_done: Option<CapturedStream> = None;
+    let mut stderr_done: Option<CapturedStream> = None;
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+
+    while stdout_done.is_none() || stderr_done.is_none() {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                pipe_cancel.cancel();
+                if stdout_done.is_none() {
+                    let _ = stdout_task.await;
+                }
+                if stderr_done.is_none() {
+                    let _ = stderr_task.await;
+                }
+                return PipeDrainOutcome::Cancelled;
+            }
+            () = &mut sleep => {
+                pipe_cancel.cancel();
+                let out = match stdout_done {
+                    Some(s) => s,
+                    None => stdout_task.await.unwrap_or_default(),
+                };
+                let err = match stderr_done {
+                    Some(s) => s,
+                    None => stderr_task.await.unwrap_or_default(),
+                };
+                return PipeDrainOutcome::TimedOut(out, err);
+            }
+            res = &mut stdout_task, if stdout_done.is_none() => {
+                stdout_done = Some(res.unwrap_or_default());
+            }
+            res = &mut stderr_task, if stderr_done.is_none() => {
+                stderr_done = Some(res.unwrap_or_default());
+            }
+        }
+    }
+
+    PipeDrainOutcome::Completed(
+        stdout_done.unwrap_or_default(),
+        stderr_done.unwrap_or_default(),
+    )
 }
 
 async fn terminate_and_reap(child: &mut Child, pid: Option<u32>) {
@@ -183,12 +280,20 @@ struct CapturedStream {
     omitted_bytes: usize,
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> CapturedStream {
+async fn read_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    cancel: CancellationToken,
+) -> CapturedStream {
     let mut captured = CapturedStream::default();
     let mut chunk = [0u8; 4096];
 
     loop {
-        match reader.read(&mut chunk).await {
+        let read_res = tokio::select! {
+            () = cancel.cancelled() => break,
+            res = reader.read(&mut chunk) => res,
+        };
+        match read_res {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let remaining = limit.saturating_sub(captured.bytes.len());
