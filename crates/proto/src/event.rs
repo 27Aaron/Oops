@@ -33,6 +33,35 @@ pub struct ApprovalRequest {
     pub diff_preview: Option<String>,
 }
 
+/// Replayed transcript entry emitted when resuming an existing session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HistoryItem {
+    /// Prior user prompt from a completed turn.
+    User {
+        /// Prompt text submitted by the user.
+        content: String,
+    },
+    /// Prior assistant text output from a completed turn.
+    Assistant {
+        /// Assistant text produced in that step.
+        content: String,
+    },
+    /// Prior tool invocation recorded in a completed turn.
+    Tool {
+        /// Identifier of the tool invocation.
+        tool_call_id: ToolCallId,
+        /// Tool kind that executed.
+        tool: ToolKind,
+        /// Concise summary label for display.
+        summary: String,
+        /// Whether the tool succeeded.
+        ok: bool,
+        /// Bounded textual output or error summary.
+        output: String,
+    },
+}
+
 /// Structured notifications emitted from `oops-agent` to a frontend surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -41,6 +70,11 @@ pub enum Event {
     SessionStarted {
         /// Identifier of the active session.
         session_id: SessionId,
+    },
+    /// Emitted right after `SessionStarted` when resuming a session with completed turns.
+    SessionHistory {
+        /// Ordered transcript entries reconstructed from completed turns in the journal.
+        items: Vec<HistoryItem>,
     },
     /// Emitted when a new user turn begins.
     TurnStarted {
@@ -137,6 +171,29 @@ mod tests {
         let decoded_rejected: Event =
             serde_json::from_str(&rejected_json).expect("deserialize rejected");
         assert_eq!(decoded_rejected, rejected);
+
+        let history = Event::SessionHistory {
+            items: vec![
+                HistoryItem::User {
+                    content: "hi".to_string(),
+                },
+                HistoryItem::Tool {
+                    tool_call_id: ToolCallId::parse("call-h").expect("id"),
+                    tool: ToolKind::Read,
+                    summary: "read".to_string(),
+                    ok: true,
+                    output: "1| ok".to_string(),
+                },
+                HistoryItem::Assistant {
+                    content: "done".to_string(),
+                },
+            ],
+        };
+        let history_json = serde_json::to_string(&history).expect("serialize history");
+        assert!(history_json.contains("\"type\":\"session_history\""));
+        let decoded_history: Event =
+            serde_json::from_str(&history_json).expect("deserialize history");
+        assert_eq!(decoded_history, history);
     }
 
     #[test]

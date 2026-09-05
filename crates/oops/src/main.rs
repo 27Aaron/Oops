@@ -166,7 +166,9 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                         eprintln!("oops: {reason}");
                         break;
                     }
-                    Event::SessionStarted { .. } | Event::TurnStarted { .. } => {}
+                    Event::SessionStarted { .. }
+                    | Event::SessionHistory { .. }
+                    | Event::TurnStarted { .. } => {}
                 }
             }
         }

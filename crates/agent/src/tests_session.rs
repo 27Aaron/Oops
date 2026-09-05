@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use oops_proto::{Command, Config, Event, JournalEntry, JournalPayload, SessionId};
+use oops_proto::{Command, Config, Event, HistoryItem, JournalEntry, JournalPayload, SessionId};
 use tempfile::TempDir;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -216,6 +216,19 @@ async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
         resumed.next_event().await,
         Some(Event::SessionStarted {
             session_id: session_id.clone(),
+        })
+    );
+    assert_eq!(
+        resumed.next_event().await,
+        Some(Event::SessionHistory {
+            items: vec![
+                HistoryItem::User {
+                    content: "first".to_string(),
+                },
+                HistoryItem::Assistant {
+                    content: "Hello, Oops!".to_string(),
+                },
+            ],
         })
     );
 
@@ -615,6 +628,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         provider: Arc::new(SingleToolProvider),
         journal,
         history: Vec::new(),
+        replayed_items: Vec::new(),
         cmd_rx,
         event_tx,
         cancel: cancel.clone(),
@@ -652,8 +666,10 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
     task.await.expect("join actor");
 
     // Resuming the journal must not contain the failed turn's orphaned tool call.
-    let (_reopened, replayed_history) = SessionJournal::open_existing(sessions.path(), &session_id)
-        .await
-        .expect("reopen journal");
+    let (_reopened, replayed_history, replayed_items) =
+        SessionJournal::open_existing(sessions.path(), &session_id)
+            .await
+            .expect("reopen journal");
     assert!(replayed_history.is_empty());
+    assert!(replayed_items.is_empty());
 }

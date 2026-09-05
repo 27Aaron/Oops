@@ -15,6 +15,6 @@ pub use config::{
     ProviderKind, ProviderProfileLayer, SecretString,
 };
 pub use error::ProtoError;
-pub use event::{ApprovalRequest, Event, ToolKind};
+pub use event::{ApprovalRequest, Event, HistoryItem, ToolKind};
 pub use id::{EntryId, SessionId, ToolCallId, TurnId};
 pub use journal::{JournalEntry, JournalPayload, RecordedToolCall};

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{
-    ApprovalDecision, ApprovalRequest, Command, Event, ProviderKind, SessionId, ToolCallId,
-    ToolKind, TurnId,
+    ApprovalDecision, ApprovalRequest, Command, Event, HistoryItem, ProviderKind, SessionId,
+    ToolCallId, ToolKind, TurnId,
 };
 
 /// Side effect requested by the pure TUI state machine.
@@ -183,6 +183,39 @@ impl AppState {
         match event {
             Event::SessionStarted { session_id } => {
                 self.session_id = Some(session_id);
+            }
+            Event::SessionHistory { items } => {
+                for item in items {
+                    match item {
+                        HistoryItem::User { content } => {
+                            self.transcript.push(TranscriptItem::User(content));
+                        }
+                        HistoryItem::Assistant { content } => {
+                            self.transcript.push(TranscriptItem::Assistant(content));
+                        }
+                        HistoryItem::Tool {
+                            tool_call_id,
+                            tool,
+                            summary,
+                            ok,
+                            output,
+                        } => {
+                            self.transcript.push(TranscriptItem::Tool {
+                                tool_call_id,
+                                tool,
+                                summary,
+                                diff_preview: None,
+                                output,
+                                status: if ok {
+                                    ToolStatus::Succeeded
+                                } else {
+                                    ToolStatus::Failed
+                                },
+                                expanded: false,
+                            });
+                        }
+                    }
+                }
             }
             Event::TurnStarted { turn_id } => {
                 self.active_turn_id = Some(turn_id);
