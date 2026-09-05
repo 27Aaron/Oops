@@ -147,12 +147,16 @@ impl SseDecoder for ChatSseDecoder {
 
             for tc in choice.delta.tool_calls {
                 let entry = self.partial_calls.entry(tc.index).or_default();
-                if let Some(id) = tc.id {
-                    entry.id.push_str(&id);
+                if let Some(id) = tc.id
+                    && !id.is_empty()
+                {
+                    entry.id = id;
                 }
                 if let Some(func) = tc.function {
-                    if let Some(name) = func.name {
-                        entry.name.push_str(&name);
+                    if let Some(name) = func.name
+                        && !name.is_empty()
+                    {
+                        entry.name = name;
                     }
                     if let Some(args) = func.arguments {
                         entry.arguments_json.push_str(&args);
@@ -243,6 +247,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
             Message::Tool {
                 tool_call_id,
                 content,
+                ..
             } => messages.push(WireMessage {
                 role: "tool",
                 content: Some(content),
@@ -320,28 +325,37 @@ struct WireToolFunction<'a> {
     parameters: Cow<'static, serde_json::Value>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct WireChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     choices: Vec<WireChoice>,
     error: Option<WireErrorDetail>,
 }
 
 #[derive(Deserialize)]
 struct WireChoice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     delta: WireDelta,
 }
 
 #[derive(Default, Deserialize)]
 struct WireDelta {
     content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tool_calls: Vec<WireToolCallDelta>,
 }
 
 #[derive(Deserialize)]
 struct WireToolCallDelta {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     index: usize,
     id: Option<String>,
     function: Option<WireFunctionDelta>,
@@ -474,6 +488,45 @@ mod tests {
                 id: ToolCallId::parse("call_a").expect("id"),
                 name: "read".to_string(),
                 arguments_json: r#"{"path":"Cargo.toml"}"#.to_string(),
+            }))
+        );
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn handles_explicit_null_fields_omitted_index_and_repeated_tool_metadata() {
+        let body = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":null}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_rep\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_rep\",\"function\":{\"name\":\"read\",\"arguments\":\"\\\"README.md\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":null,\"usage\":{\"total_tokens\":12}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .as_bytes()
+        .to_vec();
+
+        let (endpoint, _, server) = spawn_single_response_server(vec![body], false, None).await;
+        let provider =
+            OpenAiChatProvider::with_timeout(endpoint, None, Duration::from_secs(5), 64 * 1024)
+                .expect("build provider");
+
+        let (tx, mut rx) = mpsc::channel(8);
+        provider
+            .stream_completion(sample_request(), tx, CancellationToken::new())
+            .await
+            .expect("stream with null fields and repeated metadata");
+
+        assert_eq!(
+            rx.recv().await,
+            Some(ProviderEvent::TextDelta("hi".to_string()))
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_rep").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"README.md"}"#.to_string(),
             }))
         );
         server.await.expect("server join");

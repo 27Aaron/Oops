@@ -818,6 +818,7 @@ impl SessionActor {
 
         turn_messages.push(Message::Tool {
             tool_call_id: call.id.clone(),
+            ok: outcome.ok,
             content: outcome.output.clone(),
         });
 
