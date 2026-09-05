@@ -9,8 +9,10 @@ use crate::ProtoError;
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// Default base URL for Anthropic Messages API endpoints.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
-/// Default model identifier when none is configured.
+/// Default model identifier for OpenAI providers when none is configured.
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
+/// Default model identifier for Anthropic providers when none is configured.
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
 /// Default HTTP request timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Default maximum response stream payload in bytes (8 MiB).
@@ -196,6 +198,7 @@ impl Config {
             ..Self::default()
         };
         let mut base_url_overridden = false;
+        let mut model_overridden = false;
 
         for layer in layers {
             if let Some(base_url) = layer.base_url {
@@ -204,6 +207,7 @@ impl Config {
             }
             if let Some(model) = layer.model {
                 resolved.model = model;
+                model_overridden = true;
             }
             if let Some(api_key) = layer.api_key {
                 resolved.api_key = Some(api_key);
@@ -231,6 +235,7 @@ impl Config {
                 }
                 if let Some(model) = &profile.model {
                     resolved.model = model.clone();
+                    model_overridden = true;
                 }
                 if let Some(api_key) = &profile.api_key {
                     resolved.api_key = Some(api_key.clone());
@@ -238,8 +243,13 @@ impl Config {
             }
         }
 
-        if !base_url_overridden && resolved.provider == ProviderKind::Anthropic {
-            resolved.base_url = DEFAULT_ANTHROPIC_BASE_URL.to_string();
+        if resolved.provider == ProviderKind::Anthropic {
+            if !base_url_overridden {
+                resolved.base_url = DEFAULT_ANTHROPIC_BASE_URL.to_string();
+            }
+            if !model_overridden {
+                resolved.model = DEFAULT_ANTHROPIC_MODEL.to_string();
+            }
         }
 
         resolved.validate()?;
@@ -450,5 +460,14 @@ api_key = "sk-ant"
             "[providers.anthropic]\nmodel = \"m\"\nunknown_field = true\n",
         );
         assert!(bad.is_err());
+
+        // Selecting Anthropic without an explicit model uses Anthropic defaults.
+        let ant_default = Config::resolve([ConfigLayer {
+            provider: Some(ProviderKind::Anthropic),
+            ..ConfigLayer::default()
+        }])
+        .expect("resolve anthropic defaults");
+        assert_eq!(ant_default.base_url, DEFAULT_ANTHROPIC_BASE_URL);
+        assert_eq!(ant_default.model, DEFAULT_ANTHROPIC_MODEL);
     }
 }
