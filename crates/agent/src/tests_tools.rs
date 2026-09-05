@@ -426,3 +426,226 @@ async fn workspace_blocks_path_traversal_and_symlink_escapes_for_read_write_and_
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn read_oversized_single_line_write_binary_edit_limit_and_unknown_tool() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    // 1. Single line exceeding 64 KiB output cap.
+    std::fs::write(ws.path().join("minified.js"), "a".repeat(80 * 1024)).expect("write minified");
+    // 2. Existing non-UTF-8 binary file to be overwritten via `write`.
+    std::fs::write(ws.path().join("blob.bin"), [0xff, 0xfe, 0x00, 0x80]).expect("write binary");
+    // 3. Oversized file (> 1 MiB) that `edit` must reject without reading into memory.
+    std::fs::write(ws.path().join("huge.txt"), vec![b'x'; 1024 * 1024 + 16]).expect("write huge");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![
+            call("r-long", "read", r#"{"path":"minified.js"}"#),
+            call(
+                "w-bin",
+                "write",
+                r#"{"path":"blob.bin","content":"plain text now\n"}"#,
+            ),
+            call(
+                "e-huge",
+                "edit",
+                r#"{"path":"huge.txt","old_text":"x","new_text":"y"}"#,
+            ),
+            call("u-unknown", "nonexistent_tool", r#"{}"#),
+        ],
+        vec![ProviderEvent::TextDelta("checked".to_string())],
+    ]);
+
+    let mut handle = AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, true), provider)
+        .await
+        .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "edge cases".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut results = Vec::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ToolCallCompleted {
+                tool_call_id,
+                tool,
+                ok,
+                output,
+                ..
+            } => results.push((tool_call_id.as_str().to_string(), tool, ok, output)),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(results.len(), 4);
+    assert!(results[0].2);
+    assert!(results[0].3.contains("1| aaaa"));
+    assert!(
+        results[0]
+            .3
+            .contains("[truncated: showing lines 1..1 of 1]")
+    );
+
+    assert!(results[1].2);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("blob.bin")).expect("overwritten binary"),
+        "plain text now\n"
+    );
+
+    assert!(!results[2].2);
+    assert!(results[2].3.contains("exceeds maximum edit limit"));
+
+    assert_eq!(results[3].1, ToolKind::Unknown);
+    assert!(!results[3].2);
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn edit_rejects_stale_file_modified_during_approval_window() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let target = ws.path().join("race.txt");
+    std::fs::write(&target, "before\n").expect("write");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![call(
+            "e-race",
+            "edit",
+            r#"{"path":"race.txt","old_text":"before","new_text":"after"}"#,
+        )],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]);
+
+    let mut handle =
+        AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, false), provider)
+            .await
+            .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "edit race".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut outcome = None;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                // Simulate external edit while user is reviewing the approval modal.
+                std::fs::write(&target, "external change\n").expect("external write");
+                handle
+                    .send(Command::ResolveApproval {
+                        tool_call_id: request.tool_call_id,
+                        decision: ApprovalDecision::AllowOnce,
+                    })
+                    .await
+                    .expect("approve");
+            }
+            Event::ToolCallCompleted { ok, output, .. } => outcome = Some((ok, output)),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+
+    let (ok, output) = outcome.expect("tool outcome");
+    assert!(!ok);
+    assert!(output.contains("changed on disk while awaiting approval"));
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("external change preserved"),
+        "external change\n"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_rejects_fifo_and_approval_window_symlink_swap() {
+    use std::os::unix::fs::symlink;
+
+    let outer = TempDir::new().expect("outer");
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let outside_target = outer.path().join("outside.txt");
+    std::fs::write(&outside_target, "untouched\n").expect("write outside");
+
+    // Create a named pipe (FIFO) inside workspace; read must reject it without blocking.
+    let fifo_path = ws.path().join("named.pipe");
+    let mkfifo_ok = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(mkfifo_ok, "mkfifo should succeed on unix test hosts");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![
+            call("r-fifo", "read", r#"{"path":"named.pipe"}"#),
+            call(
+                "w-swap",
+                "write",
+                r#"{"path":"swap.txt","content":"compromised"}"#,
+            ),
+        ],
+        vec![ProviderEvent::TextDelta("safe".to_string())],
+    ]);
+
+    let mut handle =
+        AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, false), provider)
+            .await
+            .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "fifo and swap".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut results = Vec::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                // Swap `swap.txt` into a symlink pointing outside workspace before approval.
+                symlink(&outside_target, ws.path().join("swap.txt")).expect("swap symlink");
+                handle
+                    .send(Command::ResolveApproval {
+                        tool_call_id: request.tool_call_id,
+                        decision: ApprovalDecision::AllowOnce,
+                    })
+                    .await
+                    .expect("approve");
+            }
+            Event::ToolCallCompleted {
+                tool_call_id,
+                ok,
+                output,
+                ..
+            } => results.push((tool_call_id.as_str().to_string(), ok, output)),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].1 && results[0].2.contains("not a regular file"));
+    assert!(!results[1].1 && results[1].2.contains("escapes workspace boundary"));
+    assert_eq!(
+        std::fs::read_to_string(&outside_target).expect("outside intact"),
+        "untouched\n"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}

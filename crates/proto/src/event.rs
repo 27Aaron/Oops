@@ -14,6 +14,8 @@ pub enum ToolKind {
     Edit,
     /// Execute a local shell command with timeout and output limits.
     Bash,
+    /// Unrecognized tool name requested by a model.
+    Unknown,
 }
 
 /// Interactive permission prompt emitted before executing a gated tool.

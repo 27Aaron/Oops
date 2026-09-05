@@ -2,11 +2,10 @@ use oops_proto::ToolKind;
 use serde::Deserialize;
 use tokio::fs;
 
-use crate::tools::{PreparedTool, ToolOutcome};
+use crate::tools::{MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome};
 use crate::workspace::Workspace;
 
 const DEFAULT_LINE_LIMIT: usize = 200;
-const MAX_READ_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
@@ -76,14 +75,14 @@ pub(crate) async fn execute(workspace: &Workspace, arguments_json: &str) -> Prep
         }
     };
 
-    if meta.len() > MAX_READ_FILE_BYTES {
+    if meta.len() > MAX_FILE_READ_BYTES {
         return PreparedTool::Immediate {
             tool: ToolKind::Read,
             summary,
             outcome: ToolOutcome {
                 ok: false,
                 output: format!(
-                    "file `{rel}` ({} bytes) exceeds maximum read limit ({MAX_READ_FILE_BYTES} bytes)",
+                    "file `{rel}` ({} bytes) exceeds maximum read limit ({MAX_FILE_READ_BYTES} bytes)",
                     meta.len()
                 ),
             },
@@ -140,6 +139,17 @@ pub(crate) async fn execute(workspace: &Workspace, arguments_json: &str) -> Prep
         let line_no = start_idx + idx + 1;
         let formatted = format!("{line_no}| {line}\n");
         if output.len() + formatted.len() > MAX_OUTPUT_BYTES {
+            if output.is_empty() {
+                let mut cut = MAX_OUTPUT_BYTES.min(formatted.len());
+                while cut > 0 && !formatted.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                output.push_str(&formatted[..cut]);
+                if !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                last_line_shown = line_no;
+            }
             truncated_by_bytes = true;
             break;
         }
