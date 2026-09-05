@@ -156,6 +156,11 @@ impl SessionHandle {
         self.event_rx.recv().await
     }
 
+    /// Returns the next buffered event without waiting, useful for coalescing rapid deltas.
+    pub fn try_next_event(&mut self) -> Option<Event> {
+        self.event_rx.try_recv().ok()
+    }
+
     /// Signals cancellation and awaits clean actor shutdown. Idempotent.
     pub async fn shutdown(&mut self) -> Result<(), AgentError> {
         self.cancel.cancel();
