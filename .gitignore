@@ -4,10 +4,9 @@ target/
 # Local runtime state and secrets. Never commit credentials or session logs.
 .oops/*
 !.oops/config.toml
-.env.oops.local
 
-# Local scratchpads and private notes (tracked ADRs live in docs/adr/).
-local_docs/
+# Local development notes and scratchpads (tracked ADRs live in docs/adr/).
+docs/local/
 .scratch/
 
 # Local environment and worktree metadata.

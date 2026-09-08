@@ -4,7 +4,7 @@ Root working contract for **Oops**. Applies repository-wide.
 
 ## Scope & Authoritative Sources
 
-- Keep this file limited to stable, repeatable repository rules (regular UTF-8 file, never a symlink). Put temporary drafts, scratch notes, and local plans in ignored directories (`local_docs/`, `.scratch/`).
+- Keep this file limited to stable, repeatable repository rules (regular UTF-8 file, never a symlink). Put temporary drafts, scratch notes, and local plans in ignored directories (`docs/local/`, `.scratch/`).
 - **Authoritative sources** (verify against these before acting):
   - `Cargo.toml` — workspace members, Rust edition (`2024`), resolver (`3`), shared dependencies, lints, and release profiles.
   - `GLOSSARY.md` — canonical domain vocabulary for Oops.
@@ -78,4 +78,4 @@ cargo test --locked --workspace
 - Branch naming: `<type>/<short-description>` (e.g., `feat/openai-stream`, `fix/path-escape`). One logical change per branch; avoid committing unfinished work directly to `main`.
 - Use Conventional Commits in `<type>(<scope>): <description>` form (scopes like `proto`, `agent`, `llm`, `tools`, `config`, `cli`, `tui`, `ci`, `deps`; omit scope only for repo-wide changes): keep the whole subject ≤ 50 characters when possible (never over 72), imperative, lowercase, with no trailing period; add a 72-char wrapped body only when *why* needs explanation.
 - Prefer fast-forward integration (`git merge --ff-only`). Never run destructive git commands (`reset --hard`, `clean -fd`, force-push) without explicit approval.
-- Review staged diffs before committing; never commit secrets, `.env.oops.local`, `.scratch/`, or `local_docs/`.
+- Review staged diffs before committing; never commit secrets, `.scratch/`, or `docs/local/`.
