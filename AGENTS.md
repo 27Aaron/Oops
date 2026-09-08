@@ -76,6 +76,6 @@ cargo test --locked --workspace
 ## Git & Change Safety
 
 - Branch naming: `<type>/<short-description>` (e.g., `feat/openai-stream`, `fix/path-escape`). One logical change per branch; avoid committing unfinished work directly to `main`.
-- Use Conventional Commits (`feat(agent): ...`, `fix(tui): ...`, `ci: ...`): keep the whole subject line ≤ 50 characters when possible (never over 72), imperative, lowercase, with no trailing period; add a body wrapped at 72 characters when the subject alone cannot explain *why*.
+- Use Conventional Commits in `<type>(<scope>): <description>` form (scopes like `proto`, `agent`, `llm`, `tools`, `config`, `cli`, `tui`, `ci`, `deps`; omit scope only for repo-wide changes): keep the whole subject ≤ 50 characters when possible (never over 72), imperative, lowercase, with no trailing period; add a 72-char wrapped body only when *why* needs explanation.
 - Prefer fast-forward integration (`git merge --ff-only`). Never run destructive git commands (`reset --hard`, `clean -fd`, force-push) without explicit approval.
 - Review staged diffs before committing; never commit secrets, `.env.oops.local`, `.scratch/`, or `local_docs/`.
