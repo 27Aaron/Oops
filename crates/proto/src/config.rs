@@ -15,6 +15,10 @@ pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
 /// Default HTTP request timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Default maximum pre-stream retry attempts on transient HTTP/network failures.
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// Maximum allowed pre-stream retry attempts to prevent unbounded retry loops.
+pub const MAX_ALLOWED_RETRIES: u32 = 20;
 /// Default maximum response stream payload in bytes (8 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Default `bash` command execution timeout in seconds.
@@ -132,6 +136,8 @@ pub struct ConfigLayer {
     pub api_key: Option<SecretString>,
     /// Request timeout in seconds.
     pub timeout_secs: Option<u64>,
+    /// Maximum pre-stream retry attempts on transient HTTP or connection errors (`0` disables).
+    pub max_retries: Option<u32>,
     /// Maximum response stream payload in bytes.
     pub max_response_bytes: Option<usize>,
     /// Default timeout in seconds for `bash` tool executions.
@@ -158,6 +164,8 @@ pub struct Config {
     pub api_key: Option<SecretString>,
     /// Request timeout in seconds (strictly positive).
     pub timeout_secs: u64,
+    /// Maximum pre-stream retry attempts on transient HTTP or connection errors.
+    pub max_retries: u32,
     /// Maximum response stream payload in bytes (strictly positive).
     pub max_response_bytes: usize,
     /// Default timeout in seconds for `bash` tool executions (strictly positive).
@@ -176,6 +184,7 @@ impl Default for Config {
             model: DEFAULT_OPENAI_MODEL.to_string(),
             api_key: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            max_retries: DEFAULT_MAX_RETRIES,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
             bash_max_output_bytes: DEFAULT_BASH_MAX_OUTPUT_BYTES,
@@ -216,6 +225,9 @@ impl Config {
             }
             if let Some(timeout_secs) = layer.timeout_secs {
                 resolved.timeout_secs = timeout_secs;
+            }
+            if let Some(max_retries) = layer.max_retries {
+                resolved.max_retries = max_retries;
             }
             if let Some(max_response_bytes) = layer.max_response_bytes {
                 resolved.max_response_bytes = max_response_bytes;
@@ -291,6 +303,13 @@ impl Config {
             return Err(ProtoError::InvalidConfig {
                 field: "timeout_secs",
                 reason: "must be greater than zero",
+            });
+        }
+
+        if self.max_retries > MAX_ALLOWED_RETRIES {
+            return Err(ProtoError::InvalidConfig {
+                field: "max_retries",
+                reason: "must be at most 20",
             });
         }
 
@@ -409,6 +428,25 @@ mod tests {
             bad_timeout,
             Err(ProtoError::InvalidConfig {
                 field: "timeout_secs",
+                ..
+            })
+        ));
+
+        let zero_retries = Config::resolve([ConfigLayer {
+            max_retries: Some(0),
+            ..ConfigLayer::default()
+        }])
+        .expect("zero retries disables retry cleanly");
+        assert_eq!(zero_retries.max_retries, 0);
+
+        let excessive_retries = Config::resolve([ConfigLayer {
+            max_retries: Some(MAX_ALLOWED_RETRIES + 1),
+            ..ConfigLayer::default()
+        }]);
+        assert!(matches!(
+            excessive_retries,
+            Err(ProtoError::InvalidConfig {
+                field: "max_retries",
                 ..
             })
         ));

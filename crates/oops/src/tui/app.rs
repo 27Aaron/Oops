@@ -158,6 +158,7 @@ pub struct AppState {
     pub session_id: Option<SessionId>,
     pub active_turn_id: Option<TurnId>,
     pub busy: bool,
+    pub retry_status: Option<String>,
     pub transcript: Vec<TranscriptItem>,
     pub composer: Composer,
     pub approval_modal: Option<ApprovalModal>,
@@ -193,6 +194,7 @@ impl AppState {
             session_id: None,
             active_turn_id: None,
             busy: false,
+            retry_status: None,
             transcript: Vec::new(),
             composer: Composer::default(),
             approval_modal: None,
@@ -245,13 +247,26 @@ impl AppState {
             Event::TurnStarted { turn_id } => {
                 self.active_turn_id = Some(turn_id);
                 self.busy = true;
+                self.retry_status = None;
             }
             Event::TextDelta { delta, .. } => {
+                self.retry_status = None;
                 if let Some(TranscriptItem::Assistant(buf)) = self.transcript.last_mut() {
                     buf.push_str(&delta);
                 } else {
                     self.transcript.push(TranscriptItem::Assistant(delta));
                 }
+            }
+            Event::RetryScheduled {
+                attempt,
+                max_attempts,
+                delay_ms,
+                ..
+            } => {
+                self.retry_status = Some(format!(
+                    "RETRY {attempt}/{max_attempts} ({:.1}s)",
+                    delay_ms as f64 / 1000.0
+                ));
             }
             Event::ToolCallStarted {
                 tool_call_id,
@@ -259,6 +274,7 @@ impl AppState {
                 summary,
                 ..
             } => {
+                self.retry_status = None;
                 let diff_preview = self
                     .take_pending_approval(&tool_call_id)
                     .and_then(|(_, diff)| diff);
@@ -334,6 +350,7 @@ impl AppState {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
                     self.active_turn_id = None;
                     self.busy = false;
+                    self.retry_status = None;
                     self.approval_modal = None;
                     self.pending_approvals.clear();
                 }
@@ -342,6 +359,7 @@ impl AppState {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
                     self.active_turn_id = None;
                     self.busy = false;
+                    self.retry_status = None;
                     self.approval_modal = None;
                     self.pending_approvals.clear();
                 }

@@ -94,6 +94,19 @@ pub enum Event {
         /// Incremental UTF-8 text fragment.
         delta: String,
     },
+    /// Ephemeral notice emitted before sleeping for a pre-stream HTTP/network retry.
+    RetryScheduled {
+        /// Identifier of the active turn.
+        turn_id: TurnId,
+        /// 1-based retry attempt number being scheduled.
+        attempt: u32,
+        /// Configured maximum retry attempts.
+        max_attempts: u32,
+        /// Backoff wait duration in milliseconds.
+        delay_ms: u64,
+        /// Sanitized transient failure reason (never containing secret material).
+        reason: String,
+    },
     /// Emitted when a tool invocation begins executing.
     ToolCallStarted {
         /// Identifier of the active turn.

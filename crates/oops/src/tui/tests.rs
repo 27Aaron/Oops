@@ -343,6 +343,29 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
         app.transcript.last(),
         Some(TranscriptItem::Tool { summary, .. }) if summary == "edit src/important.rs"
     ));
+
+    // Retry status displays in the status bar and clears once assistant text resumes.
+    let retry_turn = TurnId::parse("turn-retry").expect("turn");
+    app.apply_agent_event(Event::TurnStarted {
+        turn_id: retry_turn.clone(),
+    });
+    app.apply_agent_event(Event::RetryScheduled {
+        turn_id: retry_turn.clone(),
+        attempt: 1,
+        max_attempts: 3,
+        delay_ms: 2500,
+        reason: "HTTP 429 Too Many Requests".to_string(),
+    });
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw retry status");
+    let retry_rendered = buffer_to_string(term.backend().buffer());
+    assert!(retry_rendered.contains("RETRY 1/3 (2.5s)"));
+
+    app.apply_agent_event(Event::TextDelta {
+        turn_id: retry_turn,
+        delta: "ok".to_string(),
+    });
+    assert_eq!(app.retry_status, None);
 }
 
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {

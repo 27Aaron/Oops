@@ -1,0 +1,320 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use oops_proto::SecretString;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use super::*;
+
+struct DoneOnDataDecoder {
+    tx: mpsc::Sender<ProviderEvent>,
+}
+
+impl SseDecoder for DoneOnDataDecoder {
+    async fn on_line(&mut self, raw_line: &[u8]) -> Result<SseLineOutcome, AgentError> {
+        let line = std::str::from_utf8(raw_line).unwrap_or("");
+        if let Some(rest) = line.strip_prefix("data: ") {
+            if rest == "[DONE]" {
+                return Ok(SseLineOutcome::Done);
+            }
+            let _ = self
+                .tx
+                .send(ProviderEvent::TextDelta(rest.to_string()))
+                .await;
+        }
+        Ok(SseLineOutcome::Continue)
+    }
+
+    async fn finish(self) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+struct NoopDecoder;
+impl SseDecoder for NoopDecoder {
+    async fn on_line(&mut self, _raw_line: &[u8]) -> Result<SseLineOutcome, AgentError> {
+        Ok(SseLineOutcome::Continue)
+    }
+
+    async fn finish(self) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+async fn spawn_sequence_server(
+    responses: Vec<Vec<u8>>,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+
+    let task = tokio::spawn(async move {
+        for resp in responses {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket.write_all(&resp).await;
+            let _ = socket.flush().await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}/v1/test"), hits, task)
+}
+
+#[tokio::test]
+async fn error_body_read_redacts_echoed_secret_and_honors_cancellation() {
+    // 1. Echoed API key in HTTP 401 body must fail immediately without retry and redact secret.
+    let secret = SecretString::new("sk-echoed-secret-xyz").expect("secret");
+    let echoed = format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"error\":{{\"message\":\"rejected key {}\"}}}}",
+        secret.expose()
+    )
+    .into_bytes();
+    let (url, hits, srv) = spawn_sequence_server(vec![echoed]).await;
+    let client = build_http_client(Duration::from_secs(5)).expect("client");
+    let (tx, mut rx) = mpsc::channel(8);
+    let err = send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: Duration::from_secs(5),
+            max_retries: 3,
+            max_response_bytes: 64 * 1024,
+            api_key: Some(&secret),
+            eof_message: "eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        NoopDecoder,
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("401"));
+    assert!(msg.contains("[REDACTED]"));
+    assert!(!msg.contains(secret.expose()));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(rx.try_recv().is_err());
+    srv.await.expect("join");
+
+    // 2. Stalled HTTP 502 error body must abort immediately on cancellation (not wait 10s).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let sent = Arc::new(Notify::new());
+    let sent_clone = Arc::clone(&sent);
+    let release = Arc::new(Notify::new());
+    let release_clone = Arc::clone(&release);
+    let srv = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\npartial",
+            )
+            .await;
+        let _ = socket.flush().await;
+        sent_clone.notify_one();
+        release_clone.notified().await;
+    });
+
+    let client = build_http_client(Duration::from_secs(10)).expect("client");
+    let cancel = CancellationToken::new();
+    let cancel_clone = cancel.clone();
+    let url = format!("http://{addr}/v1/test");
+    let (tx, _rx) = mpsc::channel(4);
+
+    let task = tokio::spawn(async move {
+        send_and_stream_sse(
+            || client.post(&url),
+            SseRequestOptions {
+                timeout: Duration::from_secs(10),
+                max_retries: 2,
+                max_response_bytes: 64 * 1024,
+                api_key: None,
+                eof_message: "eof",
+            },
+            &tx,
+            &cancel_clone,
+            NoopDecoder,
+        )
+        .await
+    });
+
+    sent.notified().await;
+    cancel.cancel();
+
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("cancellation must not wait for 10s error body timeout")
+        .expect("join")
+        .unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    release.notify_one();
+    srv.await.expect("join");
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_429_with_retry_after_and_529_overloaded_redacting_secrets() {
+    let secret = SecretString::new("sk-retry-secret-999").expect("secret");
+    let r429 = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 4\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"error\":{{\"message\":\"rate limited {}\"}}}}",
+        secret.expose()
+    )
+    .into_bytes();
+    let r529 = b"HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"overloaded\"}}".to_vec();
+    let r200 = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: recovered\n\ndata: [DONE]\n\n".to_vec();
+
+    let (url, hits, srv) = spawn_sequence_server(vec![r429, r529, r200]).await;
+    let client = build_http_client(Duration::from_secs(30)).expect("client");
+    let (tx, mut rx) = mpsc::channel(16);
+
+    send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: Duration::from_secs(30),
+            max_retries: 3,
+            max_response_bytes: 64 * 1024,
+            api_key: Some(&secret),
+            eof_message: "eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        DoneOnDataDecoder { tx: tx.clone() },
+    )
+    .await
+    .expect("should recover on third attempt");
+    drop(tx);
+    srv.await.expect("server join");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert_eq!(events.len(), 3);
+    match &events[0] {
+        ProviderEvent::RetryScheduled {
+            attempt,
+            max_attempts,
+            delay_ms,
+            reason,
+        } => {
+            assert_eq!((*attempt, *max_attempts, *delay_ms), (1, 3, 4000));
+            assert!(reason.contains("429"));
+            assert!(reason.contains("[REDACTED]"));
+            assert!(!reason.contains(secret.expose()));
+        }
+        other => panic!("expected RetryScheduled 1, got {other:?}"),
+    }
+    match &events[1] {
+        ProviderEvent::RetryScheduled {
+            attempt,
+            max_attempts,
+            delay_ms,
+            reason,
+        } => {
+            assert_eq!((*attempt, *max_attempts), (2, 3));
+            assert!(*delay_ms >= 1000 && *delay_ms <= 1250);
+            assert!(reason.contains("529"));
+        }
+        other => panic!("expected RetryScheduled 2, got {other:?}"),
+    }
+    assert_eq!(events[2], ProviderEvent::TextDelta("recovered".to_string()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_exhaustion_returns_last_error_and_retry_after_clamps_to_timeout() {
+    let r429 = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 999\r\nConnection: close\r\n\r\nrate limited".to_vec();
+    let r503 = b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\nstill down".to_vec();
+    let (url, hits, srv) = spawn_sequence_server(vec![r429, r503]).await;
+    let client = build_http_client(Duration::from_secs(5)).expect("client");
+    let (tx, mut rx) = mpsc::channel(8);
+
+    let err = send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: Duration::from_secs(5),
+            max_retries: 1,
+            max_response_bytes: 64 * 1024,
+            api_key: None,
+            eof_message: "eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        NoopDecoder,
+    )
+    .await
+    .unwrap_err();
+    srv.await.expect("join");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(err.to_string().contains("503"));
+    match rx.recv().await {
+        Some(ProviderEvent::RetryScheduled { delay_ms, .. }) => {
+            // Retry-After: 999s must clamp to configured 5s timeout.
+            assert_eq!(delay_ms, 5000);
+        }
+        other => panic!("expected clamped RetryScheduled, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_retry_backoff_aborts_immediately() {
+    let r429 =
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nConnection: close\r\n\r\nslow down"
+            .to_vec();
+    let (url, hits, srv) = spawn_sequence_server(vec![r429]).await;
+    let client = build_http_client(Duration::from_secs(30)).expect("client");
+    let (tx, mut rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let cancel_clone = cancel.clone();
+
+    let task = tokio::spawn(async move {
+        send_and_stream_sse(
+            || client.post(&url),
+            SseRequestOptions {
+                timeout: Duration::from_secs(30),
+                max_retries: 3,
+                max_response_bytes: 64 * 1024,
+                api_key: None,
+                eof_message: "eof",
+            },
+            &tx,
+            &cancel_clone,
+            NoopDecoder,
+        )
+        .await
+    });
+
+    // Wait until retry backoff has been scheduled, then cancel immediately.
+    assert!(matches!(
+        rx.recv().await,
+        Some(ProviderEvent::RetryScheduled {
+            attempt: 1,
+            delay_ms: 30000,
+            ..
+        })
+    ));
+    cancel.cancel();
+
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("cancel must abort 30s backoff promptly")
+        .expect("join")
+        .unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    srv.await.expect("join");
+}
