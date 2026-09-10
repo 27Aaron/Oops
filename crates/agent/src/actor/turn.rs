@@ -9,7 +9,9 @@ use super::{
     SessionActor, StreamingStep, ToolRecordOutcome, TurnPhase, TurnStepOutcome,
 };
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
-use crate::tools::{self, PendingAction, PreparedCommand, PreparedTool, ToolOutcome};
+use crate::tools::{
+    self, PendingAction, PreparedCommand, PreparedSearch, PreparedTool, ToolOutcome,
+};
 
 impl SessionActor {
     pub(super) async fn finish_streaming_step(
@@ -112,6 +114,29 @@ impl SessionActor {
         }
     }
 
+    fn spawn_search_step(
+        &self,
+        tool_call: ToolCallRequest,
+        search: PreparedSearch,
+        remaining_calls: VecDeque<ToolCallRequest>,
+    ) -> RunningToolStep {
+        let tool = search.tool();
+        let tool_cancel = self.cancel.child_token();
+        let task_cancel = tool_cancel.clone();
+        let workspace_root = self.workspace.root().to_path_buf();
+        let task = tokio::spawn(async move {
+            tools::execute_search(workspace_root, search, task_cancel).await
+        });
+
+        RunningToolStep {
+            tool_call,
+            tool,
+            cancel: tool_cancel,
+            task,
+            remaining_calls,
+        }
+    }
+
     pub(super) async fn process_tool_queue(
         &mut self,
         mut turn_id: TurnId,
@@ -160,6 +185,27 @@ impl SessionActor {
                         }
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
+                }
+                PreparedTool::Search(search) => {
+                    let tool = search.tool();
+                    if !self
+                        .emit(Event::ToolCallStarted {
+                            turn_id: turn_id.clone(),
+                            tool_call_id: call.id.clone(),
+                            tool,
+                            summary: search.summary().to_string(),
+                        })
+                        .await
+                    {
+                        return TurnStepOutcome::StopActor;
+                    }
+                    let running = self.spawn_search_step(call, search, queue);
+                    return TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                        turn_id,
+                        step_count,
+                        turn_messages,
+                        phase: TurnPhase::RunningTool(running),
+                    }));
                 }
                 PreparedTool::Mutation(mutation) => {
                     let action = PendingAction::Mutation(mutation);

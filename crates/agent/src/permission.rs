@@ -31,7 +31,12 @@ impl PermissionGate {
     /// Checks whether `tool` is pre-authorized or requires interactive approval.
     #[must_use]
     pub(crate) fn check(&self, tool: ToolKind) -> PermissionCheck {
-        if tool == ToolKind::Read || self.yolo || self.session_allowed.contains(&tool) {
+        if matches!(
+            tool,
+            ToolKind::Read | ToolKind::Ls | ToolKind::Glob | ToolKind::Grep
+        ) || self.yolo
+            || self.session_allowed.contains(&tool)
+        {
             PermissionCheck::Allowed
         } else {
             PermissionCheck::NeedsApproval

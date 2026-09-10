@@ -153,13 +153,97 @@ impl Workspace {
             .map_err(|err| format!("failed to write file: {err}"))
     }
 
+    /// Resolves an existing directory path strictly inside the canonicalized workspace root.
+    ///
+    /// When `raw_path` is `None` or empty, returns the canonicalized workspace root itself.
+    /// Rejects `..` traversal, symlink escapes outside the workspace, and non-directories.
+    pub(crate) async fn resolve_existing_dir(
+        &self,
+        raw_path: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let Some(trimmed) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(self.root.clone());
+        };
+
+        let candidate = self.root.join(trimmed);
+        let canonical = fs::canonicalize(&candidate)
+            .await
+            .map_err(|err| format!("failed to resolve `{trimmed}`: {err}"))?;
+
+        if !canonical.starts_with(&self.root) {
+            return Err(format!("path `{trimmed}` escapes workspace boundary"));
+        }
+
+        let meta = fs::metadata(&canonical)
+            .await
+            .map_err(|err| format!("failed to inspect `{trimmed}`: {err}"))?;
+        if !meta.is_dir() {
+            return Err(format!(
+                "path `{trimmed}` is not a directory, expected a directory"
+            ));
+        }
+
+        Ok(canonical)
+    }
+
+    /// Resolves an existing regular file or directory strictly inside the workspace root.
+    ///
+    /// When `raw_path` is `None` or empty, returns the canonicalized workspace root itself.
+    /// Rejects `..` traversal, symlink escapes outside the workspace, and special files (FIFOs).
+    pub(crate) async fn resolve_existing_entry(
+        &self,
+        raw_path: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let Some(trimmed) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(self.root.clone());
+        };
+
+        let candidate = self.root.join(trimmed);
+        let canonical = fs::canonicalize(&candidate)
+            .await
+            .map_err(|err| format!("failed to resolve `{trimmed}`: {err}"))?;
+
+        if !canonical.starts_with(&self.root) {
+            return Err(format!("path `{trimmed}` escapes workspace boundary"));
+        }
+
+        let meta = fs::metadata(&canonical)
+            .await
+            .map_err(|err| format!("failed to inspect `{trimmed}`: {err}"))?;
+        if !(meta.is_dir() || meta.is_file()) {
+            return Err(format!(
+                "path `{trimmed}` is not a regular file or directory"
+            ));
+        }
+
+        Ok(canonical)
+    }
+
     /// Formats a resolved workspace path relative to the workspace root for UI/diff display.
     #[must_use]
     pub(crate) fn display_relative(&self, resolved: &Path) -> String {
-        resolved
-            .strip_prefix(&self.root)
-            .map(|rel| rel.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| resolved.to_string_lossy().into_owned())
+        display_relative_posix(&self.root, resolved)
+    }
+}
+
+/// Formats `resolved` relative to `root` using forward `/` separators.
+#[must_use]
+pub(crate) fn display_relative_posix(root: &Path, resolved: &Path) -> String {
+    match resolved.strip_prefix(root) {
+        Ok(rel) => {
+            let mut parts = Vec::new();
+            for comp in rel.components() {
+                if let Component::Normal(seg) = comp {
+                    parts.push(seg.to_string_lossy());
+                }
+            }
+            if parts.is_empty() {
+                ".".to_string()
+            } else {
+                parts.join("/")
+            }
+        }
+        Err(_) => resolved.to_string_lossy().into_owned(),
     }
 }
 

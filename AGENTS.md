@@ -19,7 +19,7 @@ Oops is **engine-first** with a thin composition root so both the terminal front
 | Crate | Path | Owns | Must NOT Own / Depend On |
 |---|---|---|---|
 | **`oops-proto`** | `crates/proto` | Shared IDs, typed `Event`/`Command` contracts, configuration schema, public error categories | LLM HTTP clients, tool execution, filesystem side effects, `clap`, `ratatui`, `crossterm` |
-| **`oops-agent`** | `crates/agent` | Core agent loop, LLM provider adapters, tool execution (`read`, `write`, `edit`, `bash`), workspace boundary checks, permission admission, append-only JSONL session journal | `clap`, terminal UI rendering (`ratatui`, `crossterm`), or frontend-specific layout state |
+| **`oops-agent`** | `crates/agent` | Core agent loop, LLM provider adapters, tool execution (`read`, `ls`, `glob`, `grep`, `write`, `edit`, `bash`), workspace boundary checks, permission admission, append-only JSONL session journal | `clap`, terminal UI rendering (`ratatui`, `crossterm`), or frontend-specific layout state |
 | **`oops`** | `crates/oops` | Composition root: `clap` CLI (`oops run`), interactive `ratatui` TUI, configuration wiring, and future server/protocol subcommands | Second runtime state, duplicate permission/workspace policy, or raw provider wire types |
 
 - **One-way dependency rule**: `oops` → `oops-agent` → `oops-proto`. Never introduce circular dependencies or bypass `oops-proto` contracts with raw JSON blobs.
@@ -34,7 +34,7 @@ Oops is **engine-first** with a thin composition root so both the terminal front
   - **Never** dynamically add, remove, rename, rewrite, or reorder tools to represent permission, phase, or UI state—enforce those in runtime admission and validation.
   - If a cache-breaking change is genuinely required, document why and add deterministic request/schema/order tests.
 - **Provider boundary**: `oops-agent` owns normalized provider traits and request/response types; wire structs stay private to each protocol adapter (`openai_chat`, `openai_responses`, `anthropic`). For the OpenAI Responses protocol, default `store = false` and never rely on `previous_response_id` as local session state.
-- **Minimal v0.1 tool surface**: Keep the default v0.1 toolset focused on `read`, `write`, `edit`, and `bash`, returning structured diff previews for file mutations.
+- **Static built-in tool surface**: Keep the built-in toolset focused and deterministically ordered (`read`, `ls`, `glob`, `grep`, `write`, `edit`, `bash`), auto-allowing workspace-bounded read-only tools and returning structured diff previews for file mutations.
 - **Durability ordering**: Append and flush durable session journal records (`JSONL`) **before** emitting observable `Event` items that claim a turn, tool result, or state transition occurred.
 
 ## Rust Engineering & Concurrency Guardrails
