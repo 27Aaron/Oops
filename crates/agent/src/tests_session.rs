@@ -99,6 +99,7 @@ fn test_session_config(sessions_dir: &Path) -> SessionConfig {
         config: Config::default(),
         sessions_dir: Some(sessions_dir.to_path_buf()),
         resume_session: None,
+        global_instructions_path: None,
     }
 }
 
@@ -122,6 +123,7 @@ async fn start_session_rejects_missing_workspace_root() {
             config: Config::default(),
             sessions_dir: Some(dir.path().to_path_buf()),
             resume_session: None,
+            global_instructions_path: None,
         },
         ScriptedProvider::ok(&[]),
     )
@@ -622,7 +624,9 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
             config: Config::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
+            global_instructions_path: None,
         },
+        system_prompt: Config::default().system_prompt,
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
         permissions: PermissionGate::new(true),
         provider: Arc::new(SingleToolProvider),

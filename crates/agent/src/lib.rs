@@ -6,6 +6,7 @@
 mod actor;
 mod config;
 mod error;
+mod instructions;
 mod journal;
 pub mod llm;
 mod permission;
@@ -14,6 +15,8 @@ mod workspace;
 
 #[cfg(test)]
 mod tests_bash;
+#[cfg(test)]
+mod tests_instructions;
 #[cfg(test)]
 mod tests_session;
 #[cfg(test)]
@@ -30,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use actor::SessionActor;
 pub use config::{load_config, load_config_with};
 pub use error::AgentError;
+pub use instructions::default_global_instructions_path;
 use journal::SessionJournal;
 pub use journal::{default_sessions_dir, journal_path};
 use llm::Provider;
@@ -52,6 +56,8 @@ pub struct SessionConfig {
     pub sessions_dir: Option<PathBuf>,
     /// Existing session identifier to resume, or `None` to start a fresh session.
     pub resume_session: Option<SessionId>,
+    /// Optional explicit user-global `AGENTS.md` path (`None` skips global instructions).
+    pub global_instructions_path: Option<PathBuf>,
 }
 
 /// Entry point for creating or resuming Oops agent sessions.
@@ -74,6 +80,12 @@ impl AgentRuntime {
         provider: Arc<dyn Provider>,
     ) -> Result<SessionHandle, AgentError> {
         let workspace = Workspace::new(&config.workspace_root).await?;
+        let system_prompt = instructions::compose_system_prompt(
+            &config.config.system_prompt,
+            config.global_instructions_path.as_deref(),
+            &workspace,
+        )
+        .await?;
 
         let sessions_dir = match config.sessions_dir.clone() {
             Some(dir) => dir,
@@ -102,6 +114,7 @@ impl AgentRuntime {
         let actor = SessionActor {
             session_id: session_id.clone(),
             config,
+            system_prompt,
             workspace,
             permissions,
             provider,

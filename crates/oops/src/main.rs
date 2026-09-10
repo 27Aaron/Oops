@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use oops_agent::{AgentRuntime, SessionConfig, load_config};
+use oops_agent::{AgentRuntime, SessionConfig, default_global_instructions_path, load_config};
 use oops_proto::{ApprovalDecision, ApprovalRequest, Command, Event, SessionId};
 use tokio::sync::mpsc;
 
@@ -64,6 +64,7 @@ async fn run_cli() -> Result<ExitCode> {
         config,
         sessions_dir: None,
         resume_session,
+        global_instructions_path: default_global_instructions_path(),
     };
 
     match cli.command {
