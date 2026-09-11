@@ -260,6 +260,9 @@ async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
         requests[0].messages[1],
         Message::Assistant {
             content: "Hello, Oops!".to_string(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: Vec::new(),
             tool_calls: Vec::new()
         }
     );
@@ -764,6 +767,111 @@ async fn session_tracks_latest_step_and_cumulative_token_usage() {
             output_tokens: 150,
             cache_read_tokens: 1000,
             cache_write_tokens: 800,
+        }
+    );
+}
+
+#[tokio::test]
+async fn session_persists_and_replays_signed_thinking_blocks_across_resume() {
+    struct ThinkingProvider {
+        seen: Mutex<Vec<CompletionRequest>>,
+    }
+
+    impl Provider for ThinkingProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            self.seen.lock().expect("lock").push(request);
+            Box::pin(async move {
+                let _ = tx
+                    .send(ProviderEvent::ThinkingDelta("deep reasoning".to_string()))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::ThinkingSignature("sig-xyz".to_string()))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::RedactedThinking("enc-1".to_string()))
+                    .await;
+                let _ = tx.send(ProviderEvent::TextDelta("final".to_string())).await;
+                Ok(())
+            })
+        }
+    }
+
+    let sessions = TempDir::new().expect("sessions");
+    let p1 = Arc::new(ThinkingProvider {
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut s1 = AgentRuntime::start_session_with_provider(
+        test_session_config(sessions.path()),
+        Arc::clone(&p1) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start");
+    let session_id = s1.session_id().clone();
+    let _ = s1.next_event().await; // SessionStarted
+
+    s1.send(Command::SubmitPrompt {
+        prompt: "think about this".to_string(),
+    })
+    .await
+    .expect("send");
+
+    let mut streamed_thinking = String::new();
+    while let Some(ev) = s1.next_event().await {
+        match ev {
+            Event::ThinkingDelta { delta, .. } => streamed_thinking.push_str(&delta),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    s1.shutdown().await.expect("shutdown");
+    assert_eq!(streamed_thinking, "deep reasoning");
+
+    // Resume and verify HistoryItem::Thinking plus signed Message::Assistant replay.
+    let p2 = Arc::new(ThinkingProvider {
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut cfg = test_session_config(sessions.path());
+    cfg.resume_session = Some(session_id);
+    let mut s2 =
+        AgentRuntime::start_session_with_provider(cfg, Arc::clone(&p2) as Arc<dyn Provider>)
+            .await
+            .expect("resume");
+    let _ = s2.next_event().await; // SessionStarted
+    let Some(Event::SessionHistory { items }) = s2.next_event().await else {
+        panic!("expected SessionHistory");
+    };
+    assert!(matches!(
+        &items[1],
+        HistoryItem::Thinking { content } if content == "deep reasoning"
+    ));
+
+    s2.send(Command::SubmitPrompt {
+        prompt: "next".to_string(),
+    })
+    .await
+    .expect("send next");
+    while let Some(ev) = s2.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    s2.shutdown().await.expect("shutdown s2");
+
+    let reqs = p2.seen.lock().expect("lock");
+    assert_eq!(
+        reqs[0].messages[1],
+        Message::Assistant {
+            content: "final".to_string(),
+            thinking: Some("deep reasoning".to_string()),
+            thinking_signature: Some("sig-xyz".to_string()),
+            redacted_thinking: vec!["enc-1".to_string()],
+            tool_calls: Vec::new(),
         }
     );
 }

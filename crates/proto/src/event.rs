@@ -95,6 +95,11 @@ pub enum HistoryItem {
         /// Prompt text submitted by the user.
         content: String,
     },
+    /// Prior assistant reasoning/thinking block from a completed turn.
+    Thinking {
+        /// Accumulated reasoning text produced in that step.
+        content: String,
+    },
     /// Prior assistant text output from a completed turn.
     Assistant {
         /// Assistant text produced in that step.
@@ -139,6 +144,13 @@ pub enum Event {
         /// Identifier of the active turn.
         turn_id: TurnId,
         /// Incremental UTF-8 text fragment.
+        delta: String,
+    },
+    /// Incremental assistant reasoning/thinking output for the active turn.
+    ThinkingDelta {
+        /// Identifier of the active turn.
+        turn_id: TurnId,
+        /// Incremental UTF-8 reasoning text fragment.
         delta: String,
     },
     /// Ephemeral notice emitted before sleeping for a pre-stream HTTP/network retry.

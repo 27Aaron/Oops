@@ -188,6 +188,7 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                     Event::SessionStarted { .. }
                     | Event::SessionHistory { .. }
                     | Event::TurnStarted { .. }
+                    | Event::ThinkingDelta { .. }
                     | Event::ToolOutputDelta { .. }
                     | Event::UsageUpdated { .. } => {}
                 }

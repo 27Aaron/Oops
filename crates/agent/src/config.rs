@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use oops_proto::{Config, ConfigLayer, ProtoError, ProviderKind, SecretString};
+use oops_proto::{Config, ConfigLayer, ProtoError, ProviderKind, ReasoningEffort, SecretString};
 
 use crate::AgentError;
 
@@ -193,6 +193,11 @@ fn read_env_layer(
         None => None,
     };
 
+    let reasoning_effort = match env_non_empty("OOPS_REASONING_EFFORT") {
+        Some(raw) => Some(ReasoningEffort::parse(&raw)?),
+        None => None,
+    };
+
     Ok(ConfigLayer {
         provider,
         base_url,
@@ -204,6 +209,7 @@ fn read_env_layer(
         bash_timeout_secs,
         bash_max_output_bytes,
         system_prompt: None,
+        reasoning_effort,
         providers: Default::default(),
     })
 }

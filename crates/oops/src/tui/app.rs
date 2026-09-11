@@ -29,6 +29,10 @@ pub enum ToolStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptItem {
     User(String),
+    Thinking {
+        content: String,
+        expanded: bool,
+    },
     Assistant(String),
     Tool {
         tool_call_id: ToolCallId,
@@ -225,6 +229,12 @@ impl AppState {
                         HistoryItem::User { content } => {
                             self.transcript.push(TranscriptItem::User(content));
                         }
+                        HistoryItem::Thinking { content } => {
+                            self.transcript.push(TranscriptItem::Thinking {
+                                content,
+                                expanded: false,
+                            });
+                        }
                         HistoryItem::Assistant { content } => {
                             self.transcript.push(TranscriptItem::Assistant(content));
                         }
@@ -263,6 +273,17 @@ impl AppState {
                     buf.push_str(&delta);
                 } else {
                     self.transcript.push(TranscriptItem::Assistant(delta));
+                }
+            }
+            Event::ThinkingDelta { delta, .. } => {
+                self.retry_status = None;
+                if let Some(TranscriptItem::Thinking { content, .. }) = self.transcript.last_mut() {
+                    content.push_str(&delta);
+                } else {
+                    self.transcript.push(TranscriptItem::Thinking {
+                        content: delta,
+                        expanded: false,
+                    });
                 }
             }
             Event::RetryScheduled {
@@ -582,7 +603,7 @@ impl AppState {
         self.composer.insert_str(text);
     }
 
-    /// Toggles collapsed/expanded visibility across all tool blocks in the transcript.
+    /// Toggles collapsed/expanded visibility across all tool and thinking blocks.
     pub fn toggle_all_tools(&mut self) {
         let any_collapsed = self.transcript.iter().any(|item| {
             matches!(
@@ -590,12 +611,19 @@ impl AppState {
                 TranscriptItem::Tool {
                     expanded: false,
                     ..
+                } | TranscriptItem::Thinking {
+                    expanded: false,
+                    ..
                 }
             )
         });
         for item in &mut self.transcript {
-            if let TranscriptItem::Tool { expanded, .. } = item {
-                *expanded = any_collapsed;
+            match item {
+                TranscriptItem::Tool { expanded, .. }
+                | TranscriptItem::Thinking { expanded, .. } => {
+                    *expanded = any_collapsed;
+                }
+                _ => {}
             }
         }
     }

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use oops_proto::{Config, SecretString, TokenUsage, ToolCallId};
+use oops_proto::{Config, ReasoningEffort, SecretString, TokenUsage, ToolCallId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -219,22 +219,38 @@ impl SseDecoder for AnthropicSseDecoder {
                 }
             }
             "content_block_start" => {
-                if let Some(block) = event.content_block
-                    && block.kind == "tool_use"
-                {
-                    let idx = event.index.unwrap_or(self.partial_calls.len());
-                    let entry = self.partial_calls.entry(idx).or_default();
-                    if let Some(id) = block.id {
-                        entry.id = id;
-                    }
-                    if let Some(name) = block.name {
-                        entry.name = name;
-                    }
-                    if let Some(input) = block.input
-                        && input.as_object().is_some_and(|map| !map.is_empty())
-                        && let Ok(serialized) = serde_json::to_string(&input)
-                    {
-                        entry.initial_input_json = Some(serialized);
+                if let Some(block) = event.content_block {
+                    match block.kind.as_str() {
+                        "tool_use" => {
+                            let idx = event.index.unwrap_or(self.partial_calls.len());
+                            let entry = self.partial_calls.entry(idx).or_default();
+                            if let Some(id) = block.id {
+                                entry.id = id;
+                            }
+                            if let Some(name) = block.name {
+                                entry.name = name;
+                            }
+                            if let Some(input) = block.input
+                                && input.as_object().is_some_and(|map| !map.is_empty())
+                                && let Ok(serialized) = serde_json::to_string(&input)
+                            {
+                                entry.initial_input_json = Some(serialized);
+                            }
+                        }
+                        "redacted_thinking" => {
+                            if let Some(data) = block.data
+                                && !data.is_empty()
+                                && !send_event(
+                                    &self.tx,
+                                    &self.cancel,
+                                    ProviderEvent::RedactedThinking(data),
+                                )
+                                .await?
+                            {
+                                return Ok(SseLineOutcome::Done);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -248,6 +264,32 @@ impl SseDecoder for AnthropicSseDecoder {
                                     &self.tx,
                                     &self.cancel,
                                     ProviderEvent::TextDelta(text),
+                                )
+                                .await?
+                            {
+                                return Ok(SseLineOutcome::Done);
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(thinking) = delta.thinking
+                                && !thinking.is_empty()
+                                && !send_event(
+                                    &self.tx,
+                                    &self.cancel,
+                                    ProviderEvent::ThinkingDelta(thinking),
+                                )
+                                .await?
+                            {
+                                return Ok(SseLineOutcome::Done);
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(sig) = delta.signature
+                                && !sig.is_empty()
+                                && !send_event(
+                                    &self.tx,
+                                    &self.cancel,
+                                    ProviderEvent::ThinkingSignature(sig),
                                 )
                                 .await?
                             {
@@ -370,9 +412,28 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
             }
             Message::Assistant {
                 content,
+                thinking,
+                thinking_signature,
+                redacted_thinking,
                 tool_calls,
             } => {
                 let mut blocks = Vec::new();
+                // Replay signed thinking blocks verbatim for Anthropic multi-step tool turns.
+                // Unsigned thinking blocks (e.g. imported from another provider) are safely omitted.
+                if let (Some(thought), Some(sig)) = (thinking, thinking_signature)
+                    && !thought.is_empty()
+                    && !sig.is_empty()
+                {
+                    blocks.push(WireContentBlock::Thinking {
+                        thinking: thought.clone(),
+                        signature: sig.clone(),
+                    });
+                }
+                for data in redacted_thinking {
+                    if !data.is_empty() {
+                        blocks.push(WireContentBlock::RedactedThinking { data: data.clone() });
+                    }
+                }
                 if !content.trim().is_empty() {
                     blocks.push(WireContentBlock::Text {
                         text: content.clone(),
@@ -454,10 +515,27 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
         }]
     };
 
+    let thinking = request.reasoning_effort.map(|effort| {
+        let budget_tokens = match effort {
+            ReasoningEffort::Low => 2048,
+            ReasoningEffort::Medium => 4096,
+            ReasoningEffort::High => 8192,
+        };
+        WireThinkingConfig {
+            kind: "enabled",
+            budget_tokens,
+        }
+    });
+    let max_tokens = match &thinking {
+        Some(cfg) => DEFAULT_MAX_TOKENS.max(cfg.budget_tokens.saturating_add(DEFAULT_MAX_TOKENS)),
+        None => DEFAULT_MAX_TOKENS,
+    };
+
     Ok(WireMessagesRequest {
         model: &request.model,
-        max_tokens: DEFAULT_MAX_TOKENS,
+        max_tokens,
         stream: true,
+        thinking,
         system,
         tools,
         messages: wire_messages,
@@ -499,10 +577,19 @@ struct WireSystemBlock<'a> {
 }
 
 #[derive(Serialize)]
+struct WireThinkingConfig {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    budget_tokens: u32,
+}
+
+#[derive(Serialize)]
 struct WireMessagesRequest<'a> {
     model: &'a str,
     max_tokens: u32,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<WireThinkingConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     system: Vec<WireSystemBlock<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -519,6 +606,13 @@ struct WireMessage {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireContentBlock {
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
+    },
     Text {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -547,6 +641,7 @@ impl WireContentBlock {
             Self::Text { cache_control, .. }
             | Self::ToolUse { cache_control, .. }
             | Self::ToolResult { cache_control, .. } => *cache_control = Some(control),
+            Self::Thinking { .. } | Self::RedactedThinking { .. } => {}
         }
     }
 }
@@ -592,6 +687,7 @@ struct WireContentBlockStart {
     id: Option<String>,
     name: Option<String>,
     input: Option<serde_json::Value>,
+    data: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -599,6 +695,8 @@ struct WireDelta {
     #[serde(rename = "type")]
     kind: Option<String>,
     text: Option<String>,
+    thinking: Option<String>,
+    signature: Option<String>,
     partial_json: Option<String>,
     stop_reason: Option<String>,
 }

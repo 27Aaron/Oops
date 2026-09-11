@@ -25,6 +25,9 @@ struct StreamingStep {
     delta_rx: mpsc::Receiver<ProviderEvent>,
     task: JoinHandle<Result<(), AgentError>>,
     text_buf: String,
+    thinking_buf: String,
+    thinking_signature_buf: String,
+    redacted_thinking: Vec<String>,
     tool_calls: Vec<ToolCallRequest>,
 }
 
@@ -158,6 +161,28 @@ impl SessionActor {
                                         if !self.emit(Event::TextDelta { turn_id, delta }).await {
                                             Self::abort_stream(step).await;
                                             break;
+                                        }
+                                        turn.phase = TurnPhase::Streaming(step);
+                                        active_turn = Some(turn);
+                                    }
+                                    Some(ProviderEvent::ThinkingDelta(delta)) => {
+                                        step.thinking_buf.push_str(&delta);
+                                        let turn_id = turn.turn_id.clone();
+                                        if !self.emit(Event::ThinkingDelta { turn_id, delta }).await {
+                                            Self::abort_stream(step).await;
+                                            break;
+                                        }
+                                        turn.phase = TurnPhase::Streaming(step);
+                                        active_turn = Some(turn);
+                                    }
+                                    Some(ProviderEvent::ThinkingSignature(sig)) => {
+                                        step.thinking_signature_buf.push_str(&sig);
+                                        turn.phase = TurnPhase::Streaming(step);
+                                        active_turn = Some(turn);
+                                    }
+                                    Some(ProviderEvent::RedactedThinking(data)) => {
+                                        if !data.is_empty() {
+                                            step.redacted_thinking.push(data);
                                         }
                                         turn.phase = TurnPhase::Streaming(step);
                                         active_turn = Some(turn);
