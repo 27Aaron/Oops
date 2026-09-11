@@ -6,6 +6,7 @@ use oops_proto::ToolKind;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::{PreparedCommand, PreparedTool, ToolOutcome};
@@ -78,6 +79,7 @@ pub(crate) fn prepare(
 pub(crate) async fn execute(
     workspace_root: PathBuf,
     prepared: PreparedCommand,
+    output_tx: mpsc::Sender<String>,
     cancel: CancellationToken,
 ) -> ToolOutcome {
     let mut cmd = Command::new("bash");
@@ -107,16 +109,17 @@ pub(crate) async fn execute(
 
     let max_bytes = prepared.max_output_bytes;
     let stdout_cancel = pipe_cancel.clone();
+    let stdout_tx = output_tx.clone();
     let stdout_task = tokio::spawn(async move {
         match stdout_pipe {
-            Some(pipe) => read_bounded(pipe, max_bytes, stdout_cancel).await,
+            Some(pipe) => read_bounded(pipe, max_bytes, stdout_tx, stdout_cancel).await,
             None => CapturedStream::default(),
         }
     });
     let stderr_cancel = pipe_cancel.clone();
     let stderr_task = tokio::spawn(async move {
         match stderr_pipe {
-            Some(pipe) => read_bounded(pipe, max_bytes, stderr_cancel).await,
+            Some(pipe) => read_bounded(pipe, max_bytes, output_tx, stderr_cancel).await,
             None => CapturedStream::default(),
         }
     });
@@ -283,10 +286,12 @@ struct CapturedStream {
 async fn read_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
+    output_tx: mpsc::Sender<String>,
     cancel: CancellationToken,
 ) -> CapturedStream {
     let mut captured = CapturedStream::default();
     let mut chunk = [0u8; 4096];
+    let mut utf8_carry = Vec::new();
 
     loop {
         let read_res = tokio::select! {
@@ -298,13 +303,63 @@ async fn read_bounded<R: AsyncRead + Unpin>(
             Ok(n) => {
                 let remaining = limit.saturating_sub(captured.bytes.len());
                 let take = n.min(remaining);
-                captured.bytes.extend_from_slice(&chunk[..take]);
+                if take > 0 {
+                    let slice = &chunk[..take];
+                    captured.bytes.extend_from_slice(slice);
+                    if let Some(delta) = decode_streaming_utf8(&mut utf8_carry, slice) {
+                        let _ = output_tx.try_send(delta);
+                    }
+                }
                 captured.omitted_bytes = captured.omitted_bytes.saturating_add(n - take);
             }
         }
     }
 
+    if !utf8_carry.is_empty() {
+        let trailing = String::from_utf8_lossy(&utf8_carry).into_owned();
+        if !trailing.is_empty() {
+            let _ = output_tx.try_send(trailing);
+        }
+    }
+
     captured
+}
+
+fn decode_streaming_utf8(carry: &mut Vec<u8>, bytes: &[u8]) -> Option<String> {
+    carry.extend_from_slice(bytes);
+    let mut out = String::new();
+
+    loop {
+        match std::str::from_utf8(carry) {
+            Ok(valid) => {
+                out.push_str(valid);
+                carry.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0
+                    && let Ok(prefix) = std::str::from_utf8(&carry[..valid_up_to])
+                {
+                    out.push_str(prefix);
+                }
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        carry.drain(..valid_up_to + invalid_len);
+                    }
+                    None => {
+                        if valid_up_to > 0 {
+                            carry.drain(..valid_up_to);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (!out.is_empty()).then_some(out)
 }
 
 fn format_command_output(

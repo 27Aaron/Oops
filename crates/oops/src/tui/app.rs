@@ -6,6 +6,8 @@ use oops_proto::{
     ToolCallId, ToolKind, TurnId,
 };
 
+const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
 /// Side effect requested by the pure TUI state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEffect {
@@ -291,6 +293,30 @@ impl AppState {
                     expanded,
                 });
             }
+            Event::ToolOutputDelta {
+                tool_call_id,
+                delta,
+                ..
+            } => {
+                if let Some(TranscriptItem::Tool { output, .. }) =
+                    self.transcript.iter_mut().rev().find(|item| {
+                        matches!(
+                            item,
+                            TranscriptItem::Tool { tool_call_id: id, .. } if id == &tool_call_id
+                        )
+                    })
+                {
+                    output.push_str(&delta);
+                    if output.len() > MAX_LIVE_TOOL_OUTPUT_BYTES {
+                        let excess = output.len() - MAX_LIVE_TOOL_OUTPUT_BYTES;
+                        let mut cut = excess;
+                        while cut < output.len() && !output.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        output.drain(..cut);
+                    }
+                }
+            }
             Event::ToolCallCompleted {
                 tool_call_id,
                 tool,
@@ -304,6 +330,7 @@ impl AppState {
                     ToolStatus::Failed
                 };
                 if let Some(TranscriptItem::Tool {
+                    diff_preview,
                     output: item_out,
                     status: item_status,
                     expanded,
@@ -316,9 +343,7 @@ impl AppState {
                 }) {
                     *item_out = output;
                     *item_status = status;
-                    if !ok {
-                        *expanded = true;
-                    }
+                    *expanded = !ok || diff_preview.is_some();
                 } else {
                     // Tool was denied before `ToolCallStarted` was emitted.
                     let (summary, diff_preview) = match self.take_pending_approval(&tool_call_id) {
