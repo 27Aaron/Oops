@@ -3,7 +3,7 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{
     ApprovalDecision, ApprovalRequest, Command, Event, HistoryItem, ProviderKind, SessionId,
-    ToolCallId, ToolKind, TurnId,
+    TokenUsage, ToolCallId, ToolKind, TurnId,
 };
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -163,6 +163,8 @@ pub struct AppState {
     pub active_turn_id: Option<TurnId>,
     pub busy: bool,
     pub retry_status: Option<String>,
+    pub latest_step_usage: Option<TokenUsage>,
+    pub session_usage: TokenUsage,
     pub transcript: Vec<TranscriptItem>,
     pub composer: Composer,
     pub approval_modal: Option<ApprovalModal>,
@@ -199,6 +201,8 @@ impl AppState {
             active_turn_id: None,
             busy: false,
             retry_status: None,
+            latest_step_usage: None,
+            session_usage: TokenUsage::default(),
             transcript: Vec::new(),
             composer: Composer::default(),
             approval_modal: None,
@@ -374,6 +378,14 @@ impl AppState {
                     feedback_mode: false,
                     feedback_input: String::new(),
                 });
+            }
+            Event::UsageUpdated {
+                step_usage,
+                session_usage,
+                ..
+            } => {
+                self.latest_step_usage = Some(step_usage);
+                self.session_usage = session_usage;
             }
             Event::TurnCompleted { turn_id } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {

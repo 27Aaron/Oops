@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use oops_proto::{Config, SecretString, ToolCallId};
+use oops_proto::{Config, SecretString, TokenUsage, ToolCallId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -86,6 +86,11 @@ impl AnthropicProvider {
             current_event: None,
             stop_reason: None,
             partial_calls: BTreeMap::new(),
+            uncached_input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+            saw_usage: false,
         };
 
         send_and_stream_sse(
@@ -141,6 +146,32 @@ struct AnthropicSseDecoder {
     current_event: Option<String>,
     stop_reason: Option<String>,
     partial_calls: BTreeMap<usize, PartialToolUse>,
+    uncached_input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    saw_usage: bool,
+}
+
+impl AnthropicSseDecoder {
+    fn record_usage(&mut self, usage: &WireAnthropicUsage) {
+        if let Some(v) = usage.input_tokens {
+            self.uncached_input_tokens = v;
+            self.saw_usage = true;
+        }
+        if let Some(v) = usage.cache_read_input_tokens {
+            self.cache_read_tokens = v;
+            self.saw_usage = true;
+        }
+        if let Some(v) = usage.cache_creation_input_tokens {
+            self.cache_write_tokens = v;
+            self.saw_usage = true;
+        }
+        if let Some(v) = usage.output_tokens {
+            self.output_tokens = v;
+            self.saw_usage = true;
+        }
+    }
 }
 
 impl SseDecoder for AnthropicSseDecoder {
@@ -182,6 +213,11 @@ impl SseDecoder for AnthropicSseDecoder {
             .unwrap_or("");
 
         match kind {
+            "message_start" => {
+                if let Some(usage) = event.message.and_then(|m| m.usage) {
+                    self.record_usage(&usage);
+                }
+            }
             "content_block_start" => {
                 if let Some(block) = event.content_block
                     && block.kind == "tool_use"
@@ -234,6 +270,9 @@ impl SseDecoder for AnthropicSseDecoder {
                 }
             }
             "message_delta" => {
+                if let Some(usage) = event.usage {
+                    self.record_usage(&usage);
+                }
                 if let Some(reason) = event.delta.and_then(|d| d.stop_reason) {
                     self.stop_reason = Some(reason);
                 }
@@ -288,6 +327,21 @@ impl SseDecoder for AnthropicSseDecoder {
             };
             if !send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await? {
                 return Ok(());
+            }
+        }
+        if self.saw_usage {
+            let total_input = self
+                .uncached_input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens);
+            let usage = TokenUsage {
+                input_tokens: total_input,
+                output_tokens: self.output_tokens,
+                cache_read_tokens: self.cache_read_tokens,
+                cache_write_tokens: self.cache_write_tokens,
+            };
+            if !usage.is_empty() {
+                let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
             }
         }
         Ok(())
@@ -511,9 +565,24 @@ struct WireStreamEvent {
     #[serde(rename = "type")]
     kind: Option<String>,
     index: Option<usize>,
+    message: Option<WireMessageStart>,
     content_block: Option<WireContentBlockStart>,
     delta: Option<WireDelta>,
+    usage: Option<WireAnthropicUsage>,
     error: Option<WireErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct WireMessageStart {
+    usage: Option<WireAnthropicUsage>,
+}
+
+#[derive(Deserialize)]
+struct WireAnthropicUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]

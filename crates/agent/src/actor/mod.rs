@@ -4,7 +4,7 @@ mod turn;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use oops_proto::{Command, Event, HistoryItem, JournalPayload, SessionId, TurnId};
+use oops_proto::{Command, Event, HistoryItem, JournalPayload, SessionId, TokenUsage, TurnId};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -87,6 +87,7 @@ pub(crate) struct SessionActor {
     pub(crate) journal: SessionJournal,
     pub(crate) history: Vec<Message>,
     pub(crate) replayed_items: Vec<HistoryItem>,
+    pub(crate) session_usage: TokenUsage,
     pub(crate) cmd_rx: mpsc::Receiver<Command>,
     pub(crate) event_tx: mpsc::Sender<Event>,
     pub(crate) cancel: CancellationToken,
@@ -163,6 +164,23 @@ impl SessionActor {
                                     }
                                     Some(ProviderEvent::ToolCall(call)) => {
                                         step.tool_calls.push(call);
+                                        turn.phase = TurnPhase::Streaming(step);
+                                        active_turn = Some(turn);
+                                    }
+                                    Some(ProviderEvent::Usage(step_usage)) => {
+                                        self.session_usage.accumulate(step_usage);
+                                        let turn_id = turn.turn_id.clone();
+                                        if !self
+                                            .emit(Event::UsageUpdated {
+                                                turn_id,
+                                                step_usage,
+                                                session_usage: self.session_usage,
+                                            })
+                                            .await
+                                        {
+                                            Self::abort_stream(step).await;
+                                            break;
+                                        }
                                         turn.phase = TurnPhase::Streaming(step);
                                         active_turn = Some(turn);
                                     }

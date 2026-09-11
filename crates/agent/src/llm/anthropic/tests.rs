@@ -48,7 +48,7 @@ fn sample_request() -> CompletionRequest {
 async fn sends_anthropic_headers_grouped_tool_results_stable_tools_and_streams_utf8() {
     let sse = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\"}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":300,\"cache_read_input_tokens\":1500,\"cache_creation_input_tokens\":200,\"output_tokens\":1}}}\n\n",
         "event: content_block_delta\n",
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"你好Anthropic\"}}\n\n",
         "event: message_delta\n",
@@ -84,10 +84,24 @@ async fn sends_anthropic_headers_grouped_tool_results_stable_tools_and_streams_u
         .expect("stream anthropic");
 
     let mut text = String::new();
-    while let Some(ProviderEvent::TextDelta(delta)) = rx.recv().await {
-        text.push_str(&delta);
+    let mut usage = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            ProviderEvent::TextDelta(delta) => text.push_str(&delta),
+            ProviderEvent::Usage(u) => usage = Some(u),
+            _ => {}
+        }
     }
     assert_eq!(text, "你好Anthropic");
+    assert_eq!(
+        usage,
+        Some(TokenUsage {
+            input_tokens: 2000,
+            output_tokens: 15,
+            cache_read_tokens: 1500,
+            cache_write_tokens: 200,
+        })
+    );
 
     server.await.expect("server join");
     let raw_req = captured.lock().expect("lock").clone();

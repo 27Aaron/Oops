@@ -2,6 +2,53 @@ use serde::{Deserialize, Serialize};
 
 use crate::{SessionId, ToolCallId, TurnId};
 
+/// Normalized token consumption and prompt-cache statistics for a model step or session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenUsage {
+    /// Total prompt/input tokens processed (including cached read/write input tokens).
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Completion/output tokens generated.
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Input tokens served from prompt/KV cache hits.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Input tokens written into prompt/KV cache (when reported by the provider).
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Adds another step's token counters into this cumulative total.
+    pub fn accumulate(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+    }
+
+    /// Returns combined input and output tokens representing context occupancy for a step.
+    #[must_use]
+    pub fn context_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Returns `true` when all counters are zero.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_write_tokens == 0
+    }
+}
+
 /// Built-in tool kinds exposed by Oops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +193,15 @@ pub enum Event {
         turn_id: TurnId,
         /// Details of the pending approval.
         request: ApprovalRequest,
+    },
+    /// Normalized token and prompt-cache usage reported for a completed model step.
+    UsageUpdated {
+        /// Identifier of the active turn.
+        turn_id: TurnId,
+        /// Usage counters for the latest model step (reflecting current context fill).
+        step_usage: TokenUsage,
+        /// Cumulative token usage across the active session.
+        session_usage: TokenUsage,
     },
     /// Emitted when the active turn finishes cleanly.
     TurnCompleted {
