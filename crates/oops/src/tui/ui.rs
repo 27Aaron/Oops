@@ -458,27 +458,54 @@ fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut ApprovalModa
         .collect();
     frame.render_widget(Paragraph::new(visible_body), sections[1]);
 
-    let actions = Paragraph::new(Line::from(vec![
-        Span::styled(
-            "[a]",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Allow once  "),
-        Span::styled(
-            "[s]",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Allow session  "),
-        Span::styled(
-            "[d]",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Deny"),
-    ]));
+    let actions = if modal.feedback_mode {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "Deny reason: ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                strip_ansi_escapes(&modal.feedback_input),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled("_ ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                "(Enter send / Esc back)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]))
+    } else {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "[a]",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Allow once  "),
+            Span::styled(
+                "[s]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Session  "),
+            Span::styled(
+                "[d]",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Deny  "),
+            Span::styled(
+                "[r]",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Deny+reason"),
+        ]))
+    };
     frame.render_widget(actions, sections[2]);
 }
 

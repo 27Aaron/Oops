@@ -154,6 +154,36 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
         vec![AppEffect::SendCommand(Command::ResolveApproval {
             tool_call_id: edit_id,
             decision: ApprovalDecision::AllowSession,
+            feedback: None,
+        })]
+    );
+    assert!(app.approval_modal.is_none());
+
+    // Deny with corrective feedback via `r` mode inside the approval modal.
+    let fb_id = ToolCallId::parse("call-fb").expect("id");
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id: turn_id.clone(),
+        request: ApprovalRequest {
+            tool_call_id: fb_id.clone(),
+            tool: ToolKind::Bash,
+            summary: "bash: rm -rf tmp".to_string(),
+            diff_preview: None,
+        },
+    });
+    assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
+    assert!(app.approval_modal.as_ref().expect("modal").feedback_mode);
+    app.handle_paste("use cargo test\ninstead");
+    // Esc backs out without submitting; re-entering `r` preserves typed feedback.
+    assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
+    assert!(!app.approval_modal.as_ref().expect("modal").feedback_mode);
+    assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
+    let fb_effects = app.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        fb_effects,
+        vec![AppEffect::SendCommand(Command::ResolveApproval {
+            tool_call_id: fb_id,
+            decision: ApprovalDecision::Deny,
+            feedback: Some("use cargo test instead".to_string()),
         })]
     );
     assert!(app.approval_modal.is_none());

@@ -155,11 +155,12 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                             wrote_output = false;
                         }
                         match prompt_approval(&request, &mut stdin_reader, &mut cancel_sent).await? {
-                            Some(decision) => {
+                            Some((decision, feedback)) => {
                                 session
                                     .send(Command::ResolveApproval {
                                         tool_call_id: request.tool_call_id,
                                         decision,
+                                        feedback,
                                     })
                                     .await?;
                             }
@@ -257,7 +258,7 @@ async fn prompt_approval(
     request: &ApprovalRequest,
     stdin_reader: &mut Option<StdinLineReader>,
     cancel_sent: &mut bool,
-) -> Result<Option<ApprovalDecision>> {
+) -> Result<Option<(ApprovalDecision, Option<String>)>> {
     eprintln!("\n[approval] {}", request.summary);
     if let Some(diff) = &request.diff_preview {
         eprintln!("{diff}");
@@ -268,7 +269,7 @@ async fn prompt_approval(
             "oops: non-interactive stdin; denying `{}` (pass --yolo to auto-approve)",
             request.summary
         );
-        return Ok(Some(ApprovalDecision::Deny));
+        return Ok(Some((ApprovalDecision::Deny, None)));
     }
 
     if *cancel_sent {
@@ -293,11 +294,11 @@ async fn prompt_approval(
 async fn read_approval_choice(
     reader: &mut StdinLineReader,
     cancel: impl Future<Output = ()>,
-) -> Result<Option<ApprovalDecision>> {
+) -> Result<Option<(ApprovalDecision, Option<String>)>> {
     tokio::pin!(cancel);
 
     loop {
-        eprint!("Allow? [a]llow once / [s]ession allow / [d]eny (default: deny): ");
+        eprint!("Allow? [a]llow once / [s]ession allow / [d]eny [reason] (default: deny): ");
         io::stderr().flush()?;
 
         let read_res = tokio::select! {
@@ -306,23 +307,44 @@ async fn read_approval_choice(
         };
 
         let Some(raw) = read_res else {
-            return Ok(Some(ApprovalDecision::Deny));
+            return Ok(Some((ApprovalDecision::Deny, None)));
         };
 
-        if let Some(decision) = parse_approval_input(&raw) {
-            return Ok(Some(decision));
+        if let Some(choice) = parse_approval_input(&raw) {
+            return Ok(Some(choice));
         }
-        eprintln!("Please enter `a` (allow once), `s` (allow session), or `d` (deny).");
+        eprintln!(
+            "Please enter `a` (allow once), `s` (allow session), `d` (deny), or `n <reason>`."
+        );
     }
 }
 
-fn parse_approval_input(raw: &str) -> Option<ApprovalDecision> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "a" | "y" | "yes" | "once" => Some(ApprovalDecision::AllowOnce),
-        "s" | "session" | "always" => Some(ApprovalDecision::AllowSession),
-        "" | "d" | "n" | "no" | "deny" => Some(ApprovalDecision::Deny),
-        _ => None,
+fn parse_approval_input(raw: &str) -> Option<(ApprovalDecision, Option<String>)> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "a" | "y" | "yes" | "once" => return Some((ApprovalDecision::AllowOnce, None)),
+        "s" | "session" | "always" => return Some((ApprovalDecision::AllowSession, None)),
+        "" | "d" | "n" | "no" | "deny" => return Some((ApprovalDecision::Deny, None)),
+        _ => {}
     }
+
+    for prefix in ["deny", "no", "d", "n"] {
+        if lower.starts_with(prefix) {
+            let rest = &trimmed[prefix.len()..];
+            if let Some(after) = rest
+                .strip_prefix(':')
+                .or_else(|| rest.strip_prefix(' '))
+                .or_else(|| rest.strip_prefix('\t'))
+            {
+                let reason = after.trim();
+                let feedback = (!reason.is_empty()).then(|| reason.to_string());
+                return Some((ApprovalDecision::Deny, feedback));
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -352,14 +374,34 @@ mod tests {
     fn approval_input_defaults_to_deny_and_parses_explicit_choices() {
         assert_eq!(
             parse_approval_input("a\n"),
-            Some(ApprovalDecision::AllowOnce)
+            Some((ApprovalDecision::AllowOnce, None))
         );
         assert_eq!(
             parse_approval_input("S\n"),
-            Some(ApprovalDecision::AllowSession)
+            Some((ApprovalDecision::AllowSession, None))
         );
-        assert_eq!(parse_approval_input("\n"), Some(ApprovalDecision::Deny));
-        assert_eq!(parse_approval_input("d\n"), Some(ApprovalDecision::Deny));
+        assert_eq!(
+            parse_approval_input("\n"),
+            Some((ApprovalDecision::Deny, None))
+        );
+        assert_eq!(
+            parse_approval_input("d\n"),
+            Some((ApprovalDecision::Deny, None))
+        );
+        assert_eq!(
+            parse_approval_input("n use cargo test --locked\n"),
+            Some((
+                ApprovalDecision::Deny,
+                Some("use cargo test --locked".to_string())
+            ))
+        );
+        assert_eq!(
+            parse_approval_input("D: keep existing config\n"),
+            Some((
+                ApprovalDecision::Deny,
+                Some("keep existing config".to_string())
+            ))
+        );
         assert_eq!(parse_approval_input("maybe\n"), None);
     }
 
@@ -429,11 +471,11 @@ mod tests {
         let decision = read_approval_choice(&mut reader, std::future::pending())
             .await
             .expect("read choice");
-        assert_eq!(decision, Some(ApprovalDecision::AllowSession));
+        assert_eq!(decision, Some((ApprovalDecision::AllowSession, None)));
 
         let eof_decision = read_approval_choice(&mut reader, std::future::pending())
             .await
             .expect("read eof");
-        assert_eq!(eof_decision, Some(ApprovalDecision::Deny));
+        assert_eq!(eof_decision, Some((ApprovalDecision::Deny, None)));
     }
 }

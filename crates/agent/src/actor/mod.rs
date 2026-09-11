@@ -216,8 +216,26 @@ impl SessionActor {
                                         }
                                         active_turn = Some(turn);
                                     }
-                                    Some(Command::ResolveApproval { tool_call_id, decision }) => {
-                                        match self.handle_approval(turn.turn_id, turn.step_count, turn.turn_messages, pending, tool_call_id, decision).await {
+                                    Some(Command::ResolveApproval {
+                                        tool_call_id,
+                                        decision,
+                                        feedback,
+                                    }) => {
+                                        let resolution = approval::ApprovalResolution {
+                                            tool_call_id,
+                                            decision,
+                                            feedback,
+                                        };
+                                        match self
+                                            .handle_approval(
+                                                turn.turn_id,
+                                                turn.step_count,
+                                                turn.turn_messages,
+                                                pending,
+                                                resolution,
+                                            )
+                                            .await
+                                        {
                                             TurnStepOutcome::Continue(next_turn) => active_turn = Some(*next_turn),
                                             TurnStepOutcome::Finished => {}
                                             TurnStepOutcome::StopActor => break,
