@@ -76,6 +76,13 @@ pub(crate) struct SessionJournal {
     fail_on_tool_result: bool,
 }
 
+/// Reconstructed state returned when opening an existing session journal.
+pub(crate) struct JournalReplay {
+    pub(crate) history: Vec<Message>,
+    pub(crate) transcript: Vec<HistoryItem>,
+    pub(crate) last_config_change: Option<(ProviderKind, String)>,
+}
+
 impl SessionJournal {
     /// Creates a brand-new session journal file and durably writes the root `SessionCreated` entry.
     pub(crate) async fn create(
@@ -135,7 +142,7 @@ impl SessionJournal {
     pub(crate) async fn open_existing(
         sessions_dir: &Path,
         session_id: &SessionId,
-    ) -> Result<(Self, Vec<Message>, Vec<HistoryItem>), AgentError> {
+    ) -> Result<(Self, JournalReplay), AgentError> {
         let path = journal_path(sessions_dir, session_id);
         let content = match fs::read_to_string(&path).await {
             Ok(text) => text,
@@ -149,7 +156,7 @@ impl SessionJournal {
             }
         };
 
-        let (head_id, history, transcript_items) = parse_and_replay(session_id, &content)?;
+        let (head_id, replay) = parse_and_replay(session_id, &content)?;
 
         let file = OpenOptions::new()
             .append(true)
@@ -168,8 +175,7 @@ impl SessionJournal {
                 #[cfg(test)]
                 fail_on_tool_result: false,
             },
-            history,
-            transcript_items,
+            replay,
         ))
     }
 
@@ -226,12 +232,14 @@ impl SessionJournal {
 fn parse_and_replay(
     expected_session_id: &SessionId,
     content: &str,
-) -> Result<(EntryId, Vec<Message>, Vec<HistoryItem>), AgentError> {
+) -> Result<(EntryId, JournalReplay), AgentError> {
     let mut seen_ids: HashSet<EntryId> = HashSet::new();
     let mut head_id: Option<EntryId> = None;
     let mut pending: HashMap<TurnId, (Vec<Message>, Vec<HistoryItem>)> = HashMap::new();
     let mut history: Vec<Message> = Vec::new();
     let mut transcript: Vec<HistoryItem> = Vec::new();
+    let mut active_provider: Option<ProviderKind> = None;
+    let mut last_config_change: Option<(ProviderKind, String)> = None;
     let mut parsed_count: usize = 0;
 
     for (idx, raw_line) in content.lines().enumerate() {
@@ -310,7 +318,9 @@ fn parse_and_replay(
         seen_ids.insert(entry.id.clone());
 
         match entry.payload {
-            JournalPayload::SessionCreated { .. } => {}
+            JournalPayload::SessionCreated { provider, .. } => {
+                active_provider = provider;
+            }
             JournalPayload::UserMessage { turn_id, content } => {
                 let (msgs, items) = pending.entry(turn_id).or_default();
                 msgs.push(Message::User {
@@ -393,6 +403,23 @@ fn parse_and_replay(
             JournalPayload::TurnFailed { turn_id, .. } => {
                 pending.remove(&turn_id);
             }
+            JournalPayload::ConfigChanged { provider, model } => {
+                if active_provider != Some(provider) {
+                    for msg in &mut history {
+                        if let Message::Assistant {
+                            thinking_signature,
+                            redacted_thinking,
+                            ..
+                        } = msg
+                        {
+                            *thinking_signature = None;
+                            redacted_thinking.clear();
+                        }
+                    }
+                    active_provider = Some(provider);
+                }
+                last_config_change = Some((provider, model));
+            }
         }
 
         head_id = Some(entry.id);
@@ -407,7 +434,14 @@ fn parse_and_replay(
         });
     };
 
-    Ok((last_id, history, transcript))
+    Ok((
+        last_id,
+        JournalReplay {
+            history,
+            transcript,
+            last_config_change,
+        },
+    ))
 }
 
 /// Lists persisted session summaries under `sessions_dir`, sorted by most recent modification.
@@ -601,6 +635,13 @@ fn summarize_journal_content(
             }
             JournalPayload::TurnCompleted { .. } => {
                 completed_turns = completed_turns.saturating_add(1);
+            }
+            JournalPayload::ConfigChanged {
+                provider: next_provider,
+                model: next_model,
+            } => {
+                provider = Some(next_provider);
+                model = Some(next_model);
             }
             JournalPayload::AssistantMessage { .. }
             | JournalPayload::ToolResult { .. }

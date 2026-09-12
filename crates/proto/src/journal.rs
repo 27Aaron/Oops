@@ -98,6 +98,13 @@ pub enum JournalPayload {
         /// Sanitized failure reason (never containing secret material).
         reason: String,
     },
+    /// Durable marker recording an in-place provider or model change within the session.
+    ConfigChanged {
+        /// Provider protocol active from this point forward.
+        provider: ProviderKind,
+        /// Model identifier active from this point forward.
+        model: String,
+    },
 }
 
 #[cfg(test)]

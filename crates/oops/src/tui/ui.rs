@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::app::{AppState, ApprovalModal, ToolStatus, TranscriptItem};
+use crate::tui::app::{AppState, ApprovalModal, SessionsModal, ToolStatus, TranscriptItem};
 
 const MAX_EXPANDED_TOOL_OUTPUT_LINES: usize = 40;
 const MAX_RUNNING_TOOL_TAIL_LINES: usize = 8;
@@ -51,6 +51,8 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
 
     if let Some(modal) = app.approval_modal.as_mut() {
         render_approval_modal(frame, area, modal);
+    } else if let Some(modal) = app.sessions_modal.as_ref() {
+        render_sessions_modal(frame, area, modal, app.session_id.as_ref());
     }
 }
 
@@ -334,6 +336,30 @@ fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> {
                 }
                 lines.push(Line::from(""));
             }
+            TranscriptItem::Notice(msg) => {
+                for (i, line) in msg.split('\n').enumerate() {
+                    if i == 0 {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                "[info] ",
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                strip_ansi_escapes(line),
+                                Style::default().fg(Color::White),
+                            ),
+                        ]));
+                    } else {
+                        lines.push(Line::from(Span::styled(
+                            strip_ansi_escapes(line),
+                            Style::default().fg(Color::Gray),
+                        )));
+                    }
+                }
+                lines.push(Line::from(""));
+            }
             TranscriptItem::Error(reason) => {
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -603,6 +629,67 @@ fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut ApprovalModa
         ]))
     };
     frame.render_widget(actions, sections[2]);
+}
+
+fn render_sessions_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &SessionsModal,
+    active_session_id: Option<&oops_proto::SessionId>,
+) {
+    let popup_w = area.width.saturating_sub(6).clamp(24, 92).min(area.width);
+    let popup_h = area.height.saturating_sub(4).clamp(6, 18).min(area.height);
+    let popup_x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let popup_y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let popup_area = Rect::new(popup_x, popup_y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(" Workspace Sessions (Enter: switch, Esc: close) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let visible_rows = inner.height as usize;
+    let start = modal
+        .selected
+        .saturating_sub(visible_rows.saturating_sub(1));
+    let mut lines = Vec::new();
+    for (idx, item) in modal
+        .sessions
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_rows)
+    {
+        let is_selected = idx == modal.selected;
+        let is_active = active_session_id == Some(&item.session_id);
+        let short_id: String = item.session_id.as_str().chars().take(8).collect();
+        let active_tag = if is_active { "*" } else { " " };
+        let prompt = item.first_prompt.as_deref().unwrap_or("(empty)");
+        let label = format!(
+            "{active_tag} {short_id} ({}t, {}) {prompt}",
+            item.completed_turns, item.model
+        );
+        let style = if is_selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            strip_ansi_escapes(&label).into_owned(),
+            style,
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Strips ANSI CSI, OSC, and 2-byte ESC sequences so subprocess colors never
