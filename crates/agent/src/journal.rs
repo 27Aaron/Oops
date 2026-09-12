@@ -1,12 +1,39 @@
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use oops_proto::{EntryId, HistoryItem, JournalEntry, JournalPayload, SessionId, ToolKind, TurnId};
+use oops_proto::{
+    EntryId, HistoryItem, JournalEntry, JournalPayload, ProviderKind, SessionId, ToolKind, TurnId,
+};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
 use crate::AgentError;
 use crate::llm::{Message, ToolCallRequest};
+
+const PROMPT_PREVIEW_CHARS: usize = 80;
+
+/// Concise summary of a persisted session journal discovered on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// Validated identifier of the session.
+    pub session_id: SessionId,
+    /// Active provider protocol (when recorded in `v0.2+` journals).
+    pub provider: Option<ProviderKind>,
+    /// Active model identifier recorded for the session.
+    pub model: String,
+    /// Canonicalized workspace root path (when recorded in `v0.2+` journals).
+    pub workspace_root: Option<String>,
+    /// Unix epoch timestamp (seconds) when the session was created.
+    pub created_at_epoch_secs: Option<u64>,
+    /// Unix epoch timestamp (seconds) when the journal file was last modified.
+    pub updated_at_epoch_secs: u64,
+    /// Number of completed turns persisted in the journal.
+    pub completed_turns: usize,
+    /// Sanitized single-line preview of the first user prompt, if any.
+    pub first_prompt: Option<String>,
+}
 
 /// Resolves the default XDG sessions directory (`$XDG_DATA_HOME/oops/sessions`
 /// or `$HOME/.local/share/oops/sessions`).
@@ -54,7 +81,9 @@ impl SessionJournal {
     pub(crate) async fn create(
         sessions_dir: &Path,
         session_id: &SessionId,
+        provider: ProviderKind,
         model: &str,
+        workspace_root: &Path,
     ) -> Result<Self, AgentError> {
         fs::create_dir_all(sessions_dir)
             .await
@@ -86,6 +115,9 @@ impl SessionJournal {
             .append(JournalPayload::SessionCreated {
                 session_id: session_id.clone(),
                 model: model.to_string(),
+                provider: Some(provider),
+                workspace_root: Some(workspace_root.display().to_string()),
+                created_at_epoch_secs: Some(now_epoch_secs()),
             })
             .await?;
 
@@ -378,6 +410,254 @@ fn parse_and_replay(
     Ok((last_id, history, transcript))
 }
 
+/// Lists persisted session summaries under `sessions_dir`, sorted by most recent modification.
+///
+/// When `workspace_filter` is `Some`, only sessions matching that canonicalized workspace root
+/// are returned. Returns an empty list if `sessions_dir` does not exist yet.
+pub async fn list_sessions(
+    sessions_dir: &Path,
+    workspace_filter: Option<&Path>,
+) -> Result<Vec<SessionSummary>, AgentError> {
+    let canonical_filter = match workspace_filter {
+        Some(ws) => {
+            let resolved = fs::canonicalize(ws)
+                .await
+                .unwrap_or_else(|_| ws.to_path_buf());
+            Some(resolved.display().to_string())
+        }
+        None => None,
+    };
+
+    let mut read_dir = match fs::read_dir(sessions_dir).await {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(AgentError::JournalIo {
+                path: sessions_dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut summaries = Vec::new();
+    while let Some(entry) = read_dir
+        .next_entry()
+        .await
+        .map_err(|source| AgentError::JournalIo {
+            path: sessions_dir.to_path_buf(),
+            source,
+        })?
+    {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext != "jsonl" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(session_id) = SessionId::parse(stem) else {
+            continue;
+        };
+        let Ok(summary) = read_session_summary(&path, &session_id).await else {
+            continue;
+        };
+        if let Some(expected_ws) = &canonical_filter
+            && summary.workspace_root.as_deref() != Some(expected_ws.as_str())
+        {
+            continue;
+        }
+        summaries.push(summary);
+    }
+
+    summaries.sort_by(|a, b| {
+        b.updated_at_epoch_secs
+            .cmp(&a.updated_at_epoch_secs)
+            .then_with(|| b.session_id.as_str().cmp(a.session_id.as_str()))
+    });
+
+    Ok(summaries)
+}
+
+/// Inspects a single persisted session journal by validated [`SessionId`].
+pub async fn inspect_session(
+    sessions_dir: &Path,
+    session_id: &SessionId,
+) -> Result<SessionSummary, AgentError> {
+    let path = journal_path(sessions_dir, session_id);
+    read_session_summary(&path, session_id).await
+}
+
+/// Returns the most recently updated session matching `workspace_root`, if any.
+pub async fn latest_session_for_workspace(
+    sessions_dir: &Path,
+    workspace_root: &Path,
+) -> Result<Option<SessionSummary>, AgentError> {
+    let sessions = list_sessions(sessions_dir, Some(workspace_root)).await?;
+    Ok(sessions.into_iter().next())
+}
+
+/// Deletes a persisted session journal identified by a validated [`SessionId`].
+pub async fn delete_session(sessions_dir: &Path, session_id: &SessionId) -> Result<(), AgentError> {
+    let path = journal_path(sessions_dir, session_id);
+    match fs::remove_file(&path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(AgentError::SessionNotFound {
+            session_id: session_id.clone(),
+        }),
+        Err(source) => Err(AgentError::JournalIo { path, source }),
+    }
+}
+
+async fn read_session_summary(
+    path: &Path,
+    expected_id: &SessionId,
+) -> Result<SessionSummary, AgentError> {
+    let meta = match fs::metadata(path).await {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(AgentError::SessionNotFound {
+                session_id: expected_id.clone(),
+            });
+        }
+        Err(source) => {
+            return Err(AgentError::JournalIo {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let updated_at_epoch_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let content = fs::read_to_string(path)
+        .await
+        .map_err(|source| AgentError::JournalIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    summarize_journal_content(expected_id, &content, updated_at_epoch_secs)
+}
+
+fn summarize_journal_content(
+    expected_id: &SessionId,
+    content: &str,
+    modified_epoch_secs: u64,
+) -> Result<SessionSummary, AgentError> {
+    let mut provider: Option<ProviderKind> = None;
+    let mut model: Option<String> = None;
+    let mut workspace_root: Option<String> = None;
+    let mut created_at_epoch_secs: Option<u64> = None;
+    let mut completed_turns: usize = 0;
+    let mut first_prompt: Option<String> = None;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_no = idx + 1;
+        let entry: JournalEntry =
+            serde_json::from_str(trimmed).map_err(|err| AgentError::CorruptedJournal {
+                session_id: expected_id.clone(),
+                line: line_no,
+                message: format!("invalid JSON entry: {err}"),
+            })?;
+
+        match entry.payload {
+            JournalPayload::SessionCreated {
+                session_id,
+                model: root_model,
+                provider: root_provider,
+                workspace_root: root_ws,
+                created_at_epoch_secs: root_created,
+            } => {
+                if &session_id != expected_id {
+                    return Err(AgentError::CorruptedJournal {
+                        session_id: expected_id.clone(),
+                        line: line_no,
+                        message: "session_created session_id mismatch".to_string(),
+                    });
+                }
+                model = Some(root_model);
+                provider = root_provider;
+                workspace_root = root_ws;
+                created_at_epoch_secs = root_created;
+            }
+            JournalPayload::UserMessage { content, .. } => {
+                if first_prompt.is_none() {
+                    let preview = sanitize_prompt_preview(&content);
+                    if !preview.is_empty() {
+                        first_prompt = Some(preview);
+                    }
+                }
+            }
+            JournalPayload::TurnCompleted { .. } => {
+                completed_turns = completed_turns.saturating_add(1);
+            }
+            JournalPayload::AssistantMessage { .. }
+            | JournalPayload::ToolResult { .. }
+            | JournalPayload::TurnFailed { .. } => {}
+        }
+    }
+
+    let Some(model) = model else {
+        return Err(AgentError::CorruptedJournal {
+            session_id: expected_id.clone(),
+            line: 1,
+            message: "missing session_created root record".to_string(),
+        });
+    };
+
+    Ok(SessionSummary {
+        session_id: expected_id.clone(),
+        provider,
+        model,
+        workspace_root,
+        created_at_epoch_secs,
+        updated_at_epoch_secs: if modified_epoch_secs > 0 {
+            modified_epoch_secs
+        } else {
+            created_at_epoch_secs.unwrap_or(0)
+        },
+        completed_turns,
+        first_prompt,
+    })
+}
+
+fn sanitize_prompt_preview(raw: &str) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(PROMPT_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -401,5 +681,99 @@ mod tests {
 
         let err = resolve_xdg_sessions_dir(|_| None).unwrap_err();
         assert!(matches!(err, AgentError::SessionsDirUnavailable));
+    }
+
+    #[tokio::test]
+    async fn lists_inspects_finds_latest_and_deletes_mixed_v1_and_v2_sessions() {
+        let dir = tempfile::TempDir::new().expect("sessions dir");
+        let ws_a = tempfile::TempDir::new().expect("ws a");
+        let ws_b = tempfile::TempDir::new().expect("ws b");
+        let canonical_a = fs::canonicalize(ws_a.path()).await.expect("canon a");
+        let canonical_b = fs::canonicalize(ws_b.path()).await.expect("canon b");
+
+        // Legacy v0.1 journal omitting provider/workspace_root/created_at_epoch_secs.
+        let v1_id = SessionId::parse("legacy-v1").expect("id");
+        let v1_content = concat!(
+            "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"legacy-v1\",\"model\":\"gpt-4o-mini\"}}\n",
+            "{\"id\":\"e2\",\"parent_id\":\"e1\",\"payload\":{\"type\":\"user_message\",\"turn_id\":\"t1\",\"content\":\"legacy prompt\"}}\n",
+            "{\"id\":\"e3\",\"parent_id\":\"e2\",\"payload\":{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}\n"
+        );
+        fs::write(journal_path(dir.path(), &v1_id), v1_content)
+            .await
+            .expect("write v1");
+
+        // v0.2 sessions for ws_a and ws_b.
+        let id_a = SessionId::parse("sess-a").expect("id a");
+        let mut j_a = SessionJournal::create(
+            dir.path(),
+            &id_a,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4",
+            &canonical_a,
+        )
+        .await
+        .expect("create a");
+        let turn_a = TurnId::parse("t-a").expect("turn");
+        j_a.append(JournalPayload::UserMessage {
+            turn_id: turn_a.clone(),
+            content: "inspect\nworkspace A".to_string(),
+        })
+        .await
+        .expect("append user");
+        j_a.append(JournalPayload::TurnCompleted { turn_id: turn_a })
+            .await
+            .expect("append completed");
+
+        let id_b = SessionId::parse("sess-b").expect("id b");
+        let _j_b = SessionJournal::create(
+            dir.path(),
+            &id_b,
+            ProviderKind::OpenaiResponses,
+            "gpt-4.1",
+            &canonical_b,
+        )
+        .await
+        .expect("create b");
+
+        // Unfiltered list returns all 3 sessions (legacy v1 + both v2).
+        let all = list_sessions(dir.path(), None).await.expect("list all");
+        assert_eq!(all.len(), 3);
+
+        // Workspace-filtered list returns only ws_a's session.
+        let only_a = list_sessions(dir.path(), Some(ws_a.path()))
+            .await
+            .expect("list ws a");
+        assert_eq!(only_a.len(), 1);
+        assert_eq!(only_a[0].session_id, id_a);
+        assert_eq!(only_a[0].provider, Some(ProviderKind::Anthropic));
+        assert_eq!(only_a[0].completed_turns, 1);
+        assert_eq!(
+            only_a[0].first_prompt.as_deref(),
+            Some("inspect workspace A")
+        );
+
+        // Latest session resolution matches ws_a.
+        let latest = latest_session_for_workspace(dir.path(), ws_a.path())
+            .await
+            .expect("latest a")
+            .expect("some latest");
+        assert_eq!(latest.session_id, id_a);
+
+        // Inspect legacy v1 session works without metadata fields.
+        let legacy_summary = inspect_session(dir.path(), &v1_id)
+            .await
+            .expect("inspect v1");
+        assert_eq!(legacy_summary.provider, None);
+        assert_eq!(legacy_summary.workspace_root, None);
+        assert_eq!(legacy_summary.completed_turns, 1);
+        assert_eq!(
+            legacy_summary.first_prompt.as_deref(),
+            Some("legacy prompt")
+        );
+
+        // Delete removes journal and subsequent delete returns SessionNotFound.
+        delete_session(dir.path(), &id_b).await.expect("delete b");
+        let missing = delete_session(dir.path(), &id_b).await.unwrap_err();
+        assert!(matches!(missing, AgentError::SessionNotFound { .. }));
     }
 }

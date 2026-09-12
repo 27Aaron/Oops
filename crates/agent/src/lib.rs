@@ -33,11 +33,14 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use actor::SessionActor;
-pub use config::{load_config, load_config_with};
+pub use config::{load_config, load_config_with, load_config_with_cli, load_config_with_overrides};
 pub use error::AgentError;
 pub use instructions::default_global_instructions_path;
 use journal::SessionJournal;
-pub use journal::{default_sessions_dir, journal_path};
+pub use journal::{
+    SessionSummary, default_sessions_dir, delete_session, inspect_session, journal_path,
+    latest_session_for_workspace, list_sessions,
+};
 use llm::Provider;
 use permission::PermissionGate;
 pub use tools::list_workspace_files;
@@ -103,8 +106,14 @@ impl AgentRuntime {
             }
             None => {
                 let new_id = SessionId::generate();
-                let journal =
-                    SessionJournal::create(&sessions_dir, &new_id, &config.config.model).await?;
+                let journal = SessionJournal::create(
+                    &sessions_dir,
+                    &new_id,
+                    config.config.provider,
+                    &config.config.model,
+                    workspace.root(),
+                )
+                .await?;
                 (new_id, journal, Vec::new(), Vec::new())
             }
         };

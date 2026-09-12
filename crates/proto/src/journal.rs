@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{EntryId, SessionId, ToolCallId, TurnId};
+use crate::{EntryId, ProviderKind, SessionId, ToolCallId, TurnId};
 
 /// Durable tool call record stored inside an assistant journal entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,15 @@ pub enum JournalPayload {
         session_id: SessionId,
         /// Configured model identifier at session creation.
         model: String,
+        /// Optional provider protocol active when the session was created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<ProviderKind>,
+        /// Optional canonicalized workspace root path associated with this session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_root: Option<String>,
+        /// Optional Unix epoch timestamp (seconds) when the session was created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at_epoch_secs: Option<u64>,
     },
     /// User prompt persisted before the turn begins executing.
     UserMessage {
@@ -124,6 +133,19 @@ mod tests {
 
     #[test]
     fn assistant_message_without_tool_calls_remains_backwards_compatible() {
+        let legacy_root = r#"{"id":"e1","parent_id":null,"payload":{"type":"session_created","session_id":"s1","model":"gpt-4o-mini"}}"#;
+        let decoded_root: JournalEntry =
+            serde_json::from_str(legacy_root).expect("deserialize legacy session_created");
+        assert!(matches!(
+            decoded_root.payload,
+            JournalPayload::SessionCreated {
+                provider: None,
+                workspace_root: None,
+                created_at_epoch_secs: None,
+                ..
+            }
+        ));
+
         let legacy = r#"{"id":"e2","parent_id":"e1","payload":{"type":"assistant_message","turn_id":"t1","content":"hi"}}"#;
         let decoded: JournalEntry =
             serde_json::from_str(legacy).expect("deserialize legacy assistant_message");
