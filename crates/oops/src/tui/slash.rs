@@ -91,7 +91,8 @@ pub fn help_text() -> String {
         "  /compact [focus]                       Compact older turns into a summary\n",
         "  /clear                                 Start a fresh session (preserves prior session)\n",
         "Shortcuts:\n",
-        "  Enter submit | Shift+Enter / Ctrl+J newline | Ctrl+T toggle tools/thinking | Ctrl+C cancel/quit"
+        "  Enter send | Shift+Enter / Ctrl+J newline | ↑/↓ multi-line & history | @path complete\n",
+        "  Alt+↑/↓ & PgUp/PgDn scroll | Ctrl+T toggle tools/thinking/summaries | Ctrl+C cancel/quit"
     )
     .to_string()
 }

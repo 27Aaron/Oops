@@ -1117,6 +1117,7 @@ dependencies = [
  "oops-proto",
  "ratatui",
  "tokio",
+ "tokio-util",
  "unicode-width",
 ]
 
