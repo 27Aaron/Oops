@@ -641,10 +641,12 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         provider: Arc::new(SingleToolProvider),
         provider_factory: None,
         journal,
-        history: Vec::new(),
+        compaction_summary: None,
+        active_turns: Vec::new(),
         replayed_items: Vec::new(),
         resumed_config_notice: None,
         session_usage: oops_proto::TokenUsage::default(),
+        latest_context_tokens: 0,
         cmd_rx,
         event_tx,
         cancel: cancel.clone(),
@@ -685,7 +687,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
     let (_reopened, replay) = SessionJournal::open_existing(sessions.path(), &session_id)
         .await
         .expect("reopen journal");
-    assert!(replay.history.is_empty());
+    assert!(replay.active_turns.is_empty());
     assert!(replay.transcript.is_empty());
 }
 

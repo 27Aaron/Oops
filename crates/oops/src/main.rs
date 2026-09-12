@@ -357,7 +357,8 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                     | Event::ThinkingDelta { .. }
                     | Event::ToolOutputDelta { .. }
                     | Event::UsageUpdated { .. }
-                    | Event::ConfigUpdated { .. } => {}
+                    | Event::ConfigUpdated { .. }
+                    | Event::ContextCompacted { .. } => {}
                 }
             }
         }

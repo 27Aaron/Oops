@@ -336,6 +336,48 @@ fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> {
                 }
                 lines.push(Line::from(""));
             }
+            TranscriptItem::Compacted { summary, expanded } => {
+                let arrow = if *expanded { "▾ " } else { "▸ " };
+                lines.push(Line::from(vec![
+                    Span::styled("─── ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(arrow, Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "[context compacted] ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "(Ctrl+T to toggle summary) ───",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+                if *expanded {
+                    let mut shown = 0usize;
+                    let mut total = 0usize;
+                    for summary_line in summary.lines() {
+                        total += 1;
+                        if shown < MAX_EXPANDED_TOOL_OUTPUT_LINES {
+                            lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(
+                                    strip_ansi_escapes(summary_line),
+                                    Style::default().fg(Color::DarkGray),
+                                ),
+                            ]));
+                            shown += 1;
+                        }
+                    }
+                    let omitted = total.saturating_sub(shown);
+                    if omitted > 0 {
+                        lines.push(Line::from(Span::styled(
+                            format!("  ... [{omitted} more lines omitted]"),
+                            Style::default().fg(Color::Yellow),
+                        )));
+                    }
+                }
+                lines.push(Line::from(""));
+            }
             TranscriptItem::Notice(msg) => {
                 for (i, line) in msg.split('\n').enumerate() {
                     if i == 0 {

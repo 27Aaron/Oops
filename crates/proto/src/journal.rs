@@ -105,6 +105,14 @@ pub enum JournalPayload {
         /// Model identifier active from this point forward.
         model: String,
     },
+    /// Durable marker recording context compaction without mutating prior journal entries.
+    ContextCompacted {
+        /// Structured conversation summary replacing older turns in outbound model context.
+        summary: String,
+        /// Completed turn identifiers retained verbatim after the summary.
+        #[serde(default)]
+        preserved_turn_ids: Vec<TurnId>,
+    },
 }
 
 #[cfg(test)]

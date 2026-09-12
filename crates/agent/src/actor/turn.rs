@@ -9,6 +9,7 @@ use super::{
     SessionActor, StreamingStep, TOOL_OUTPUT_CHANNEL_CAPACITY, ToolRecordOutcome, TurnPhase,
     TurnStepOutcome,
 };
+use crate::journal::CompletedTurn;
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
 use crate::tools::{
     self, PendingAction, PreparedCommand, PreparedSearch, PreparedTool, ToolOutcome,
@@ -71,12 +72,19 @@ impl SessionActor {
                     {
                         return self.emit_turn_failed_only(turn_id, err.to_string()).await;
                     }
-                    self.history.extend(turn_messages);
-                    return if self.emit(Event::TurnCompleted { turn_id }).await {
-                        TurnStepOutcome::Finished
-                    } else {
-                        TurnStepOutcome::StopActor
-                    };
+                    self.active_turns.push(CompletedTurn {
+                        turn_id: turn_id.clone(),
+                        messages: turn_messages,
+                    });
+                    if !self.emit(Event::TurnCompleted { turn_id }).await {
+                        return TurnStepOutcome::StopActor;
+                    }
+                    if self.should_auto_compact()
+                        && let Ok(compact_step) = self.prepare_compaction(None)
+                    {
+                        return TurnStepOutcome::StartCompaction(Box::new(compact_step));
+                    }
+                    return TurnStepOutcome::Finished;
                 }
 
                 let queue = VecDeque::from(step.tool_calls);
@@ -326,7 +334,7 @@ impl SessionActor {
     }
 
     pub(super) fn spawn_model_step(&self, turn_messages: &[Message]) -> StreamingStep {
-        let mut messages = self.history.clone();
+        let mut messages = self.outbound_history_messages();
         messages.extend_from_slice(turn_messages);
 
         let request = CompletionRequest {

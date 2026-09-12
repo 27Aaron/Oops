@@ -1,4 +1,5 @@
 mod approval;
+mod compact;
 mod turn;
 
 use std::collections::VecDeque;
@@ -12,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::journal::SessionJournal;
+use crate::journal::{CompletedTurn, SessionJournal};
 use crate::llm::{Message, Provider, ProviderEvent, ToolCallRequest};
 use crate::permission::PermissionGate;
 use crate::tools::{PendingAction, ToolOutcome};
@@ -62,8 +63,14 @@ struct ActiveTurn {
     phase: TurnPhase,
 }
 
+enum ActiveWork {
+    Turn(Box<ActiveTurn>),
+    Compacting(compact::CompactingStep),
+}
+
 enum TurnStepOutcome {
     Continue(Box<ActiveTurn>),
+    StartCompaction(Box<compact::CompactingStep>),
     Finished,
     StopActor,
 }
@@ -94,10 +101,12 @@ pub(crate) struct SessionActor {
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) provider_factory: Option<ProviderFactory>,
     pub(crate) journal: SessionJournal,
-    pub(crate) history: Vec<Message>,
+    pub(crate) compaction_summary: Option<String>,
+    pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) replayed_items: Vec<HistoryItem>,
     pub(crate) resumed_config_notice: Option<(ProviderKind, String)>,
     pub(crate) session_usage: TokenUsage,
+    pub(crate) latest_context_tokens: u64,
     pub(crate) cmd_rx: mpsc::Receiver<Command>,
     pub(crate) event_tx: mpsc::Sender<Event>,
     pub(crate) cancel: CancellationToken,
@@ -127,11 +136,11 @@ impl SessionActor {
             return;
         }
 
-        let mut active_turn: Option<ActiveTurn> = None;
+        let mut active_work: Option<ActiveWork> = None;
 
         loop {
-            match active_turn.take() {
-                Some(mut turn) => match turn.phase {
+            match active_work.take() {
+                Some(ActiveWork::Turn(mut turn)) => match turn.phase {
                     TurnPhase::Streaming(mut step) => {
                         tokio::select! {
                             () = self.cancel.cancelled() => {
@@ -152,7 +161,8 @@ impl SessionActor {
                                     }
                                     Some(Command::SubmitPrompt { .. })
                                     | Some(Command::SwitchModel { .. })
-                                    | Some(Command::SwitchProvider { .. }) => {
+                                    | Some(Command::SwitchProvider { .. })
+                                    | Some(Command::Compact { .. }) => {
                                         turn.phase = TurnPhase::Streaming(step);
                                         if !self.reject_concurrent_prompt().await {
                                             if let TurnPhase::Streaming(s) = turn.phase {
@@ -160,11 +170,11 @@ impl SessionActor {
                                             }
                                             break;
                                         }
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(Command::ResolveApproval { .. }) => {
                                         turn.phase = TurnPhase::Streaming(step);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                 }
                             }
@@ -178,7 +188,7 @@ impl SessionActor {
                                             break;
                                         }
                                         turn.phase = TurnPhase::Streaming(step);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(ProviderEvent::ThinkingDelta(delta)) => {
                                         step.thinking_buf.push_str(&delta);
@@ -188,27 +198,28 @@ impl SessionActor {
                                             break;
                                         }
                                         turn.phase = TurnPhase::Streaming(step);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(ProviderEvent::ThinkingSignature(sig)) => {
                                         step.thinking_signature_buf.push_str(&sig);
                                         turn.phase = TurnPhase::Streaming(step);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(ProviderEvent::RedactedThinking(data)) => {
                                         if !data.is_empty() {
                                             step.redacted_thinking.push(data);
                                         }
                                         turn.phase = TurnPhase::Streaming(step);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(ProviderEvent::ToolCall(call)) => {
                                         step.tool_calls.push(call);
                                         turn.phase = TurnPhase::Streaming(step);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(ProviderEvent::Usage(step_usage)) => {
                                         self.session_usage.accumulate(step_usage);
+                                        self.latest_context_tokens = step_usage.context_tokens();
                                         let turn_id = turn.turn_id.clone();
                                         if !self
                                             .emit(Event::UsageUpdated {
@@ -222,7 +233,7 @@ impl SessionActor {
                                             break;
                                         }
                                         turn.phase = TurnPhase::Streaming(step);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(ProviderEvent::RetryScheduled {
                                         attempt,
@@ -245,11 +256,12 @@ impl SessionActor {
                                             break;
                                         }
                                         turn.phase = TurnPhase::Streaming(step);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     None => {
                                         match self.finish_streaming_step(turn.turn_id, turn.step_count, turn.turn_messages, step).await {
-                                            TurnStepOutcome::Continue(next_turn) => active_turn = Some(*next_turn),
+                                            TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
+                                            TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
                                             TurnStepOutcome::Finished => {}
                                             TurnStepOutcome::StopActor => break,
                                         }
@@ -271,12 +283,13 @@ impl SessionActor {
                                     }
                                     Some(Command::SubmitPrompt { .. })
                                     | Some(Command::SwitchModel { .. })
-                                    | Some(Command::SwitchProvider { .. }) => {
+                                    | Some(Command::SwitchProvider { .. })
+                                    | Some(Command::Compact { .. }) => {
                                         turn.phase = TurnPhase::AwaitingApproval(pending);
                                         if !self.reject_concurrent_prompt().await {
                                             break;
                                         }
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(Command::ResolveApproval {
                                         tool_call_id,
@@ -298,7 +311,8 @@ impl SessionActor {
                                             )
                                             .await
                                         {
-                                            TurnStepOutcome::Continue(next_turn) => active_turn = Some(*next_turn),
+                                            TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
+                                            TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
                                             TurnStepOutcome::Finished => {}
                                             TurnStepOutcome::StopActor => break,
                                         }
@@ -357,7 +371,8 @@ impl SessionActor {
                                     }
                                     Some(Command::SubmitPrompt { .. })
                                     | Some(Command::SwitchModel { .. })
-                                    | Some(Command::SwitchProvider { .. }) => {
+                                    | Some(Command::SwitchProvider { .. })
+                                    | Some(Command::Compact { .. }) => {
                                         turn.phase = TurnPhase::RunningTool(running);
                                         if !self.reject_concurrent_prompt().await {
                                             if let TurnPhase::RunningTool(r) = turn.phase {
@@ -365,11 +380,11 @@ impl SessionActor {
                                             }
                                             break;
                                         }
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     Some(Command::ResolveApproval { .. }) => {
                                         turn.phase = TurnPhase::RunningTool(running);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                 }
                             }
@@ -388,12 +403,12 @@ impl SessionActor {
                                             break;
                                         }
                                         turn.phase = TurnPhase::RunningTool(running);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     None => {
                                         running.output_rx = None;
                                         turn.phase = TurnPhase::RunningTool(running);
-                                        active_turn = Some(turn);
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                 }
                             }
@@ -452,7 +467,8 @@ impl SessionActor {
                                     )
                                     .await
                                 {
-                                    TurnStepOutcome::Continue(next_turn) => active_turn = Some(*next_turn),
+                                    TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
+                                    TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
                                     TurnStepOutcome::Finished => {}
                                     TurnStepOutcome::StopActor => break,
                                 }
@@ -460,6 +476,71 @@ impl SessionActor {
                         }
                     }
                 },
+                Some(ActiveWork::Compacting(mut step)) => {
+                    tokio::select! {
+                        () = self.cancel.cancelled() => {
+                            Self::abort_compaction(step).await;
+                            break;
+                        }
+                        maybe_cmd = self.cmd_rx.recv() => {
+                            match maybe_cmd {
+                                None => {
+                                    Self::abort_compaction(step).await;
+                                    break;
+                                }
+                                Some(Command::CancelTurn) => {
+                                    Self::abort_compaction(step).await;
+                                    if !self
+                                        .emit(Event::CommandRejected {
+                                            reason: "context compaction cancelled".to_string(),
+                                        })
+                                        .await
+                                    {
+                                        break;
+                                    }
+                                }
+                                Some(Command::SubmitPrompt { .. })
+                                | Some(Command::SwitchModel { .. })
+                                | Some(Command::SwitchProvider { .. })
+                                | Some(Command::Compact { .. }) => {
+                                    if !self
+                                        .emit(Event::CommandRejected {
+                                            reason: "context compaction is already in progress".to_string(),
+                                        })
+                                        .await
+                                    {
+                                        Self::abort_compaction(step).await;
+                                        break;
+                                    }
+                                    active_work = Some(ActiveWork::Compacting(step));
+                                }
+                                Some(Command::ResolveApproval { .. }) => {
+                                    active_work = Some(ActiveWork::Compacting(step));
+                                }
+                            }
+                        }
+                        maybe_event = step.delta_rx.recv() => {
+                            match maybe_event {
+                                Some(ProviderEvent::TextDelta(delta)) => {
+                                    step.summary_buf.push_str(&delta);
+                                    active_work = Some(ActiveWork::Compacting(step));
+                                }
+                                Some(ProviderEvent::Usage(usage)) => {
+                                    self.session_usage.accumulate(usage);
+                                    active_work = Some(ActiveWork::Compacting(step));
+                                }
+                                Some(_) => {
+                                    active_work = Some(ActiveWork::Compacting(step));
+                                }
+                                None => {
+                                    if !self.finish_compaction(step).await {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 None => {
                     tokio::select! {
                         () = self.cancel.cancelled() => break,
@@ -468,7 +549,8 @@ impl SessionActor {
                                 break;
                             };
                             match self.handle_idle_command(cmd).await {
-                                TurnStepOutcome::Continue(turn) => active_turn = Some(*turn),
+                                TurnStepOutcome::Continue(turn) => active_work = Some(ActiveWork::Turn(turn)),
+                                TurnStepOutcome::StartCompaction(step) => active_work = Some(ActiveWork::Compacting(*step)),
                                 TurnStepOutcome::Finished => {}
                                 TurnStepOutcome::StopActor => break,
                             }
@@ -550,6 +632,10 @@ impl SessionActor {
                 }
                 self.apply_config_switch(next_cfg).await
             }
+            Command::Compact { focus } => match self.prepare_compaction(focus.as_deref()) {
+                Ok(step) => TurnStepOutcome::StartCompaction(Box::new(step)),
+                Err(reason) => self.reject_command(reason).await,
+            },
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
         }
     }
@@ -579,7 +665,7 @@ impl SessionActor {
             self.provider = built;
         }
         if next_provider != previous_provider {
-            strip_provider_specific_signatures(&mut self.history);
+            strip_provider_specific_signatures(&mut self.active_turns);
         }
         self.config.config = next_cfg;
         if self
@@ -666,16 +752,18 @@ async fn recv_optional_output(rx: &mut Option<mpsc::Receiver<String>>) -> Option
     }
 }
 
-fn strip_provider_specific_signatures(history: &mut [Message]) {
-    for msg in history {
-        if let Message::Assistant {
-            thinking_signature,
-            redacted_thinking,
-            ..
-        } = msg
-        {
-            *thinking_signature = None;
-            redacted_thinking.clear();
+fn strip_provider_specific_signatures(turns: &mut [CompletedTurn]) {
+    for turn in turns {
+        for msg in &mut turn.messages {
+            if let Message::Assistant {
+                thinking_signature,
+                redacted_thinking,
+                ..
+            } = msg
+            {
+                *thinking_signature = None;
+                redacted_thinking.clear();
+            }
         }
     }
 }

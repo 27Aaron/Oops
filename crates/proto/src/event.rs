@@ -118,6 +118,11 @@ pub enum HistoryItem {
         /// Bounded textual output or error summary.
         output: String,
     },
+    /// Prior context compaction divider preserved in the visual transcript.
+    Compacted {
+        /// Structured summary produced by the compaction step.
+        summary: String,
+    },
 }
 
 /// Structured notifications emitted from `oops-agent` to a frontend surface.
@@ -238,6 +243,11 @@ pub enum Event {
         provider: ProviderKind,
         /// Active model identifier after the update.
         model: String,
+    },
+    /// Emitted after older conversation turns are durably compacted into a summary.
+    ContextCompacted {
+        /// Structured summary now anchoring outbound model context.
+        summary: String,
     },
 }
 

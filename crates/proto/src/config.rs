@@ -187,6 +187,8 @@ pub struct ConfigLayer {
     pub system_prompt: Option<String>,
     /// Optional reasoning/thinking effort tier (unset by default for broad model compatibility).
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional context occupancy token threshold triggering automatic compaction (`None` disables).
+    pub auto_compact_tokens: Option<u64>,
     /// Per-provider overrides keyed by [`ProviderKind`].
     #[serde(default)]
     pub providers: BTreeMap<ProviderKind, ProviderProfileLayer>,
@@ -230,6 +232,8 @@ pub struct Config {
     pub system_prompt: String,
     /// Optional reasoning/thinking effort tier (`None` disables explicit thinking parameters).
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional context occupancy token threshold triggering automatic compaction (`None` disables).
+    pub auto_compact_tokens: Option<u64>,
     /// Retained resolved profiles keyed by [`ProviderKind`] for in-place runtime hot switching.
     pub provider_profiles: BTreeMap<ProviderKind, ResolvedProviderProfile>,
 }
@@ -248,6 +252,7 @@ impl Default for Config {
             bash_max_output_bytes: DEFAULT_BASH_MAX_OUTPUT_BYTES,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             reasoning_effort: None,
+            auto_compact_tokens: None,
             provider_profiles: default_provider_profiles(),
         }
     }
@@ -335,6 +340,9 @@ impl Config {
                 for profile in resolved.provider_profiles.values_mut() {
                     profile.reasoning_effort = Some(reasoning_effort);
                 }
+            }
+            if let Some(auto_compact_tokens) = layer.auto_compact_tokens {
+                resolved.auto_compact_tokens = Some(auto_compact_tokens);
             }
 
             for (kind, profile_layer) in &layer.providers {
@@ -522,6 +530,13 @@ impl Config {
             });
         }
 
+        if self.auto_compact_tokens == Some(0) {
+            return Err(ProtoError::InvalidConfig {
+                field: "auto_compact_tokens",
+                reason: "must be greater than zero",
+            });
+        }
+
         Ok(())
     }
 }
@@ -635,6 +650,18 @@ mod tests {
             excessive_retries,
             Err(ProtoError::InvalidConfig {
                 field: "max_retries",
+                ..
+            })
+        ));
+
+        let zero_compact = Config::resolve([ConfigLayer {
+            auto_compact_tokens: Some(0),
+            ..ConfigLayer::default()
+        }]);
+        assert!(matches!(
+            zero_compact,
+            Err(ProtoError::InvalidConfig {
+                field: "auto_compact_tokens",
                 ..
             })
         ));
