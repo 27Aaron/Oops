@@ -2,114 +2,78 @@ use serde::{Deserialize, Serialize};
 
 use crate::{EntryId, ProviderKind, SessionId, ToolCallId, TurnId};
 
-/// Durable tool call record stored inside an assistant journal entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedToolCall {
-    /// Identifier assigned to the tool call by the provider.
     pub id: ToolCallId,
-    /// Stable tool name requested by the model.
     pub name: String,
-    /// Raw JSON arguments string supplied by the model.
     pub arguments_json: String,
 }
 
-/// Durable append-only JSONL record representing a node in a session journal.
+/// Append-only JSONL node in a session journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalEntry {
-    /// Unique identifier for this journal node.
     pub id: EntryId,
-    /// Parent node identifier (`None` only for the root session entry).
+    /// `None` only for the root session entry.
     pub parent_id: Option<EntryId>,
-    /// Typed event payload recorded at this node.
     pub payload: JournalPayload,
 }
 
-/// Typed durable payloads persisted inside a [`JournalEntry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JournalPayload {
-    /// Root record written when a session journal is initialized.
     SessionCreated {
-        /// Identifier of the session owning this journal.
         session_id: SessionId,
-        /// Configured model identifier at session creation.
         model: String,
-        /// Optional provider protocol active when the session was created.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<ProviderKind>,
-        /// Optional canonicalized workspace root path associated with this session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_root: Option<String>,
-        /// Optional Unix epoch timestamp (seconds) when the session was created.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         created_at_epoch_secs: Option<u64>,
     },
-    /// User prompt persisted before the turn begins executing.
+    /// Persisted before the turn begins executing.
     UserMessage {
-        /// Identifier of the turn started by this prompt.
         turn_id: TurnId,
-        /// Prompt text submitted by the user.
         content: String,
     },
-    /// Assistant step output (text, optional thinking/signatures, and/or tool calls)
-    /// persisted before continuing or completing.
+    /// Persisted before continuing with tools or completing the turn.
     AssistantMessage {
-        /// Identifier of the turn that produced this response.
         turn_id: TurnId,
-        /// Accumulated assistant text for this model step.
         content: String,
-        /// Optional reasoning/thinking text emitted during this model step.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
-        /// Optional provider cryptographic signature authenticating `thinking` for replay.
+        /// Provider cryptographic signature authenticating `thinking` for replay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking_signature: Option<String>,
-        /// Optional opaque redacted thinking payloads required for signed provider replay.
+        /// Opaque redacted thinking blocks preserved for signed provider replay.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         redacted_thinking: Vec<String>,
-        /// Tool calls requested by the assistant in this step.
         #[serde(default)]
         tool_calls: Vec<RecordedToolCall>,
     },
-    /// Result of executing (or rejecting/denying) a tool call.
     ToolResult {
-        /// Identifier of the active turn.
         turn_id: TurnId,
-        /// Identifier matching the originating [`RecordedToolCall`].
         tool_call_id: ToolCallId,
-        /// Name of the tool that was invoked.
         tool_name: String,
-        /// Whether the tool succeeded.
         ok: bool,
-        /// Bounded textual result returned to the model.
         output: String,
     },
-    /// Durable marker indicating a turn completed cleanly.
     TurnCompleted {
-        /// Identifier of the completed turn.
         turn_id: TurnId,
     },
-    /// Durable marker indicating a turn failed or was cancelled.
     TurnFailed {
-        /// Identifier of the failed turn.
         turn_id: TurnId,
-        /// Sanitized failure reason (never containing secret material).
         reason: String,
     },
-    /// Durable marker recording an in-place provider or model change within the session.
     ConfigChanged {
-        /// Provider protocol active from this point forward.
         provider: ProviderKind,
-        /// Model identifier active from this point forward.
         model: String,
     },
-    /// Durable marker recording context compaction without mutating prior journal entries.
+    /// Appended without mutating prior entries; `summary` anchors outbound model context and `preserved_turn_ids` remain verbatim.
     ContextCompacted {
-        /// Structured conversation summary replacing older turns in outbound model context.
         summary: String,
-        /// Completed turn identifiers retained verbatim after the summary.
         #[serde(default)]
         preserved_turn_ids: Vec<TurnId>,
     },

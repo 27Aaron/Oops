@@ -72,7 +72,6 @@ async fn spawn_sequence_server(
 
 #[tokio::test]
 async fn error_body_read_redacts_echoed_secret_and_honors_cancellation() {
-    // 1. Echoed API key in HTTP 401 body must fail immediately without retry and redact secret.
     let secret = SecretString::new("sk-echoed-secret-xyz").expect("secret");
     let echoed = format!(
         "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"error\":{{\"message\":\"rejected key {}\"}}}}",
@@ -105,7 +104,6 @@ async fn error_body_read_redacts_echoed_secret_and_honors_cancellation() {
     assert!(rx.try_recv().is_err());
     srv.await.expect("join");
 
-    // 2. Stalled HTTP 502 error body must abort immediately on cancellation (not wait 10s).
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let sent = Arc::new(Notify::new());
@@ -263,7 +261,6 @@ async fn retry_exhaustion_returns_last_error_and_retry_after_clamps_to_timeout()
     assert!(err.to_string().contains("503"));
     match rx.recv().await {
         Some(ProviderEvent::RetryScheduled { delay_ms, .. }) => {
-            // Retry-After: 999s must clamp to configured 5s timeout.
             assert_eq!(delay_ms, 5000);
         }
         other => panic!("expected clamped RetryScheduled, got {other:?}"),
@@ -298,7 +295,6 @@ async fn cancellation_during_retry_backoff_aborts_immediately() {
         .await
     });
 
-    // Wait until retry backoff has been scheduled, then cancel immediately.
     assert!(matches!(
         rx.recv().await,
         Some(ProviderEvent::RetryScheduled {

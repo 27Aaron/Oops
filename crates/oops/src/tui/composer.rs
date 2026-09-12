@@ -1,21 +1,15 @@
 const MAX_HISTORY_ENTRIES: usize = 200;
 const MAX_MENTION_RESULTS: usize = 40;
 
-/// Interactive `@path` completion popup anchored above the composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MentionPopup {
-    /// Byte offset of the leading `@` character in the composer text.
     pub at_byte: usize,
-    /// Query substring typed after `@` up to the cursor.
     pub query: String,
-    /// Ranked workspace-relative path candidates matching `query`.
     pub matches: Vec<String>,
-    /// Currently highlighted index inside `matches`.
     pub selected: usize,
 }
 
 impl MentionPopup {
-    /// Returns the currently highlighted path candidate, if any.
     #[must_use]
     pub fn selected_path(&self) -> Option<&str> {
         self.matches.get(self.selected).map(String::as_str)
@@ -32,19 +26,14 @@ impl MentionPopup {
     }
 }
 
-/// Multi-line UTF-8-safe prompt composer with vertical navigation and draft-preserving history.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Composer {
     text: String,
-    /// Byte offset into `text` (always on a valid UTF-8 char boundary).
+    // Always on a UTF-8 char boundary in `text`.
     cursor: usize,
-    /// Desired character column preserved across consecutive vertical moves.
     preferred_col: Option<usize>,
-    /// Previously submitted prompts (oldest to newest).
     history: Vec<String>,
-    /// Active recall position in `history`, or `None` when editing the live draft.
     history_index: Option<usize>,
-    /// Unsent draft preserved while cycling through `history`.
     draft_stash: String,
 }
 
@@ -59,8 +48,6 @@ impl Composer {
         self.cursor
     }
 
-    /// Seeds a prior user prompt into history (for example from replayed session history)
-    /// without altering the current draft.
     pub fn seed_history(&mut self, prompt: &str) {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
@@ -160,8 +147,6 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    /// Moves the cursor up one logical line; when already on the top line, recalls an older
-    /// prompt from history while stashing the unsent draft.
     pub fn move_up_or_history(&mut self) -> bool {
         let lines = line_byte_ranges(&self.text);
         let (row, col_chars) = cursor_row_and_col(&self.text, self.cursor, &lines);
@@ -192,8 +177,6 @@ impl Composer {
         true
     }
 
-    /// Moves the cursor down one logical line; when already on the bottom line, moves forward
-    /// through recalled history and restores the stashed draft at the tail.
     pub fn move_down_or_history(&mut self) -> bool {
         let lines = line_byte_ranges(&self.text);
         let (row, col_chars) = cursor_row_and_col(&self.text, self.cursor, &lines);
@@ -222,10 +205,6 @@ impl Composer {
         true
     }
 
-    /// Detects an active `@<query>` mention immediately preceding the cursor, if any.
-    ///
-    /// Returns `(at_byte_offset, query_slice)` only when `@` starts at a clean word/delimiter
-    /// boundary so email addresses (`user@host`) never trigger file completion.
     #[must_use]
     pub fn active_mention_query(&self) -> Option<(usize, &str)> {
         let prefix = &self.text[..self.cursor];
@@ -253,8 +232,6 @@ impl Composer {
         Some((at_byte, query))
     }
 
-    /// Replaces `start_byte..end_byte` with `replacement` and moves the cursor to the end
-    /// of the inserted text.
     pub fn replace_range(&mut self, start_byte: usize, end_byte: usize, replacement: &str) {
         if start_byte > end_byte
             || end_byte > self.text.len()
@@ -290,7 +267,6 @@ impl Composer {
     }
 }
 
-/// Filters and ranks workspace-relative paths against a fuzzy `@path` query.
 #[must_use]
 pub fn fuzzy_match_paths(candidates: &[String], query: &str) -> Vec<String> {
     let trimmed = query.trim();
@@ -352,7 +328,6 @@ fn fuzzy_score(candidate: &str, query: &[char]) -> Option<i32> {
         return None;
     }
 
-    // Prefer shorter, tighter matches when scores tie.
     let len_penalty = i32::try_from(lower_chars.len()).unwrap_or(i32::MAX / 4);
     Some(score * 4 - len_penalty)
 }

@@ -53,7 +53,6 @@ fn install_panic_hook() {
     });
 }
 
-/// RAII guard ensuring raw mode, bracketed paste, and alternate screen are always restored.
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
@@ -98,7 +97,6 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Launches the interactive single-column streaming TUI bound to an `AgentRuntime` session.
 pub async fn run(mut config: SessionConfig) -> Result<()> {
     let mut app = AppState::new(
         config.config.provider,
@@ -145,7 +143,6 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
                 };
                 sync_runtime_config(&mut config, &event);
                 app.apply_agent_event(event);
-                // Coalesce bursts of queued streaming deltas into a single redraw.
                 while let Some(queued) = session.try_next_event() {
                     sync_runtime_config(&mut config, &queued);
                     app.apply_agent_event(queued);

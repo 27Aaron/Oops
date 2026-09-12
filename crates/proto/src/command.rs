@@ -2,55 +2,44 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ProviderKind, ToolCallId};
 
-/// User decision in response to an [`crate::ApprovalRequest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
-    /// Permit this single tool invocation.
     AllowOnce,
-    /// Permit this tool kind for the remainder of the current session.
+    /// Permits this tool kind for the remainder of the session.
     AllowSession,
-    /// Reject this tool invocation.
     Deny,
 }
 
-/// Structured directives sent from a frontend surface to `oops-agent`.
+/// Commands sent from a frontend surface to `oops-agent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    /// Submit a user prompt to start a new turn.
     SubmitPrompt {
-        /// Prompt text supplied by the user.
         prompt: String,
     },
-    /// Respond to a pending tool approval request.
     ResolveApproval {
-        /// Identifier of the pending tool call.
         tool_call_id: ToolCallId,
-        /// Decision chosen by the user.
         decision: ApprovalDecision,
-        /// Optional corrective guidance attached when denying a tool call.
+        /// Optional guidance returned to the model on denial.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<String>,
     },
-    /// Request cancellation of the currently running turn, if any.
     CancelTurn,
-    /// Hot-switch the active model identifier in place while the session is idle.
+    /// Switches the active model in place while idle.
     SwitchModel {
-        /// New model identifier.
         model: String,
     },
-    /// Hot-switch the active provider protocol (and optional model) in place while idle.
+    /// Switches the active provider in place while idle.
     SwitchProvider {
-        /// Target provider wire protocol.
         provider: ProviderKind,
-        /// Optional explicit model override instead of the target profile's default model.
+        /// Overrides the target profile's default model when set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
-    /// Compact prior conversation turns into a structured summary while preserving recent turns.
+    /// Compacts earlier turns into a summary while preserving recent turns.
     Compact {
-        /// Optional focus instructions guiding what details to preserve in the summary.
+        /// Optional instructions for what the summary should preserve.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus: Option<String>,
     },
@@ -76,7 +65,6 @@ mod tests {
         let decoded: Command = serde_json::from_str(&json).expect("deserialize command");
         assert_eq!(decoded, cmd);
 
-        // Legacy payload omitting `feedback` deserializes cleanly, and explicit feedback round-trips.
         let legacy = r#"{"type":"resolve_approval","tool_call_id":"call-9","decision":"deny"}"#;
         let decoded_legacy: Command = serde_json::from_str(legacy).expect("deserialize legacy");
         assert_eq!(

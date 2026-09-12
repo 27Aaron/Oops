@@ -14,7 +14,6 @@ const MAX_EXPANDED_TOOL_OUTPUT_LINES: usize = 40;
 const MAX_RUNNING_TOOL_TAIL_LINES: usize = 8;
 const MAX_COMPOSER_VISIBLE_LINES: usize = 4;
 
-/// Renders the single-column streaming TUI layout, status bar, composer, and modal.
 pub fn render(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     if area.width < 10 || area.height < 6 {
@@ -555,8 +554,6 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(footer, area);
 }
 
-/// Strips ANSI CSI, OSC, and 2-byte ESC sequences so subprocess colors never
-/// appear as literal `[32m` artifacts in Ratatui buffers.
 pub(crate) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
     if !input.contains('\x1b') {
         return Cow::Borrowed(input);
@@ -676,8 +673,6 @@ fn wrap_styled_line_into<'a>(line: Line<'a>, max_w: usize, out: &mut Vec<Line<'a
     }
 }
 
-/// Splits a single logical line (without `\n`) into contiguous `(byte_start, byte_end)`
-/// slices fitting within `max_width` terminal columns, preferring word boundaries.
 fn wrap_line_ranges(text: &str, max_width: usize) -> Vec<(usize, usize)> {
     let max_w = max_width.max(1);
     if text.is_empty() {

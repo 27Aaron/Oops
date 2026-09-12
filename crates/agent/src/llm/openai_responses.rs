@@ -16,7 +16,7 @@ use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
 };
 
-/// OpenAI Responses API streaming provider (`store = false` by default).
+/// OpenAI Responses API streaming provider (`store = false`).
 pub struct OpenAiResponsesProvider {
     client: reqwest::Client,
     endpoint: String,
@@ -27,7 +27,6 @@ pub struct OpenAiResponsesProvider {
 }
 
 impl OpenAiResponsesProvider {
-    /// Creates a provider configured from validated [`Config`].
     pub fn new(config: &Config) -> Result<Self, AgentError> {
         Self::with_options(
             format!("{}/responses", config.base_url),
@@ -669,7 +668,6 @@ mod tests {
 
     #[tokio::test]
     async fn handles_response_failed_http_error_eof_size_cap_timeout_and_cancel() {
-        // 1. response.failed event
         let failed = concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
             "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"rate limited\"}}}\n\n"
@@ -689,7 +687,6 @@ mod tests {
         assert!(err.to_string().contains("rate limited"));
         srv.await.expect("join");
 
-        // 2. HTTP 401 never leaks API key
         let secret = "sk-responses-never-leak";
         let unauth = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"bad key\"}}".to_vec();
         let (ep, _, srv) =
@@ -709,7 +706,6 @@ mod tests {
         assert!(err.to_string().contains("401") && !err.to_string().contains(secret));
         srv.await.expect("join");
 
-        // 3. Unexpected EOF before response.completed
         let eof = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n\n".to_vec();
         let (ep, _, srv) =
             spawn_single_response_server("/v1/responses", vec![eof], false, None).await;
@@ -724,7 +720,6 @@ mod tests {
         assert!(err.to_string().contains("unexpected EOF"));
         srv.await.expect("join");
 
-        // 4. Max response bytes cap
         let big = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"12345678901234567890\"}\n\n".to_vec();
         let (ep, _, srv) =
             spawn_single_response_server("/v1/responses", vec![big], false, None).await;
@@ -738,7 +733,6 @@ mod tests {
         assert!(err.to_string().contains("maximum size limit"));
         srv.await.expect("join");
 
-        // 5. Timeout and mid-stream cancel
         let release_timeout = Arc::new(Notify::new());
         let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
         let (ep, _, srv) = spawn_single_response_server(

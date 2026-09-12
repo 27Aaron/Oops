@@ -73,14 +73,11 @@ async fn bash_runs_in_workspace_root_handles_exit_codes_and_respects_approvals()
     let canonical_ws = std::fs::canonicalize(ws.path()).expect("canonical ws");
 
     let provider = StepSequenceProvider::new(vec![
-        // Step 1: denied command must not run or touch disk
         vec![bash_call(
             "b-deny",
             r#"{"command":"echo nope > denied.txt"}"#,
         )],
-        // Step 2: AllowOnce runs pwd in workspace root
         vec![bash_call("b-pwd", r#"{"command":"pwd"}"#)],
-        // Step 3: AllowSession runs non-zero exit command, then subsequent call skips approval
         vec![
             bash_call("b-fail", r#"{"command":"echo err >&2; exit 42"}"#),
             bash_call("b-auto", r#"{"command":"echo second-ok"}"#),
@@ -154,7 +151,6 @@ async fn bash_runs_in_workspace_root_handles_exit_codes_and_respects_approvals()
     );
     assert!(results[3].1 && results[3].2.contains("second-ok"));
 
-    // Verify tool results were durably journaled.
     let raw = std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
     let entries: Vec<JournalEntry> = raw
         .lines()
@@ -181,12 +177,10 @@ async fn bash_enforces_output_truncation_and_timeout_with_process_tree_cleanup()
 
     let provider = StepSequenceProvider::new(vec![
         vec![
-            // Large output must be capped and clearly report omitted bytes without hanging.
             bash_call(
                 "b-trunc",
                 r#"{"command":"for i in $(seq 1 400); do printf '0123456789'; done"}"#,
             ),
-            // Timeout must terminate both bash and its background grandchild sleep process.
             bash_call(
                 "b-timeout",
                 r#"{"command":"sleep 30 & echo $! > child.pid; wait","timeout_ms":150}"#,
@@ -229,7 +223,6 @@ async fn bash_enforces_output_truncation_and_timeout_with_process_tree_cleanup()
     assert!(!results[1].1);
     assert!(results[1].2.contains("timed out after 150ms"));
 
-    // Verify grandchild process from `sleep 30 &` is no longer alive on Unix.
     #[cfg(unix)]
     if let Ok(pid_str) = std::fs::read_to_string(ws.path().join("child.pid"))
         && let Ok(pid) = pid_str.trim().parse::<i32>()
@@ -269,7 +262,6 @@ async fn cancel_turn_terminates_running_bash_command_and_journals_failure() {
         .await
         .expect("send");
 
-    // Wait until `bash` actually starts before sending `CancelTurn`.
     let mut turn_id = None;
     while let Some(ev) = handle.next_event().await {
         match ev {
@@ -327,13 +319,10 @@ async fn bash_does_not_hang_when_background_child_keeps_stdio_open() {
     let sessions = TempDir::new().expect("sessions");
 
     let provider = StepSequenceProvider::new(vec![
-        vec![
-            // Shell exits immediately after printing while background sleep inherits stdout/stderr.
-            bash_call(
-                "b-bg-timeout",
-                r#"{"command":"echo before-bg; sleep 30 & echo $! > bg.pid","timeout_ms":150}"#,
-            ),
-        ],
+        vec![bash_call(
+            "b-bg-timeout",
+            r#"{"command":"echo before-bg; sleep 30 & echo $! > bg.pid","timeout_ms":150}"#,
+        )],
         vec![ProviderEvent::TextDelta("recovered".to_string())],
     ]);
 
@@ -459,7 +448,7 @@ async fn bash_streams_live_output_deltas_and_persists_single_tool_result_in_jour
     .await
     .expect("start");
     let session_id = handle.session_id().clone();
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
     handle
         .send(Command::SubmitPrompt {
@@ -498,7 +487,6 @@ async fn bash_streams_live_output_deltas_and_persists_single_tool_result_in_jour
     assert!(final_out.contains("alpha-line"));
     assert!(final_out.contains("beta-line"));
 
-    // Journal must contain exactly one `tool_result` entry (never per-delta lines).
     let raw = std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
     let tool_result_count = raw
         .lines()

@@ -92,7 +92,7 @@ async fn read_auto_executes_with_offset_limit_and_journals_tool_results() {
             .await
             .expect("start");
     let session_id = handle.session_id().clone();
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
     handle
         .send(Command::SubmitPrompt {
@@ -123,7 +123,6 @@ async fn read_auto_executes_with_offset_limit_and_journals_tool_results() {
     assert!(output.contains("[truncated: showing lines 2..3 of 4]"));
     assert_eq!(final_text, "read done");
 
-    // Verify tool catalog stayed identical across both model steps.
     let reqs = provider.seen_requests.lock().expect("lock").clone();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].tools, reqs[1].tools);
@@ -132,7 +131,6 @@ async fn read_auto_executes_with_offset_limit_and_journals_tool_results() {
         Some(Message::Tool { .. })
     ));
 
-    // Verify journal persisted the tool exchange and resumes cleanly.
     let raw = std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
     let entries: Vec<JournalEntry> = raw
         .lines()
@@ -150,25 +148,21 @@ async fn tiered_approvals_enforce_allow_once_allow_session_deny_and_diff_preview
     std::fs::write(ws.path().join("app.txt"), "hello world\n").expect("write");
 
     let provider = StepSequenceProvider::new(vec![
-        // Step 1: write (will be Denied -> disk untouched)
         vec![call(
             "c-deny",
             "write",
             r#"{"path":"denied.txt","content":"nope\n"}"#,
         )],
-        // Step 2: write (AllowOnce -> writes file, does NOT persist session grant)
         vec![call(
             "c-once",
             "write",
             r#"{"path":"once.txt","content":"ok1\n"}"#,
         )],
-        // Step 3: write again (must ask again; AllowSession -> persists write grant)
         vec![call(
             "c-sess-1",
             "write",
             r#"{"path":"sess1.txt","content":"ok2\n"}"#,
         )],
-        // Step 4: write a third time (must NOT ask approval anymore) + edit (different kind -> MUST ask)
         vec![
             call(
                 "c-sess-2",
@@ -181,7 +175,6 @@ async fn tiered_approvals_enforce_allow_once_allow_session_deny_and_diff_preview
                 r#"{"path":"app.txt","old_text":"world","new_text":"oops"}"#,
             ),
         ],
-        // Step 5: final summary
         vec![ProviderEvent::TextDelta("all handled".to_string())],
     ]);
 
@@ -189,7 +182,7 @@ async fn tiered_approvals_enforce_allow_once_allow_session_deny_and_diff_preview
         AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, false), provider.clone())
             .await
             .expect("start");
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
     handle
         .send(Command::SubmitPrompt {
@@ -254,7 +247,6 @@ async fn tiered_approvals_enforce_allow_once_allow_session_deny_and_diff_preview
         "hello oops\n"
     );
 
-    // Static tool catalog must never mutate even after AllowSession changed permissions.
     let reqs = provider.seen_requests.lock().expect("lock").clone();
     assert_eq!(reqs.len(), 5);
     for req in &reqs {
@@ -341,7 +333,6 @@ async fn workspace_blocks_path_traversal_and_symlink_escapes_for_read_write_and_
     let secret_outside = outer.path().join("secret.txt");
     std::fs::write(&secret_outside, "top-secret\n").expect("write outside");
 
-    // Create symlinks inside workspace pointing outside workspace.
     symlink(&secret_outside, ws.path().join("link-file.txt")).expect("symlink file");
     symlink(outer.path(), ws.path().join("link-dir")).expect("symlink dir");
     symlink(
@@ -383,7 +374,6 @@ async fn workspace_blocks_path_traversal_and_symlink_escapes_for_read_write_and_
         vec![ProviderEvent::TextDelta("blocked".to_string())],
     ]);
 
-    // Even under --yolo, workspace boundaries must strictly reject all escapes.
     let mut handle = AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, true), provider)
         .await
         .expect("start");
@@ -418,7 +408,6 @@ async fn workspace_blocks_path_traversal_and_symlink_escapes_for_read_write_and_
         );
     }
 
-    // Outside files must remain completely untouched.
     assert_eq!(
         std::fs::read_to_string(&secret_outside).expect("outside intact"),
         "top-secret\n"
@@ -434,11 +423,8 @@ async fn read_oversized_single_line_write_binary_edit_limit_and_unknown_tool() {
     let ws = TempDir::new().expect("ws");
     let sessions = TempDir::new().expect("sessions");
 
-    // 1. Single line exceeding 64 KiB output cap.
     std::fs::write(ws.path().join("minified.js"), "a".repeat(80 * 1024)).expect("write minified");
-    // 2. Existing non-UTF-8 binary file to be overwritten via `write`.
     std::fs::write(ws.path().join("blob.bin"), [0xff, 0xfe, 0x00, 0x80]).expect("write binary");
-    // 3. Oversized file (> 1 MiB) that `edit` must reject without reading into memory.
     std::fs::write(ws.path().join("huge.txt"), vec![b'x'; 1024 * 1024 + 16]).expect("write huge");
 
     let provider = StepSequenceProvider::new(vec![
@@ -542,7 +528,6 @@ async fn edit_rejects_stale_file_modified_during_approval_window() {
     while let Some(ev) = handle.next_event().await {
         match ev {
             Event::ApprovalRequested { request, .. } => {
-                // Simulate external edit while user is reviewing the approval modal.
                 std::fs::write(&target, "external change\n").expect("external write");
                 handle
                     .send(Command::ResolveApproval {
@@ -583,7 +568,6 @@ async fn workspace_rejects_fifo_and_approval_window_symlink_swap() {
     let outside_target = outer.path().join("outside.txt");
     std::fs::write(&outside_target, "untouched\n").expect("write outside");
 
-    // Create a named pipe (FIFO) inside workspace; read must reject it without blocking.
     let fifo_path = ws.path().join("named.pipe");
     let mkfifo_ok = std::process::Command::new("mkfifo")
         .arg(&fifo_path)
@@ -620,7 +604,6 @@ async fn workspace_rejects_fifo_and_approval_window_symlink_swap() {
     while let Some(ev) = handle.next_event().await {
         match ev {
             Event::ApprovalRequested { request, .. } => {
-                // Swap `swap.txt` into a symlink pointing outside workspace before approval.
                 symlink(&outside_target, ws.path().join("swap.txt")).expect("swap symlink");
                 handle
                     .send(Command::ResolveApproval {
@@ -680,7 +663,7 @@ async fn deny_with_feedback_records_guidance_and_delivers_it_in_same_turn() {
     .await
     .expect("start");
     let session_id = handle.session_id().clone();
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
     handle
         .send(Command::SubmitPrompt {
@@ -734,8 +717,6 @@ async fn deny_with_feedback_records_guidance_and_delivers_it_in_same_turn() {
         "good"
     );
 
-    // Verify feedback was delivered directly to the Provider on step 2 of the same turn
-    // and persisted durably to the JSONL journal.
     let requests = provider.seen_requests.lock().expect("lock requests");
     assert_eq!(requests.len(), 3);
     assert!(requests[1].messages.iter().any(|m| matches!(

@@ -32,7 +32,6 @@ fn sample_app() -> AppState {
 fn composer_handles_utf8_multiline_input_submit_and_ctrl_c_semantics() {
     let mut app = sample_app();
 
-    // Typing CJK + newline + ASCII + backspace
     for ch in ['你', '好'] {
         assert!(app.handle_key(key(KeyCode::Char(ch))).is_empty());
     }
@@ -44,7 +43,6 @@ fn composer_handles_utf8_multiline_input_submit_and_ctrl_c_semantics() {
     assert!(app.handle_key(key(KeyCode::Char('s'))).is_empty());
     assert_eq!(app.composer.text(), "你好\nOops");
 
-    // Enter submits prompt and marks app busy
     let effects = app.handle_key(key(KeyCode::Enter));
     assert_eq!(
         effects,
@@ -55,13 +53,11 @@ fn composer_handles_utf8_multiline_input_submit_and_ctrl_c_semantics() {
     assert!(app.busy);
     assert!(app.composer.text().is_empty());
 
-    // Ctrl+C while busy cancels active turn without quitting
     assert_eq!(
         app.handle_key(ctrl('c')),
         vec![AppEffect::SendCommand(Command::CancelTurn)]
     );
 
-    // Once idle after TurnFailed, Ctrl+C quits cleanly
     app.apply_agent_event(Event::TurnFailed {
         turn_id: TurnId::parse("t1").expect("id"),
         reason: "turn cancelled".to_string(),
@@ -106,7 +102,6 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
         output: "1| [workspace]".to_string(),
     });
 
-    // Normal read tool starts collapsed; Ctrl+T expands it, second Ctrl+T collapses it.
     assert!(matches!(
         app.transcript.last(),
         Some(TranscriptItem::Tool {
@@ -129,7 +124,6 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
         })
     ));
 
-    // Approval modal opens with diff preview and dispatches AllowSession on 's'
     app.apply_agent_event(Event::ApprovalRequested {
         turn_id: turn_id.clone(),
         request: ApprovalRequest {
@@ -141,7 +135,6 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
     });
     assert!(app.approval_modal.is_some());
 
-    // CommandRejected while a turn is active must not clear busy state or dismiss the modal.
     app.apply_agent_event(Event::CommandRejected {
         reason: "another turn is already in progress".to_string(),
     });
@@ -159,7 +152,6 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
     );
     assert!(app.approval_modal.is_none());
 
-    // Deny with corrective feedback via `r` mode inside the approval modal.
     let fb_id = ToolCallId::parse("call-fb").expect("id");
     app.apply_agent_event(Event::ApprovalRequested {
         turn_id: turn_id.clone(),
@@ -173,7 +165,6 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
     assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
     assert!(app.approval_modal.as_ref().expect("modal").feedback_mode);
     app.handle_paste("use cargo test\ninstead");
-    // Esc backs out without submitting; re-entering `r` preserves typed feedback.
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
     assert!(!app.approval_modal.as_ref().expect("modal").feedback_mode);
     assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
@@ -223,7 +214,6 @@ fn renders_cleanly_on_standard_and_narrow_terminals_including_approval_modal() {
         delta: "Streaming reply".to_string(),
     });
 
-    // Standard terminal render
     let mut standard = Terminal::new(TestBackend::new(100, 30)).expect("standard terminal");
     standard
         .draw(|frame| ui::render(frame, &mut app))
@@ -235,7 +225,6 @@ fn renders_cleanly_on_standard_and_narrow_terminals_including_approval_modal() {
     assert!(rendered.contains("prior reply"));
     assert!(rendered.contains("Streaming reply"));
 
-    // Approval modal render at narrow width must not panic and must show modal actions
     app.apply_agent_event(Event::ApprovalRequested {
         turn_id,
         request: ApprovalRequest {
@@ -252,7 +241,6 @@ fn renders_cleanly_on_standard_and_narrow_terminals_including_approval_modal() {
     let narrow_text = buffer_to_string(narrow.backend().buffer());
     assert!(narrow_text.contains("Approval"));
 
-    // Extremely tiny terminal fallback must never panic
     let mut tiny = Terminal::new(TestBackend::new(8, 4)).expect("tiny terminal");
     tiny.draw(|frame| ui::render(frame, &mut app))
         .expect("draw tiny");
@@ -263,7 +251,6 @@ fn wrapped_transcript_never_clips_bottom_and_strips_ansi_and_shows_truncation_no
     let mut app = sample_app();
     let turn_id = TurnId::parse("t-wrap").expect("turn");
 
-    // Deliberately include word-wrap heavy text where char-division undercounts visual rows.
     let mut long_reply = String::new();
     for i in 0..12 {
         long_reply.push_str(&format!(
@@ -277,7 +264,6 @@ fn wrapped_transcript_never_clips_bottom_and_strips_ansi_and_shows_truncation_no
         delta: long_reply,
     });
 
-    // Narrow 24x12 terminal must still follow tail all the way to FINAL_TAIL_MARKER.
     let mut term = Terminal::new(TestBackend::new(24, 12)).expect("narrow terminal");
     term.draw(|frame| ui::render(frame, &mut app))
         .expect("draw wrapped transcript");
@@ -287,7 +273,6 @@ fn wrapped_transcript_never_clips_bottom_and_strips_ansi_and_shows_truncation_no
         "bottom line was clipped:\n{rendered}"
     );
 
-    // ANSI colors from bash output must be stripped and >40-line output must show omission notice.
     let call_id = ToolCallId::parse("c-ansi").expect("id");
     app.apply_agent_event(Event::ToolCallStarted {
         turn_id: turn_id.clone(),
@@ -320,14 +305,12 @@ fn wrapped_transcript_never_clips_bottom_and_strips_ansi_and_shows_truncation_no
 fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summary() {
     let mut app = sample_app();
 
-    // 1. Trailing newline advances cursor to row 1, col 0.
     app.handle_paste("hello\r\n");
     assert_eq!(app.composer.text(), "hello\n");
     let layout = ui::layout_composer(app.composer.text(), app.composer.cursor_byte(), 20);
     assert_eq!(layout.lines.len(), 2);
     assert_eq!((layout.cursor_row, layout.cursor_col), (1, 0));
 
-    // 2. Multi-line paste (>4 lines) must not submit and must scroll to show the last line.
     app.handle_paste("line2\nline3\nline4\nline5\nLAST_COMPOSER_LINE");
     assert!(!app.busy);
     let mut term = Terminal::new(TestBackend::new(60, 20)).expect("terminal");
@@ -339,7 +322,6 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
         "composer did not scroll to cursor line:\n{screen}"
     );
 
-    // 3. Approval modal scroll clamps to max_scroll and denied tool preserves original summary.
     let turn_id = TurnId::parse("t-modal").expect("turn");
     let edit_id = ToolCallId::parse("c-deny-summary").expect("id");
     app.apply_agent_event(Event::ApprovalRequested {
@@ -374,7 +356,6 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
         Some(TranscriptItem::Tool { summary, .. }) if summary == "edit src/important.rs"
     ));
 
-    // Retry status displays in the status bar and clears once assistant text resumes.
     let retry_turn = TurnId::parse("turn-retry").expect("turn");
     app.apply_agent_event(Event::TurnStarted {
         turn_id: retry_turn.clone(),
@@ -430,7 +411,6 @@ fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
     assert!(!running_screen.contains("line-01"));
     assert!(!running_screen.contains("[32m"));
 
-    // Completing with ok=true auto-collapses the bash block cleanly.
     app.apply_agent_event(Event::ToolCallCompleted {
         turn_id: turn_id.clone(),
         tool_call_id: call_id.clone(),
@@ -444,7 +424,6 @@ fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
     assert!(ok_screen.contains("[ok] bash: cargo test"));
     assert!(!ok_screen.contains("line-12"));
 
-    // A failing bash tool stays expanded automatically.
     let fail_id = ToolCallId::parse("call-bash-fail").expect("fail id");
     app.apply_agent_event(Event::ToolCallStarted {
         turn_id: turn_id.clone(),
@@ -464,7 +443,6 @@ fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
     let fail_screen = buffer_to_string(term.backend().buffer());
     assert!(fail_screen.contains("FAILED_BOOM"));
 
-    // UsageUpdated renders compact context tokens and prompt-cache hit ratio in status bar.
     app.apply_agent_event(Event::UsageUpdated {
         turn_id: TurnId::parse("turn-usage").expect("turn"),
         step_usage: oops_proto::TokenUsage {
@@ -488,7 +466,6 @@ fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
     assert!(wide_screen.contains("ctx 12.4k"));
     assert!(wide_screen.contains("(80% hit)"));
 
-    // ThinkingDelta renders collapsed by default and expands on Ctrl+T.
     let think_turn = TurnId::parse("turn-think").expect("turn");
     app.apply_agent_event(Event::ThinkingDelta {
         turn_id: think_turn,
@@ -513,7 +490,6 @@ fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
 fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
     let mut app = sample_app();
 
-    // `/help` appends informational notice without entering busy mode.
     app.handle_paste("/help");
     assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
     assert!(!app.busy);
@@ -522,7 +498,6 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
         Some(TranscriptItem::Notice(msg)) if msg.contains("/sessions") && msg.contains("/clear")
     ));
 
-    // `/model` and `/provider` emit protocol switch commands.
     app.handle_paste("/model claude-opus-4");
     assert_eq!(
         app.handle_key(key(KeyCode::Enter)),
@@ -540,7 +515,6 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
         })]
     );
 
-    // ConfigUpdated updates status bar labels cleanly.
     app.apply_agent_event(Event::ConfigUpdated {
         provider: ProviderKind::Anthropic,
         model: "claude-sonnet-4".to_string(),
@@ -548,14 +522,12 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
     assert_eq!(app.provider_label, "anthropic");
     assert_eq!(app.model, "claude-sonnet-4");
 
-    // `/clear` requests a fresh session.
     app.handle_paste("/clear");
     assert_eq!(
         app.handle_key(key(KeyCode::Enter)),
         vec![AppEffect::ClearSession]
     );
 
-    // `/sessions` requests opening the session picker modal; selecting emits SwitchSession.
     app.handle_paste("/sessions");
     assert_eq!(
         app.handle_key(key(KeyCode::Enter)),
@@ -612,7 +584,6 @@ fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_h
         false,
     );
 
-    // Earlier history plus a replayed compaction divider stay visible together.
     app.apply_agent_event(Event::SessionHistory {
         items: vec![
             HistoryItem::User {
@@ -627,7 +598,6 @@ fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_h
         ],
     });
 
-    // `/compact <focus>` dispatches Command::Compact with focus hint and marks busy.
     app.handle_paste("/compact keep API paths");
     assert_eq!(
         app.handle_key(key(KeyCode::Enter)),
@@ -637,7 +607,6 @@ fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_h
     );
     assert!(app.busy);
 
-    // Ctrl+C while compacting emits CancelTurn rather than Quit.
     assert_eq!(
         app.handle_key(ctrl('c')),
         vec![AppEffect::SendCommand(Command::CancelTurn)]
@@ -656,7 +625,6 @@ fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_h
     assert!(collapsed.contains("[context compacted]"));
     assert!(!collapsed.contains("Fresh compacted summary"));
 
-    // Ctrl+T expands compaction summaries for inspection.
     app.handle_key(ctrl('t'));
     term.draw(|frame| ui::render(frame, &mut app))
         .expect("draw expanded divider");
@@ -668,7 +636,6 @@ fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_h
 fn multiline_cursor_navigation_draft_preserving_history_and_alt_scrolling() {
     let mut app = sample_app();
 
-    // Submit two prompts (one single-line, one multi-line) into composer history.
     app.handle_paste("first prompt");
     let _ = app.handle_key(key(KeyCode::Enter));
     app.apply_agent_event(Event::TurnCompleted {
@@ -681,32 +648,25 @@ fn multiline_cursor_navigation_draft_preserving_history_and_alt_scrolling() {
         turn_id: TurnId::parse("t2").expect("t2"),
     });
 
-    // Type a 2-line unsent draft (including multi-byte UTF-8).
     app.handle_paste("你好世界\nabcd");
     assert_eq!(app.composer.text(), "你好世界\nabcd");
     assert_eq!(app.composer.cursor_byte(), "你好世界\nabcd".len());
 
-    // First Up moves vertically within the draft to row 0 (char col 4 = end of "你好世界").
     app.handle_key(key(KeyCode::Up));
     assert_eq!(app.composer.text(), "你好世界\nabcd");
     assert_eq!(app.composer.cursor_byte(), "你好世界".len());
 
-    // Second Up (now on top row) recalls prompt #2 while stashing the unsent draft.
     app.handle_key(key(KeyCode::Up));
     assert_eq!(app.composer.text(), "second row1\nsecond row2");
 
-    // Third Up continues to prompt #1 cleanly.
     app.handle_key(key(KeyCode::Up));
     assert_eq!(app.composer.text(), "first prompt");
 
-    // Down moves back to prompt #2, then Down across its lines, then restores the stashed draft.
     app.handle_key(key(KeyCode::Down));
     assert_eq!(app.composer.text(), "second row1\nsecond row2");
     app.handle_key(key(KeyCode::Down));
     assert_eq!(app.composer.text(), "你好世界\nabcd");
 
-    // Populate a tall transcript and verify Alt+Up / Alt+Down / PageUp / PageDown scroll it
-    // without disturbing the composer draft.
     for i in 0..30 {
         app.transcript
             .push(TranscriptItem::Assistant(format!("transcript line {i}")));
@@ -738,23 +698,19 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
         "crates/oops/src/main.rs".to_string(),
     ]);
 
-    // Email-like `@` inside an identifier must NOT trigger the file completion popup.
     app.handle_paste("email dev@example.com ");
     assert!(app.mention_popup.is_none());
 
-    // Typing `@main` opens the popup with `crates/oops/src/main.rs` selected.
     app.handle_paste("@main");
     let popup = app.mention_popup.as_ref().expect("popup open");
     assert_eq!(popup.selected_path(), Some("crates/oops/src/main.rs"));
 
-    // Renders floating popup cleanly above the composer.
     let mut term = Terminal::new(TestBackend::new(80, 20)).expect("term");
     term.draw(|frame| ui::render(frame, &mut app))
         .expect("draw mention popup");
     let screen = buffer_to_string(term.backend().buffer());
     assert!(screen.contains("@crates/oops/src/main.rs"));
 
-    // Tab inserts normalized `@rel/path ` and closes popup without submitting.
     assert!(app.handle_key(key(KeyCode::Tab)).is_empty());
     assert!(app.mention_popup.is_none());
     assert_eq!(
@@ -762,7 +718,6 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
         "email dev@example.com @crates/oops/src/main.rs "
     );
 
-    // `@crates` shows multiple matches; Down selects second; Enter completes instead of submitting.
     app.handle_paste("@crates");
     let popup = app.mention_popup.as_ref().expect("popup open for crates");
     assert_eq!(popup.matches.len(), 2);
@@ -773,7 +728,6 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
     assert!(app.mention_popup.is_none());
     assert!(app.composer.text().ends_with(&format!("@{second} ")));
 
-    // Esc dismisses the popup while keeping the typed `@Cargo` token untouched.
     app.handle_paste("@Cargo");
     assert!(app.mention_popup.is_some());
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());

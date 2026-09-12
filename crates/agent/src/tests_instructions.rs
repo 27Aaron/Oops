@@ -95,15 +95,12 @@ async fn composes_three_tier_instructions_in_order_and_keeps_prefix_immutable() 
     std::fs::write(ws.path().join("sample.txt"), "hello\n").expect("write sample");
 
     let provider = RecordingProvider::new(vec![
-        // Turn 1, Step 1: call `read`
         vec![ProviderEvent::ToolCall(ToolCallRequest {
             id: ToolCallId::parse("call-1").expect("id"),
             name: "read".to_string(),
             arguments_json: r#"{"path":"sample.txt"}"#.to_string(),
         })],
-        // Turn 1, Step 2: finish turn
         vec![ProviderEvent::TextDelta("done 1".to_string())],
-        // Turn 2 (after modifying AGENTS.md on disk mid-session!): must still send immutable prefix
         vec![ProviderEvent::TextDelta("done 2".to_string())],
     ]);
 
@@ -134,7 +131,6 @@ async fn composes_three_tier_instructions_in_order_and_keeps_prefix_immutable() 
 
     run_prompt_to_completion(&mut session, "read sample").await;
 
-    // Modify workspace AGENTS.md while session is live: active session prefix MUST stay immutable.
     std::fs::write(ws.path().join("AGENTS.md"), "MUTATED MID-SESSION").expect("mutate agents");
     run_prompt_to_completion(&mut session, "follow up").await;
     session.shutdown().await.expect("shutdown");
@@ -157,7 +153,6 @@ async fn composes_three_tier_instructions_in_order_and_keeps_prefix_immutable() 
         .expect("local");
     assert!(base_idx < global_idx && global_idx < ws_idx && ws_idx < local_idx);
 
-    // Resuming the session composes instructions cleanly at resume startup.
     std::fs::write(
         ws.path().join("AGENTS.md"),
         "Workspace rule: run cargo test.\n",
@@ -178,8 +173,8 @@ async fn composes_three_tier_instructions_in_order_and_keeps_prefix_immutable() 
     )
     .await
     .expect("resume session");
-    let _ = resumed.next_event().await; // SessionStarted
-    let _ = resumed.next_event().await; // SessionHistory
+    let _ = resumed.next_event().await;
+    let _ = resumed.next_event().await;
     run_prompt_to_completion(&mut resumed, "after resume").await;
     resumed.shutdown().await.expect("shutdown resumed");
 
@@ -192,7 +187,6 @@ async fn skips_missing_instructions_and_truncates_oversized_utf8_cleanly() {
     let sessions = TempDir::new().expect("sessions");
     let missing_global = ws.path().join("nonexistent-global.md");
 
-    // 1. All optional files missing -> exact base prompt
     let provider_empty = RecordingProvider::new(vec![vec![ProviderEvent::TextDelta("ok".into())]]);
     let mut s1 = AgentRuntime::start_session_with_provider(
         SessionConfig {
@@ -212,9 +206,8 @@ async fn skips_missing_instructions_and_truncates_oversized_utf8_cleanly() {
     s1.shutdown().await.expect("shutdown");
     assert_eq!(provider_empty.prompts()[0], Config::default().system_prompt);
 
-    // 2. Oversized file with a 3-byte UTF-8 character straddling the 32 KiB cap
     let mut oversized = "a".repeat(MAX_INSTRUCTIONS_BYTES - 1);
-    oversized.push('中'); // bytes at indices 32767, 32768, 32769
+    oversized.push('中');
     oversized.push_str("tail");
     std::fs::write(ws.path().join("AGENTS.md"), &oversized).expect("write oversized");
 
@@ -247,7 +240,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
     let outside = TempDir::new().expect("outside");
     let sessions = TempDir::new().expect("sessions");
 
-    // 1. Invalid UTF-8 file must fail closed
     std::fs::write(ws.path().join("AGENTS.md"), [0xff, 0xfe, 0x00, 0x80]).expect("write binary");
     let err = AgentRuntime::start_session_with_provider(
         SessionConfig {
@@ -272,7 +264,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
     ));
     std::fs::remove_file(ws.path().join("AGENTS.md")).expect("remove");
 
-    // 2. Directory named AGENTS.md must fail closed
     std::fs::create_dir(ws.path().join("AGENTS.md")).expect("mkdir");
     let err = AgentRuntime::start_session_with_provider(
         SessionConfig {
@@ -297,7 +288,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
     ));
     std::fs::remove_dir(ws.path().join("AGENTS.md")).expect("rmdir");
 
-    // 3. Symlink escaping workspace boundary (and FIFO on Unix) must fail closed
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -332,7 +322,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
         assert!(!msg.contains(&outside.path().display().to_string()));
         std::fs::remove_file(ws.path().join("AGENTS.md")).expect("unlink");
 
-        // `.oops` symlink directory escaping workspace must also fail closed
         let outside_oops = outside.path().join("oops_dir");
         std::fs::create_dir(&outside_oops).expect("mkdir outside oops");
         std::fs::write(outside_oops.join("AGENTS.md"), "ESCAPED LOCAL").expect("write");
@@ -361,7 +350,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
         ));
         std::fs::remove_file(ws.path().join(".oops")).expect("unlink .oops");
 
-        // FIFO named AGENTS.md must fail closed without blocking
         let fifo_path = ws.path().join("AGENTS.md");
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo_path)

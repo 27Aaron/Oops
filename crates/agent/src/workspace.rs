@@ -4,14 +4,12 @@ use tokio::fs;
 
 use crate::AgentError;
 
-/// Bounded local project root enforcing path safety for all filesystem operations.
 #[derive(Debug, Clone)]
 pub(crate) struct Workspace {
     root: PathBuf,
 }
 
 impl Workspace {
-    /// Validates and canonicalizes the workspace root directory.
     pub(crate) async fn new(root: &Path) -> Result<Self, AgentError> {
         let canonical =
             fs::canonicalize(root)
@@ -33,15 +31,11 @@ impl Workspace {
         Ok(Self { root: canonical })
     }
 
-    /// Returns the canonicalized workspace root path.
     #[must_use]
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Resolves an existing file path strictly inside the canonicalized workspace root.
-    ///
-    /// Rejects `..` traversal, symlink escapes outside the workspace, and directories.
     pub(crate) async fn resolve_existing_file(&self, raw_path: &str) -> Result<PathBuf, String> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
@@ -72,10 +66,6 @@ impl Workspace {
         Ok(canonical)
     }
 
-    /// Resolves a target file path for creation or overwrite strictly inside the workspace root.
-    ///
-    /// Rejects lexical traversal outside the workspace, directories, symlinks pointing outside
-    /// the workspace (including symlinked parent directories), and dangling symlinks.
     pub(crate) async fn resolve_write_target(&self, raw_path: &str) -> Result<PathBuf, String> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
@@ -134,8 +124,6 @@ impl Workspace {
         Ok(current)
     }
 
-    /// Re-validates `raw_path` against symlink escapes and writes `content` inside
-    /// the workspace, creating missing parent directories as needed.
     pub(crate) async fn write_file(&self, raw_path: &str, content: &str) -> Result<(), String> {
         let target = self.resolve_write_target(raw_path).await?;
         if !target.starts_with(&self.root) {
@@ -153,10 +141,6 @@ impl Workspace {
             .map_err(|err| format!("failed to write file: {err}"))
     }
 
-    /// Resolves an existing directory path strictly inside the canonicalized workspace root.
-    ///
-    /// When `raw_path` is `None` or empty, returns the canonicalized workspace root itself.
-    /// Rejects `..` traversal, symlink escapes outside the workspace, and non-directories.
     pub(crate) async fn resolve_existing_dir(
         &self,
         raw_path: Option<&str>,
@@ -186,10 +170,6 @@ impl Workspace {
         Ok(canonical)
     }
 
-    /// Resolves an existing regular file or directory strictly inside the workspace root.
-    ///
-    /// When `raw_path` is `None` or empty, returns the canonicalized workspace root itself.
-    /// Rejects `..` traversal, symlink escapes outside the workspace, and special files (FIFOs).
     pub(crate) async fn resolve_existing_entry(
         &self,
         raw_path: Option<&str>,
@@ -219,14 +199,12 @@ impl Workspace {
         Ok(canonical)
     }
 
-    /// Formats a resolved workspace path relative to the workspace root for UI/diff display.
     #[must_use]
     pub(crate) fn display_relative(&self, resolved: &Path) -> String {
         display_relative_posix(&self.root, resolved)
     }
 }
 
-/// Formats `resolved` relative to `root` using forward `/` separators.
 #[must_use]
 pub(crate) fn display_relative_posix(root: &Path, resolved: &Path) -> String {
     match resolved.strip_prefix(root) {

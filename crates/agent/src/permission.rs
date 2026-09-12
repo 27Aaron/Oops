@@ -2,16 +2,12 @@ use std::collections::HashSet;
 
 use oops_proto::{ApprovalDecision, ToolKind};
 
-/// Outcome of evaluating whether a tool invocation may proceed automatically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PermissionCheck {
-    /// Tool call may execute immediately.
     Allowed,
-    /// Tool call must pause for an explicit [`ApprovalDecision`].
     NeedsApproval,
 }
 
-/// Actor-owned tiered permission gate for a single session.
 #[derive(Debug, Default)]
 pub(crate) struct PermissionGate {
     yolo: bool,
@@ -19,7 +15,6 @@ pub(crate) struct PermissionGate {
 }
 
 impl PermissionGate {
-    /// Creates a permission gate configured with `--yolo` mode.
     #[must_use]
     pub(crate) fn new(yolo: bool) -> Self {
         Self {
@@ -28,7 +23,6 @@ impl PermissionGate {
         }
     }
 
-    /// Checks whether `tool` is pre-authorized or requires interactive approval.
     #[must_use]
     pub(crate) fn check(&self, tool: ToolKind) -> PermissionCheck {
         if matches!(
@@ -43,7 +37,6 @@ impl PermissionGate {
         }
     }
 
-    /// Applies a user's [`ApprovalDecision`] and returns `true` if execution is permitted.
     pub(crate) fn apply_decision(&mut self, tool: ToolKind, decision: ApprovalDecision) -> bool {
         match decision {
             ApprovalDecision::AllowOnce => true,

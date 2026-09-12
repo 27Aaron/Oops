@@ -20,16 +20,11 @@ use crate::workspace::Workspace;
 
 pub(crate) const MAX_FILE_READ_BYTES: u64 = 1024 * 1024;
 
-/// Static tool contract advertised to model providers.
-///
-/// The catalog order and schemas stay constant across a session to maximize prompt/KV cache reuse.
+/// Static tool definition advertised to providers. Order and schemas stay constant for prompt-cache stability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolDefinition {
-    /// Stable tool name exposed to the model.
     pub name: &'static str,
-    /// Concise tool description.
     pub description: &'static str,
-    /// Static JSON Schema string describing tool arguments.
     pub parameters_schema: &'static str,
 }
 
@@ -71,20 +66,18 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
     },
 ];
 
-/// Returns the static, deterministically ordered built-in tool catalog.
+/// Returns the built-in tool definitions in stable order.
 #[must_use]
 pub fn catalog() -> &'static [ToolDefinition] {
     TOOL_CATALOG
 }
 
-/// Bounded execution outcome of a single tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolOutcome {
     pub(crate) ok: bool,
     pub(crate) output: String,
 }
 
-/// Validated file mutation ready for approval preview and disk application.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedMutation {
     pub(crate) tool: ToolKind,
@@ -96,7 +89,6 @@ pub(crate) struct PreparedMutation {
     pub(crate) relative_display: String,
 }
 
-/// Validated `bash` command ready for approval and bounded execution.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedCommand {
     pub(crate) summary: String,
@@ -105,12 +97,9 @@ pub(crate) struct PreparedCommand {
     pub(crate) max_output_bytes: usize,
 }
 
-/// Approved gated action waiting for execution.
 #[derive(Debug, Clone)]
 pub(crate) enum PendingAction {
-    /// File mutation to write to disk.
     Mutation(PreparedMutation),
-    /// Shell command to execute in the workspace root.
     Command(PreparedCommand),
 }
 
@@ -140,23 +129,17 @@ impl PendingAction {
     }
 }
 
-/// Result of preparing a model tool call before admission and side effects.
 pub(crate) enum PreparedTool {
-    /// Already resolved without requiring approval (e.g. `read` or validation error).
     Immediate {
         tool: ToolKind,
         summary: String,
         outcome: ToolOutcome,
     },
-    /// Validated read-only search/list task executed asynchronously with cancellation.
     Search(PreparedSearch),
-    /// File mutation validated against the workspace with a precomputed diff preview.
     Mutation(PreparedMutation),
-    /// Shell command validated and ready for approval and bounded execution.
     Command(PreparedCommand),
 }
 
-/// Validates and prepares a tool invocation against `workspace` without mutating disk yet.
 pub(crate) async fn prepare_tool_call(
     workspace: &Workspace,
     config: &Config,
@@ -186,10 +169,6 @@ pub(crate) async fn prepare_tool_call(
     }
 }
 
-/// Applies an approved [`PreparedMutation`] to disk within `workspace`.
-///
-/// Re-validates the path boundary right before writing and, for targeted edits,
-/// ensures the file has not changed externally while awaiting approval.
 pub(crate) async fn apply_mutation(
     workspace: &Workspace,
     mutation: &PreparedMutation,
@@ -270,8 +249,6 @@ pub(crate) async fn apply_mutation(
     }
 }
 
-/// Executes an approved [`PreparedCommand`] inside `workspace_root` with live output streaming,
-/// timeout, and cancellation.
 pub(crate) async fn execute_command(
     workspace_root: PathBuf,
     command: PreparedCommand,
@@ -281,7 +258,6 @@ pub(crate) async fn execute_command(
     bash::execute(workspace_root, command, output_tx, cancel).await
 }
 
-/// Executes a validated read-only [`PreparedSearch`] inside `workspace_root` with cancellation.
 pub(crate) async fn execute_search(
     workspace_root: PathBuf,
     task: PreparedSearch,
@@ -290,7 +266,6 @@ pub(crate) async fn execute_search(
     search::execute(workspace_root, task, cancel).await
 }
 
-/// Computes a bounded unified diff preview off the async executor thread.
 pub(crate) async fn render_unified_diff_async(
     relative_path: String,
     old: String,
@@ -301,7 +276,6 @@ pub(crate) async fn render_unified_diff_async(
         .unwrap_or_else(|_| "(diff preview unavailable)".to_string())
 }
 
-/// Computes a concise unified diff preview bounded to prevent oversized approval payloads.
 pub(crate) fn render_unified_diff(relative_path: &str, old: &str, new: &str) -> String {
     const MAX_DIFF_BYTES: usize = 16 * 1024;
     let diff = TextDiff::from_lines(old, new)

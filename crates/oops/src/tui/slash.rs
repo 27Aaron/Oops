@@ -1,28 +1,19 @@
 use oops_proto::ProviderKind;
 
-/// Parsed TUI slash command entered in the prompt composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashAction {
-    /// Display concise command and keybinding help in the transcript.
     Help,
-    /// Start a brand-new session while preserving the previous session journal on disk.
     Clear,
-    /// Open the interactive workspace session picker modal.
     Sessions,
-    /// Hot-switch the active model identifier in place.
     SwitchModel(String),
-    /// Hot-switch the active provider protocol (and optional model) in place.
     SwitchProvider {
         provider: ProviderKind,
         model: Option<String>,
     },
-    /// Compact older conversation turns into a structured summary with optional focus hint.
     Compact(Option<String>),
-    /// Malformed or unrecognized slash command with actionable usage text.
     Invalid(String),
 }
 
-/// Parses a submitted composer input if it starts with `/`; returns `None` for normal prompts.
 #[must_use]
 pub fn parse_slash_command(input: &str) -> Option<SlashAction> {
     let trimmed = input.trim();
@@ -79,7 +70,6 @@ pub fn parse_slash_command(input: &str) -> Option<SlashAction> {
     })
 }
 
-/// Returns concise built-in help text for `/help`.
 #[must_use]
 pub fn help_text() -> String {
     concat!(

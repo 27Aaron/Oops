@@ -12,22 +12,15 @@ use crate::tui::slash::{SlashAction, help_text, parse_slash_command};
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
-/// Side effect requested by the pure TUI state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEffect {
-    /// Dispatch a protocol command to `oops-agent`.
     SendCommand(Command),
-    /// Shut down the active session and start a brand-new session journal.
     ClearSession,
-    /// Load saved workspace sessions and open the interactive session picker modal.
     OpenSessionsPicker,
-    /// Switch the TUI onto an existing persisted session by identifier.
     SwitchSession(SessionId),
-    /// Exit the TUI cleanly and restore terminal state.
     Quit,
 }
 
-/// Execution state of a tool entry shown in the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolStatus {
     Running,
@@ -35,7 +28,6 @@ pub enum ToolStatus {
     Failed,
 }
 
-/// Single entry in the main single-column conversation transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptItem {
     User(String),
@@ -61,14 +53,12 @@ pub enum TranscriptItem {
     Error(String),
 }
 
-/// Interactive workspace session picker modal opened via `/sessions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionsModal {
     pub sessions: Vec<SessionSummary>,
     pub selected: usize,
 }
 
-/// Interactive approval modal state displayed over the transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalModal {
     pub request: ApprovalRequest,
@@ -78,7 +68,6 @@ pub struct ApprovalModal {
     pub feedback_input: String,
 }
 
-/// Pure, event-driven state machine for the Oops single-column TUI.
 #[derive(Debug)]
 pub struct AppState {
     pub provider_label: String,
@@ -105,7 +94,6 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Creates initial TUI state from resolved session metadata.
     #[must_use]
     pub fn new(provider: ProviderKind, model: String, workspace_root: &Path, yolo: bool) -> Self {
         let workspace_label = workspace_root
@@ -140,13 +128,11 @@ impl AppState {
         }
     }
 
-    /// Updates the cached `.gitignore`-aware workspace file list used for `@path` completion.
     pub fn set_workspace_files(&mut self, files: Vec<String>) {
         self.workspace_files = files;
         self.sync_mention_popup();
     }
 
-    /// Resets conversation state when starting a fresh session or switching sessions.
     pub fn reset_for_new_session(&mut self, initial_notice: Option<String>) {
         self.session_id = None;
         self.active_turn_id = None;
@@ -168,7 +154,6 @@ impl AppState {
         }
     }
 
-    /// Opens the interactive session picker modal (or emits a notice if no saved sessions exist).
     pub fn open_sessions_modal(&mut self, sessions: Vec<SessionSummary>) {
         if sessions.is_empty() {
             self.push_notice("No saved sessions found for this workspace.".to_string());
@@ -180,19 +165,16 @@ impl AppState {
         });
     }
 
-    /// Appends a non-error informational notice to the transcript.
     pub fn push_notice(&mut self, notice: String) {
         self.transcript.push(TranscriptItem::Notice(notice));
         self.follow_tail = true;
     }
 
-    /// Appends an error line to the transcript.
     pub fn push_error(&mut self, error: String) {
         self.transcript.push(TranscriptItem::Error(error));
         self.follow_tail = true;
     }
 
-    /// Updates UI state from an incoming `oops-proto::Event`.
     pub fn apply_agent_event(&mut self, event: Event) {
         match event {
             Event::SessionStarted { session_id } => {
@@ -437,9 +419,7 @@ impl AppState {
         }
     }
 
-    /// Processes a terminal key event and returns protocol commands or quit effects.
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        // Ctrl+C always cancels an active turn or exits when idle.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
@@ -454,7 +434,6 @@ impl AppState {
             return vec![AppEffect::Quit];
         }
 
-        // Route input to the interactive `/sessions` picker when open.
         if let Some(modal) = &mut self.sessions_modal {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
@@ -481,7 +460,6 @@ impl AppState {
             return Vec::new();
         }
 
-        // Route all input to the approval modal when one is active.
         if let Some(modal) = &mut self.approval_modal {
             if modal.feedback_mode {
                 match key.code {
@@ -562,11 +540,10 @@ impl AppState {
             return Vec::new();
         }
 
-        // Global transcript shortcuts when no modal is open.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T'))
         {
-            self.toggle_all_tools();
+            self.toggle_collapsible_items();
             return Vec::new();
         }
 
@@ -578,7 +555,6 @@ impl AppState {
             return Vec::new();
         }
 
-        // Route completion navigation keys to the `@path` popup when active.
         if let Some(popup) = &mut self.mention_popup {
             match key.code {
                 KeyCode::Esc => {
@@ -607,7 +583,7 @@ impl AppState {
                         self.dismissed_mention_at = None;
                         return Vec::new();
                     }
-                    // No matching candidate: dismiss popup and let Enter submit normally.
+                    // Fall through on Enter so unmatched `@` text still submits.
                     if matches!(key.code, KeyCode::Tab) {
                         self.mention_popup = None;
                         return Vec::new();
@@ -688,7 +664,6 @@ impl AppState {
         Vec::new()
     }
 
-    /// Inserts bracketed-paste text into the composer (or modal feedback input).
     pub fn handle_paste(&mut self, text: &str) {
         if let Some(modal) = &mut self.approval_modal {
             if modal.feedback_mode {
@@ -742,8 +717,7 @@ impl AppState {
         });
     }
 
-    /// Toggles collapsed/expanded visibility across all tool and thinking blocks.
-    pub fn toggle_all_tools(&mut self) {
+    pub fn toggle_collapsible_items(&mut self) {
         let any_collapsed = self.transcript.iter().any(|item| {
             matches!(
                 item,

@@ -1,5 +1,3 @@
-//! Shared contracts for Oops: validated IDs, configuration, event/command messages, journal entries, and error categories.
-
 mod command;
 mod config;
 mod error;

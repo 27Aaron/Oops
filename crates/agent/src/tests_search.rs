@@ -114,7 +114,7 @@ async fn ls_glob_and_grep_auto_execute_respect_gitignore_and_replay_in_history()
     .await
     .expect("start");
     let session_id = session.session_id().clone();
-    let _ = session.next_event().await; // SessionStarted
+    let _ = session.next_event().await;
 
     session
         .send(Command::SubmitPrompt {
@@ -145,17 +145,14 @@ async fn ls_glob_and_grep_auto_execute_respect_gitignore_and_replay_in_history()
 
     assert_eq!(completed.len(), 6);
 
-    // 1. ls default hides dotfiles
     assert_eq!(completed[0].1, ToolKind::Ls);
     assert!(completed[0].2);
     assert!(completed[0].3.contains("src/"));
     assert!(!completed[0].3.contains(".hidden"));
 
-    // 2. ls with include_hidden shows dotfiles
     assert!(completed[1].2);
     assert!(completed[1].3.contains(".hidden"));
 
-    // 3. glob respects .gitignore and excludes .git/
     assert_eq!(completed[2].1, ToolKind::Glob);
     assert!(completed[2].2);
     assert!(completed[2].3.contains("src/lib.rs"));
@@ -163,12 +160,10 @@ async fn ls_glob_and_grep_auto_execute_respect_gitignore_and_replay_in_history()
     assert!(!completed[2].3.contains("ignored_dir/skip.rs"));
     assert!(!completed[2].3.contains(".git/"));
 
-    // 4. glob include_ignored includes ignored_dir but still excludes .git/
     assert!(completed[3].2);
     assert!(completed[3].3.contains("ignored_dir/skip.rs"));
     assert!(!completed[3].3.contains(".git/"));
 
-    // 5. grep respects .gitignore, glob filter, case_sensitive=false, and skips binary files
     assert_eq!(completed[4].1, ToolKind::Grep);
     assert!(completed[4].2);
     assert!(completed[4].3.contains("src/lib.rs:1:"));
@@ -178,7 +173,6 @@ async fn ls_glob_and_grep_auto_execute_respect_gitignore_and_replay_in_history()
     assert!(!completed[4].3.contains("bin.dat"));
     assert!(!completed[4].3.contains(".git/"));
 
-    // 6. grep literal mode on single file matches `()` literally
     assert!(completed[5].2);
     assert!(
         completed[5]
@@ -186,14 +180,13 @@ async fn ls_glob_and_grep_auto_execute_respect_gitignore_and_replay_in_history()
             .contains("src/lib.rs:1: pub fn needle_alpha() {}")
     );
 
-    // Resuming replays ToolKind::Ls, Glob, Grep accurately.
     let mut resumed = AgentRuntime::start_session_with_provider(
         cfg(&ws, &sessions, Some(session_id)),
         StepProvider::new(vec![]),
     )
     .await
     .expect("resume");
-    let _ = resumed.next_event().await; // SessionStarted
+    let _ = resumed.next_event().await;
     let Some(Event::SessionHistory { items }) = resumed.next_event().await else {
         panic!("expected SessionHistory");
     };
@@ -292,9 +285,7 @@ async fn search_tools_block_traversal_symlink_escapes_and_truncate_large_outputs
     assert!(!results[0].1 && results[0].2.contains("escapes workspace boundary"));
     assert!(!results[1].1 && results[1].2.contains("escapes workspace boundary"));
     assert!(!results[2].1 && results[2].2.contains("escapes workspace boundary"));
-    // Root grep must NEVER traverse symlinked outside file/dir
     assert!(results[3].1 && results[3].2 == "(no matches)");
-    // Truncation markers enforced on >200 files and >200 matches
     assert!(results[4].1 && results[4].2.contains("[truncated:"));
     assert!(results[5].1 && results[5].2.contains("[truncated:"));
 }
@@ -326,13 +317,11 @@ async fn list_workspace_files_respects_gitignore_cap_symlink_safety_and_cancel()
         .expect("list files");
     assert_eq!(files, vec!["Cargo.toml", "src/a.rs", "src/b.rs"]);
 
-    // Entry cap is enforced deterministically
     let capped = list_workspace_files(ws.path(), 2, CancellationToken::new())
         .await
         .expect("capped list");
     assert_eq!(capped, vec!["Cargo.toml", "src/a.rs"]);
 
-    // Pre-cancelled token returns promptly without scanning all files
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     let empty = list_workspace_files(ws.path(), 50, cancelled)

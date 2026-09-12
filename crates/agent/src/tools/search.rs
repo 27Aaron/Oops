@@ -55,7 +55,6 @@ const fn default_true() -> bool {
     true
 }
 
-/// Validated read-only discovery/search task executed off the async executor thread.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedSearch {
     tool: ToolKind,
@@ -293,7 +292,6 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
     })
 }
 
-/// Executes a validated read-only search task off the async runtime thread with cancellation.
 pub(crate) async fn execute(
     workspace_root: PathBuf,
     task: PreparedSearch,
@@ -336,10 +334,8 @@ pub(crate) async fn execute(
     })
 }
 
-/// Lists `.gitignore`-aware workspace-relative file paths for completion surfaces (such as `@path`).
-///
-/// Enforces canonical workspace containment, skips `.git`, never follows symlinks outside the
-/// workspace root, returns paths sorted deterministically with `/` separators, and honors `cancel`.
+/// Lists `.gitignore`-aware workspace-relative file paths sorted with `/` separators,
+/// up to `max_entries`, skipping `.git` and symlinks escaping the workspace.
 pub async fn list_workspace_files(
     workspace_root: &Path,
     max_entries: usize,

@@ -250,7 +250,6 @@ fn now_epoch_secs() -> u64 {
 async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode> {
     let mut session = AgentRuntime::start_session(config).await?;
 
-    // Wait for the actor startup confirmation before dispatching the turn.
     if let Some(Event::SessionStarted { session_id }) = session.next_event().await {
         eprintln!("session: {session_id}");
         session.send(Command::SubmitPrompt { prompt }).await?;
@@ -372,11 +371,7 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
     })
 }
 
-/// Dedicated OS-thread line reader for interactive headless approval prompts.
-///
-/// Using a regular OS thread instead of `tokio::task::spawn_blocking` ensures a
-/// blocked `stdin().read_line()` never hangs `#[tokio::main]` runtime shutdown
-/// after `Ctrl+C` cancellation.
+// Runs on a detached OS thread so a blocked `stdin().read_line()` does not hang Tokio runtime shutdown on Ctrl+C.
 struct StdinLineReader {
     rx: mpsc::Receiver<io::Result<Option<String>>>,
 }
@@ -638,8 +633,6 @@ mod tests {
                 assert_eq!(decision, None);
             });
 
-            // Dropping `rt` must complete immediately even though the reader
-            // thread is still blocked awaiting stdin.
             drop(rt);
             let _ = done_tx.send(());
         });

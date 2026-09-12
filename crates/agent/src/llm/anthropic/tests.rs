@@ -121,7 +121,6 @@ async fn sends_anthropic_headers_grouped_tool_results_stable_tools_and_streams_u
     );
     assert!(raw_req.contains("\"input_schema\""));
 
-    // Verify static tool ordering: read -> ls -> glob -> grep -> write -> edit -> bash.
     let read_pos = raw_req.find("\"name\":\"read\"").expect("read");
     let ls_pos = raw_req.find("\"name\":\"ls\"").expect("ls");
     let glob_pos = raw_req.find("\"name\":\"glob\"").expect("glob");
@@ -138,8 +137,6 @@ async fn sends_anthropic_headers_grouped_tool_results_stable_tools_and_streams_u
             && edit_pos < bash_pos
     );
 
-    // Verify structured system prompt caching, last-tool caching, grouped tool results,
-    // and `is_error` forwarding.
     let body = raw_req.split_once("\r\n\r\n").expect("http body").1;
     let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
     assert_eq!(parsed["system"][0]["text"], "stable system prefix");
@@ -203,15 +200,12 @@ async fn coerces_non_object_tool_input_avoids_empty_text_and_errors_on_max_token
 
     let wire = build_wire_request(&req).expect("build wire request");
     let json: serde_json::Value = serde_json::to_value(&wire).expect("serialize wire request");
-    // Empty assistant turn must never emit an empty text block.
     let asst_text = json["messages"][1]["content"][0]["text"]
         .as_str()
         .expect("assistant text");
     assert!(!asst_text.trim().is_empty());
-    // Non-object JSON arguments ("null") must coerce to `{}` object for Anthropic.
     assert!(json["messages"][3]["content"][0]["input"].is_object());
 
-    // `message_delta` with `stop_reason: "max_tokens"` must surface as an error.
     let sse = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
         "event: content_block_delta\n",
@@ -288,7 +282,6 @@ async fn reassembles_fragmented_tool_use_input_json_deltas_in_block_index_order(
 
 #[tokio::test]
 async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
-    // 1. SSE error event
     let sse_err = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
         "event: error\n",
@@ -308,7 +301,6 @@ async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
     assert!(err.to_string().contains("overloaded"));
     srv.await.expect("join");
 
-    // 2. HTTP 401 never leaks API key
     let secret = "sk-ant-never-leak-key";
     let unauth = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"invalid x-api-key\"}}".to_vec();
     let (ep, _, srv) =
@@ -328,7 +320,6 @@ async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
     assert!(err.to_string().contains("401") && !err.to_string().contains(secret));
     srv.await.expect("join");
 
-    // 3. Unexpected EOF before message_stop
     let eof = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cut\"}}\n\n".to_vec();
     let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![eof], false, None).await;
     let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
@@ -341,7 +332,6 @@ async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
     assert!(err.to_string().contains("unexpected EOF"));
     srv.await.expect("join");
 
-    // 4. Max response bytes cap
     let big = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"12345678901234567890\"}}\n\n".to_vec();
     let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![big], false, None).await;
     let provider =
@@ -354,7 +344,6 @@ async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
     assert!(err.to_string().contains("maximum size limit"));
     srv.await.expect("join");
 
-    // 5. Timeout and mid-stream cancel
     let release_timeout = Arc::new(Notify::new());
     let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
     let (ep, _, srv) = spawn_single_response_server(
@@ -416,7 +405,6 @@ async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_t
             Message::User {
                 content: "step 1".to_string(),
             },
-            // Signed Anthropic thinking + redacted_thinking must be echoed verbatim.
             Message::Assistant {
                 content: "using tool".to_string(),
                 thinking: Some("plan first".to_string()),
@@ -427,7 +415,6 @@ async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_t
             Message::User {
                 content: "step 2".to_string(),
             },
-            // Unsigned thinking imported from another provider must NOT be serialized as a thinking block.
             Message::Assistant {
                 content: "cross-provider reply".to_string(),
                 thinking: Some("openai thought without signature".to_string()),
@@ -459,7 +446,6 @@ async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_t
     assert_eq!(msg3_blocks.len(), 1);
     assert_eq!(msg3_blocks[0]["type"], "text");
 
-    // Verify SSE decoding of thinking_delta, signature_delta, and redacted_thinking.
     let sse = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
         "event: content_block_start\n",
