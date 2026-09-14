@@ -328,3 +328,62 @@ async fn inspect_and_list_reject_structurally_corrupted_journals() {
         .expect("some latest");
     assert_eq!(latest.session_id, valid_id);
 }
+
+#[tokio::test]
+async fn list_and_latest_sort_same_second_sessions_by_subsecond_mtime() {
+    let dir = tempfile::TempDir::new().expect("sessions dir");
+    let ws = tempfile::TempDir::new().expect("ws");
+    let canonical_ws = fs::canonicalize(ws.path()).await.expect("canon ws");
+
+    let older_id = SessionId::parse("zzzz-older").expect("older id");
+    let newer_id = SessionId::parse("aaaa-newer").expect("newer id");
+
+    let _older = SessionJournal::create(
+        dir.path(),
+        &older_id,
+        ProviderKind::OpenaiChat,
+        "gpt-4o-mini",
+        &canonical_ws,
+    )
+    .await
+    .expect("create older");
+    let _newer = SessionJournal::create(
+        dir.path(),
+        &newer_id,
+        ProviderKind::OpenaiChat,
+        "gpt-4o-mini",
+        &canonical_ws,
+    )
+    .await
+    .expect("create newer");
+
+    let older_time = UNIX_EPOCH + Duration::new(1_700_000_000, 100_000_000);
+    let newer_time = UNIX_EPOCH + Duration::new(1_700_000_000, 900_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(journal_path(dir.path(), &older_id))
+        .expect("open older")
+        .set_modified(older_time)
+        .expect("set older mtime");
+    std::fs::File::options()
+        .write(true)
+        .open(journal_path(dir.path(), &newer_id))
+        .expect("open newer")
+        .set_modified(newer_time)
+        .expect("set newer mtime");
+
+    let listed = list_sessions(dir.path(), Some(ws.path()))
+        .await
+        .expect("list sessions");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].session_id, newer_id);
+    assert_eq!(listed[1].session_id, older_id);
+    assert_eq!(listed[0].updated_at_epoch_secs, 1_700_000_000);
+    assert_eq!(listed[1].updated_at_epoch_secs, 1_700_000_000);
+
+    let latest = latest_session_for_workspace(dir.path(), ws.path())
+        .await
+        .expect("latest")
+        .expect("some latest");
+    assert_eq!(latest.session_id, newer_id);
+}
