@@ -60,8 +60,14 @@ pub(crate) struct SessionJournal {
     path: PathBuf,
     file: fs::File,
     head_id: Option<EntryId>,
+    needs_leading_newline: bool,
+    poisoned: bool,
     #[cfg(test)]
     fail_on_tool_result: bool,
+    #[cfg(test)]
+    inject_partial_write: bool,
+    #[cfg(test)]
+    inject_rollback_failure: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +101,7 @@ impl SessionJournal {
         let path = journal_path(sessions_dir, session_id);
         let file = OpenOptions::new()
             .create_new(true)
+            .write(true)
             .append(true)
             .open(&path)
             .await
@@ -107,8 +114,14 @@ impl SessionJournal {
             path,
             file,
             head_id: None,
+            needs_leading_newline: false,
+            poisoned: false,
             #[cfg(test)]
             fail_on_tool_result: false,
+            #[cfg(test)]
+            inject_partial_write: false,
+            #[cfg(test)]
+            inject_rollback_failure: false,
         };
 
         journal
@@ -147,8 +160,10 @@ impl SessionJournal {
         };
 
         let (head_id, replay) = parse_and_replay(session_id, &content)?;
+        let needs_leading_newline = !content.ends_with('\n');
 
         let file = OpenOptions::new()
+            .write(true)
             .append(true)
             .open(&path)
             .await
@@ -162,14 +177,29 @@ impl SessionJournal {
                 path,
                 file,
                 head_id: Some(head_id),
+                needs_leading_newline,
+                poisoned: false,
                 #[cfg(test)]
                 fail_on_tool_result: false,
+                #[cfg(test)]
+                inject_partial_write: false,
+                #[cfg(test)]
+                inject_rollback_failure: false,
             },
             replay,
         ))
     }
 
     pub(crate) async fn append(&mut self, payload: JournalPayload) -> Result<EntryId, AgentError> {
+        if self.poisoned {
+            return Err(AgentError::JournalIo {
+                path: self.path.clone(),
+                source: std::io::Error::other(
+                    "journal is poisoned after unrecoverable write failure",
+                ),
+            });
+        }
+
         #[cfg(test)]
         if self.fail_on_tool_result && matches!(payload, JournalPayload::ToolResult { .. }) {
             return Err(AgentError::JournalIo {
@@ -185,36 +215,68 @@ impl SessionJournal {
             payload,
         };
 
-        let mut line = serde_json::to_string(&entry).map_err(|err| AgentError::JournalIo {
+        let json = serde_json::to_string(&entry).map_err(|err| AgentError::JournalIo {
             path: self.path.clone(),
             source: std::io::Error::other(err),
         })?;
+        let mut line = String::with_capacity(json.len() + 2);
+        if self.needs_leading_newline {
+            line.push('\n');
+        }
+        line.push_str(&json);
         line.push('\n');
 
-        self.file
-            .write_all(line.as_bytes())
+        let prev_len = self
+            .file
+            .metadata()
             .await
             .map_err(|source| AgentError::JournalIo {
                 path: self.path.clone(),
                 source,
-            })?;
-        self.file
-            .flush()
-            .await
-            .map_err(|source| AgentError::JournalIo {
-                path: self.path.clone(),
-                source,
-            })?;
-        self.file
-            .sync_data()
-            .await
-            .map_err(|source| AgentError::JournalIo {
-                path: self.path.clone(),
-                source,
-            })?;
+            })?
+            .len();
 
+        if let Err(source) = self.write_and_sync(line.as_bytes()).await {
+            if self.rollback_to(prev_len).await.is_err() {
+                self.poisoned = true;
+            }
+            return Err(AgentError::JournalIo {
+                path: self.path.clone(),
+                source,
+            });
+        }
+
+        self.needs_leading_newline = false;
         self.head_id = Some(id.clone());
         Ok(id)
+    }
+
+    async fn write_and_sync(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.inject_partial_write {
+            self.inject_partial_write = false;
+            let split = (bytes.len() / 2).max(1);
+            self.file.write_all(&bytes[..split]).await?;
+            self.file.flush().await?;
+            return Err(std::io::Error::other("injected partial write failure"));
+        }
+
+        self.file.write_all(bytes).await?;
+        self.file.flush().await?;
+        self.file.sync_data().await?;
+        Ok(())
+    }
+
+    async fn rollback_to(&mut self, prev_len: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.inject_rollback_failure {
+            self.inject_rollback_failure = false;
+            return Err(std::io::Error::other("injected truncate failure"));
+        }
+
+        self.file.set_len(prev_len).await?;
+        self.file.sync_data().await?;
+        Ok(())
     }
 }
 
@@ -699,114 +761,4 @@ fn now_epoch_secs() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-
-    #[test]
-    fn resolves_xdg_data_home_before_home_fallback() {
-        let env = HashMap::from([("XDG_DATA_HOME", "/custom/data"), ("HOME", "/home/tester")]);
-        let dir = resolve_xdg_sessions_dir(|k| env.get(k).map(|v| (*v).to_string()))
-            .expect("xdg data home");
-        assert_eq!(dir, PathBuf::from("/custom/data/oops/sessions"));
-
-        let home_only = HashMap::from([("HOME", "/home/tester")]);
-        let fallback = resolve_xdg_sessions_dir(|k| home_only.get(k).map(|v| (*v).to_string()))
-            .expect("home fallback");
-        assert_eq!(
-            fallback,
-            PathBuf::from("/home/tester/.local/share/oops/sessions")
-        );
-
-        let err = resolve_xdg_sessions_dir(|_| None).unwrap_err();
-        assert!(matches!(err, AgentError::SessionsDirUnavailable));
-    }
-
-    #[tokio::test]
-    async fn lists_inspects_finds_latest_and_deletes_mixed_v1_and_v2_sessions() {
-        let dir = tempfile::TempDir::new().expect("sessions dir");
-        let ws_a = tempfile::TempDir::new().expect("ws a");
-        let ws_b = tempfile::TempDir::new().expect("ws b");
-        let canonical_a = fs::canonicalize(ws_a.path()).await.expect("canon a");
-        let canonical_b = fs::canonicalize(ws_b.path()).await.expect("canon b");
-
-        let v1_id = SessionId::parse("legacy-v1").expect("id");
-        let v1_content = concat!(
-            "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"legacy-v1\",\"model\":\"gpt-4o-mini\"}}\n",
-            "{\"id\":\"e2\",\"parent_id\":\"e1\",\"payload\":{\"type\":\"user_message\",\"turn_id\":\"t1\",\"content\":\"legacy prompt\"}}\n",
-            "{\"id\":\"e3\",\"parent_id\":\"e2\",\"payload\":{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}\n"
-        );
-        fs::write(journal_path(dir.path(), &v1_id), v1_content)
-            .await
-            .expect("write v1");
-
-        let id_a = SessionId::parse("sess-a").expect("id a");
-        let mut j_a = SessionJournal::create(
-            dir.path(),
-            &id_a,
-            ProviderKind::Anthropic,
-            "claude-sonnet-4",
-            &canonical_a,
-        )
-        .await
-        .expect("create a");
-        let turn_a = TurnId::parse("t-a").expect("turn");
-        j_a.append(JournalPayload::UserMessage {
-            turn_id: turn_a.clone(),
-            content: "inspect\nworkspace A".to_string(),
-        })
-        .await
-        .expect("append user");
-        j_a.append(JournalPayload::TurnCompleted { turn_id: turn_a })
-            .await
-            .expect("append completed");
-
-        let id_b = SessionId::parse("sess-b").expect("id b");
-        let _j_b = SessionJournal::create(
-            dir.path(),
-            &id_b,
-            ProviderKind::OpenaiResponses,
-            "gpt-4.1",
-            &canonical_b,
-        )
-        .await
-        .expect("create b");
-
-        let all = list_sessions(dir.path(), None).await.expect("list all");
-        assert_eq!(all.len(), 3);
-
-        let only_a = list_sessions(dir.path(), Some(ws_a.path()))
-            .await
-            .expect("list ws a");
-        assert_eq!(only_a.len(), 1);
-        assert_eq!(only_a[0].session_id, id_a);
-        assert_eq!(only_a[0].provider, Some(ProviderKind::Anthropic));
-        assert_eq!(only_a[0].completed_turns, 1);
-        assert_eq!(
-            only_a[0].first_prompt.as_deref(),
-            Some("inspect workspace A")
-        );
-
-        let latest = latest_session_for_workspace(dir.path(), ws_a.path())
-            .await
-            .expect("latest a")
-            .expect("some latest");
-        assert_eq!(latest.session_id, id_a);
-
-        let legacy_summary = inspect_session(dir.path(), &v1_id)
-            .await
-            .expect("inspect v1");
-        assert_eq!(legacy_summary.provider, None);
-        assert_eq!(legacy_summary.workspace_root, None);
-        assert_eq!(legacy_summary.completed_turns, 1);
-        assert_eq!(
-            legacy_summary.first_prompt.as_deref(),
-            Some("legacy prompt")
-        );
-
-        delete_session(dir.path(), &id_b).await.expect("delete b");
-        let missing = delete_session(dir.path(), &id_b).await.unwrap_err();
-        assert!(matches!(missing, AgentError::SessionNotFound { .. }));
-    }
-}
+mod tests;

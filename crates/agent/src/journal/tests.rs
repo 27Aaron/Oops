@@ -1,0 +1,230 @@
+use std::collections::HashMap;
+
+use super::*;
+
+#[test]
+fn resolves_xdg_data_home_before_home_fallback() {
+    let env = HashMap::from([("XDG_DATA_HOME", "/custom/data"), ("HOME", "/home/tester")]);
+    let dir =
+        resolve_xdg_sessions_dir(|k| env.get(k).map(|v| (*v).to_string())).expect("xdg data home");
+    assert_eq!(dir, PathBuf::from("/custom/data/oops/sessions"));
+
+    let home_only = HashMap::from([("HOME", "/home/tester")]);
+    let fallback = resolve_xdg_sessions_dir(|k| home_only.get(k).map(|v| (*v).to_string()))
+        .expect("home fallback");
+    assert_eq!(
+        fallback,
+        PathBuf::from("/home/tester/.local/share/oops/sessions")
+    );
+
+    let err = resolve_xdg_sessions_dir(|_| None).unwrap_err();
+    assert!(matches!(err, AgentError::SessionsDirUnavailable));
+}
+
+#[tokio::test]
+async fn lists_inspects_finds_latest_and_deletes_mixed_v1_and_v2_sessions() {
+    let dir = tempfile::TempDir::new().expect("sessions dir");
+    let ws_a = tempfile::TempDir::new().expect("ws a");
+    let ws_b = tempfile::TempDir::new().expect("ws b");
+    let canonical_a = fs::canonicalize(ws_a.path()).await.expect("canon a");
+    let canonical_b = fs::canonicalize(ws_b.path()).await.expect("canon b");
+
+    let v1_id = SessionId::parse("legacy-v1").expect("id");
+    let v1_content = concat!(
+        "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"legacy-v1\",\"model\":\"gpt-4o-mini\"}}\n",
+        "{\"id\":\"e2\",\"parent_id\":\"e1\",\"payload\":{\"type\":\"user_message\",\"turn_id\":\"t1\",\"content\":\"legacy prompt\"}}\n",
+        "{\"id\":\"e3\",\"parent_id\":\"e2\",\"payload\":{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}\n"
+    );
+    fs::write(journal_path(dir.path(), &v1_id), v1_content)
+        .await
+        .expect("write v1");
+
+    let id_a = SessionId::parse("sess-a").expect("id a");
+    let mut j_a = SessionJournal::create(
+        dir.path(),
+        &id_a,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4",
+        &canonical_a,
+    )
+    .await
+    .expect("create a");
+    let turn_a = TurnId::parse("t-a").expect("turn");
+    j_a.append(JournalPayload::UserMessage {
+        turn_id: turn_a.clone(),
+        content: "inspect\nworkspace A".to_string(),
+    })
+    .await
+    .expect("append user");
+    j_a.append(JournalPayload::TurnCompleted { turn_id: turn_a })
+        .await
+        .expect("append completed");
+
+    let id_b = SessionId::parse("sess-b").expect("id b");
+    let _j_b = SessionJournal::create(
+        dir.path(),
+        &id_b,
+        ProviderKind::OpenaiResponses,
+        "gpt-4.1",
+        &canonical_b,
+    )
+    .await
+    .expect("create b");
+
+    let all = list_sessions(dir.path(), None).await.expect("list all");
+    assert_eq!(all.len(), 3);
+
+    let only_a = list_sessions(dir.path(), Some(ws_a.path()))
+        .await
+        .expect("list ws a");
+    assert_eq!(only_a.len(), 1);
+    assert_eq!(only_a[0].session_id, id_a);
+    assert_eq!(only_a[0].provider, Some(ProviderKind::Anthropic));
+    assert_eq!(only_a[0].completed_turns, 1);
+    assert_eq!(
+        only_a[0].first_prompt.as_deref(),
+        Some("inspect workspace A")
+    );
+
+    let latest = latest_session_for_workspace(dir.path(), ws_a.path())
+        .await
+        .expect("latest a")
+        .expect("some latest");
+    assert_eq!(latest.session_id, id_a);
+
+    let legacy_summary = inspect_session(dir.path(), &v1_id)
+        .await
+        .expect("inspect v1");
+    assert_eq!(legacy_summary.provider, None);
+    assert_eq!(legacy_summary.workspace_root, None);
+    assert_eq!(legacy_summary.completed_turns, 1);
+    assert_eq!(
+        legacy_summary.first_prompt.as_deref(),
+        Some("legacy prompt")
+    );
+
+    delete_session(dir.path(), &id_b).await.expect("delete b");
+    let missing = delete_session(dir.path(), &id_b).await.unwrap_err();
+    assert!(matches!(missing, AgentError::SessionNotFound { .. }));
+}
+
+#[tokio::test]
+async fn open_existing_inserts_newline_before_appending_to_unterminated_journal() {
+    let dir = tempfile::TempDir::new().expect("sessions dir");
+    let id = SessionId::parse("no-trailing-nl").expect("id");
+    let path = journal_path(dir.path(), &id);
+    let root_line = "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"no-trailing-nl\",\"model\":\"gpt-4o-mini\"}}";
+    fs::write(&path, root_line).await.expect("write root");
+
+    let (mut journal, _replay) = SessionJournal::open_existing(dir.path(), &id)
+        .await
+        .expect("open unterminated journal");
+    let turn_id = TurnId::parse("turn-1").expect("turn id");
+    journal
+        .append(JournalPayload::UserMessage {
+            turn_id: turn_id.clone(),
+            content: "hello".to_string(),
+        })
+        .await
+        .expect("append user message");
+    journal
+        .append(JournalPayload::TurnCompleted { turn_id })
+        .await
+        .expect("append turn completed");
+
+    let raw = fs::read_to_string(&path).await.expect("read journal");
+    assert!(raw.ends_with('\n'));
+    assert_eq!(raw.lines().count(), 3);
+
+    let (_reopened, replay) = SessionJournal::open_existing(dir.path(), &id)
+        .await
+        .expect("reopen journal cleanly");
+    assert_eq!(replay.active_turns.len(), 1);
+    let summary = inspect_session(dir.path(), &id)
+        .await
+        .expect("inspect journal");
+    assert_eq!(summary.completed_turns, 1);
+}
+
+#[tokio::test]
+async fn partial_write_rolls_back_and_unrecoverable_rollback_poisons_journal() {
+    let dir = tempfile::TempDir::new().expect("sessions dir");
+    let ws = tempfile::TempDir::new().expect("ws");
+    let id = SessionId::parse("partial-write").expect("id");
+    let path = journal_path(dir.path(), &id);
+
+    let mut journal = SessionJournal::create(
+        dir.path(),
+        &id,
+        ProviderKind::OpenaiChat,
+        "gpt-4o-mini",
+        ws.path(),
+    )
+    .await
+    .expect("create journal");
+
+    let before_partial = fs::read_to_string(&path).await.expect("read baseline");
+    journal.inject_partial_write = true;
+    let err = journal
+        .append(JournalPayload::UserMessage {
+            turn_id: TurnId::parse("t-fail").expect("turn"),
+            content: "will fail partway".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::JournalIo { .. }));
+
+    let after_rollback = fs::read_to_string(&path)
+        .await
+        .expect("read after rollback");
+    assert_eq!(after_rollback, before_partial);
+
+    let ok_turn = TurnId::parse("t-ok").expect("turn");
+    journal
+        .append(JournalPayload::UserMessage {
+            turn_id: ok_turn.clone(),
+            content: "recovered append".to_string(),
+        })
+        .await
+        .expect("append after rollback must succeed");
+    journal
+        .append(JournalPayload::TurnCompleted { turn_id: ok_turn })
+        .await
+        .expect("append completion");
+
+    let (_reopened, replay) = SessionJournal::open_existing(dir.path(), &id)
+        .await
+        .expect("journal remains valid after rollback");
+    assert_eq!(replay.active_turns.len(), 1);
+
+    let len_before_poison = fs::metadata(&path).await.expect("meta").len();
+    journal.inject_partial_write = true;
+    journal.inject_rollback_failure = true;
+    let err = journal
+        .append(JournalPayload::ConfigChanged {
+            provider: ProviderKind::Anthropic,
+            model: "claude-sonnet-4".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::JournalIo { .. }));
+
+    let len_after_poison_fail = fs::metadata(&path).await.expect("meta").len();
+    assert!(len_after_poison_fail > len_before_poison);
+
+    let poisoned_err = journal
+        .append(JournalPayload::ConfigChanged {
+            provider: ProviderKind::OpenaiResponses,
+            model: "gpt-5".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(poisoned_err, AgentError::JournalIo { ref source, .. } if source.to_string().contains("poisoned")),
+        "expected poisoned error, got {poisoned_err:?}"
+    );
+    assert_eq!(
+        fs::metadata(&path).await.expect("meta").len(),
+        len_after_poison_fail
+    );
+}
