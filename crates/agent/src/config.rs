@@ -259,9 +259,12 @@ fn read_bounded_toml_file(
         source: std::io::Error::new(ErrorKind::InvalidData, "config file must be valid UTF-8"),
     })?;
 
-    toml::from_str::<ConfigLayer>(&content).map_err(|source| AgentError::ConfigParse {
-        path: display_path.to_path_buf(),
-        source,
+    toml::from_str::<ConfigLayer>(&content).map_err(|mut source| {
+        source.set_input(None);
+        AgentError::ConfigParse {
+            path: display_path.to_path_buf(),
+            source,
+        }
     })
 }
 
@@ -762,5 +765,46 @@ api_key = "sk-openai-user-secret"
                 .map(SecretString::expose),
             Some("sk-openai-user-secret")
         );
+    }
+
+    #[test]
+    fn config_parse_errors_never_expose_api_key_in_display_source_or_debug() {
+        use std::error::Error as _;
+
+        let dir = TempDir::new().expect("temp dir");
+        let user_cfg = dir.path().join("config.toml");
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("mkdir repo");
+
+        let secret = "sk-live-super-secret-token-98765";
+        let cases = [
+            format!("api_key = \"{secret}\"\nunknown_flag = true\n"),
+            format!("api_key = {secret}\n"),
+            format!("api_key = \"{secret}\n"),
+            format!("[providers.anthropic]\napi_key = \"{secret}\"\n[broken\n"),
+        ];
+
+        for raw in cases {
+            std::fs::write(&user_cfg, &raw).expect("write malformed user config");
+            let err = load_config_with(Some(&user_cfg), &workspace, |_| None).unwrap_err();
+            assert!(matches!(err, AgentError::ConfigParse { .. }));
+
+            let display = format!("{err}");
+            let debug = format!("{err:?}");
+            let source_display = err
+                .source()
+                .map(ToString::to_string)
+                .expect("config parse error must carry source");
+
+            assert!(
+                !display.contains(secret),
+                "display leaked secret: {display}"
+            );
+            assert!(
+                !source_display.contains(secret),
+                "source display leaked secret: {source_display}"
+            );
+            assert!(!debug.contains(secret), "debug leaked secret: {debug}");
+        }
     }
 }
