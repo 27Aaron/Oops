@@ -322,6 +322,10 @@ impl Config {
             }
         }
 
+        for profile in resolved.provider_profiles.values_mut() {
+            validate_and_normalize_profile(&mut profile.base_url, &mut profile.model)?;
+        }
+
         let active_profile = resolved
             .provider_profiles
             .get(&active_provider)
@@ -333,25 +337,6 @@ impl Config {
         resolved.reasoning_effort = active_profile.reasoning_effort;
 
         resolved.validate()?;
-        resolved.provider_profiles.insert(
-            resolved.provider,
-            ResolvedProviderProfile {
-                base_url: resolved.base_url.clone(),
-                model: resolved.model.clone(),
-                api_key: resolved.api_key.clone(),
-                reasoning_effort: resolved.reasoning_effort,
-            },
-        );
-        for profile in resolved.provider_profiles.values_mut() {
-            let trimmed_url = profile.base_url.trim().trim_end_matches('/');
-            if !trimmed_url.is_empty() {
-                profile.base_url = trimmed_url.to_string();
-            }
-            let trimmed_model = profile.model.trim();
-            if !trimmed_model.is_empty() {
-                profile.model = trimmed_model.to_string();
-            }
-        }
         Ok(resolved)
     }
 
@@ -407,33 +392,7 @@ impl Config {
     }
 
     fn validate(&mut self) -> Result<(), ProtoError> {
-        let trimmed_url = self.base_url.trim().trim_end_matches('/');
-        if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
-            return Err(ProtoError::InvalidConfig {
-                field: "base_url",
-                reason: "must start with `http://` or `https://`",
-            });
-        }
-        let host_part = trimmed_url
-            .split_once("://")
-            .map(|(_, rest)| rest)
-            .unwrap_or("");
-        if host_part.is_empty() || host_part.starts_with('/') {
-            return Err(ProtoError::InvalidConfig {
-                field: "base_url",
-                reason: "must include a valid host",
-            });
-        }
-        self.base_url = trimmed_url.to_string();
-
-        let trimmed_model = self.model.trim();
-        if trimmed_model.is_empty() {
-            return Err(ProtoError::InvalidConfig {
-                field: "model",
-                reason: "must not be empty",
-            });
-        }
-        self.model = trimmed_model.to_string();
+        validate_and_normalize_profile(&mut self.base_url, &mut self.model)?;
 
         if self.timeout_secs == 0 {
             return Err(ProtoError::InvalidConfig {
@@ -479,6 +438,40 @@ impl Config {
 
         Ok(())
     }
+}
+
+fn validate_and_normalize_profile(
+    base_url: &mut String,
+    model: &mut String,
+) -> Result<(), ProtoError> {
+    let trimmed_url = base_url.trim().trim_end_matches('/');
+    if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
+        return Err(ProtoError::InvalidConfig {
+            field: "base_url",
+            reason: "must start with `http://` or `https://`",
+        });
+    }
+    let host_part = trimmed_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    if host_part.is_empty() || host_part.starts_with('/') {
+        return Err(ProtoError::InvalidConfig {
+            field: "base_url",
+            reason: "must include a valid host",
+        });
+    }
+    *base_url = trimmed_url.to_string();
+
+    let trimmed_model = model.trim();
+    if trimmed_model.is_empty() {
+        return Err(ProtoError::InvalidConfig {
+            field: "model",
+            reason: "must not be empty",
+        });
+    }
+    *model = trimmed_model.to_string();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -731,5 +724,73 @@ api_key = "sk-ant"
         assert_eq!(overridden.base_url, DEFAULT_ANTHROPIC_BASE_URL);
         assert_eq!(overridden.model, DEFAULT_ANTHROPIC_MODEL);
         assert_eq!(overridden.api_key, None);
+    }
+
+    #[test]
+    fn resolve_validates_and_normalizes_inactive_provider_profiles() {
+        let bad_scheme: ConfigLayer = toml::from_str(
+            r#"
+provider = "openai_chat"
+[providers.anthropic]
+base_url = "ftp://invalid.example/v1"
+"#,
+        )
+        .expect("parse toml");
+        assert_eq!(
+            Config::resolve([bad_scheme]),
+            Err(ProtoError::InvalidConfig {
+                field: "base_url",
+                reason: "must start with `http://` or `https://`",
+            })
+        );
+
+        let missing_host: ConfigLayer = toml::from_str(
+            r#"
+provider = "openai_chat"
+[providers.anthropic]
+base_url = "https://"
+"#,
+        )
+        .expect("parse toml");
+        assert!(matches!(
+            Config::resolve([missing_host]),
+            Err(ProtoError::InvalidConfig {
+                field: "base_url",
+                ..
+            })
+        ));
+
+        let blank_model: ConfigLayer = toml::from_str(
+            r#"
+provider = "openai_chat"
+[providers.openai_responses]
+model = "   "
+"#,
+        )
+        .expect("parse toml");
+        assert_eq!(
+            Config::resolve([blank_model]),
+            Err(ProtoError::InvalidConfig {
+                field: "model",
+                reason: "must not be empty",
+            })
+        );
+
+        let valid_inactive: ConfigLayer = toml::from_str(
+            r#"
+provider = "openai_chat"
+[providers.anthropic]
+base_url = "  https://ant.example/v1/  "
+model = "  claude-sonnet-4  "
+"#,
+        )
+        .expect("parse toml");
+        let resolved = Config::resolve([valid_inactive]).expect("resolve valid inactive");
+        let ant = resolved
+            .provider_profiles
+            .get(&ProviderKind::Anthropic)
+            .expect("anthropic profile");
+        assert_eq!(ant.base_url, "https://ant.example/v1");
+        assert_eq!(ant.model, "claude-sonnet-4");
     }
 }
