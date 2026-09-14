@@ -9,7 +9,7 @@ use crate::workspace::{Workspace, display_relative_posix};
 /// Maximum total UTF-8 bytes of `@path` files inlined per user turn.
 pub const MAX_MENTION_INLINE_BYTES: usize = 24 * 1024;
 const MAX_MENTIONS_PER_TURN: usize = 32;
-const MAX_LINE_COUNT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_LINE_COUNT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DIR_ENTRIES_COUNT: usize = 500;
 const LINE_COUNT_BUF_BYTES: usize = 8 * 1024;
 
@@ -17,27 +17,32 @@ const LINE_COUNT_BUF_BYTES: usize = 8 * 1024;
 pub(crate) fn extract_mentions(prompt: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let bytes = prompt.as_bytes();
-    let mut i = 0usize;
+    let mut iter = prompt.char_indices().peekable();
 
-    while i < bytes.len() && out.len() < MAX_MENTIONS_PER_TURN {
-        if bytes[i] == b'@' {
-            let valid_boundary = i == 0 || is_mention_boundary(prompt[..i].chars().next_back());
-            if valid_boundary {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
-                    end += 1;
-                }
-                let raw = trim_trailing_punctuation(&prompt[start..end]);
-                if !raw.is_empty() && seen.insert(raw.to_string()) {
-                    out.push(raw.to_string());
-                }
-                i = end;
-                continue;
-            }
+    while let Some((idx, ch)) = iter.next() {
+        if out.len() >= MAX_MENTIONS_PER_TURN {
+            break;
         }
-        i += 1;
+        if ch != '@' {
+            continue;
+        }
+        let valid_boundary = idx == 0 || is_mention_boundary(prompt[..idx].chars().next_back());
+        if !valid_boundary {
+            continue;
+        }
+        let start = idx + ch.len_utf8();
+        let mut end = prompt.len();
+        while let Some(&(next_idx, next_ch)) = iter.peek() {
+            if next_ch.is_whitespace() {
+                end = next_idx;
+                break;
+            }
+            iter.next();
+        }
+        let raw = trim_trailing_punctuation(&prompt[start..end]).trim();
+        if !raw.is_empty() && seen.insert(raw.to_string()) {
+            out.push(raw.to_string());
+        }
     }
 
     out
@@ -83,6 +88,9 @@ pub(crate) async fn expand_prompt_mentions(workspace: &Workspace, prompt: &str) 
     let mut blocks: Vec<String> = Vec::new();
 
     for raw in mentions {
+        if raw.trim().is_empty() {
+            continue;
+        }
         let Ok(canonical) = workspace.resolve_existing_entry(Some(&raw)).await else {
             continue;
         };
@@ -120,65 +128,76 @@ pub(crate) async fn expand_prompt_mentions(workspace: &Workspace, prompt: &str) 
     combined
 }
 
-async fn summarize_or_inline_file(
+pub(crate) async fn summarize_or_inline_file(
     canonical: &Path,
     rel: &str,
     byte_len: u64,
     remaining_budget: &mut usize,
 ) -> Option<String> {
+    let mut reported_bytes = byte_len;
     if byte_len <= *remaining_budget as u64 {
-        let bytes = fs::read(canonical).await.ok()?;
-        if bytes.contains(&0) {
-            return Some(format!(
-                "<file path=\"{rel}\" bytes=\"{}\" omitted=\"binary file\" />",
-                bytes.len()
-            ));
-        }
-        match String::from_utf8(bytes) {
-            Ok(text) => {
-                if text.len() <= *remaining_budget {
-                    *remaining_budget = remaining_budget.saturating_sub(text.len());
-                    let trailing_nl = if text.ends_with('\n') { "" } else { "\n" };
-                    return Some(format!(
-                        "<file path=\"{rel}\" bytes=\"{}\">\n{text}{trailing_nl}</file>",
-                        text.len()
-                    ));
-                }
-            }
-            Err(_) => {
+        let limit = *remaining_budget;
+        let file = fs::File::open(canonical).await.ok()?;
+        let mut bytes = Vec::new();
+        file.take((limit + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.len() <= limit {
+            if bytes.contains(&0) {
                 return Some(format!(
-                    "<file path=\"{rel}\" bytes=\"{byte_len}\" omitted=\"non-utf8 file\" />"
+                    "<file path=\"{rel}\" bytes=\"{}\" omitted=\"binary file\" />",
+                    bytes.len()
                 ));
             }
+            let actual_len = bytes.len();
+            return match String::from_utf8(bytes) {
+                Ok(text) => {
+                    *remaining_budget = remaining_budget.saturating_sub(text.len());
+                    let trailing_nl = if text.ends_with('\n') { "" } else { "\n" };
+                    Some(format!(
+                        "<file path=\"{rel}\" bytes=\"{}\">\n{text}{trailing_nl}</file>",
+                        text.len()
+                    ))
+                }
+                Err(_) => Some(format!(
+                    "<file path=\"{rel}\" bytes=\"{actual_len}\" omitted=\"non-utf8 file\" />"
+                )),
+            };
         }
+        // File grew past `remaining_budget` between `metadata()` and read; fall back to summary.
+        reported_bytes = reported_bytes.max(bytes.len() as u64);
     }
 
-    let lines_attr = match count_file_lines_bounded(canonical, byte_len).await {
+    let lines_attr = match count_file_lines_bounded(canonical, reported_bytes).await {
         Some(lines) => format!(" lines=\"{lines}\""),
         None => String::new(),
     };
     Some(format!(
-        "<file path=\"{rel}\" bytes=\"{byte_len}\"{lines_attr} \
+        "<file path=\"{rel}\" bytes=\"{reported_bytes}\"{lines_attr} \
          omitted=\"exceeds 24 KiB pre-injection budget; use read(offset/limit) or grep to inspect\" />"
     ))
 }
 
-async fn count_file_lines_bounded(path: &Path, byte_len: u64) -> Option<usize> {
-    if byte_len == 0 {
-        return Some(0);
-    }
+pub(crate) async fn count_file_lines_bounded(path: &Path, byte_len: u64) -> Option<usize> {
     if byte_len > MAX_LINE_COUNT_FILE_BYTES {
         return None;
     }
-    let mut file = fs::File::open(path).await.ok()?;
+    let file = fs::File::open(path).await.ok()?;
+    let mut reader = file.take(MAX_LINE_COUNT_FILE_BYTES + 1);
     let mut buf = [0u8; LINE_COUNT_BUF_BYTES];
+    let mut total_read: u64 = 0;
     let mut newlines = 0usize;
     let mut last_byte = 0u8;
     let mut saw_any = false;
     loop {
-        let n = file.read(&mut buf).await.ok()?;
+        let n = reader.read(&mut buf).await.ok()?;
         if n == 0 {
             break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > MAX_LINE_COUNT_FILE_BYTES {
+            return None;
         }
         saw_any = true;
         for &b in &buf[..n] {
