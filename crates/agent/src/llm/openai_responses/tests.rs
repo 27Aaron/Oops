@@ -485,3 +485,57 @@ async fn closed_event_channel_mid_stream_returns_cancelled_and_skips_finish() {
     );
     srv.await.expect("join");
 }
+
+#[tokio::test]
+async fn errors_on_response_incomplete_with_and_without_reason_without_partial_calls() {
+    let with_reason = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_cut\",\"name\":\"write\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\"}\n\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let (ep, _, srv) =
+        spawn_single_response_server("/v1/responses", vec![with_reason], false, None).await;
+    let provider =
+        OpenAiResponsesProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build");
+    let (tx, mut rx) = mpsc::channel(8);
+    let err = provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("response incomplete: content_filter")
+    );
+    assert!(rx.recv().await.is_none());
+    srv.await.expect("join");
+
+    let missing_details = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":null}}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let (ep, _, srv) =
+        spawn_single_response_server("/v1/responses", vec![missing_details], false, None).await;
+    let provider =
+        OpenAiResponsesProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build");
+    let (tx, _rx) = mpsc::channel(4);
+    let err = provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("response incomplete: unknown reason")
+    );
+    srv.await.expect("join");
+}
