@@ -343,6 +343,7 @@ async fn read_sanitized_error_body(
     let mut body = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
 
+    let mut timed_out = false;
     loop {
         let next = tokio::select! {
             () = cancel.cancelled() => {
@@ -351,9 +352,8 @@ async fn read_sanitized_error_body(
                 });
             }
             () = tokio::time::sleep_until(deadline) => {
-                return Err(AgentError::Provider {
-                    message: format!("request timed out after {}ms", timeout.as_millis()),
-                });
+                timed_out = true;
+                break;
             }
             chunk = stream.next() => chunk,
         };
@@ -384,7 +384,14 @@ async fn read_sanitized_error_body(
         }
     };
 
-    Ok(redact_secret(raw_message, api_key))
+    let sanitized = redact_secret(raw_message, api_key);
+    if timed_out {
+        return Ok(format!(
+            "{sanitized} (timed out reading error body after {}ms)",
+            timeout.as_millis()
+        ));
+    }
+    Ok(sanitized)
 }
 
 #[derive(Deserialize)]
