@@ -667,3 +667,21 @@ async fn never_retries_mid_stream_failure_after_emitting_deltas() {
         vec![ProviderEvent::TextDelta("partial".to_string())]
     );
 }
+
+#[test]
+fn cached_tool_schemas_returns_error_on_malformed_catalog_schema() {
+    static BAD_CATALOG: &[ToolDefinition] = &[ToolDefinition {
+        name: "broken_tool",
+        description: "broken",
+        parameters_schema: "{not-valid-json",
+    }];
+    static BAD_CACHE: OnceLock<Result<Vec<serde_json::Value>, String>> = OnceLock::new();
+
+    let err = cached_tool_schemas_for(BAD_CATALOG, BAD_CATALOG, &BAD_CACHE).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("invalid static schema for tool `broken_tool`"));
+
+    let ok = cached_tool_schemas(tools::catalog()).expect("built-in catalog schemas must parse");
+    assert_eq!(ok.len(), 7);
+    assert!(ok.iter().all(|(_, schema)| schema.is_object()));
+}
