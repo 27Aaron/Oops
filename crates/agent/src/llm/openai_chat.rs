@@ -794,4 +794,33 @@ mod tests {
         release_cancel.notify_one();
         server_cancel.await.expect("server join");
     }
+
+    #[tokio::test]
+    async fn redacts_api_key_echoed_in_in_band_sse_error() {
+        let raw_key = "sk-chat-sse-secret-do-not-leak";
+        let sse = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             data: {{\"error\":{{\"message\":\"rejected token {raw_key}\"}}}}\n\n"
+        )
+        .into_bytes();
+
+        let (endpoint, _, server) = spawn_single_response_server(vec![sse], false, None).await;
+        let provider = OpenAiChatProvider::with_timeout(
+            endpoint,
+            Some(SecretString::new(raw_key).expect("secret")),
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .expect("build provider");
+
+        let (tx, _rx) = mpsc::channel(4);
+        let err = provider
+            .stream_completion(sample_request(), tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("[REDACTED]"));
+        assert!(!msg.contains(raw_key));
+        server.await.expect("server join");
+    }
 }
