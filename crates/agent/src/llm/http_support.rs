@@ -40,15 +40,21 @@ pub(crate) struct SseRequestOptions<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SseEvent<'a> {
+    pub(crate) event: Option<&'a str>,
+    pub(crate) data: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseLineOutcome {
     Continue,
     Done,
 }
 
 pub(crate) trait SseDecoder {
-    fn on_line<'a>(
+    fn on_event<'a>(
         &'a mut self,
-        raw_line: &'a [u8],
+        event: SseEvent<'a>,
     ) -> impl Future<Output = Result<SseLineOutcome, AgentError>> + Send + 'a;
 
     fn finish(self) -> impl Future<Output = Result<(), AgentError>> + Send;
@@ -148,6 +154,74 @@ where
         .map_err(|err| redact_provider_error(err, options.api_key))
 }
 
+#[derive(Default)]
+struct SseEventBuffer {
+    event_type: Option<String>,
+    data_buf: String,
+    has_data: bool,
+}
+
+impl SseEventBuffer {
+    async fn on_line<D: SseDecoder>(
+        &mut self,
+        raw_line: &[u8],
+        decoder: &mut D,
+    ) -> Result<SseLineOutcome, AgentError> {
+        if raw_line.is_empty() {
+            return self.flush(decoder).await;
+        }
+        if raw_line[0] == b':' {
+            return Ok(SseLineOutcome::Continue);
+        }
+
+        let line = std::str::from_utf8(raw_line).map_err(|_| AgentError::Provider {
+            message: "received invalid UTF-8 in SSE stream".to_string(),
+        })?;
+
+        let (field, value) = match line.split_once(':') {
+            Some((name, rest)) => (name, rest.strip_prefix(' ').unwrap_or(rest)),
+            None => (line, ""),
+        };
+
+        match field {
+            "event" => {
+                self.event_type = Some(value.trim().to_string());
+            }
+            "data" => {
+                if self.has_data {
+                    self.data_buf.push('\n');
+                }
+                self.data_buf.push_str(value);
+                self.has_data = true;
+            }
+            _ => {}
+        }
+
+        Ok(SseLineOutcome::Continue)
+    }
+
+    async fn flush<D: SseDecoder>(
+        &mut self,
+        decoder: &mut D,
+    ) -> Result<SseLineOutcome, AgentError> {
+        let event_type = self.event_type.take();
+        if !self.has_data {
+            return Ok(SseLineOutcome::Continue);
+        }
+        self.has_data = false;
+        let data = std::mem::take(&mut self.data_buf);
+        if data.trim().is_empty() {
+            return Ok(SseLineOutcome::Continue);
+        }
+        decoder
+            .on_event(SseEvent {
+                event: event_type.as_deref(),
+                data: data.trim_end(),
+            })
+            .await
+    }
+}
+
 async fn stream_sse_body<D: SseDecoder>(
     response: reqwest::Response,
     options: SseRequestOptions<'_>,
@@ -156,6 +230,9 @@ async fn stream_sse_body<D: SseDecoder>(
 ) -> Result<(), AgentError> {
     let mut stream = response.bytes_stream();
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut events = SseEventBuffer::default();
+    let mut bom_checked = false;
+    let mut pending_cr = false;
     let mut total_bytes: usize = 0;
 
     loop {
@@ -174,13 +251,16 @@ async fn stream_sse_body<D: SseDecoder>(
         };
 
         let Some(chunk_res) = next_chunk else {
-            if !line_buf.is_empty() {
-                if line_buf.last() == Some(&b'\r') {
-                    line_buf.pop();
-                }
-                if decoder.on_line(&line_buf).await? == SseLineOutcome::Done {
-                    return decoder.finish().await;
-                }
+            if !bom_checked && line_buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                line_buf.drain(..3);
+            }
+            if !line_buf.is_empty()
+                && events.on_line(&line_buf, &mut decoder).await? == SseLineOutcome::Done
+            {
+                return decoder.finish().await;
+            }
+            if events.flush(&mut decoder).await? == SseLineOutcome::Done {
+                return decoder.finish().await;
             }
             return Err(AgentError::Provider {
                 message: options.eof_message.to_string(),
@@ -203,15 +283,50 @@ async fn stream_sse_body<D: SseDecoder>(
 
         line_buf.extend_from_slice(&chunk);
 
-        let mut start = 0usize;
-        while let Some(rel_pos) = line_buf[start..].iter().position(|&b| b == b'\n') {
-            let nl = start + rel_pos;
-            let mut end = nl;
-            if end > start && line_buf[end - 1] == b'\r' {
-                end -= 1;
+        if !bom_checked {
+            if line_buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                line_buf.drain(..3);
+                bom_checked = true;
+            } else if line_buf.len() >= 3
+                || (!line_buf.is_empty() && line_buf[0] != 0xEF)
+                || (line_buf.len() == 2 && line_buf[1] != 0xBB)
+            {
+                bom_checked = true;
+            } else {
+                continue;
             }
-            let action = decoder.on_line(&line_buf[start..end]).await?;
-            start = nl + 1;
+        }
+
+        let mut start = 0usize;
+        if pending_cr && start < line_buf.len() {
+            pending_cr = false;
+            if line_buf[start] == b'\n' {
+                start += 1;
+            }
+        }
+
+        while let Some(rel_pos) = line_buf[start..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        {
+            let pos = start + rel_pos;
+            let next_start = if line_buf[pos] == b'\r' {
+                if pos + 1 < line_buf.len() {
+                    if line_buf[pos + 1] == b'\n' {
+                        pos + 2
+                    } else {
+                        pos + 1
+                    }
+                } else {
+                    pending_cr = true;
+                    pos + 1
+                }
+            } else {
+                pos + 1
+            };
+
+            let action = events.on_line(&line_buf[start..pos], &mut decoder).await?;
+            start = next_start;
             if action == SseLineOutcome::Done {
                 return decoder.finish().await;
             }
