@@ -45,6 +45,7 @@ pub(crate) trait SseDecoder {
 pub(crate) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, AgentError> {
     reqwest::Client::builder()
         .connect_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| AgentError::Provider {
             message: format!("failed to construct HTTP client: {err}"),

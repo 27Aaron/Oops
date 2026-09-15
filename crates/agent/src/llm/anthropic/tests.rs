@@ -1,5 +1,8 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use super::*;
@@ -517,4 +520,60 @@ async fn redacts_api_key_echoed_in_in_band_sse_error() {
     assert!(msg.contains("[REDACTED]"));
     assert!(!msg.contains(raw_key));
     srv.await.expect("join");
+}
+
+#[tokio::test]
+async fn does_not_follow_http_redirects_or_forward_api_key() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target addr");
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_clone = Arc::clone(&target_hits);
+    let stop_target = Arc::new(Notify::new());
+    let stop_target_clone = Arc::clone(&stop_target);
+
+    let target_server = tokio::spawn(async move {
+        tokio::select! {
+            () = stop_target_clone.notified() => {}
+            accepted = target_listener.accept() => {
+                if let Ok((mut socket, _)) = accepted {
+                    target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        }
+    });
+
+    let redirect_resp = format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let (ep, _, redirect_server) =
+        spawn_single_response_server("/v1/messages", vec![redirect_resp], false, None).await;
+
+    let raw_key = "sk-ant-redirect-secret";
+    let provider = AnthropicProvider::with_timeout(
+        ep,
+        Some(SecretString::new(raw_key).expect("secret")),
+        Duration::from_secs(5),
+        64 * 1024,
+    )
+    .expect("build");
+
+    let (tx, _rx) = mpsc::channel(4);
+    let err = provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("302"), "expected 302 error, got: {msg}");
+    assert!(!msg.contains(raw_key));
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+    stop_target.notify_one();
+    target_server.await.expect("join target");
+    redirect_server.await.expect("join redirect");
 }
