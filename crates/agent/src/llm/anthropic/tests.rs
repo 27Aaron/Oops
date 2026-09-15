@@ -650,3 +650,34 @@ async fn emits_usage_before_incomplete_or_refusal_errors_including_context_windo
         srv.await.expect("join");
     }
 }
+
+#[tokio::test]
+async fn closed_event_channel_mid_stream_returns_cancelled_and_skips_finish() {
+    let sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"dropped\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![sse], false, None).await;
+    let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+        .expect("build");
+    let (tx, rx) = mpsc::channel(4);
+    drop(rx);
+
+    let err = provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("cancelled"),
+        "expected cancellation error, got: {err}"
+    );
+    srv.await.expect("join");
+}

@@ -516,3 +516,33 @@ async fn falls_back_to_reasoning_when_reasoning_content_is_empty() {
     );
     server.await.expect("server join");
 }
+
+#[tokio::test]
+async fn closed_event_channel_mid_stream_returns_cancelled_and_skips_finish() {
+    let body = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"dropped\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let (endpoint, _, server) = spawn_single_response_server(vec![body], false, None).await;
+    let provider =
+        OpenAiChatProvider::with_timeout(endpoint, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build provider");
+
+    let (tx, rx) = mpsc::channel(4);
+    drop(rx);
+
+    let err = provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("cancelled"),
+        "expected cancellation error, got: {err}"
+    );
+    server.await.expect("server join");
+}

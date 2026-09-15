@@ -183,7 +183,7 @@ impl AnthropicSseDecoder {
                 cache_write_tokens: self.cache_write_tokens,
             };
             if !usage.is_empty() {
-                let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
+                send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
             }
         }
         Ok(())
@@ -231,14 +231,13 @@ impl SseDecoder for AnthropicSseDecoder {
                         "redacted_thinking" => {
                             if let Some(data) = block.data
                                 && !data.is_empty()
-                                && !send_event(
+                            {
+                                send_event(
                                     &self.tx,
                                     &self.cancel,
                                     ProviderEvent::RedactedThinking(data),
                                 )
-                                .await?
-                            {
-                                return Ok(SseLineOutcome::Done);
+                                .await?;
                             }
                         }
                         _ => {}
@@ -251,40 +250,33 @@ impl SseDecoder for AnthropicSseDecoder {
                         Some("text_delta") => {
                             if let Some(text) = delta.text
                                 && !text.is_empty()
-                                && !send_event(
-                                    &self.tx,
-                                    &self.cancel,
-                                    ProviderEvent::TextDelta(text),
-                                )
-                                .await?
                             {
-                                return Ok(SseLineOutcome::Done);
+                                send_event(&self.tx, &self.cancel, ProviderEvent::TextDelta(text))
+                                    .await?;
                             }
                         }
                         Some("thinking_delta") => {
                             if let Some(thinking) = delta.thinking
                                 && !thinking.is_empty()
-                                && !send_event(
+                            {
+                                send_event(
                                     &self.tx,
                                     &self.cancel,
                                     ProviderEvent::ThinkingDelta(thinking),
                                 )
-                                .await?
-                            {
-                                return Ok(SseLineOutcome::Done);
+                                .await?;
                             }
                         }
                         Some("signature_delta") => {
                             if let Some(sig) = delta.signature
                                 && !sig.is_empty()
-                                && !send_event(
+                            {
+                                send_event(
                                     &self.tx,
                                     &self.cancel,
                                     ProviderEvent::ThinkingSignature(sig),
                                 )
-                                .await?
-                            {
-                                return Ok(SseLineOutcome::Done);
+                                .await?;
                             }
                         }
                         Some("input_json_delta") => {
@@ -362,9 +354,7 @@ impl SseDecoder for AnthropicSseDecoder {
                 name: partial.name,
                 arguments_json,
             };
-            if !send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await? {
-                return Ok(());
-            }
+            send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await?;
         }
         self.emit_usage().await?;
         Ok(())

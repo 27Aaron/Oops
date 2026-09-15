@@ -119,12 +119,15 @@ pub(crate) async fn send_event(
     tx: &mpsc::Sender<ProviderEvent>,
     cancel: &CancellationToken,
     event: ProviderEvent,
-) -> Result<bool, AgentError> {
+) -> Result<(), AgentError> {
     tokio::select! {
+        biased;
         () = cancel.cancelled() => Err(AgentError::Provider {
             message: "stream cancelled".to_string(),
         }),
-        res = tx.send(event) => Ok(res.is_ok()),
+        res = tx.send(event) => res.map_err(|_| AgentError::Provider {
+            message: "stream cancelled".to_string(),
+        }),
     }
 }
 
@@ -401,7 +404,7 @@ where
         attempt += 1;
         let delay = compute_retry_delay(attempt, retry_after, options.timeout);
         let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-        if !send_event(
+        send_event(
             tx,
             cancel,
             ProviderEvent::RetryScheduled {
@@ -411,12 +414,7 @@ where
                 reason,
             },
         )
-        .await?
-        {
-            return Err(AgentError::Provider {
-                message: "stream cancelled".to_string(),
-            });
-        }
+        .await?;
 
         tokio::select! {
             () = cancel.cancelled() => {
