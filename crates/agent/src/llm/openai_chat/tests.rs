@@ -488,3 +488,31 @@ async fn separates_multiple_tool_calls_when_index_is_omitted_or_null() {
     );
     server.await.expect("server join");
 }
+
+#[tokio::test]
+async fn falls_back_to_reasoning_when_reasoning_content_is_empty() {
+    let body = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning\":\"fallback thought\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let (endpoint, _, server) = spawn_single_response_server(vec![body], false, None).await;
+    let provider =
+        OpenAiChatProvider::with_timeout(endpoint, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build provider");
+
+    let (tx, mut rx) = mpsc::channel(4);
+    provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .expect("stream reasoning fallback");
+
+    assert_eq!(
+        rx.recv().await,
+        Some(ProviderEvent::ThinkingDelta("fallback thought".to_string()))
+    );
+    server.await.expect("server join");
+}
