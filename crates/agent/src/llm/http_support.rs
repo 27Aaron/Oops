@@ -17,6 +17,18 @@ use crate::tools::{self, ToolDefinition};
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 const BASE_RETRY_DELAY_MS: u64 = 500;
 const MAX_BACKOFF_SECS: u64 = 30;
+const MAX_TIMER_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+fn bounded_timeout(timeout: Duration) -> Duration {
+    timeout.min(MAX_TIMER_DURATION)
+}
+
+fn bounded_deadline(timeout: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(bounded_timeout(timeout))
+        .or_else(|| now.checked_add(Duration::from_secs(60)))
+        .unwrap_or(now)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct SseRequestOptions<'a> {
@@ -44,7 +56,7 @@ pub(crate) trait SseDecoder {
 
 pub(crate) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, AgentError> {
     reqwest::Client::builder()
-        .connect_timeout(timeout)
+        .connect_timeout(bounded_timeout(timeout))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| AgentError::Provider {
@@ -153,7 +165,7 @@ async fn stream_sse_body<D: SseDecoder>(
                     message: "stream cancelled".to_string(),
                 });
             }
-            () = tokio::time::sleep(options.timeout) => {
+            () = tokio::time::sleep(bounded_timeout(options.timeout)) => {
                 return Err(AgentError::Provider {
                     message: format!("request timed out after {}ms", options.timeout.as_millis()),
                 });
@@ -228,7 +240,7 @@ where
                     message: "request cancelled".to_string(),
                 });
             }
-            () = tokio::time::sleep(options.timeout) => {
+            () = tokio::time::sleep(bounded_timeout(options.timeout)) => {
                 Err((
                     true,
                     None,
@@ -297,7 +309,7 @@ where
                     message: "request cancelled".to_string(),
                 });
             }
-            () = tokio::time::sleep(delay) => {}
+            () = tokio::time::sleep(bounded_timeout(delay)) => {}
         }
     }
 }
@@ -341,7 +353,7 @@ async fn read_sanitized_error_body(
 ) -> Result<String, AgentError> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = bounded_deadline(timeout);
 
     let mut timed_out = false;
     loop {
