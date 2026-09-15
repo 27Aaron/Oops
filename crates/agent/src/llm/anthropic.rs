@@ -169,6 +169,25 @@ impl AnthropicSseDecoder {
             self.saw_usage = true;
         }
     }
+
+    async fn emit_usage(&self) -> Result<(), AgentError> {
+        if self.saw_usage {
+            let total_input = self
+                .uncached_input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens);
+            let usage = TokenUsage {
+                input_tokens: total_input,
+                output_tokens: self.output_tokens,
+                cache_read_tokens: self.cache_read_tokens,
+                cache_write_tokens: self.cache_write_tokens,
+            };
+            if !usage.is_empty() {
+                let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SseDecoder for AnthropicSseDecoder {
@@ -305,16 +324,20 @@ impl SseDecoder for AnthropicSseDecoder {
         Ok(SseLineOutcome::Continue)
     }
 
-    async fn finish(self) -> Result<(), AgentError> {
+    async fn finish(mut self) -> Result<(), AgentError> {
         if let Some(reason) = self.stop_reason.as_deref()
-            && matches!(reason, "max_tokens" | "refusal")
+            && matches!(
+                reason,
+                "max_tokens" | "refusal" | "model_context_window_exceeded"
+            )
         {
+            self.emit_usage().await?;
             return Err(AgentError::Provider {
                 message: format!("response incomplete: stop_reason={reason}"),
             });
         }
 
-        for (_, partial) in self.partial_calls {
+        for (_, partial) in std::mem::take(&mut self.partial_calls) {
             if partial.name.trim().is_empty() {
                 return Err(AgentError::Provider {
                     message: "received tool_use block without a tool name".to_string(),
@@ -343,21 +366,7 @@ impl SseDecoder for AnthropicSseDecoder {
                 return Ok(());
             }
         }
-        if self.saw_usage {
-            let total_input = self
-                .uncached_input_tokens
-                .saturating_add(self.cache_read_tokens)
-                .saturating_add(self.cache_write_tokens);
-            let usage = TokenUsage {
-                input_tokens: total_input,
-                output_tokens: self.output_tokens,
-                cache_read_tokens: self.cache_read_tokens,
-                cache_write_tokens: self.cache_write_tokens,
-            };
-            if !usage.is_empty() {
-                let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
-            }
-        }
+        self.emit_usage().await?;
         Ok(())
     }
 }

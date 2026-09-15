@@ -610,3 +610,43 @@ async fn decodes_multiline_sse_json_with_bom_and_empty_keepalives() {
     );
     srv.await.expect("join");
 }
+
+#[tokio::test]
+async fn emits_usage_before_incomplete_or_refusal_errors_including_context_window_exceeded() {
+    for reason in ["max_tokens", "refusal", "model_context_window_exceeded"] {
+        let sse = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             event: message_start\n\
+             data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":50,\"cache_read_input_tokens\":200,\"cache_creation_input_tokens\":10,\"output_tokens\":1}}}}}}\n\n\
+             event: message_delta\n\
+             data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\"}},\"usage\":{{\"output_tokens\":4096}}}}\n\n\
+             event: message_stop\n\
+             data: {{\"type\":\"message_stop\"}}\n\n"
+        )
+        .into_bytes();
+
+        let (ep, _, srv) =
+            spawn_single_response_server("/v1/messages", vec![sse], false, None).await;
+        let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build");
+        let (tx, mut rx) = mpsc::channel(8);
+        let err = provider
+            .stream_completion(sample_request(), tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("stop_reason={reason}")),
+            "unexpected err: {err}"
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(ProviderEvent::Usage(TokenUsage {
+                input_tokens: 260,
+                output_tokens: 4096,
+                cache_read_tokens: 200,
+                cache_write_tokens: 10,
+            }))
+        );
+        srv.await.expect("join");
+    }
+}
