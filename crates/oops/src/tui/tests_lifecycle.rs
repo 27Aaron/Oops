@@ -1,0 +1,243 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use oops_agent::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture};
+use oops_agent::{AgentError, AgentRuntime, SessionConfig};
+use oops_proto::{Command, Config, Event, ProviderKind, SessionId};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::tui::app::{AppState, TranscriptItem};
+use crate::tui::{clear_session, replace_session_with, switch_session};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TestTempDir {
+    path: PathBuf,
+}
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("oops-tui-test-{prefix}-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create test temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct StaticReplyProvider(String);
+
+impl Provider for StaticReplyProvider {
+    fn stream_completion<'a>(
+        &'a self,
+        _request: CompletionRequest,
+        tx: mpsc::Sender<ProviderEvent>,
+        _cancel: CancellationToken,
+    ) -> ProviderFuture<'a> {
+        let reply = self.0.clone();
+        Box::pin(async move {
+            let _ = tx.send(ProviderEvent::TextDelta(reply)).await;
+            Ok(())
+        })
+    }
+}
+
+fn test_session_config(workspace: &Path, sessions_dir: &Path) -> SessionConfig {
+    SessionConfig {
+        workspace_root: workspace.to_path_buf(),
+        yolo: false,
+        config: Config::default(),
+        sessions_dir: Some(sessions_dir.to_path_buf()),
+        resume_session: None,
+        global_instructions_path: None,
+    }
+}
+
+fn test_app(config: &SessionConfig) -> AppState {
+    AppState::new(
+        config.config.provider,
+        config.config.model.clone(),
+        &config.workspace_root,
+        config.yolo,
+    )
+}
+
+#[tokio::test]
+async fn switch_session_failure_preserves_live_session_and_records_error() {
+    let dir = TestTempDir::new("switch-err");
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+    let mut config = test_session_config(&workspace, &sessions_dir);
+    let provider: Arc<dyn Provider> = Arc::new(StaticReplyProvider("still alive".to_string()));
+    let mut session = AgentRuntime::start_session_with_provider(config.clone(), provider)
+        .await
+        .expect("start initial session");
+    let mut app = test_app(&config);
+
+    let first_event = session.next_event().await.expect("session started");
+    let original_id = session.session_id().clone();
+    app.apply_agent_event(first_event);
+
+    let missing_id = SessionId::parse("missing-session").expect("valid id");
+    switch_session(&mut session, &mut config, &mut app, missing_id.clone())
+        .await
+        .expect("failed switch should stay inside TUI");
+
+    assert_eq!(session.session_id(), &original_id);
+    assert_eq!(config.resume_session, None);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Error(msg)) if msg.contains("failed to switch to session missing-session")
+    ));
+
+    session
+        .send(Command::SubmitPrompt {
+            prompt: "ping".to_string(),
+        })
+        .await
+        .expect("live session still accepts commands");
+
+    let mut saw_reply = false;
+    while let Some(ev) = session.next_event().await {
+        match ev {
+            Event::TextDelta { delta, .. } if delta == "still alive" => saw_reply = true,
+            Event::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_reply, "original live session should complete turns");
+
+    session.shutdown().await.expect("shutdown original session");
+}
+
+#[tokio::test]
+async fn clear_session_failure_preserves_live_session_and_records_error() {
+    let dir = TestTempDir::new("clear-err");
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+    let mut config = test_session_config(&workspace, &sessions_dir);
+    let provider: Arc<dyn Provider> = Arc::new(StaticReplyProvider("ok".to_string()));
+    let mut session = AgentRuntime::start_session_with_provider(config.clone(), provider)
+        .await
+        .expect("start initial session");
+    let mut app = test_app(&config);
+    let original_id = session.session_id().clone();
+    if let Some(ev) = session.next_event().await {
+        app.apply_agent_event(ev);
+    }
+
+    // Break AGENTS.md with invalid UTF-8 so starting a fresh session fails.
+    fs::write(workspace.join("AGENTS.md"), [0xff, 0xfe, 0xfd]).expect("write invalid AGENTS.md");
+
+    clear_session(&mut session, &mut config, &mut app)
+        .await
+        .expect("failed clear should stay inside TUI");
+
+    assert_eq!(session.session_id(), &original_id);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Error(msg)) if msg.contains("failed to start new session")
+    ));
+    session
+        .send(Command::SubmitPrompt {
+            prompt: "still works".to_string(),
+        })
+        .await
+        .expect("existing session remains alive after failed clear");
+
+    session.shutdown().await.expect("shutdown session");
+}
+
+#[tokio::test]
+async fn clear_and_switch_session_replace_session_cleanly_on_success() {
+    let dir = TestTempDir::new("replace-ok");
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+    let mut config = test_session_config(&workspace, &sessions_dir);
+    let mut session = AgentRuntime::start_session(config.clone())
+        .await
+        .expect("start session 1");
+    let mut app = test_app(&config);
+    let id1 = session.session_id().clone();
+    if let Some(ev) = session.next_event().await {
+        app.apply_agent_event(ev);
+    }
+
+    clear_session(&mut session, &mut config, &mut app)
+        .await
+        .expect("clear session succeeds");
+    let id2 = session.session_id().clone();
+    assert_ne!(id1, id2);
+    assert_eq!(config.resume_session, None);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Notice(msg)) if msg.contains("Started a fresh session")
+    ));
+
+    // Switching to the already-active session emits a notice without restarting.
+    switch_session(&mut session, &mut config, &mut app, id2.clone())
+        .await
+        .expect("same-session switch is a no-op");
+    assert_eq!(session.session_id(), &id2);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Notice(msg)) if msg.contains("Already viewing session")
+    ));
+
+    // Switching back to the first persisted session succeeds.
+    switch_session(&mut session, &mut config, &mut app, id1.clone())
+        .await
+        .expect("switch back to session 1");
+    assert_eq!(session.session_id(), &id1);
+    assert_eq!(config.resume_session.as_ref(), Some(&id1));
+
+    // Verify helper handles provider override errors without tearing down the live session.
+    let before = session.session_id().clone();
+    replace_session_with(
+        &mut session,
+        &mut config,
+        &mut app,
+        None,
+        None,
+        "failed to switch",
+        |_| async {
+            Err(AgentError::Provider {
+                message: "simulated failure".to_string(),
+            })
+        },
+    )
+    .await
+    .expect("injected start error stays inside TUI");
+    assert_eq!(session.session_id(), &before);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Error(msg)) if msg.contains("simulated failure")
+    ));
+    assert_eq!(app.provider_label, "openai_chat");
+    assert_eq!(config.config.provider, ProviderKind::OpenaiChat);
+
+    session.shutdown().await.expect("shutdown final session");
+}
