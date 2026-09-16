@@ -427,8 +427,12 @@ fn render_to_string(app: &mut AppState, width: u16, height: u16) -> String {
     let buf = term.backend().buffer();
     let mut out = String::new();
     for y in 0..buf.area.height {
-        for x in 0..buf.area.width {
-            out.push_str(buf[(x, y)].symbol());
+        let mut x = 0u16;
+        while x < buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            let step = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            x = x.saturating_add(step);
         }
         out.push('\n');
     }
@@ -599,4 +603,43 @@ fn mention_popup_scans_backward_for_active_boundary_at_in_same_token() {
     app.composer.take_prompt();
     app.handle_paste("(@Cargo.toml,dev@example");
     assert!(app.mention_popup.is_none());
+}
+
+#[test]
+fn approval_feedback_mode_horizontally_scrolls_long_ascii_and_cjk_input() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-fb-scroll"),
+        false,
+    );
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id: TurnId::parse("turn-fb").expect("turn id"),
+        request: ApprovalRequest {
+            tool_call_id: ToolCallId::parse("call-fb").expect("call id"),
+            tool: ToolKind::Bash,
+            summary: "bash: rm -rf build".to_string(),
+            diff_preview: None,
+        },
+    });
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    app.handle_paste(&format!("{}TAIL_VISIBLE_END", "prefix-padding-".repeat(8)));
+
+    let rendered = render_to_string(&mut app, 70, 16);
+    assert!(
+        rendered.contains("TAIL_VISIBLE_END"),
+        "tail of long denial feedback must scroll into view:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("…"),
+        "scrolled denial feedback should show leading ellipsis:\n{rendered}"
+    );
+
+    // Narrow terminal with wide CJK feedback also stays char-boundary safe and shows the tail.
+    app.handle_paste("你好世界中文尾部");
+    let narrow = render_to_string(&mut app, 36, 12);
+    assert!(
+        narrow.contains("中文尾部"),
+        "CJK tail must remain visible on narrow terminal:\n{narrow}"
+    );
 }
