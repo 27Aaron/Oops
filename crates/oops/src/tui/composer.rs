@@ -2,24 +2,24 @@ const MAX_HISTORY_ENTRIES: usize = 200;
 const MAX_MENTION_RESULTS: usize = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MentionPopup {
-    pub at_byte: usize,
-    pub query: String,
-    pub matches: Vec<String>,
-    pub selected: usize,
+pub(super) struct MentionPopup {
+    pub(super) at_byte: usize,
+    pub(super) query: String,
+    pub(super) matches: Vec<String>,
+    pub(super) selected: usize,
 }
 
 impl MentionPopup {
     #[must_use]
-    pub fn selected_path(&self) -> Option<&str> {
+    pub(super) fn selected_path(&self) -> Option<&str> {
         self.matches.get(self.selected).map(String::as_str)
     }
 
-    pub fn select_prev(&mut self) {
+    pub(super) fn select_prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
     }
 
-    pub fn select_next(&mut self) {
+    pub(super) fn select_next(&mut self) {
         if self.selected + 1 < self.matches.len() {
             self.selected += 1;
         }
@@ -27,7 +27,7 @@ impl MentionPopup {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Composer {
+pub(super) struct Composer {
     text: String,
     // Always on a UTF-8 char boundary in `text`.
     cursor: usize,
@@ -39,16 +39,16 @@ pub struct Composer {
 
 impl Composer {
     #[must_use]
-    pub fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         &self.text
     }
 
     #[must_use]
-    pub fn cursor_byte(&self) -> usize {
+    pub(super) fn cursor_byte(&self) -> usize {
         self.cursor
     }
 
-    pub fn seed_history(&mut self, prompt: &str) {
+    pub(super) fn seed_history(&mut self, prompt: &str) {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
             return;
@@ -63,14 +63,14 @@ impl Composer {
         }
     }
 
-    pub fn insert_char(&mut self, ch: char) {
+    pub(super) fn insert_char(&mut self, ch: char) {
         self.detach_history();
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
         self.preferred_col = None;
     }
 
-    pub fn insert_str(&mut self, raw: &str) {
+    pub(super) fn insert_str(&mut self, raw: &str) {
         let mut normalized = String::with_capacity(raw.len());
         let mut chars = raw.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -96,11 +96,11 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub fn insert_newline(&mut self) {
+    pub(super) fn insert_newline(&mut self) {
         self.insert_char('\n');
     }
 
-    pub fn backspace(&mut self) {
+    pub(super) fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
         }
@@ -112,7 +112,7 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub fn delete(&mut self) {
+    pub(super) fn delete(&mut self) {
         if self.cursor >= self.text.len() {
             return;
         }
@@ -123,31 +123,31 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub fn move_left(&mut self) {
+    pub(super) fn move_left(&mut self) {
         if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
             self.cursor = prev_idx;
         }
         self.preferred_col = None;
     }
 
-    pub fn move_right(&mut self) {
+    pub(super) fn move_right(&mut self) {
         if let Some(ch) = self.text[self.cursor..].chars().next() {
             self.cursor += ch.len_utf8();
         }
         self.preferred_col = None;
     }
 
-    pub fn move_home(&mut self) {
+    pub(super) fn move_home(&mut self) {
         self.cursor = 0;
         self.preferred_col = None;
     }
 
-    pub fn move_end(&mut self) {
+    pub(super) fn move_end(&mut self) {
         self.cursor = self.text.len();
         self.preferred_col = None;
     }
 
-    pub fn move_up_or_history(&mut self) -> bool {
+    pub(super) fn move_up_or_history(&mut self) -> bool {
         let lines = line_byte_ranges(&self.text);
         let (row, col_chars) = cursor_row_and_col(&self.text, self.cursor, &lines);
         if row > 0 {
@@ -177,7 +177,7 @@ impl Composer {
         true
     }
 
-    pub fn move_down_or_history(&mut self) -> bool {
+    pub(super) fn move_down_or_history(&mut self) -> bool {
         let lines = line_byte_ranges(&self.text);
         let (row, col_chars) = cursor_row_and_col(&self.text, self.cursor, &lines);
         if row + 1 < lines.len() {
@@ -206,7 +206,7 @@ impl Composer {
     }
 
     #[must_use]
-    pub fn active_mention_query(&self) -> Option<(usize, &str)> {
+    pub(super) fn active_mention_query(&self) -> Option<(usize, &str)> {
         let prefix = &self.text[..self.cursor];
         let token_start = prefix
             .char_indices()
@@ -232,7 +232,7 @@ impl Composer {
         Some((at_byte, query))
     }
 
-    pub fn replace_range(&mut self, start_byte: usize, end_byte: usize, replacement: &str) {
+    pub(super) fn replace_range(&mut self, start_byte: usize, end_byte: usize, replacement: &str) {
         if start_byte > end_byte
             || end_byte > self.text.len()
             || !self.text.is_char_boundary(start_byte)
@@ -246,7 +246,7 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub fn take_prompt(&mut self) -> Option<String> {
+    pub(super) fn take_prompt(&mut self) -> Option<String> {
         if self.text.trim().is_empty() {
             return None;
         }
@@ -268,7 +268,7 @@ impl Composer {
 }
 
 #[must_use]
-pub fn fuzzy_match_paths(candidates: &[String], query: &str) -> Vec<String> {
+pub(super) fn fuzzy_match_paths(candidates: &[String], query: &str) -> Vec<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return candidates

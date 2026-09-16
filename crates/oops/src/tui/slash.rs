@@ -1,7 +1,7 @@
 use oops_proto::ProviderKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SlashAction {
+pub(super) enum SlashAction {
     Help,
     Clear,
     Sessions,
@@ -15,7 +15,7 @@ pub enum SlashAction {
 }
 
 #[must_use]
-pub fn parse_slash_command(input: &str) -> Option<SlashAction> {
+pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
         return None;
@@ -71,7 +71,7 @@ pub fn parse_slash_command(input: &str) -> Option<SlashAction> {
 }
 
 #[must_use]
-pub fn help_text() -> String {
+pub(super) fn help_text() -> String {
     concat!(
         "Slash commands:\n",
         "  /help                                  Show commands and shortcuts\n",

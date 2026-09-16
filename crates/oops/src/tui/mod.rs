@@ -110,7 +110,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub async fn run(mut config: SessionConfig) -> Result<()> {
+pub(crate) async fn run(mut config: SessionConfig) -> Result<()> {
     let mut app = AppState::new(
         config.config.provider,
         config.config.model.clone(),
