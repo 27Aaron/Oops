@@ -1,0 +1,567 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use oops_agent::llm::{
+    CompletionRequest, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
+};
+use oops_agent::{AgentError, AgentRuntime, SessionConfig, journal_path, list_workspace_files};
+use oops_proto::{
+    Config, Event, ProviderKind, SessionId, TokenUsage, ToolCallId, ToolKind, TurnId,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::tui::app::{AppState, TranscriptItem};
+use crate::tui::slash::{SlashAction, parse_slash_command};
+use crate::tui::{run_with_cleanup, switch_session, sync_runtime_config};
+use crate::{CtrlCListener, SessionsCommand, run_headless_with_session, run_sessions_command_in};
+
+static COVERAGE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct CoverageTempDir {
+    path: PathBuf,
+}
+
+impl CoverageTempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = COVERAGE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("oops-cov-{prefix}-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create coverage temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CoverageTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn sync_runtime_config_updates_provider_and_model_only_on_config_updated() {
+    let mut cfg = SessionConfig {
+        workspace_root: PathBuf::from("/tmp/ws"),
+        yolo: false,
+        config: Config::default(),
+        sessions_dir: None,
+        resume_session: None,
+        global_instructions_path: None,
+    };
+
+    sync_runtime_config(
+        &mut cfg,
+        &Event::TurnStarted {
+            turn_id: TurnId::parse("t1").expect("turn id"),
+        },
+    );
+    assert_eq!(cfg.config.provider, ProviderKind::OpenaiChat);
+
+    sync_runtime_config(
+        &mut cfg,
+        &Event::ConfigUpdated {
+            provider: ProviderKind::Anthropic,
+            model: "claude-opus-4".to_string(),
+        },
+    );
+    assert_eq!(cfg.config.provider, ProviderKind::Anthropic);
+    assert_eq!(cfg.config.model, "claude-opus-4");
+    assert_eq!(
+        cfg.config
+            .provider_profiles
+            .get(&ProviderKind::Anthropic)
+            .map(|p| p.model.as_str()),
+        Some("claude-opus-4")
+    );
+}
+
+#[tokio::test]
+async fn switch_session_rejects_corrupted_journal_without_dropping_live_session() {
+    let dir = CoverageTempDir::new("corrupt-switch");
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&workspace).expect("mkdir ws");
+    fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+    let corrupt_id = SessionId::parse("corrupt-sess").expect("valid id");
+    fs::write(
+        journal_path(&sessions_dir, &corrupt_id),
+        "{not-valid-json\n",
+    )
+    .expect("write corrupt journal");
+
+    let mut config = SessionConfig {
+        workspace_root: workspace,
+        yolo: false,
+        config: Config::default(),
+        sessions_dir: Some(sessions_dir),
+        resume_session: None,
+        global_instructions_path: None,
+    };
+    let mut session = AgentRuntime::start_session(config.clone())
+        .await
+        .expect("start session");
+    let mut app = AppState::new(
+        config.config.provider,
+        config.config.model.clone(),
+        &config.workspace_root,
+        config.yolo,
+    );
+    let live_id = session.session_id().clone();
+    if let Some(ev) = session.next_event().await {
+        app.apply_agent_event(ev);
+    }
+
+    switch_session(&mut session, &mut config, &mut app, corrupt_id)
+        .await
+        .expect("corrupted journal error stays in TUI");
+    assert_eq!(session.session_id(), &live_id);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Error(msg)) if msg.contains("corrupt-sess")
+    ));
+
+    session.shutdown().await.expect("shutdown live session");
+}
+
+#[tokio::test]
+async fn index_task_teardown_cancels_and_joins_real_workspace_indexer() {
+    let dir = CoverageTempDir::new("index-teardown");
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(workspace.join("src")).expect("mkdir src");
+    fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+    fs::write(workspace.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+
+    let config = SessionConfig {
+        workspace_root: workspace.clone(),
+        yolo: false,
+        config: Config::default(),
+        sessions_dir: Some(sessions_dir),
+        resume_session: None,
+        global_instructions_path: None,
+    };
+    let mut session = AgentRuntime::start_session(config)
+        .await
+        .expect("start session");
+
+    let index_cancel = CancellationToken::new();
+    let task_cancel = index_cancel.clone();
+    let index_root = workspace.clone();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let index_task = tokio::spawn(async move {
+        if let Ok(files) = list_workspace_files(&index_root, 100, task_cancel).await {
+            let _ = tx.send(files);
+        }
+    });
+
+    run_with_cleanup(&mut session, &index_cancel, index_task, async |_| {
+        if let Ok(files) = (&mut rx).await {
+            assert_eq!(files, vec!["src/lib.rs".to_string()]);
+        }
+        Ok(())
+    })
+    .await
+    .expect("clean teardown succeeds");
+
+    assert!(index_cancel.is_cancelled());
+}
+
+struct ScriptedHeadlessProvider {
+    step: AtomicUsize,
+}
+
+impl Provider for ScriptedHeadlessProvider {
+    fn stream_completion<'a>(
+        &'a self,
+        _request: CompletionRequest,
+        tx: mpsc::Sender<ProviderEvent>,
+        _cancel: CancellationToken,
+    ) -> ProviderFuture<'a> {
+        let step = self.step.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            match step {
+                0 => {
+                    let _ = tx
+                        .send(ProviderEvent::RetryScheduled {
+                            attempt: 1,
+                            max_attempts: 3,
+                            delay_ms: 500,
+                            reason: "HTTP 429 rate limited".to_string(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(ProviderEvent::ThinkingDelta("internal thought".to_string()))
+                        .await;
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta("Step one.".to_string()))
+                        .await;
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("call-ok").expect("id"),
+                            name: "read".to_string(),
+                            arguments_json: r#"{"path":"hello.txt"}"#.to_string(),
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("call-missing").expect("id"),
+                            name: "read".to_string(),
+                            arguments_json: r#"{"path":"does-not-exist.txt"}"#.to_string(),
+                        }))
+                        .await;
+                    Ok(())
+                }
+                _ => {
+                    let _ = tx
+                        .send(ProviderEvent::Usage(TokenUsage {
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            cache_read_tokens: 50,
+                            cache_write_tokens: 0,
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta("Final answer.".to_string()))
+                        .await;
+                    Ok(())
+                }
+            }
+        })
+    }
+}
+
+struct FailingProvider;
+
+impl Provider for FailingProvider {
+    fn stream_completion<'a>(
+        &'a self,
+        _request: CompletionRequest,
+        _tx: mpsc::Sender<ProviderEvent>,
+        _cancel: CancellationToken,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            Err(AgentError::Provider {
+                message: "upstream 500 error".to_string(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn run_headless_keeps_stdout_pure_and_returns_expected_exit_codes() {
+    let dir = CoverageTempDir::new("headless-purity");
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&workspace).expect("mkdir ws");
+    fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+    fs::write(workspace.join("hello.txt"), "world\n").expect("write hello.txt");
+
+    let base_config = SessionConfig {
+        workspace_root: workspace.clone(),
+        yolo: false,
+        config: Config::default(),
+        sessions_dir: Some(sessions_dir.clone()),
+        resume_session: None,
+        global_instructions_path: None,
+    };
+
+    // 1. Multi-step turn: stdout receives only TextDelta output; retries/tools/errors stay on stderr.
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedHeadlessProvider {
+        step: AtomicUsize::new(0),
+    });
+    let session = AgentRuntime::start_session_with_provider(base_config.clone(), provider)
+        .await
+        .expect("start scripted session");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut ctrl_c = CtrlCListener::disabled();
+    let code = run_headless_with_session(
+        session,
+        "inspect files".to_string(),
+        &mut stdout,
+        &mut stderr,
+        &mut ctrl_c,
+    )
+    .await
+    .expect("headless run succeeds");
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    let out_str = String::from_utf8(stdout).expect("utf8 stdout");
+    let err_str = String::from_utf8(stderr).expect("utf8 stderr");
+    assert_eq!(out_str, "Step one.\nFinal answer.\n");
+    assert!(!out_str.contains("[retry"));
+    assert!(!out_str.contains("[tool]"));
+    assert!(!out_str.contains("internal thought"));
+    assert!(!out_str.contains("session:"));
+    assert!(err_str.contains("session: "));
+    assert!(err_str.contains("[retry 1/3 in 0.5s] HTTP 429 rate limited"));
+    assert!(err_str.contains("[tool] read hello.txt"));
+    assert!(err_str.contains("[tool error]"));
+
+    // 2. Provider failure returns ExitCode::FAILURE and prints error to stderr only.
+    let fail_session =
+        AgentRuntime::start_session_with_provider(base_config.clone(), Arc::new(FailingProvider))
+            .await
+            .expect("start failing session");
+    let mut fail_out = Vec::new();
+    let mut fail_err = Vec::new();
+    let fail_code = run_headless_with_session(
+        fail_session,
+        "trigger fail".to_string(),
+        &mut fail_out,
+        &mut fail_err,
+        &mut ctrl_c,
+    )
+    .await
+    .expect("failing turn exits cleanly with failure code");
+    assert_eq!(fail_code, ExitCode::FAILURE);
+    assert!(fail_out.is_empty());
+    assert!(String::from_utf8_lossy(&fail_err).contains("upstream 500 error"));
+
+    // 3. Empty prompt returns ExitCode::FAILURE via CommandRejected.
+    let empty_session =
+        AgentRuntime::start_session_with_provider(base_config, Arc::new(FailingProvider))
+            .await
+            .expect("start empty-prompt session");
+    let mut empty_out = Vec::new();
+    let mut empty_err = Vec::new();
+    let empty_code = run_headless_with_session(
+        empty_session,
+        "   ".to_string(),
+        &mut empty_out,
+        &mut empty_err,
+        &mut ctrl_c,
+    )
+    .await
+    .expect("empty prompt exits cleanly with failure code");
+    assert_eq!(empty_code, ExitCode::FAILURE);
+    assert!(empty_out.is_empty());
+    assert!(String::from_utf8_lossy(&empty_err).contains("prompt must not be empty"));
+}
+
+#[tokio::test]
+async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
+    let dir = CoverageTempDir::new("sessions-cmd");
+    let ws_a = dir.path().join("ws-a");
+    let ws_b = dir.path().join("ws-b");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&ws_a).expect("mkdir ws-a");
+    fs::create_dir_all(&ws_b).expect("mkdir ws-b");
+    fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+    // Empty listing for workspace and --all.
+    let mut buf = Vec::new();
+    let code = run_sessions_command_in(&sessions_dir, &ws_a, None, &mut buf)
+        .await
+        .expect("empty workspace list");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(String::from_utf8_lossy(&buf).contains("No saved sessions for this workspace"));
+
+    buf.clear();
+    run_sessions_command_in(
+        &sessions_dir,
+        &ws_a,
+        Some(SessionsCommand::List { all: true }),
+        &mut buf,
+    )
+    .await
+    .expect("empty --all list");
+    assert!(String::from_utf8_lossy(&buf).contains("No saved sessions found."));
+
+    // Create one session in ws_a and one in ws_b.
+    let mut s_a = AgentRuntime::start_session(SessionConfig {
+        workspace_root: ws_a.clone(),
+        yolo: false,
+        config: Config::default(),
+        sessions_dir: Some(sessions_dir.clone()),
+        resume_session: None,
+        global_instructions_path: None,
+    })
+    .await
+    .expect("start ws_a session");
+    let id_a = s_a.session_id().clone();
+    s_a.shutdown().await.expect("shutdown s_a");
+
+    let mut s_b = AgentRuntime::start_session(SessionConfig {
+        workspace_root: ws_b.clone(),
+        yolo: false,
+        config: Config::default(),
+        sessions_dir: Some(sessions_dir.clone()),
+        resume_session: None,
+        global_instructions_path: None,
+    })
+    .await
+    .expect("start ws_b session");
+    let id_b = s_b.session_id().clone();
+    s_b.shutdown().await.expect("shutdown s_b");
+
+    // Filtered list shows only ws_a; --all shows both.
+    buf.clear();
+    run_sessions_command_in(&sessions_dir, &ws_a, None, &mut buf)
+        .await
+        .expect("filtered list");
+    let filtered = String::from_utf8(buf).expect("utf8");
+    assert!(filtered.contains(id_a.as_str()));
+    assert!(!filtered.contains(id_b.as_str()));
+
+    let mut all_buf = Vec::new();
+    run_sessions_command_in(
+        &sessions_dir,
+        &ws_a,
+        Some(SessionsCommand::List { all: true }),
+        &mut all_buf,
+    )
+    .await
+    .expect("list all");
+    let all_out = String::from_utf8(all_buf).expect("utf8");
+    assert!(all_out.contains(id_a.as_str()));
+    assert!(all_out.contains(id_b.as_str()));
+
+    // Show displays session metadata.
+    let mut show_buf = Vec::new();
+    run_sessions_command_in(
+        &sessions_dir,
+        &ws_a,
+        Some(SessionsCommand::Show {
+            id: id_a.as_str().to_string(),
+        }),
+        &mut show_buf,
+    )
+    .await
+    .expect("show session");
+    let show_out = String::from_utf8(show_buf).expect("utf8");
+    assert!(show_out.contains(&format!("session: {id_a}")));
+    assert!(show_out.contains("provider: openai_chat"));
+    assert!(show_out.contains("turns: 0"));
+
+    // Rm deletes the session and subsequent Show errors.
+    let mut rm_buf = Vec::new();
+    run_sessions_command_in(
+        &sessions_dir,
+        &ws_a,
+        Some(SessionsCommand::Rm {
+            id: id_a.as_str().to_string(),
+        }),
+        &mut rm_buf,
+    )
+    .await
+    .expect("rm session");
+    assert!(String::from_utf8_lossy(&rm_buf).contains(&format!("deleted session {id_a}")));
+
+    let mut missing_buf = Vec::new();
+    assert!(
+        run_sessions_command_in(
+            &sessions_dir,
+            &ws_a,
+            Some(SessionsCommand::Show {
+                id: id_a.as_str().to_string(),
+            }),
+            &mut missing_buf,
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[test]
+fn slash_parser_covers_invalid_commands_aliases_and_case_insensitivity() {
+    assert_eq!(parse_slash_command("plain prompt"), None);
+    assert_eq!(parse_slash_command("/HELP"), Some(SlashAction::Help));
+    assert_eq!(parse_slash_command("/resume"), Some(SlashAction::Sessions));
+    assert_eq!(
+        parse_slash_command("/compact"),
+        Some(SlashAction::Compact(None))
+    );
+    assert_eq!(
+        parse_slash_command("/COMPACT   keep API paths  "),
+        Some(SlashAction::Compact(Some("keep API paths".to_string())))
+    );
+    assert_eq!(
+        parse_slash_command("/provider openai_responses"),
+        Some(SlashAction::SwitchProvider {
+            provider: ProviderKind::OpenaiResponses,
+            model: None,
+        })
+    );
+
+    assert!(matches!(
+        parse_slash_command("/model"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /model")
+    ));
+    assert!(matches!(
+        parse_slash_command("/model a b"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /model")
+    ));
+    assert!(matches!(
+        parse_slash_command("/provider unknown_backend"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Unknown provider")
+    ));
+    assert!(matches!(
+        parse_slash_command("/provider unknown_backend gpt-5"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Unknown provider")
+    ));
+    assert!(matches!(
+        parse_slash_command("/provider"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /provider")
+    ));
+    assert!(matches!(
+        parse_slash_command("/provider anthropic m1 extra"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /provider")
+    ));
+    assert!(matches!(
+        parse_slash_command("/unknown"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Unknown command `/unknown`")
+    ));
+}
+
+#[test]
+fn tool_output_delta_rolling_tail_evicts_multibyte_utf8_cleanly() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-utf8-tail"),
+        false,
+    );
+    let turn_id = TurnId::parse("turn-tail").expect("turn id");
+    let call_id = ToolCallId::parse("call-tail").expect("call id");
+
+    app.apply_agent_event(Event::ToolCallStarted {
+        turn_id: turn_id.clone(),
+        tool_call_id: call_id.clone(),
+        tool: ToolKind::Bash,
+        summary: "bash: stream utf8".to_string(),
+    });
+
+    // Push > 64 KiB of 3-byte CJK and 4-byte emoji characters so eviction lands mid-codepoint.
+    let chunk = "你好世界🚀\n".repeat(400);
+    for _ in 0..16 {
+        app.apply_agent_event(Event::ToolOutputDelta {
+            turn_id: turn_id.clone(),
+            tool_call_id: call_id.clone(),
+            delta: chunk.clone(),
+        });
+    }
+    app.apply_agent_event(Event::ToolOutputDelta {
+        turn_id,
+        tool_call_id: call_id,
+        delta: "FINAL_UTF8_TAIL_🚀".to_string(),
+    });
+
+    match app.transcript.last() {
+        Some(TranscriptItem::Tool { output, .. }) => {
+            assert!(output.len() <= 64 * 1024);
+            assert!(output.len() > 60 * 1024);
+            assert!(output.ends_with("FINAL_UTF8_TAIL_🚀"));
+        }
+        other => panic!("expected tool transcript item, got {other:?}"),
+    }
+}

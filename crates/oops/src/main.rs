@@ -152,55 +152,68 @@ async fn run_sessions_command(
     action: Option<SessionsCommand>,
 ) -> Result<ExitCode> {
     let sessions_dir = default_sessions_dir()?;
+    let mut stdout = io::stdout();
+    run_sessions_command_in(&sessions_dir, workspace_root, action, &mut stdout).await
+}
+
+async fn run_sessions_command_in(
+    sessions_dir: &Path,
+    workspace_root: &Path,
+    action: Option<SessionsCommand>,
+    out: &mut dyn Write,
+) -> Result<ExitCode> {
     match action.unwrap_or(SessionsCommand::List { all: false }) {
         SessionsCommand::List { all } => {
             let filter = if all { None } else { Some(workspace_root) };
-            let sessions = list_sessions(&sessions_dir, filter).await?;
+            let sessions = list_sessions(sessions_dir, filter).await?;
             if sessions.is_empty() {
                 if all {
-                    println!("No saved sessions found.");
+                    writeln!(out, "No saved sessions found.")?;
                 } else {
-                    println!(
+                    writeln!(
+                        out,
                         "No saved sessions for this workspace (pass `--all` to list all workspaces)."
-                    );
+                    )?;
                 }
                 return Ok(ExitCode::SUCCESS);
             }
             let now = now_epoch_secs();
             for item in sessions {
-                println!("{}", format_session_row(&item, now));
+                writeln!(out, "{}", format_session_row(&item, now))?;
             }
             Ok(ExitCode::SUCCESS)
         }
         SessionsCommand::Show { id } => {
             let session_id = SessionId::parse(id)?;
-            let summary = inspect_session(&sessions_dir, &session_id).await?;
-            println!("session: {}", summary.session_id);
-            println!(
+            let summary = inspect_session(sessions_dir, &session_id).await?;
+            writeln!(out, "session: {}", summary.session_id)?;
+            writeln!(
+                out,
                 "provider: {}",
                 summary
                     .provider
                     .map(provider_label)
                     .unwrap_or("unknown (v0.1)")
-            );
-            println!("model: {}", summary.model);
+            )?;
+            writeln!(out, "model: {}", summary.model)?;
             if let Some(ws) = &summary.workspace_root {
-                println!("workspace: {ws}");
+                writeln!(out, "workspace: {ws}")?;
             }
-            println!("turns: {}", summary.completed_turns);
-            println!(
+            writeln!(out, "turns: {}", summary.completed_turns)?;
+            writeln!(
+                out,
                 "updated: {}",
                 format_age(now_epoch_secs(), summary.updated_at_epoch_secs)
-            );
+            )?;
             if let Some(prompt) = &summary.first_prompt {
-                println!("first_prompt: {prompt}");
+                writeln!(out, "first_prompt: {prompt}")?;
             }
             Ok(ExitCode::SUCCESS)
         }
         SessionsCommand::Rm { id } => {
             let session_id = SessionId::parse(id)?;
-            delete_session(&sessions_dir, &session_id).await?;
-            println!("deleted session {session_id}");
+            delete_session(sessions_dir, &session_id).await?;
+            writeln!(out, "deleted session {session_id}")?;
             Ok(ExitCode::SUCCESS)
         }
     }
