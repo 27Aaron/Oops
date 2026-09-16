@@ -554,3 +554,49 @@ fn context_compacted_clears_stale_step_usage_from_status_bar() {
         "stale pre-compaction context usage remained in status bar:\n{after}"
     );
 }
+
+#[test]
+fn mention_popup_scans_backward_for_active_boundary_at_in_same_token() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-mentions-back"),
+        false,
+    );
+    app.set_workspace_files(vec![
+        "Cargo.toml".to_string(),
+        "crates/oops/src/main.rs".to_string(),
+    ]);
+
+    app.handle_paste("(@Cargo.toml,@main");
+    let popup = app
+        .mention_popup
+        .as_ref()
+        .expect("second @ after comma opens popup");
+    assert_eq!(popup.query, "main");
+    assert_eq!(popup.selected_path(), Some("crates/oops/src/main.rs"));
+
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .is_empty()
+    );
+    assert_eq!(
+        app.composer.text(),
+        "(@Cargo.toml,@crates/oops/src/main.rs "
+    );
+
+    // Email address followed by comma and boundary @ also triggers completion.
+    app.composer.take_prompt();
+    app.handle_paste("dev@example.com,(@Cargo");
+    let popup = app
+        .mention_popup
+        .as_ref()
+        .expect("boundary @ after email in same token opens popup");
+    assert_eq!(popup.query, "Cargo");
+    assert_eq!(popup.selected_path(), Some("Cargo.toml"));
+
+    // Non-boundary @ nearest cursor (email after a valid @) does not open popup.
+    app.composer.take_prompt();
+    app.handle_paste("(@Cargo.toml,dev@example");
+    assert!(app.mention_popup.is_none());
+}

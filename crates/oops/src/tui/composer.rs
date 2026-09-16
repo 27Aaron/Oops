@@ -215,7 +215,7 @@ impl Composer {
             .map(|(idx, ch)| idx + ch.len_utf8())
             .unwrap_or(0);
         let token = &prefix[token_start..];
-        let rel_at = token.find('@')?;
+        let rel_at = token.rfind('@')?;
         let at_byte = token_start + rel_at;
         if at_byte > 0 {
             let prev = self.text[..at_byte].chars().next_back()?;
