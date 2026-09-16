@@ -31,6 +31,7 @@ use oops_proto::SessionId;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use app::{AppEffect, AppState};
@@ -122,11 +123,45 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
             let _ = files_tx.send(files);
         }
     });
+
+    run_with_cleanup(&mut session, &index_cancel, index_task, async |session| {
+        run_tui_loop(session, &mut config, &mut app, files_rx).await
+    })
+    .await
+}
+
+async fn run_with_cleanup<F>(
+    session: &mut SessionHandle,
+    index_cancel: &CancellationToken,
+    index_task: JoinHandle<()>,
+    body: F,
+) -> Result<()>
+where
+    F: AsyncFnOnce(&mut SessionHandle) -> Result<()>,
+{
+    let _index_drop_guard = index_cancel.clone().drop_guard();
+    let run_result = body(session).await;
+
+    index_cancel.cancel();
+    let _ = index_task.await;
+    let shutdown_result = session.shutdown().await;
+
+    run_result?;
+    shutdown_result?;
+    Ok(())
+}
+
+async fn run_tui_loop(
+    session: &mut SessionHandle,
+    config: &mut SessionConfig,
+    app: &mut AppState,
+    files_rx: oneshot::Receiver<Vec<String>>,
+) -> Result<()> {
     let mut files_rx_opt = Some(files_rx);
     let mut guard = TerminalGuard::enter()?;
     let mut input_events = EventStream::new();
 
-    guard.draw(&mut app)?;
+    guard.draw(app)?;
 
     loop {
         tokio::select! {
@@ -139,20 +174,20 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
                 files_rx_opt = None;
                 if let Some(files) = maybe_files {
                     app.set_workspace_files(files);
-                    guard.draw(&mut app)?;
+                    guard.draw(app)?;
                 }
             }
             maybe_agent_event = session.next_event() => {
                 let Some(event) = maybe_agent_event else {
                     break;
                 };
-                sync_runtime_config(&mut config, &event);
+                sync_runtime_config(config, &event);
                 app.apply_agent_event(event);
                 while let Some(queued) = session.try_next_event() {
-                    sync_runtime_config(&mut config, &queued);
+                    sync_runtime_config(config, &queued);
                     app.apply_agent_event(queued);
                 }
-                guard.draw(&mut app)?;
+                guard.draw(app)?;
             }
             maybe_term_event = input_events.next() => {
                 let Some(term_res) = maybe_term_event else {
@@ -173,7 +208,7 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
                                     }
                                 }
                                 AppEffect::ClearSession => {
-                                    clear_session(&mut session, &mut config, &mut app).await?;
+                                    clear_session(session, config, app).await?;
                                 }
                                 AppEffect::OpenSessionsPicker => {
                                     let sessions_dir = match config.sessions_dir.clone() {
@@ -195,7 +230,7 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
                                     }
                                 }
                                 AppEffect::SwitchSession(target_id) => {
-                                    switch_session(&mut session, &mut config, &mut app, target_id)
+                                    switch_session(session, config, app, target_id)
                                         .await?;
                                 }
                                 AppEffect::Quit => {
@@ -207,14 +242,14 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
                         if should_quit {
                             break;
                         }
-                        guard.draw(&mut app)?;
+                        guard.draw(app)?;
                     }
                     CrosstermEvent::Paste(text) => {
                         app.handle_paste(&text);
-                        guard.draw(&mut app)?;
+                        guard.draw(app)?;
                     }
                     CrosstermEvent::Resize(_, _) => {
-                        guard.draw(&mut app)?;
+                        guard.draw(app)?;
                     }
                     _ => {}
                 }
@@ -222,10 +257,6 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
         }
     }
 
-    drop(guard);
-    index_cancel.cancel();
-    let _ = index_task.await;
-    session.shutdown().await?;
     Ok(())
 }
 
