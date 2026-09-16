@@ -15,7 +15,9 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::tui::app::{AppEffect, AppState, TranscriptItem};
-use crate::tui::{clear_session, replace_session_with, run_with_cleanup, switch_session};
+use crate::tui::{
+    clear_session, replace_session_with, run_with_cleanup, switch_session, write_terminal_restore,
+};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -395,4 +397,23 @@ async fn run_with_cleanup_cancels_index_task_and_shuts_down_session_on_error() {
     assert!(index_cancel.is_cancelled());
     assert!(index_finished.load(Ordering::SeqCst));
     assert!(provider_cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn panic_terminal_restore_emits_disable_paste_leave_alt_screen_and_show_cursor() {
+    let mut buf = Vec::new();
+    write_terminal_restore(&mut buf).expect("write restore sequence");
+    let seq = String::from_utf8(buf).expect("valid utf8 escape sequences");
+    assert!(
+        seq.contains("\x1b[?2004l"),
+        "expected DisableBracketedPaste in {seq:?}"
+    );
+    assert!(
+        seq.contains("\x1b[?1049l"),
+        "expected LeaveAlternateScreen in {seq:?}"
+    );
+    assert!(
+        seq.contains("\x1b[?25h"),
+        "expected cursor::Show in {seq:?}"
+    );
 }
