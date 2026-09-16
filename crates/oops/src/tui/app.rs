@@ -492,8 +492,12 @@ impl AppState {
                 return Vec::new();
             }
 
+            let plain_key = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+
             match key.code {
-                KeyCode::Char('a' | 'A' | 'y' | 'Y') => {
+                KeyCode::Char('a' | 'A' | 'y' | 'Y') if plain_key => {
                     let id = modal.request.tool_call_id.clone();
                     self.approval_modal = None;
                     return vec![AppEffect::SendCommand(Command::ResolveApproval {
@@ -502,7 +506,7 @@ impl AppState {
                         feedback: None,
                     })];
                 }
-                KeyCode::Char('s' | 'S') => {
+                KeyCode::Char('s' | 'S') if plain_key => {
                     let id = modal.request.tool_call_id.clone();
                     self.approval_modal = None;
                     return vec![AppEffect::SendCommand(Command::ResolveApproval {
@@ -511,7 +515,7 @@ impl AppState {
                         feedback: None,
                     })];
                 }
-                KeyCode::Char('d' | 'D' | 'n' | 'N') | KeyCode::Esc => {
+                KeyCode::Char('d' | 'D' | 'n' | 'N') | KeyCode::Esc if plain_key => {
                     let id = modal.request.tool_call_id.clone();
                     self.approval_modal = None;
                     return vec![AppEffect::SendCommand(Command::ResolveApproval {
@@ -520,7 +524,7 @@ impl AppState {
                         feedback: None,
                     })];
                 }
-                KeyCode::Char('r' | 'R') => {
+                KeyCode::Char('r' | 'R') if plain_key => {
                     modal.feedback_mode = true;
                 }
                 KeyCode::Up => {
