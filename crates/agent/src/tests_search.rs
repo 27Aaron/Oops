@@ -329,3 +329,67 @@ async fn list_workspace_files_respects_gitignore_cap_symlink_safety_and_cancel()
         .expect("cancelled list");
     assert!(empty.is_empty());
 }
+
+#[tokio::test]
+async fn grep_applies_glob_filter_when_path_is_a_single_file() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+    std::fs::write(ws.path().join("src/lib.rs"), "needle_here\n").expect("write rs");
+    std::fs::write(ws.path().join("Cargo.toml"), "needle_here\n").expect("write toml");
+
+    let provider = StepProvider::new(vec![
+        vec![
+            call_ev(
+                "g-miss-ext",
+                "grep",
+                r#"{"pattern":"needle_here","path":"Cargo.toml","glob":"*.rs"}"#,
+            ),
+            call_ev(
+                "g-hit-ext",
+                "grep",
+                r#"{"pattern":"needle_here","path":"src/lib.rs","glob":"*.rs"}"#,
+            ),
+            call_ev(
+                "g-hit-rel",
+                "grep",
+                r#"{"pattern":"needle_here","path":"src/lib.rs","glob":"src/*.rs"}"#,
+            ),
+            call_ev(
+                "g-miss-rel",
+                "grep",
+                r#"{"pattern":"needle_here","path":"src/lib.rs","glob":"other/*.rs"}"#,
+            ),
+        ],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]);
+
+    let mut session =
+        AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, None), provider)
+            .await
+            .expect("start");
+    let _ = session.next_event().await;
+    session
+        .send(Command::SubmitPrompt {
+            prompt: "grep single file glob".to_string(),
+        })
+        .await
+        .expect("submit");
+
+    let mut results = Vec::new();
+    while let Some(ev) = session.next_event().await {
+        match ev {
+            Event::ToolCallCompleted { ok, output, .. } => results.push((ok, output)),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    session.shutdown().await.expect("shutdown");
+
+    assert_eq!(results.len(), 4);
+    assert!(results[0].0 && results[0].1 == "(no matches)");
+    assert!(results[1].0 && results[1].1.contains("src/lib.rs:1: needle_here"));
+    assert!(results[2].0 && results[2].1.contains("src/lib.rs:1: needle_here"));
+    assert!(results[3].0 && results[3].1 == "(no matches)");
+}
