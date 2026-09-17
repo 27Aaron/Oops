@@ -342,13 +342,15 @@ pub async fn list_workspace_files(
     cancel: CancellationToken,
 ) -> Result<Vec<String>, AgentError> {
     let workspace = Workspace::new(workspace_root).await?;
+    if max_entries == 0 {
+        return Ok(Vec::new());
+    }
     let root = workspace.root().to_path_buf();
-    let cap = max_entries.max(1);
 
     let files = tokio::task::spawn_blocking(move || {
         let mut results = Vec::new();
         for entry in build_walker(&root, false).build().flatten() {
-            if cancel.is_cancelled() || results.len() >= cap {
+            if cancel.is_cancelled() || results.len() >= max_entries {
                 break;
             }
             let path = entry.path();
