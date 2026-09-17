@@ -98,7 +98,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         }
     };
 
-    let match_count = old_content.matches(&input.old_text).count();
+    let match_count = count_overlapping_matches(&old_content, &input.old_text);
     if match_count == 0 {
         return PreparedTool::Immediate {
             tool: ToolKind::Edit,
@@ -136,4 +136,33 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         new_content,
         relative_display: rel,
     })
+}
+
+fn count_overlapping_matches(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut rest = haystack;
+    while let Some(pos) = rest.find(needle) {
+        count += 1;
+        let Some(first_ch) = rest[pos..].chars().next() else {
+            break;
+        };
+        rest = &rest[pos + first_ch.len_utf8()..];
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_overlapping_ascii_and_multibyte_utf8_matches() {
+        assert_eq!(count_overlapping_matches("foo\nfoo\nfoo", "foo\nfoo"), 2);
+        assert_eq!(count_overlapping_matches("ααα", "αα"), 2);
+        assert_eq!(count_overlapping_matches("hello world", "world"), 1);
+        assert_eq!(count_overlapping_matches("hello", "missing"), 0);
+    }
 }
