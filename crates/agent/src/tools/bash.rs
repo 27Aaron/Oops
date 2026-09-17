@@ -301,16 +301,16 @@ async fn read_bounded<R: AsyncRead + Unpin>(
         match read_res {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let raw = &chunk[..n];
                 let remaining = limit.saturating_sub(captured.bytes.len());
                 let take = n.min(remaining);
                 if take > 0 {
-                    let slice = &chunk[..take];
-                    captured.bytes.extend_from_slice(slice);
-                    if let Some(delta) = decode_streaming_utf8(&mut utf8_carry, slice) {
-                        let _ = output_tx.try_send(delta);
-                    }
+                    captured.bytes.extend_from_slice(&raw[..take]);
                 }
                 captured.omitted_bytes = captured.omitted_bytes.saturating_add(n - take);
+                if let Some(delta) = decode_streaming_utf8(&mut utf8_carry, raw) {
+                    let _ = output_tx.try_send(delta);
+                }
             }
         }
     }

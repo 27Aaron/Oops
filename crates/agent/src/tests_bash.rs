@@ -494,3 +494,58 @@ async fn bash_streams_live_output_deltas_and_persists_single_tool_result_in_jour
         .count();
     assert_eq!(tool_result_count, 1);
 }
+
+#[tokio::test]
+async fn bash_streams_live_deltas_past_max_output_bytes_while_capping_result() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let config = Config {
+        bash_max_output_bytes: 32,
+        ..Config::default()
+    };
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![bash_call(
+            "b-past-cap",
+            r#"{"command":"printf '%080d\\n' 0; printf 'tail-你好-marker\\n'"}"#,
+        )],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]);
+
+    let mut handle =
+        AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, true, config), provider)
+            .await
+            .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "stream past cap".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut live_chunks = String::new();
+    let mut completed_output = None;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ToolOutputDelta { delta, .. } => live_chunks.push_str(&delta),
+            Event::ToolCallCompleted { ok, output, .. } => {
+                assert!(ok);
+                completed_output = Some(output);
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert!(
+        live_chunks.contains("tail-你好-marker"),
+        "expected live deltas past bash_max_output_bytes, got: {live_chunks:?}"
+    );
+    let final_out = completed_output.expect("completed output");
+    assert!(final_out.contains("[truncated: omitted"));
+    assert!(!final_out.contains("tail-你好-marker"));
+}
