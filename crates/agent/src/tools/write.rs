@@ -3,8 +3,8 @@ use serde::Deserialize;
 use tokio::fs;
 
 use crate::tools::{
-    ExpectedFileState, MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool, ToolOutcome,
-    render_unified_diff_async,
+    BoundedReadError, ExpectedFileState, MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool,
+    ToolOutcome, read_file_bytes_bounded, render_unified_diff_async,
 };
 use crate::workspace::Workspace;
 
@@ -68,7 +68,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
                 modified: meta.modified().ok(),
             },
         ),
-        Ok(meta) => match fs::read(&target_path).await {
+        Ok(meta) => match read_file_bytes_bounded(&target_path, MAX_FILE_READ_BYTES).await {
             Ok(bytes) => {
                 let preview = if input.content.len() as u64 > MAX_FILE_READ_BYTES {
                     format!(
@@ -93,7 +93,21 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
                 };
                 (preview, ExpectedFileState::ExactBytes(bytes))
             }
-            Err(err) => {
+            Err(BoundedReadError::TooLarge) => {
+                let latest_meta = fs::metadata(&target_path).await.unwrap_or(meta);
+                (
+                    format!(
+                        "(existing file `{rel}` is {} bytes -> {} bytes; diff preview omitted)",
+                        latest_meta.len(),
+                        input.content.len()
+                    ),
+                    ExpectedFileState::OversizedFingerprint {
+                        len: latest_meta.len(),
+                        modified: latest_meta.modified().ok(),
+                    },
+                )
+            }
+            Err(BoundedReadError::Io(err)) => {
                 return PreparedTool::Immediate {
                     tool: ToolKind::Write,
                     summary: format!("write {rel}"),

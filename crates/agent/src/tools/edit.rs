@@ -3,8 +3,8 @@ use serde::Deserialize;
 use tokio::fs;
 
 use crate::tools::{
-    ExpectedFileState, MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool, ToolOutcome,
-    render_unified_diff_async,
+    BoundedReadError, ExpectedFileState, MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool,
+    ToolOutcome, read_file_string_bounded, render_unified_diff_async,
 };
 use crate::workspace::Workspace;
 
@@ -84,9 +84,21 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         };
     }
 
-    let old_content = match fs::read_to_string(&target_path).await {
+    let old_content = match read_file_string_bounded(&target_path, MAX_FILE_READ_BYTES).await {
         Ok(text) => text,
-        Err(err) => {
+        Err(BoundedReadError::TooLarge) => {
+            return PreparedTool::Immediate {
+                tool: ToolKind::Edit,
+                summary: format!("edit {rel}"),
+                outcome: ToolOutcome {
+                    ok: false,
+                    output: format!(
+                        "file `{rel}` exceeds maximum edit limit ({MAX_FILE_READ_BYTES} bytes)"
+                    ),
+                },
+            };
+        }
+        Err(BoundedReadError::Io(err)) => {
             return PreparedTool::Immediate {
                 tool: ToolKind::Edit,
                 summary: format!("edit {rel}"),
