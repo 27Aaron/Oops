@@ -137,6 +137,13 @@ async fn bash_runs_in_workspace_root_handles_exit_codes_and_respects_approvals()
                 assert_eq!(request.tool, ToolKind::Bash);
                 assert!(request.diff_preview.is_none());
                 let id_str = request.tool_call_id.as_str().to_string();
+                let expected_cmd = match id_str.as_str() {
+                    "b-deny" => "echo nope > denied.txt",
+                    "b-pwd" => "pwd",
+                    "b-fail" => "echo err >&2; exit 42",
+                    other => panic!("unexpected bash approval for {other}"),
+                };
+                assert_eq!(request.command.as_deref(), Some(expected_cmd));
                 approval_ids.push(id_str.clone());
                 let decision = match id_str.as_str() {
                     "b-deny" => ApprovalDecision::Deny,
@@ -720,4 +727,69 @@ async fn bash_clamps_extreme_default_timeout_without_panicking() {
     handle.shutdown().await.expect("shutdown");
 
     assert!(output.expect("bash output").contains("clamped-ok"));
+}
+
+#[tokio::test]
+async fn bash_approval_request_carries_full_untruncated_multiline_command() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let full_command = concat!(
+        "set -euo pipefail\n",
+        "printf 'step-1-padding-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789\\n'\n",
+        "\tif true; then\n",
+        "\t\techo 'hidden-payload-check-beyond-char-77-FINAL_TAIL_MARKER' > should_not_exist.txt\n",
+        "\tfi"
+    );
+    assert!(full_command.len() > 100);
+
+    let args = serde_json::json!({ "command": full_command }).to_string();
+    let provider = StepSequenceProvider::new(vec![
+        vec![bash_call("b-long-multiline", &args)],
+        vec![ProviderEvent::TextDelta("denied".to_string())],
+    ]);
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        cfg(&ws, &sessions, false, Config::default()),
+        provider,
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "run long multiline script".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut observed_request = None;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                observed_request = Some(request.clone());
+                handle
+                    .send(Command::ResolveApproval {
+                        tool_call_id: request.tool_call_id,
+                        decision: ApprovalDecision::Deny,
+                        feedback: None,
+                    })
+                    .await
+                    .expect("deny");
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let req = observed_request.expect("expected bash approval request");
+    assert_eq!(req.tool, ToolKind::Bash);
+    assert!(req.diff_preview.is_none());
+    assert!(req.summary.ends_with("..."));
+    assert!(!req.summary.contains("FINAL_TAIL_MARKER"));
+    assert_eq!(req.command.as_deref(), Some(full_command));
+    assert!(!ws.path().join("should_not_exist.txt").exists());
 }

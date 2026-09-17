@@ -188,6 +188,14 @@ impl PendingAction {
             Self::Command(_) => None,
         }
     }
+
+    #[must_use]
+    pub(crate) fn command(&self) -> Option<String> {
+        match self {
+            Self::Mutation(_) => None,
+            Self::Command(c) => Some(c.command.clone()),
+        }
+    }
 }
 
 pub(crate) enum PreparedTool {

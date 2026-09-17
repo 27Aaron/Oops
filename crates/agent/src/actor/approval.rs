@@ -197,6 +197,7 @@ impl SessionActor {
                     tool,
                     summary: action.summary().to_string(),
                     diff_preview: action.diff_preview(),
+                    command: action.command(),
                 };
                 if !self
                     .emit(Event::ApprovalRequested {

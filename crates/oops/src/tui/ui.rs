@@ -566,7 +566,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
 }
 
 pub(super) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
-    if !input.contains('\x1b') && !input.contains('\t') {
+    if !input.chars().any(char::is_control) {
         return Cow::Borrowed(input);
     }
 
@@ -592,7 +592,7 @@ pub(super) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
                     }
                 }
                 b']' => {
-                    // OSC: terminated by BEL (0x07) or ST (ESC \)
+                    // OSC: terminated by BEL (0x07), ST (ESC \), or 8-bit ST (0xC2 0x9C)
                     i += 1;
                     while i < bytes.len() {
                         if bytes[i] == 0x07 {
@@ -600,6 +600,10 @@ pub(super) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
                             break;
                         }
                         if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        if bytes[i] == 0xc2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9c {
                             i += 2;
                             break;
                         }
@@ -620,9 +624,43 @@ pub(super) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
             continue;
         }
 
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        if ch == '\u{009b}' {
+            // 8-bit C1 CSI: skip params/intermediates (0x20..=0x3f) and final (0x40..=0x7e).
+            i += ch.len_utf8();
+            while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            i += ch.len_utf8();
+            continue;
+        }
+
         let start = i;
-        while i < bytes.len() && bytes[i] != 0x1b && bytes[i] != b'\t' {
-            i += 1;
+        i += ch.len_utf8();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x20 || b == 0x7f {
+                break;
+            }
+            if b < 0x80 {
+                i += 1;
+            } else {
+                let Some(next_ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                if next_ch.is_control() {
+                    break;
+                }
+                i += next_ch.len_utf8();
+            }
         }
         if let Some(seg) = input.get(start..i) {
             out.push_str(seg);
@@ -721,7 +759,7 @@ fn wrap_line_ranges(text: &str, max_width: usize) -> Vec<(usize, usize)> {
             }
         }
         line_w += ch_w;
-        if ch.is_whitespace() {
+        if ch.is_whitespace() && !text[line_start..idx].trim().is_empty() {
             last_break = Some(idx + ch.len_utf8());
         }
     }
