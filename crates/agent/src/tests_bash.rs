@@ -673,3 +673,51 @@ async fn bash_does_not_expose_provider_api_key_env_vars() {
         "unexpected env: {out}"
     );
 }
+
+#[tokio::test]
+async fn bash_clamps_extreme_default_timeout_without_panicking() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let config = Config {
+        bash_timeout_secs: u64::MAX,
+        ..Config::default()
+    };
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![bash_call(
+            "b-max-timeout",
+            r#"{"command":"echo clamped-ok"}"#,
+        )],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]);
+
+    let mut handle =
+        AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, true, config), provider)
+            .await
+            .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "extreme timeout".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut output = None;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ToolCallCompleted {
+                ok, output: out, ..
+            } => {
+                assert!(ok);
+                output = Some(out);
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert!(output.expect("bash output").contains("clamped-ok"));
+}
