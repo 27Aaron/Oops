@@ -728,3 +728,79 @@ async fn deny_with_feedback_records_guidance_and_delivers_it_in_same_turn() {
         std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
     assert!(journal_raw.contains("user denied write wrong.txt: write right.txt instead please"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn edit_via_symlink_parent_updates_canonical_target_not_lexical_sibling() {
+    use std::os::unix::fs::symlink;
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::create_dir_all(ws.path().join("dir_a")).expect("mkdir dir_a");
+    std::fs::create_dir_all(ws.path().join("dir_x/dir_y")).expect("mkdir dir_x/dir_y");
+    std::fs::write(ws.path().join("dir_x/target.txt"), "hello\n").expect("write real");
+    std::fs::write(ws.path().join("dir_a/target.txt"), "untouched\n").expect("write sibling");
+    symlink(
+        ws.path().join("dir_x/dir_y"),
+        ws.path().join("dir_a/link_b"),
+    )
+    .expect("symlink");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![call(
+            "e-sym-parent",
+            "edit",
+            r#"{"path":"dir_a/link_b/../target.txt","old_text":"hello","new_text":"updated"}"#,
+        )],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]);
+
+    let mut handle =
+        AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, false), provider)
+            .await
+            .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "edit via symlink".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut outcome = None;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                assert_eq!(request.summary, "edit dir_x/target.txt");
+                let diff = request.diff_preview.expect("diff preview");
+                assert!(diff.contains("--- a/dir_x/target.txt"));
+                assert!(diff.contains("+++ b/dir_x/target.txt"));
+                handle
+                    .send(Command::ResolveApproval {
+                        tool_call_id: request.tool_call_id,
+                        decision: ApprovalDecision::AllowOnce,
+                        feedback: None,
+                    })
+                    .await
+                    .expect("approve");
+            }
+            Event::ToolCallCompleted { ok, output, .. } => outcome = Some((ok, output)),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let (ok, output) = outcome.expect("tool outcome");
+    assert!(ok, "edit failed: {output}");
+    assert!(output.contains("edited dir_x/target.txt"));
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("dir_x/target.txt")).expect("real target"),
+        "updated\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("dir_a/target.txt")).expect("lexical sibling"),
+        "untouched\n"
+    );
+}

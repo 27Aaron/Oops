@@ -102,6 +102,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         summary: format!("write {rel}"),
         diff_preview,
         raw_path: input.path,
+        resolved_target: target_path,
         expected_existing: None,
         new_content: input.content,
         relative_display: rel,

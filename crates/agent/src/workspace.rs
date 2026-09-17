@@ -81,6 +81,10 @@ impl Workspace {
         let rel = normalized
             .strip_prefix(&self.root)
             .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
+        self.resolve_write_components(rel, trimmed).await
+    }
+
+    async fn resolve_write_components(&self, rel: &Path, display: &str) -> Result<PathBuf, String> {
         if rel.as_os_str().is_empty() {
             return Err("target path cannot be the workspace root directory".to_string());
         }
@@ -88,35 +92,35 @@ impl Workspace {
         let mut current = self.root.clone();
         for comp in rel.components() {
             let Component::Normal(seg) = comp else {
-                return Err(format!("path `{trimmed}` contains an invalid component"));
+                return Err(format!("path `{display}` contains an invalid component"));
             };
             current.push(seg);
 
             match fs::symlink_metadata(&current).await {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     let target = fs::canonicalize(&current).await.map_err(|_| {
-                        format!("path `{trimmed}` contains a symlink that cannot be verified inside workspace")
+                        format!("path `{display}` contains a symlink that cannot be verified inside workspace")
                     })?;
                     if !target.starts_with(&self.root) {
                         return Err(format!(
-                            "path `{trimmed}` escapes workspace boundary via symlink"
+                            "path `{display}` escapes workspace boundary via symlink"
                         ));
                     }
                     current = target;
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(format!("failed to inspect `{trimmed}`: {err}")),
+                Err(err) => return Err(format!("failed to inspect `{display}`: {err}")),
             }
         }
 
         if let Ok(meta) = fs::metadata(&current).await {
             if meta.is_dir() {
-                return Err(format!("path `{trimmed}` is a directory, expected a file"));
+                return Err(format!("path `{display}` is a directory, expected a file"));
             }
             if !meta.is_file() {
                 return Err(format!(
-                    "path `{trimmed}` is not a regular file and cannot be written"
+                    "path `{display}` is not a regular file and cannot be written"
                 ));
             }
         }
@@ -137,6 +141,31 @@ impl Workspace {
                 .map_err(|err| format!("failed to create parent directory: {err}"))?;
         }
         fs::write(&target, content.as_bytes())
+            .await
+            .map_err(|err| format!("failed to write file: {err}"))
+    }
+
+    /// Writes `content` to an already canonically resolved workspace file,
+    /// re-checking each path component against symlinks and non-regular files.
+    pub(crate) async fn write_canonical_file(
+        &self,
+        canonical_target: &Path,
+        content: &str,
+    ) -> Result<(), String> {
+        let rel = canonical_target
+            .strip_prefix(&self.root)
+            .map_err(|_| "target path escapes workspace boundary".to_string())?;
+        let display = self.display_relative(canonical_target);
+        let verified = self.resolve_write_components(rel, &display).await?;
+        if !verified.starts_with(&self.root) {
+            return Err("target path escapes workspace boundary".to_string());
+        }
+        if verified != canonical_target {
+            return Err(format!(
+                "file `{display}` changed target on disk before writing; re-read and retry"
+            ));
+        }
+        fs::write(&verified, content.as_bytes())
             .await
             .map_err(|err| format!("failed to write file: {err}"))
     }
