@@ -468,7 +468,13 @@ fn run_ls(
         };
     }
 
-    format_bounded_lines(&entries, MAX_LS_ENTRIES, "entries")
+    format_bounded_lines(
+        &entries,
+        MAX_LS_ENTRIES,
+        false,
+        MAX_SEARCH_OUTPUT_BYTES,
+        "entries",
+    )
 }
 
 fn run_glob(
@@ -512,13 +518,13 @@ fn run_glob(
         };
     }
 
-    let mut outcome = format_bounded_lines(&matches, MAX_GLOB_RESULTS, "files");
-    if truncated_by_count && !outcome.output.contains("[truncated:") {
-        outcome.output.push_str(&format!(
-            "[truncated: showing first {MAX_GLOB_RESULTS} files]\n"
-        ));
-    }
-    outcome
+    format_bounded_lines(
+        &matches,
+        MAX_GLOB_RESULTS,
+        truncated_by_count,
+        MAX_SEARCH_OUTPUT_BYTES,
+        "files",
+    )
 }
 
 fn run_grep(
@@ -653,26 +659,40 @@ fn run_grep(
     ToolOutcome { ok: true, output }
 }
 
-fn format_bounded_lines(items: &[String], max_items: usize, noun: &str) -> ToolOutcome {
+fn format_bounded_lines(
+    items: &[String],
+    max_items: usize,
+    has_more: bool,
+    max_bytes: usize,
+    noun: &str,
+) -> ToolOutcome {
     let mut output = String::new();
     let mut shown = 0usize;
-    let mut truncated = false;
+    let mut truncated_by_bytes = false;
 
     for item in items.iter().take(max_items) {
         let line = format!("{item}\n");
-        if output.len() + line.len() > MAX_SEARCH_OUTPUT_BYTES {
-            truncated = true;
+        if output.len() + line.len() > max_bytes {
+            truncated_by_bytes = true;
             break;
         }
         output.push_str(&line);
         shown += 1;
     }
 
-    if truncated || items.len() > max_items {
+    let truncated_by_count = has_more || items.len() > max_items;
+    if truncated_by_bytes && has_more {
+        output.push_str(&format!(
+            "[truncated: showing first {shown} of {}+ {noun}]\n",
+            items.len()
+        ));
+    } else if truncated_by_bytes || items.len() > max_items {
         output.push_str(&format!(
             "[truncated: showing {shown} of {} {noun}]\n",
             items.len()
         ));
+    } else if truncated_by_count {
+        output.push_str(&format!("[truncated: showing first {shown} {noun}]\n"));
     }
 
     ToolOutcome { ok: true, output }
@@ -685,5 +705,47 @@ fn truncate_chars(line: &str, max_chars: usize) -> String {
         format!("{prefix}...")
     } else {
         prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_bounded_lines_tracks_count_and_byte_truncation_explicitly() {
+        let tricky = vec!["a[truncated:x.rs".to_string(), "b.rs".to_string()];
+        let count_only = format_bounded_lines(&tricky, 2, true, 1024, "files");
+        assert!(count_only.ok);
+        assert!(
+            count_only
+                .output
+                .ends_with("[truncated: showing first 2 files]\n")
+        );
+
+        let items = vec![
+            "long_name_01.rs".to_string(),
+            "long_name_02.rs".to_string(),
+            "long_name_03.rs".to_string(),
+        ];
+        let combined = format_bounded_lines(&items, 3, true, 32, "files");
+        assert!(combined.ok);
+        assert!(
+            combined
+                .output
+                .ends_with("[truncated: showing first 2 of 3+ files]\n"),
+            "got: {}",
+            combined.output
+        );
+
+        let bytes_only = format_bounded_lines(&items, 3, false, 32, "files");
+        assert!(bytes_only.ok);
+        assert!(
+            bytes_only
+                .output
+                .ends_with("[truncated: showing 2 of 3 files]\n"),
+            "got: {}",
+            bytes_only.output
+        );
     }
 }
