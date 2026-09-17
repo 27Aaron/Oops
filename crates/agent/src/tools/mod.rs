@@ -8,7 +8,7 @@ pub(crate) use search::PreparedSearch;
 pub use search::list_workspace_files;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use oops_proto::{Config, ToolKind};
 use similar::TextDiff;
@@ -79,13 +79,23 @@ pub(crate) struct ToolOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum ExpectedFileState {
+    Missing,
+    ExactBytes(Vec<u8>),
+    OversizedFingerprint {
+        len: u64,
+        modified: Option<SystemTime>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedMutation {
     pub(crate) tool: ToolKind,
     pub(crate) summary: String,
     pub(crate) diff_preview: String,
     pub(crate) raw_path: String,
     pub(crate) resolved_target: PathBuf,
-    pub(crate) expected_existing: Option<String>,
+    pub(crate) expected_state: ExpectedFileState,
     pub(crate) new_content: String,
     pub(crate) relative_display: String,
 }
@@ -174,75 +184,52 @@ pub(crate) async fn apply_mutation(
     workspace: &Workspace,
     mutation: &PreparedMutation,
 ) -> ToolOutcome {
-    let write_res = if let Some(expected) = &mutation.expected_existing {
-        let resolved = match workspace.resolve_existing_file(&mutation.raw_path).await {
-            Ok(path) => path,
-            Err(err) => {
-                return ToolOutcome {
-                    ok: false,
-                    output: err,
-                };
-            }
-        };
-        if resolved != mutation.resolved_target {
-            return ToolOutcome {
-                ok: false,
-                output: format!(
-                    "file `{}` changed target on disk while awaiting approval; re-read and retry edit",
-                    mutation.relative_display
-                ),
-            };
-        }
-        let meta = match fs::metadata(&resolved).await {
-            Ok(meta) => meta,
-            Err(err) => {
-                return ToolOutcome {
-                    ok: false,
-                    output: format!("failed to inspect `{}`: {err}", mutation.relative_display),
-                };
-            }
-        };
-        if meta.len() > MAX_FILE_READ_BYTES {
-            return ToolOutcome {
-                ok: false,
-                output: format!(
-                    "file `{}` ({} bytes) exceeds maximum edit limit ({MAX_FILE_READ_BYTES} bytes)",
-                    mutation.relative_display,
-                    meta.len()
-                ),
-            };
-        }
-        match fs::read_to_string(&resolved).await {
-            Ok(current) if current == *expected => {}
-            Ok(_) => {
-                return ToolOutcome {
-                    ok: false,
-                    output: format!(
-                        "file `{}` changed on disk while awaiting approval; re-read and retry edit",
-                        mutation.relative_display
-                    ),
-                };
-            }
-            Err(err) => {
-                return ToolOutcome {
-                    ok: false,
-                    output: format!(
-                        "failed to re-read `{}` before applying edit: {err}",
-                        mutation.relative_display
-                    ),
-                };
-            }
-        }
-        workspace
-            .write_canonical_file(&resolved, &mutation.new_content)
-            .await
-    } else {
-        workspace
-            .write_file(&mutation.raw_path, &mutation.new_content)
-            .await
+    let action_name = match mutation.tool {
+        ToolKind::Write => "write",
+        ToolKind::Edit => "edit",
+        _ => "mutation",
     };
 
-    match write_res {
+    let resolved = match mutation.tool {
+        ToolKind::Edit => workspace.resolve_existing_file(&mutation.raw_path).await,
+        _ => workspace.resolve_write_target(&mutation.raw_path).await,
+    };
+    let resolved = match resolved {
+        Ok(path) => path,
+        Err(err) => {
+            return ToolOutcome {
+                ok: false,
+                output: err,
+            };
+        }
+    };
+
+    if resolved != mutation.resolved_target {
+        return ToolOutcome {
+            ok: false,
+            output: format!(
+                "file `{}` changed target on disk while awaiting approval; re-read and retry {action_name}",
+                mutation.relative_display
+            ),
+        };
+    }
+
+    if let Err(output) = verify_expected_file_state(
+        &resolved,
+        &mutation.expected_state,
+        &mutation.relative_display,
+        action_name,
+    )
+    .await
+    {
+        return ToolOutcome { ok: false, output };
+    }
+
+    let create_parents = mutation.tool == ToolKind::Write;
+    match workspace
+        .write_verified_target(&resolved, create_parents, &mutation.new_content)
+        .await
+    {
         Ok(()) => ToolOutcome {
             ok: true,
             output: format!(
@@ -260,6 +247,56 @@ pub(crate) async fn apply_mutation(
             ok: false,
             output: err,
         },
+    }
+}
+
+async fn verify_expected_file_state(
+    resolved: &std::path::Path,
+    expected: &ExpectedFileState,
+    relative_display: &str,
+    action_name: &str,
+) -> Result<(), String> {
+    match expected {
+        ExpectedFileState::Missing => match fs::symlink_metadata(resolved).await {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(format!(
+                "file `{relative_display}` changed on disk while awaiting approval; re-read and retry {action_name}"
+            )),
+            Err(err) => Err(format!("failed to inspect `{relative_display}`: {err}")),
+        },
+        ExpectedFileState::ExactBytes(expected_bytes) => {
+            let meta = fs::metadata(resolved)
+                .await
+                .map_err(|err| format!("failed to inspect `{relative_display}`: {err}"))?;
+            if meta.len() > MAX_FILE_READ_BYTES {
+                return Err(format!(
+                    "file `{relative_display}` ({} bytes) exceeds maximum {action_name} limit ({MAX_FILE_READ_BYTES} bytes)",
+                    meta.len()
+                ));
+            }
+            let current = fs::read(resolved).await.map_err(|err| {
+                format!(
+                    "failed to re-read `{relative_display}` before applying {action_name}: {err}"
+                )
+            })?;
+            if current != *expected_bytes {
+                return Err(format!(
+                    "file `{relative_display}` changed on disk while awaiting approval; re-read and retry {action_name}"
+                ));
+            }
+            Ok(())
+        }
+        ExpectedFileState::OversizedFingerprint { len, modified } => {
+            let meta = fs::metadata(resolved)
+                .await
+                .map_err(|err| format!("failed to inspect `{relative_display}`: {err}"))?;
+            if meta.len() != *len || meta.modified().ok() != *modified {
+                return Err(format!(
+                    "file `{relative_display}` changed on disk while awaiting approval; re-read and retry {action_name}"
+                ));
+            }
+            Ok(())
+        }
     }
 }
 

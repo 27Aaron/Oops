@@ -3,7 +3,8 @@ use serde::Deserialize;
 use tokio::fs;
 
 use crate::tools::{
-    MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool, ToolOutcome, render_unified_diff_async,
+    ExpectedFileState, MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool, ToolOutcome,
+    render_unified_diff_async,
 };
 use crate::workspace::Workspace;
 
@@ -44,36 +45,54 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     };
 
     let rel = workspace.display_relative(&target_path);
-    let diff_preview = match fs::metadata(&target_path).await {
+    let (diff_preview, expected_state) = match fs::metadata(&target_path).await {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if input.content.len() as u64 > MAX_FILE_READ_BYTES {
+            let preview = if input.content.len() as u64 > MAX_FILE_READ_BYTES {
                 format!(
                     "(new file `{rel}` is {} bytes; diff preview omitted)",
                     input.content.len()
                 )
             } else {
                 render_unified_diff_async(rel.clone(), String::new(), input.content.clone()).await
-            }
+            };
+            (preview, ExpectedFileState::Missing)
         }
-        Ok(meta)
-            if meta.len() > MAX_FILE_READ_BYTES
-                || input.content.len() as u64 > MAX_FILE_READ_BYTES =>
-        {
+        Ok(meta) if meta.len() > MAX_FILE_READ_BYTES => (
             format!(
                 "(existing file `{rel}` is {} bytes -> {} bytes; diff preview omitted)",
                 meta.len(),
                 input.content.len()
-            )
-        }
-        Ok(_) => match fs::read(&target_path).await {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(existing) => {
-                    render_unified_diff_async(rel.clone(), existing, input.content.clone()).await
-                }
-                Err(_) => format!(
-                    "(existing binary file `{rel}` will be overwritten; diff preview unavailable)"
-                ),
+            ),
+            ExpectedFileState::OversizedFingerprint {
+                len: meta.len(),
+                modified: meta.modified().ok(),
             },
+        ),
+        Ok(meta) => match fs::read(&target_path).await {
+            Ok(bytes) => {
+                let preview = if input.content.len() as u64 > MAX_FILE_READ_BYTES {
+                    format!(
+                        "(existing file `{rel}` is {} bytes -> {} bytes; diff preview omitted)",
+                        meta.len(),
+                        input.content.len()
+                    )
+                } else {
+                    match std::str::from_utf8(&bytes) {
+                        Ok(existing) => {
+                            render_unified_diff_async(
+                                rel.clone(),
+                                existing.to_string(),
+                                input.content.clone(),
+                            )
+                            .await
+                        }
+                        Err(_) => format!(
+                            "(existing binary file `{rel}` will be overwritten; diff preview unavailable)"
+                        ),
+                    }
+                };
+                (preview, ExpectedFileState::ExactBytes(bytes))
+            }
             Err(err) => {
                 return PreparedTool::Immediate {
                     tool: ToolKind::Write,
@@ -103,7 +122,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         diff_preview,
         raw_path: input.path,
         resolved_target: target_path,
-        expected_existing: None,
+        expected_state,
         new_content: input.content,
         relative_display: rel,
     })

@@ -804,3 +804,101 @@ async fn edit_via_symlink_parent_updates_canonical_target_not_lexical_sibling() 
         "untouched\n"
     );
 }
+
+#[tokio::test]
+async fn write_rejects_stale_modification_creation_and_in_workspace_symlink_swap() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let existing = ws.path().join("existing.txt");
+    let other = ws.path().join("other.txt");
+    std::fs::write(&existing, "v1\n").expect("write existing");
+    std::fs::write(&other, "precious\n").expect("write other");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![
+            call(
+                "w-mod",
+                "write",
+                r#"{"path":"existing.txt","content":"overwrite\n"}"#,
+            ),
+            call(
+                "w-new",
+                "write",
+                r#"{"path":"created.txt","content":"overwrite\n"}"#,
+            ),
+            call(
+                "w-swap",
+                "write",
+                r#"{"path":"swapped.txt","content":"overwrite\n"}"#,
+            ),
+        ],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]);
+
+    let mut handle =
+        AgentRuntime::start_session_with_provider(cfg(&ws, &sessions, false), provider)
+            .await
+            .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "write races".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut results = Vec::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                match request.tool_call_id.as_str() {
+                    "w-mod" => std::fs::write(&existing, "v2-concurrent\n").expect("modify"),
+                    "w-new" => {
+                        std::fs::write(ws.path().join("created.txt"), "created-concurrent\n")
+                            .expect("create");
+                    }
+                    "w-swap" => {
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(&other, ws.path().join("swapped.txt"))
+                            .expect("in-workspace symlink");
+                        #[cfg(not(unix))]
+                        std::fs::write(ws.path().join("swapped.txt"), "concurrent\n")
+                            .expect("create");
+                    }
+                    other_id => panic!("unexpected approval {other_id}"),
+                }
+                handle
+                    .send(Command::ResolveApproval {
+                        tool_call_id: request.tool_call_id,
+                        decision: ApprovalDecision::AllowOnce,
+                        feedback: None,
+                    })
+                    .await
+                    .expect("approve");
+            }
+            Event::ToolCallCompleted { ok, output, .. } => results.push((ok, output)),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert_eq!(results.len(), 3);
+    for (ok, output) in &results {
+        assert!(!ok, "stale write unexpectedly succeeded: {output}");
+        assert!(output.contains("while awaiting approval"), "got: {output}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&existing).expect("existing"),
+        "v2-concurrent\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("created.txt")).expect("created"),
+        "created-concurrent\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&other).expect("other"),
+        "precious\n"
+    );
+}
