@@ -623,3 +623,53 @@ async fn bash_streams_live_deltas_past_max_output_bytes_while_capping_result() {
     assert!(final_out.contains("[truncated: omitted"));
     assert!(!final_out.contains("tail-你好-marker"));
 }
+
+#[tokio::test]
+async fn bash_does_not_expose_provider_api_key_env_vars() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![bash_call(
+            "b-env",
+            r#"{"command":"printf '%s|%s|%s' \"${OPENAI_API_KEY:-<unset>}\" \"${ANTHROPIC_API_KEY:-<unset>}\" \"${OOPS_API_KEY:-<unset>}\""}"#,
+        )],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]);
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        cfg(&ws, &sessions, true, Config::default()),
+        provider,
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "check env".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut output = None;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ToolCallCompleted {
+                ok, output: out, ..
+            } => {
+                assert!(ok);
+                output = Some(out);
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let out = output.expect("bash output");
+    assert!(
+        out.contains("<unset>|<unset>|<unset>"),
+        "unexpected env: {out}"
+    );
+}

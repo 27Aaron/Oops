@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use crate::tools::{PreparedCommand, PreparedTool, ToolOutcome};
 const MAX_BASH_TIMEOUT_MS: u64 = 300_000;
 const SUMMARY_PREVIEW_LIMIT: usize = 80;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
+const SCRUBBED_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OOPS_API_KEY"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,14 +83,7 @@ pub(crate) async fn execute(
     output_tx: mpsc::Sender<String>,
     cancel: CancellationToken,
 ) -> ToolOutcome {
-    let mut cmd = Command::new("bash");
-    cmd.args(["-c", &prepared.command])
-        .current_dir(&workspace_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    platform::configure_command(&mut cmd);
+    let mut cmd = build_command(&workspace_root, &prepared.command);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -444,4 +438,65 @@ mod platform {
     pub(super) fn configure_command(_cmd: &mut Command) {}
 
     pub(super) fn kill_process_tree(_pid: Option<u32>) {}
+}
+
+fn build_command(workspace_root: &Path, command: &str) -> Command {
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", command])
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    scrub_provider_env(&mut cmd);
+    platform::configure_command(&mut cmd);
+    cmd
+}
+
+fn scrub_provider_env(cmd: &mut Command) {
+    for key in SCRUBBED_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn build_command_scrubs_provider_api_key_env_vars() {
+        let ws = TempDir::new().expect("ws");
+        let cmd = build_command(ws.path(), "true");
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        for key in SCRUBBED_ENV_VARS {
+            assert!(
+                envs.contains(&(OsStr::new(key), None)),
+                "expected `{key}` to be explicitly removed from bash command env"
+            );
+        }
+
+        let mut probe = Command::new("bash");
+        probe
+            .args([
+                "-c",
+                "printf '%s|%s|%s|%s' \"${OPENAI_API_KEY:-unset}\" \"${ANTHROPIC_API_KEY:-unset}\" \"${OOPS_API_KEY:-unset}\" \"${OOPS_KEEP_VAR:-unset}\"",
+            ])
+            .current_dir(ws.path())
+            .env("OPENAI_API_KEY", "dummy-openai-value")
+            .env("ANTHROPIC_API_KEY", "dummy-anthropic-value")
+            .env("OOPS_API_KEY", "dummy-oops-value")
+            .env("OOPS_KEEP_VAR", "kept");
+        scrub_provider_env(&mut probe);
+
+        let output = probe.output().await.expect("spawn probe bash");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "unset|unset|unset|kept"
+        );
+    }
 }
