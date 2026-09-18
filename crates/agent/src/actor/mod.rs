@@ -106,6 +106,7 @@ pub(crate) struct SessionActor {
     pub(crate) resumed_config_notice: Option<(ProviderKind, String)>,
     pub(crate) session_usage: TokenUsage,
     pub(crate) latest_context_tokens: u64,
+    pub(crate) turn_baseline_context_tokens: Option<u64>,
     pub(crate) cmd_rx: mpsc::Receiver<Command>,
     pub(crate) event_tx: mpsc::Sender<Event>,
     pub(crate) cancel: CancellationToken,
@@ -618,6 +619,7 @@ impl SessionActor {
                     return TurnStepOutcome::StopActor;
                 }
 
+                self.turn_baseline_context_tokens = Some(self.latest_context_tokens);
                 let turn_messages = vec![Message::User {
                     content: outbound_prompt,
                 }];
@@ -708,7 +710,14 @@ impl SessionActor {
         }
     }
 
+    fn restore_pre_turn_context_tokens(&mut self) {
+        if let Some(baseline) = self.turn_baseline_context_tokens.take() {
+            self.latest_context_tokens = baseline;
+        }
+    }
+
     async fn fail_turn(&mut self, turn_id: TurnId, reason: String) -> bool {
+        self.restore_pre_turn_context_tokens();
         let emit_reason = match self
             .journal
             .append(JournalPayload::TurnFailed {
@@ -727,7 +736,8 @@ impl SessionActor {
         .await
     }
 
-    async fn emit_turn_failed_only(&self, turn_id: TurnId, reason: String) -> TurnStepOutcome {
+    async fn emit_turn_failed_only(&mut self, turn_id: TurnId, reason: String) -> TurnStepOutcome {
+        self.restore_pre_turn_context_tokens();
         if self.emit(Event::TurnFailed { turn_id, reason }).await {
             TurnStepOutcome::Finished
         } else {

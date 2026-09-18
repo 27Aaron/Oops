@@ -202,6 +202,7 @@ impl AgentRuntime {
             resumed_config_notice,
             session_usage: TokenUsage::default(),
             latest_context_tokens: 0,
+            turn_baseline_context_tokens: None,
             cmd_rx,
             event_tx,
             cancel: cancel.clone(),

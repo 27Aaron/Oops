@@ -648,6 +648,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         resumed_config_notice: None,
         session_usage: oops_proto::TokenUsage::default(),
         latest_context_tokens: 0,
+        turn_baseline_context_tokens: None,
         cmd_rx,
         event_tx,
         cancel: cancel.clone(),

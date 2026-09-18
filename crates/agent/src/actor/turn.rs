@@ -79,6 +79,7 @@ impl SessionActor {
                         turn_id: turn_id.clone(),
                         messages: turn_messages,
                     });
+                    self.turn_baseline_context_tokens = None;
                     let compaction_plan = if self.should_auto_compact() {
                         self.plan_compaction(None, true).ok()
                     } else {
