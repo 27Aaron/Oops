@@ -373,15 +373,22 @@ impl JournalChainValidator {
     }
 }
 
+#[derive(Default)]
+struct PendingTurn {
+    messages: Vec<Message>,
+    items: Vec<HistoryItem>,
+    mentions_expanded: bool,
+}
+
 fn parse_and_replay(
     expected_session_id: &SessionId,
     content: &str,
 ) -> Result<(EntryId, JournalReplay), AgentError> {
     let mut validator = JournalChainValidator::new();
     let mut head_id: Option<EntryId> = None;
-    let mut pending: HashMap<TurnId, (Vec<Message>, Vec<HistoryItem>)> = HashMap::new();
+    let mut pending: HashMap<TurnId, PendingTurn> = HashMap::new();
     let mut compaction_summary: Option<String> = None;
-    let mut active_turns: Vec<CompletedTurn> = Vec::new();
+    let mut active_turns: Vec<(CompletedTurn, bool)> = Vec::new();
     let mut transcript: Vec<HistoryItem> = Vec::new();
     let mut active_provider: Option<ProviderKind> = None;
     let mut last_config_change: Option<(ProviderKind, String)> = None;
@@ -405,12 +412,17 @@ fn parse_and_replay(
             JournalPayload::SessionCreated { provider, .. } => {
                 active_provider = provider;
             }
-            JournalPayload::UserMessage { turn_id, content } => {
-                let (msgs, items) = pending.entry(turn_id).or_default();
-                msgs.push(Message::User {
+            JournalPayload::UserMessage {
+                turn_id,
+                content,
+                mentions_expanded,
+            } => {
+                let entry = pending.entry(turn_id).or_default();
+                entry.mentions_expanded |= mentions_expanded;
+                entry.messages.push(Message::User {
                     content: content.clone(),
                 });
-                items.push(HistoryItem::User { content });
+                entry.items.push(HistoryItem::User { content });
             }
             JournalPayload::AssistantMessage {
                 turn_id,
@@ -426,22 +438,22 @@ fn parse_and_replay(
                         arguments_json: tc.arguments_json,
                     })
                     .collect();
-                let (msgs, items) = pending.entry(turn_id).or_default();
+                let entry = pending.entry(turn_id).or_default();
                 for block in &thinking_blocks {
                     if let ThinkingBlock::Thinking { text, .. } = block
                         && !text.is_empty()
                     {
-                        items.push(HistoryItem::Thinking {
+                        entry.items.push(HistoryItem::Thinking {
                             content: text.clone(),
                         });
                     }
                 }
                 if !content.is_empty() {
-                    items.push(HistoryItem::Assistant {
+                    entry.items.push(HistoryItem::Assistant {
                         content: content.clone(),
                     });
                 }
-                msgs.push(Message::Assistant {
+                entry.messages.push(Message::Assistant {
                     content,
                     thinking_blocks,
                     tool_calls: calls,
@@ -454,8 +466,8 @@ fn parse_and_replay(
                 ok,
                 output,
             } => {
-                let (msgs, items) = pending.entry(turn_id).or_default();
-                msgs.push(Message::Tool {
+                let entry = pending.entry(turn_id).or_default();
+                entry.messages.push(Message::Tool {
                     tool_call_id: tool_call_id.clone(),
                     ok,
                     content: output.clone(),
@@ -470,7 +482,7 @@ fn parse_and_replay(
                     "bash" => ToolKind::Bash,
                     _ => ToolKind::Unknown,
                 };
-                items.push(HistoryItem::Tool {
+                entry.items.push(HistoryItem::Tool {
                     tool_call_id,
                     tool,
                     summary: tool_name,
@@ -479,9 +491,15 @@ fn parse_and_replay(
                 });
             }
             JournalPayload::TurnCompleted { turn_id } => {
-                if let Some((messages, items)) = pending.remove(&turn_id) {
-                    active_turns.push(CompletedTurn { turn_id, messages });
-                    transcript.extend(items);
+                if let Some(done) = pending.remove(&turn_id) {
+                    active_turns.push((
+                        CompletedTurn {
+                            turn_id,
+                            messages: done.messages,
+                        },
+                        done.mentions_expanded,
+                    ));
+                    transcript.extend(done.items);
                 }
             }
             JournalPayload::TurnFailed { turn_id, .. } => {
@@ -489,7 +507,9 @@ fn parse_and_replay(
             }
             JournalPayload::ConfigChanged { provider, model } => {
                 if active_provider != Some(provider) {
-                    strip_provider_specific_signatures(&mut active_turns);
+                    for (turn, _) in &mut active_turns {
+                        strip_thinking_signatures(&mut turn.messages);
+                    }
                     active_provider = Some(provider);
                 }
                 last_config_change = Some((provider, model));
@@ -499,8 +519,10 @@ fn parse_and_replay(
                 preserved_turn_ids,
             } => {
                 let keep: HashSet<TurnId> = preserved_turn_ids.into_iter().collect();
-                active_turns.retain(|turn| keep.contains(&turn.turn_id));
-                strip_provider_specific_signatures(&mut active_turns);
+                active_turns.retain(|(turn, _)| keep.contains(&turn.turn_id));
+                for (turn, _) in &mut active_turns {
+                    strip_thinking_signatures(&mut turn.messages);
+                }
                 compaction_summary = Some(summary.clone());
                 transcript.push(HistoryItem::Compacted { summary });
             }
@@ -516,6 +538,15 @@ fn parse_and_replay(
             message: "journal file is empty".to_string(),
         });
     };
+
+    // When a persisted UserMessage was expanded with `@path` context at runtime, replaying
+    // its raw prompt changes the outbound wire prefix for that turn and all subsequent turns.
+    if let Some(first_expanded) = active_turns.iter().position(|(_, expanded)| *expanded) {
+        for (turn, _) in &mut active_turns[first_expanded..] {
+            strip_thinking_signatures(&mut turn.messages);
+        }
+    }
+    let active_turns = active_turns.into_iter().map(|(turn, _)| turn).collect();
 
     Ok((
         last_id,

@@ -581,13 +581,17 @@ impl SessionActor {
                 }
 
                 let turn_id = TurnId::generate();
+                let outbound_prompt =
+                    crate::mentions::expand_prompt_mentions(&self.workspace, &prompt).await;
+                let mentions_expanded = outbound_prompt != prompt;
 
-                // Persist before emitting TurnStarted.
+                // Persist raw prompt before emitting TurnStarted.
                 if let Err(err) = self
                     .journal
                     .append(JournalPayload::UserMessage {
                         turn_id: turn_id.clone(),
                         content: prompt.clone(),
+                        mentions_expanded,
                     })
                     .await
                 {
@@ -612,8 +616,6 @@ impl SessionActor {
                     return TurnStepOutcome::StopActor;
                 }
 
-                let outbound_prompt =
-                    crate::mentions::expand_prompt_mentions(&self.workspace, &prompt).await;
                 let turn_messages = vec![Message::User {
                     content: outbound_prompt,
                 }];

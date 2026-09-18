@@ -53,6 +53,7 @@ async fn lists_inspects_finds_latest_and_deletes_mixed_v1_and_v2_sessions() {
     j_a.append(JournalPayload::UserMessage {
         turn_id: turn_a.clone(),
         content: "inspect\nworkspace A".to_string(),
+        mentions_expanded: false,
     })
     .await
     .expect("append user");
@@ -124,6 +125,7 @@ async fn open_existing_inserts_newline_before_appending_to_unterminated_journal(
         .append(JournalPayload::UserMessage {
             turn_id: turn_id.clone(),
             content: "hello".to_string(),
+            mentions_expanded: false,
         })
         .await
         .expect("append user message");
@@ -169,6 +171,7 @@ async fn partial_write_rolls_back_and_unrecoverable_rollback_poisons_journal() {
         .append(JournalPayload::UserMessage {
             turn_id: TurnId::parse("t-fail").expect("turn"),
             content: "will fail partway".to_string(),
+            mentions_expanded: false,
         })
         .await
         .unwrap_err();
@@ -184,6 +187,7 @@ async fn partial_write_rolls_back_and_unrecoverable_rollback_poisons_journal() {
         .append(JournalPayload::UserMessage {
             turn_id: ok_turn.clone(),
             content: "recovered append".to_string(),
+            mentions_expanded: false,
         })
         .await
         .expect("append after rollback must succeed");
@@ -453,6 +457,7 @@ async fn replays_legacy_flat_thinking_and_ordered_multi_block_thinking_journals(
     j.append(JournalPayload::UserMessage {
         turn_id: turn_id.clone(),
         content: "check".to_string(),
+        mentions_expanded: false,
     })
     .await
     .expect("append user");
