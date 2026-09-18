@@ -400,3 +400,241 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
         Message::User { content } if content == "first prompt"
     )));
 }
+
+#[tokio::test]
+async fn compaction_strips_pre_compaction_thinking_signatures_live_and_on_resume() {
+    use oops_proto::ThinkingBlock;
+
+    struct SignedThinkingProvider {
+        seen: Mutex<Vec<CompletionRequest>>,
+        step: Mutex<usize>,
+    }
+
+    impl Provider for SignedThinkingProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let is_compaction = request.messages.last().is_some_and(|m| match m {
+                Message::User { content } => content.contains("Compact the conversation history"),
+                _ => false,
+            });
+            let n = {
+                self.seen.lock().expect("lock").push(request);
+                let mut s = self.step.lock().expect("lock");
+                *s += 1;
+                *s
+            };
+            Box::pin(async move {
+                if is_compaction {
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta(
+                            "COMPACT SUMMARY FOR ANTHROPIC".to_string(),
+                        ))
+                        .await;
+                    return Ok(());
+                }
+                let thought = format!("thought #{n}");
+                let _ = tx.send(ProviderEvent::ThinkingDelta(thought.clone())).await;
+                let _ = tx
+                    .send(ProviderEvent::ThinkingBlock(ThinkingBlock::Thinking {
+                        text: thought,
+                        signature: Some(format!("sig-{n}")),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::ThinkingBlock(ThinkingBlock::Thinking {
+                        text: String::new(),
+                        signature: Some(format!("sig-empty-{n}")),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::ThinkingBlock(ThinkingBlock::Redacted {
+                        data: format!("blob-{n}"),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::TextDelta(format!("reply #{n}")))
+                    .await;
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let ant_cfg = Config::resolve([ConfigLayer {
+        provider: Some(ProviderKind::Anthropic),
+        model: Some("claude-sonnet-4".to_string()),
+        ..ConfigLayer::default()
+    }])
+    .expect("resolve anthropic config");
+    let make_session_cfg = |resume| SessionConfig {
+        workspace_root: ws.path().to_path_buf(),
+        yolo: true,
+        config: ant_cfg.clone(),
+        sessions_dir: Some(sessions.path().to_path_buf()),
+        resume_session: resume,
+        global_instructions_path: None,
+    };
+
+    let p1 = Arc::new(SignedThinkingProvider {
+        seen: Mutex::new(Vec::new()),
+        step: Mutex::new(0),
+    });
+    let mut handle = AgentRuntime::start_session_with_provider(
+        make_session_cfg(None),
+        Arc::clone(&p1) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start");
+    let session_id = handle.session_id().clone();
+    let _ = handle.next_event().await;
+
+    for prompt in ["turn 1", "turn 2", "turn 3"] {
+        handle
+            .send(Command::SubmitPrompt {
+                prompt: prompt.to_string(),
+            })
+            .await
+            .expect("send turn");
+        while let Some(ev) = handle.next_event().await {
+            if matches!(ev, Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+    }
+
+    handle
+        .send(Command::Compact { focus: None })
+        .await
+        .expect("compact");
+    assert!(matches!(
+        handle.next_event().await,
+        Some(Event::ContextCompacted { .. })
+    ));
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 4 after compact".to_string(),
+        })
+        .await
+        .expect("send turn 4");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    {
+        let seen = p1.seen.lock().expect("lock");
+        assert_eq!(seen.len(), 5);
+        // Retained pre-compaction turns (2 & 3) in live turn 4 request must have signatures & redacted blocks stripped.
+        let turn4_assistants: Vec<&Vec<ThinkingBlock>> = seen[4]
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant {
+                    thinking_blocks, ..
+                } => Some(thinking_blocks),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turn4_assistants.len(), 2);
+        assert_eq!(
+            turn4_assistants[0],
+            &vec![ThinkingBlock::Thinking {
+                text: "thought #2".to_string(),
+                signature: None,
+            }]
+        );
+        assert_eq!(
+            turn4_assistants[1],
+            &vec![ThinkingBlock::Thinking {
+                text: "thought #3".to_string(),
+                signature: None,
+            }]
+        );
+    }
+
+    let p2 = Arc::new(SignedThinkingProvider {
+        seen: Mutex::new(Vec::new()),
+        step: Mutex::new(10),
+    });
+    let mut resumed = AgentRuntime::start_session_with_provider(
+        make_session_cfg(Some(session_id)),
+        Arc::clone(&p2) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("resume");
+    let _ = resumed.next_event().await;
+    let Some(Event::SessionHistory { items }) = resumed.next_event().await else {
+        panic!("expected SessionHistory");
+    };
+    assert!(items.iter().any(|item| matches!(
+        item,
+        HistoryItem::Thinking { content } if content == "thought #2"
+    )));
+
+    resumed
+        .send(Command::SubmitPrompt {
+            prompt: "turn 5 resumed".to_string(),
+        })
+        .await
+        .expect("send turn 5");
+    while let Some(ev) = resumed.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    resumed.shutdown().await.expect("shutdown resumed");
+
+    let seen2 = p2.seen.lock().expect("lock");
+    assert_eq!(seen2.len(), 1);
+    let turn5_assistants: Vec<&Vec<ThinkingBlock>> = seen2[0]
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Assistant {
+                thinking_blocks, ..
+            } => Some(thinking_blocks),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turn5_assistants.len(), 3);
+    // Retained pre-compaction turns remain stripped on resume.
+    assert_eq!(
+        turn5_assistants[0],
+        &vec![ThinkingBlock::Thinking {
+            text: "thought #2".to_string(),
+            signature: None,
+        }]
+    );
+    assert_eq!(
+        turn5_assistants[1],
+        &vec![ThinkingBlock::Thinking {
+            text: "thought #3".to_string(),
+            signature: None,
+        }]
+    );
+    // Post-compaction turn 4 (step #5) keeps its valid signatures and redacted block.
+    assert_eq!(
+        turn5_assistants[2],
+        &vec![
+            ThinkingBlock::Thinking {
+                text: "thought #5".to_string(),
+                signature: Some("sig-5".to_string()),
+            },
+            ThinkingBlock::Thinking {
+                text: String::new(),
+                signature: Some("sig-empty-5".to_string()),
+            },
+            ThinkingBlock::Redacted {
+                data: "blob-5".to_string(),
+            },
+        ]
+    );
+}
