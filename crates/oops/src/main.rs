@@ -329,6 +329,7 @@ async fn run_headless_loop(
     let mut wrote_output = false;
     let mut succeeded = false;
     let mut cancel_sent = false;
+    let mut waiting_for_compaction = false;
 
     loop {
         tokio::select! {
@@ -404,13 +405,41 @@ async fn run_headless_loop(
                             }
                         }
                     }
-                    Event::TurnCompleted { .. } => {
+                    Event::TurnCompleted {
+                        auto_compacting, ..
+                    } => {
                         if wrote_output {
                             writeln!(stdout)?;
                             stdout.flush()?;
+                            wrote_output = false;
                         }
                         succeeded = true;
-                        break;
+                        if auto_compacting {
+                            waiting_for_compaction = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    Event::ContextCompactionStarted { .. } => {
+                        if wrote_output {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                            wrote_output = false;
+                        }
+                        writeln!(stderr, "[compact] compacting session context...")?;
+                        waiting_for_compaction = true;
+                    }
+                    Event::ContextCompacted { .. } => {
+                        writeln!(stderr, "[compact] context compacted")?;
+                        if waiting_for_compaction {
+                            break;
+                        }
+                    }
+                    Event::ContextCompactionFailed { reason, .. } => {
+                        writeln!(stderr, "oops: {reason}")?;
+                        if waiting_for_compaction {
+                            break;
+                        }
                     }
                     Event::TurnFailed { reason, .. } | Event::CommandRejected { reason } => {
                         if wrote_output {
@@ -426,8 +455,7 @@ async fn run_headless_loop(
                     | Event::ThinkingDelta { .. }
                     | Event::ToolOutputDelta { .. }
                     | Event::UsageUpdated { .. }
-                    | Event::ConfigUpdated { .. }
-                    | Event::ContextCompacted { .. } => {}
+                    | Event::ConfigUpdated { .. } => {}
                 }
             }
         }

@@ -163,6 +163,9 @@ pub enum Event {
     },
     TurnCompleted {
         turn_id: TurnId,
+        /// `true` when automatic context compaction immediately follows this turn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_compacting: bool,
     },
     TurnFailed {
         turn_id: TurnId,
@@ -177,9 +180,18 @@ pub enum Event {
         provider: ProviderKind,
         model: String,
     },
+    /// Emitted when manual (`auto: false`) or automatic (`auto: true`) context compaction begins.
+    ContextCompactionStarted {
+        auto: bool,
+    },
     /// Emitted after earlier turns are durably compacted into `summary`.
     ContextCompacted {
         summary: String,
+    },
+    /// Emitted when an in-flight context compaction fails or is cancelled.
+    ContextCompactionFailed {
+        reason: String,
+        auto: bool,
     },
 }
 
@@ -275,6 +287,49 @@ mod tests {
             }
             other => panic!("expected ApprovalRequested, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn compaction_lifecycle_events_and_turn_completed_flag_round_trip() {
+        let turn_id = TurnId::parse("turn-auto").expect("turn id");
+        let plain = Event::TurnCompleted {
+            turn_id: turn_id.clone(),
+            auto_compacting: false,
+        };
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain turn completed");
+        assert!(!plain_json.contains("auto_compacting"));
+        let decoded_plain: Event = serde_json::from_str(&plain_json).expect("deserialize plain");
+        assert_eq!(decoded_plain, plain);
+
+        let auto = Event::TurnCompleted {
+            turn_id,
+            auto_compacting: true,
+        };
+        let auto_json = serde_json::to_string(&auto).expect("serialize auto turn completed");
+        assert!(auto_json.contains("\"auto_compacting\":true"));
+        assert_eq!(
+            serde_json::from_str::<Event>(&auto_json).expect("deserialize auto"),
+            auto
+        );
+
+        let started = Event::ContextCompactionStarted { auto: true };
+        let started_json = serde_json::to_string(&started).expect("serialize started");
+        assert!(started_json.contains("\"type\":\"context_compaction_started\""));
+        assert_eq!(
+            serde_json::from_str::<Event>(&started_json).expect("deserialize started"),
+            started
+        );
+
+        let failed = Event::ContextCompactionFailed {
+            reason: "upstream timeout".to_string(),
+            auto: true,
+        };
+        let failed_json = serde_json::to_string(&failed).expect("serialize failed");
+        assert!(failed_json.contains("\"type\":\"context_compaction_failed\""));
+        assert_eq!(
+            serde_json::from_str::<Event>(&failed_json).expect("deserialize failed"),
+            failed
+        );
     }
 
     #[test]

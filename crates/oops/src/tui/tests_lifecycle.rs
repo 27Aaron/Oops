@@ -791,3 +791,78 @@ fn bash_approval_modal_renders_full_multiline_command_wraps_scrolls_and_sanitize
     assert!(sec.contains("rm -rf /"), "OSC payload hidden:\n{sec}");
     assert!(sec.contains("rm -rf /target"), "CR payload hidden:\n{sec}");
 }
+
+#[test]
+fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-auto-compact-tui"),
+        false,
+    );
+    let turn_id = TurnId::parse("turn-auto-tui").expect("turn id");
+    app.apply_agent_event(Event::TurnStarted {
+        turn_id: turn_id.clone(),
+    });
+    assert!(app.busy);
+    assert!(!app.compacting);
+
+    // Even before ContextCompactionStarted arrives, TurnCompleted { auto_compacting: true } keeps busy=true.
+    app.apply_agent_event(Event::TurnCompleted {
+        turn_id,
+        auto_compacting: true,
+    });
+    assert!(app.active_turn_id.is_none());
+    assert!(app.busy);
+    assert!(app.compacting);
+
+    let rendered = render_to_string(&mut app, 90, 12);
+    assert!(
+        rendered.contains("COMPACTING"),
+        "status bar must indicate COMPACTING:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("compacting — Ctrl+C to cancel"),
+        "composer title must indicate compaction cancel hint:\n{rendered}"
+    );
+
+    // Pressing Enter while auto-compacting must not strand the prompt in the transcript or send SubmitPrompt.
+    app.handle_paste("next prompt while compacting");
+    let transcript_len_before = app.transcript.len();
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_empty()
+    );
+    assert_eq!(app.transcript.len(), transcript_len_before);
+    assert_eq!(app.composer.text(), "next prompt while compacting");
+
+    // Ctrl+C cancels compaction instead of quitting the TUI.
+    app.apply_agent_event(Event::ContextCompactionStarted { auto: true });
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        vec![AppEffect::SendCommand(Command::CancelTurn)]
+    );
+
+    // A stray CommandRejected while compacting does not prematurely clear busy/compacting.
+    app.apply_agent_event(Event::CommandRejected {
+        reason: "context compaction is already in progress".to_string(),
+    });
+    assert!(app.busy && app.compacting);
+
+    // ContextCompactionFailed clears busy/compacting and displays the error.
+    app.apply_agent_event(Event::ContextCompactionFailed {
+        reason: "context compaction cancelled".to_string(),
+        auto: true,
+    });
+    assert!(!app.busy && !app.compacting);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Error(msg)) if msg.contains("context compaction cancelled")
+    ));
+
+    // Once idle, Ctrl+C quits normally.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        vec![AppEffect::Quit]
+    );
+}

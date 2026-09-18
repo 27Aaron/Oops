@@ -75,6 +75,7 @@ pub(super) struct AppState {
     pub(super) yolo: bool,
     pub(super) session_id: Option<SessionId>,
     pub(super) active_turn_id: Option<TurnId>,
+    pub(super) compacting: bool,
     pub(super) busy: bool,
     pub(super) retry_status: Option<String>,
     pub(super) latest_step_usage: Option<TokenUsage>,
@@ -113,6 +114,7 @@ impl AppState {
             yolo,
             session_id: None,
             active_turn_id: None,
+            compacting: false,
             busy: false,
             retry_status: None,
             latest_step_usage: None,
@@ -138,6 +140,7 @@ impl AppState {
     pub(super) fn reset_for_new_session(&mut self, initial_notice: Option<String>) {
         self.session_id = None;
         self.active_turn_id = None;
+        self.compacting = false;
         self.busy = false;
         self.retry_status = None;
         self.latest_step_usage = None;
@@ -364,10 +367,14 @@ impl AppState {
             Event::UsageUpdated { step_usage, .. } => {
                 self.latest_step_usage = Some(step_usage);
             }
-            Event::TurnCompleted { turn_id } => {
+            Event::TurnCompleted {
+                turn_id,
+                auto_compacting,
+            } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
                     self.active_turn_id = None;
-                    self.busy = false;
+                    self.compacting = auto_compacting;
+                    self.busy = auto_compacting;
                     self.retry_status = None;
                     self.approval_modal = None;
                     self.pending_approvals.clear();
@@ -376,6 +383,7 @@ impl AppState {
             Event::TurnFailed { turn_id, reason } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
                     self.active_turn_id = None;
+                    self.compacting = false;
                     self.busy = false;
                     self.retry_status = None;
                     self.approval_modal = None;
@@ -384,7 +392,7 @@ impl AppState {
                 self.transcript.push(TranscriptItem::Error(reason));
             }
             Event::CommandRejected { reason } => {
-                if self.active_turn_id.is_none() {
+                if self.active_turn_id.is_none() && !self.compacting {
                     self.busy = false;
                 }
                 self.transcript.push(TranscriptItem::Error(reason));
@@ -398,7 +406,13 @@ impl AppState {
                 )));
                 self.follow_tail = true;
             }
+            Event::ContextCompactionStarted { .. } => {
+                self.compacting = true;
+                self.busy = true;
+                self.retry_status = None;
+            }
             Event::ContextCompacted { summary } => {
+                self.compacting = false;
                 if self.active_turn_id.is_none() {
                     self.busy = false;
                 }
@@ -407,6 +421,14 @@ impl AppState {
                     summary,
                     expanded: false,
                 });
+                self.follow_tail = true;
+            }
+            Event::ContextCompactionFailed { reason, .. } => {
+                self.compacting = false;
+                if self.active_turn_id.is_none() {
+                    self.busy = false;
+                }
+                self.transcript.push(TranscriptItem::Error(reason));
                 self.follow_tail = true;
             }
         }

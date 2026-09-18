@@ -63,6 +63,8 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         (Cow::Borrowed("APPROVAL"), Color::Yellow)
     } else if let Some(retry) = &app.retry_status {
         (Cow::Borrowed(retry.as_str()), Color::Yellow)
+    } else if app.compacting {
+        (Cow::Borrowed("COMPACTING"), Color::Yellow)
     } else if app.busy {
         (Cow::Borrowed("WORKING"), Color::Cyan)
     } else {
@@ -497,7 +499,9 @@ pub(super) fn layout_composer(text: &str, cursor_byte: usize, width: usize) -> C
 }
 
 fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &ComposerLayout<'_>) {
-    let title = if app.busy {
+    let title = if app.compacting {
+        " Prompt (compacting — Ctrl+C to cancel) "
+    } else if app.busy {
         " Prompt (working — Ctrl+C to cancel) "
     } else {
         " Prompt "

@@ -11,6 +11,13 @@ use crate::journal::strip_provider_specific_signatures;
 use crate::llm::{CompletionRequest, Message, ProviderEvent};
 use crate::tools;
 
+pub(super) struct CompactionPlan {
+    request: CompletionRequest,
+    split_index: usize,
+    preserved_turn_ids: Vec<TurnId>,
+    auto: bool,
+}
+
 pub(super) struct CompactingStep {
     pub(super) cancel: CancellationToken,
     pub(super) delta_rx: mpsc::Receiver<ProviderEvent>,
@@ -18,6 +25,7 @@ pub(super) struct CompactingStep {
     pub(super) summary_buf: String,
     pub(super) split_index: usize,
     pub(super) preserved_turn_ids: Vec<TurnId>,
+    pub(super) auto: bool,
 }
 
 pub(super) fn compaction_summary_message(summary: &str) -> Message {
@@ -66,7 +74,11 @@ impl SessionActor {
         })
     }
 
-    pub(super) fn prepare_compaction(&self, focus: Option<&str>) -> Result<CompactingStep, String> {
+    pub(super) fn plan_compaction(
+        &self,
+        focus: Option<&str>,
+        auto: bool,
+    ) -> Result<CompactionPlan, String> {
         if self.active_turns.is_empty() && self.compaction_summary.is_none() {
             return Err("nothing to compact yet".to_string());
         }
@@ -102,10 +114,20 @@ impl SessionActor {
             messages,
         };
 
+        Ok(CompactionPlan {
+            request,
+            split_index,
+            preserved_turn_ids,
+            auto,
+        })
+    }
+
+    pub(super) fn spawn_compaction(&self, plan: CompactionPlan) -> CompactingStep {
         let (delta_tx, delta_rx) = mpsc::channel(PROVIDER_CHANNEL_CAPACITY);
         let step_cancel = self.cancel.child_token();
         let provider = Arc::clone(&self.provider);
         let task_cancel = step_cancel.clone();
+        let request = plan.request;
 
         let task = tokio::spawn(async move {
             provider
@@ -113,24 +135,27 @@ impl SessionActor {
                 .await
         });
 
-        Ok(CompactingStep {
+        CompactingStep {
             cancel: step_cancel,
             delta_rx,
             task,
             summary_buf: String::new(),
-            split_index,
-            preserved_turn_ids,
-        })
+            split_index: plan.split_index,
+            preserved_turn_ids: plan.preserved_turn_ids,
+            auto: plan.auto,
+        }
     }
 
     pub(super) async fn finish_compaction(&mut self, step: CompactingStep) -> bool {
+        let auto = step.auto;
         match step.task.await {
             Ok(Ok(())) => {
                 let summary = step.summary_buf.trim().to_string();
                 if summary.is_empty() {
                     return self
-                        .emit(Event::CommandRejected {
+                        .emit(Event::ContextCompactionFailed {
                             reason: "context compaction produced an empty summary".to_string(),
+                            auto,
                         })
                         .await;
                 }
@@ -145,8 +170,9 @@ impl SessionActor {
                     .await
                 {
                     return self
-                        .emit(Event::CommandRejected {
+                        .emit(Event::ContextCompactionFailed {
                             reason: format!("failed to persist context compaction: {err}"),
+                            auto,
                         })
                         .await;
                 }
@@ -159,14 +185,16 @@ impl SessionActor {
                 self.emit(Event::ContextCompacted { summary }).await
             }
             Ok(Err(err)) => {
-                self.emit(Event::CommandRejected {
+                self.emit(Event::ContextCompactionFailed {
                     reason: format!("context compaction failed: {err}"),
+                    auto,
                 })
                 .await
             }
             Err(_) => {
-                self.emit(Event::CommandRejected {
+                self.emit(Event::ContextCompactionFailed {
                     reason: "context compaction task terminated unexpectedly".to_string(),
+                    auto,
                 })
                 .await
             }

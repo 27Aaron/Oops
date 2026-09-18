@@ -481,3 +481,151 @@ fn write_approval_preview_escapes_terminal_control_sequences_without_hiding_comm
     assert!(rendered.contains("\\x1b"));
     assert!(rendered.contains("\\r"));
 }
+
+#[tokio::test]
+async fn run_headless_awaits_auto_compaction_completion_and_failure_with_pure_stdout() {
+    use oops_agent::journal_path;
+    use oops_agent::llm::Message;
+    use oops_proto::{ConfigLayer, TokenUsage};
+
+    struct HeadlessAutoCompactProvider {
+        fail_compaction: bool,
+        compaction_completed: Arc<AtomicBool>,
+    }
+
+    impl Provider for HeadlessAutoCompactProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let is_compaction = request.messages.last().is_some_and(|m| match m {
+                Message::User { content } => content.contains("Compact the conversation history"),
+                _ => false,
+            });
+            let fail_compaction = self.fail_compaction;
+            let completed_flag = Arc::clone(&self.compaction_completed);
+            Box::pin(async move {
+                if is_compaction {
+                    if fail_compaction {
+                        return Err(oops_agent::AgentError::Provider {
+                            message: "auto compact failed upstream".to_string(),
+                        });
+                    }
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta("HEADLESS COMPACTED".to_string()))
+                        .await;
+                    completed_flag.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let _ = tx
+                    .send(ProviderEvent::Usage(TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 30,
+                        ..TokenUsage::default()
+                    }))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::TextDelta("final answer".to_string()))
+                    .await;
+                Ok(())
+            })
+        }
+    }
+
+    let base =
+        std::env::temp_dir().join(format!("oops-cli-auto-compact-test-{}", std::process::id()));
+    let workspace = base.join("ws");
+    let sessions_dir = base.join("sessions");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&workspace).expect("mkdir ws");
+    std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+    let cfg = Config::resolve([ConfigLayer {
+        auto_compact_tokens: Some(100),
+        ..ConfigLayer::default()
+    }])
+    .expect("resolve config");
+
+    // 1. Auto-compaction succeeds: headless run awaits completion without aborting it.
+    let compacted_flag = Arc::new(AtomicBool::new(false));
+    let session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: workspace.clone(),
+            yolo: false,
+            config: cfg.clone(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions_dir.clone()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(HeadlessAutoCompactProvider {
+            fail_compaction: false,
+            compaction_completed: Arc::clone(&compacted_flag),
+        }),
+    )
+    .await
+    .expect("start session");
+    let session_id = session.session_id().clone();
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut ctrl_c = CtrlCListener::disabled();
+    let code = run_headless_with_session(
+        session,
+        "summarize repo".to_string(),
+        &mut stdout,
+        &mut stderr,
+        &mut ctrl_c,
+    )
+    .await
+    .expect("headless run completes");
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(compacted_flag.load(Ordering::SeqCst));
+    assert_eq!(String::from_utf8(stdout).expect("utf8"), "final answer\n");
+    let err_str = String::from_utf8(stderr).expect("utf8");
+    assert!(err_str.contains("[compact] compacting session context..."));
+    assert!(err_str.contains("[compact] context compacted"));
+    let journal_raw =
+        std::fs::read_to_string(journal_path(&sessions_dir, &session_id)).expect("journal");
+    assert!(journal_raw.contains("\"type\":\"context_compacted\""));
+    assert!(journal_raw.contains("HEADLESS COMPACTED"));
+
+    // 2. Auto-compaction failure emits diagnostic on stderr while preserving completed turn stdout/exit.
+    let fail_session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: workspace,
+            yolo: false,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions_dir),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(HeadlessAutoCompactProvider {
+            fail_compaction: true,
+            compaction_completed: Arc::new(AtomicBool::new(false)),
+        }),
+    )
+    .await
+    .expect("start failing auto-compact session");
+
+    let mut fail_out = Vec::new();
+    let mut fail_err = Vec::new();
+    let fail_code = run_headless_with_session(
+        fail_session,
+        "summarize repo".to_string(),
+        &mut fail_out,
+        &mut fail_err,
+        &mut ctrl_c,
+    )
+    .await
+    .expect("headless run exits cleanly on auto-compaction failure");
+
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(fail_code, ExitCode::SUCCESS);
+    assert_eq!(String::from_utf8(fail_out).expect("utf8"), "final answer\n");
+    assert!(String::from_utf8_lossy(&fail_err).contains("auto compact failed upstream"));
+}

@@ -112,6 +112,10 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
         })
         .await
         .expect("send compact");
+    assert_eq!(
+        handle.next_event().await,
+        Some(Event::ContextCompactionStarted { auto: false })
+    );
     let compacted_summary = match handle.next_event().await {
         Some(Event::ContextCompacted { summary }) => summary,
         other => panic!("expected ContextCompacted, got {other:?}"),
@@ -345,12 +349,24 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
         })
         .await
         .expect("send turn 2");
-    let mut saw_completed = false;
+    let mut saw_completed_auto = false;
+    let mut saw_started_auto = false;
     let mut saw_compacted = false;
     while let Some(ev) = handle.next_event().await {
         match ev {
-            Event::TurnCompleted { .. } => saw_completed = true,
+            Event::TurnCompleted {
+                auto_compacting, ..
+            } => {
+                assert!(auto_compacting);
+                saw_completed_auto = true;
+            }
+            Event::ContextCompactionStarted { auto } => {
+                assert!(auto);
+                assert!(saw_completed_auto);
+                saw_started_auto = true;
+            }
             Event::ContextCompacted { summary } => {
+                assert!(saw_started_auto);
                 assert_eq!(summary, "AUTO SUMMARY");
                 saw_compacted = true;
                 break;
@@ -358,7 +374,7 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
             _ => {}
         }
     }
-    assert!(saw_completed && saw_compacted);
+    assert!(saw_completed_auto && saw_started_auto && saw_compacted);
 
     *provider.block_compaction.lock().expect("lock") = true;
     let journal_len_before_cancel =
@@ -371,6 +387,10 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
         .send(Command::Compact { focus: None })
         .await
         .expect("start blocked compact");
+    assert_eq!(
+        handle.next_event().await,
+        Some(Event::ContextCompactionStarted { auto: false })
+    );
     provider.compaction_started.notified().await;
     handle
         .send(Command::CancelTurn)
@@ -378,7 +398,7 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
         .expect("cancel compact");
     assert!(matches!(
         handle.next_event().await,
-        Some(Event::CommandRejected { reason }) if reason.contains("cancelled")
+        Some(Event::ContextCompactionFailed { reason, auto: false }) if reason.contains("cancelled")
     ));
 
     let journal_len_after_cancel =
@@ -513,6 +533,10 @@ async fn compaction_strips_pre_compaction_thinking_signatures_live_and_on_resume
         .send(Command::Compact { focus: None })
         .await
         .expect("compact");
+    assert_eq!(
+        handle.next_event().await,
+        Some(Event::ContextCompactionStarted { auto: false })
+    );
     assert!(matches!(
         handle.next_event().await,
         Some(Event::ContextCompacted { .. })
@@ -639,4 +663,90 @@ async fn compaction_strips_pre_compaction_thinking_signatures_live_and_on_resume
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn auto_compaction_failure_emits_compaction_failed_not_command_rejected() {
+    struct FailAutoCompactProvider;
+
+    impl Provider for FailAutoCompactProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let is_compaction = request.messages.last().is_some_and(|m| match m {
+                Message::User { content } => content.contains("Compact the conversation history"),
+                _ => false,
+            });
+            Box::pin(async move {
+                if is_compaction {
+                    return Err(crate::AgentError::Provider {
+                        message: "compaction upstream 503".to_string(),
+                    });
+                }
+                let _ = tx
+                    .send(ProviderEvent::Usage(TokenUsage {
+                        input_tokens: 150,
+                        output_tokens: 50,
+                        ..TokenUsage::default()
+                    }))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::TextDelta("turn reply".to_string()))
+                    .await;
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let mut handle = AgentRuntime::start_session_with_provider(
+        test_config(ws.path(), sessions.path(), Some(100)),
+        Arc::new(FailAutoCompactProvider),
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "trigger auto compact".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut saw_completed_auto = false;
+    let mut saw_started_auto = false;
+    let mut saw_failed_auto = false;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::CommandRejected { reason } => {
+                panic!("auto-compaction failure must not emit CommandRejected: {reason}");
+            }
+            Event::TurnCompleted {
+                auto_compacting, ..
+            } => {
+                assert!(auto_compacting);
+                saw_completed_auto = true;
+            }
+            Event::ContextCompactionStarted { auto } => {
+                assert!(auto);
+                assert!(saw_completed_auto);
+                saw_started_auto = true;
+            }
+            Event::ContextCompactionFailed { reason, auto } => {
+                assert!(auto);
+                assert!(saw_started_auto);
+                assert!(reason.contains("compaction upstream 503"));
+                saw_failed_auto = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_completed_auto && saw_started_auto && saw_failed_auto);
+    handle.shutdown().await.expect("shutdown");
 }
