@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{EntryId, ProviderKind, SessionId, ToolCallId, TurnId};
 
@@ -8,6 +8,21 @@ pub struct RecordedToolCall {
     pub id: ToolCallId,
     pub name: String,
     pub arguments_json: String,
+}
+
+/// Ordered extended-thinking block persisted in a session journal and replayed to providers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ThinkingBlock {
+    Thinking {
+        #[serde(default)]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    Redacted {
+        data: String,
+    },
 }
 
 /// Append-only JSONL node in a session journal.
@@ -20,8 +35,8 @@ pub struct JournalEntry {
     pub payload: JournalPayload,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum JournalPayload {
     SessionCreated {
         session_id: SessionId,
@@ -42,14 +57,9 @@ pub enum JournalPayload {
     AssistantMessage {
         turn_id: TurnId,
         content: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        thinking: Option<String>,
-        /// Provider cryptographic signature authenticating `thinking` for replay.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        thinking_signature: Option<String>,
-        /// Opaque redacted thinking blocks preserved for signed provider replay.
+        /// Ordered thinking and redacted thinking blocks preserved for signed provider replay.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        redacted_thinking: Vec<String>,
+        thinking_blocks: Vec<ThinkingBlock>,
         #[serde(default)]
         tool_calls: Vec<RecordedToolCall>,
     },
@@ -79,6 +89,154 @@ pub enum JournalPayload {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum RawJournalPayload {
+    SessionCreated {
+        session_id: SessionId,
+        model: String,
+        #[serde(default)]
+        provider: Option<ProviderKind>,
+        #[serde(default)]
+        workspace_root: Option<String>,
+        #[serde(default)]
+        created_at_epoch_secs: Option<u64>,
+    },
+    UserMessage {
+        turn_id: TurnId,
+        content: String,
+    },
+    AssistantMessage {
+        turn_id: TurnId,
+        content: String,
+        #[serde(default)]
+        thinking_blocks: Vec<ThinkingBlock>,
+        #[serde(default)]
+        thinking: Option<String>,
+        #[serde(default)]
+        thinking_signature: Option<String>,
+        #[serde(default)]
+        redacted_thinking: Vec<String>,
+        #[serde(default)]
+        tool_calls: Vec<RecordedToolCall>,
+    },
+    ToolResult {
+        turn_id: TurnId,
+        tool_call_id: ToolCallId,
+        tool_name: String,
+        ok: bool,
+        output: String,
+    },
+    TurnCompleted {
+        turn_id: TurnId,
+    },
+    TurnFailed {
+        turn_id: TurnId,
+        reason: String,
+    },
+    ConfigChanged {
+        provider: ProviderKind,
+        model: String,
+    },
+    ContextCompacted {
+        summary: String,
+        #[serde(default)]
+        preserved_turn_ids: Vec<TurnId>,
+    },
+}
+
+impl From<RawJournalPayload> for JournalPayload {
+    fn from(raw: RawJournalPayload) -> Self {
+        match raw {
+            RawJournalPayload::SessionCreated {
+                session_id,
+                model,
+                provider,
+                workspace_root,
+                created_at_epoch_secs,
+            } => Self::SessionCreated {
+                session_id,
+                model,
+                provider,
+                workspace_root,
+                created_at_epoch_secs,
+            },
+            RawJournalPayload::UserMessage { turn_id, content } => {
+                Self::UserMessage { turn_id, content }
+            }
+            RawJournalPayload::AssistantMessage {
+                turn_id,
+                content,
+                thinking_blocks,
+                thinking,
+                thinking_signature,
+                redacted_thinking,
+                tool_calls,
+            } => {
+                let resolved_blocks = if !thinking_blocks.is_empty() {
+                    thinking_blocks
+                } else {
+                    let mut migrated = Vec::new();
+                    if let Some(text) = thinking.filter(|t| !t.is_empty()) {
+                        migrated.push(ThinkingBlock::Thinking {
+                            text,
+                            signature: thinking_signature.filter(|s| !s.is_empty()),
+                        });
+                    }
+                    for data in redacted_thinking {
+                        if !data.is_empty() {
+                            migrated.push(ThinkingBlock::Redacted { data });
+                        }
+                    }
+                    migrated
+                };
+                Self::AssistantMessage {
+                    turn_id,
+                    content,
+                    thinking_blocks: resolved_blocks,
+                    tool_calls,
+                }
+            }
+            RawJournalPayload::ToolResult {
+                turn_id,
+                tool_call_id,
+                tool_name,
+                ok,
+                output,
+            } => Self::ToolResult {
+                turn_id,
+                tool_call_id,
+                tool_name,
+                ok,
+                output,
+            },
+            RawJournalPayload::TurnCompleted { turn_id } => Self::TurnCompleted { turn_id },
+            RawJournalPayload::TurnFailed { turn_id, reason } => {
+                Self::TurnFailed { turn_id, reason }
+            }
+            RawJournalPayload::ConfigChanged { provider, model } => {
+                Self::ConfigChanged { provider, model }
+            }
+            RawJournalPayload::ContextCompacted {
+                summary,
+                preserved_turn_ids,
+            } => Self::ContextCompacted {
+                summary,
+                preserved_turn_ids,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JournalPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        RawJournalPayload::deserialize(deserializer).map(Into::into)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,9 +249,15 @@ mod tests {
             payload: JournalPayload::AssistantMessage {
                 turn_id: TurnId::parse("turn-1").expect("valid turn id"),
                 content: String::new(),
-                thinking: Some("step by step".to_string()),
-                thinking_signature: Some("sig_abc".to_string()),
-                redacted_thinking: vec!["opaque_1".to_string()],
+                thinking_blocks: vec![
+                    ThinkingBlock::Redacted {
+                        data: "opaque_1".to_string(),
+                    },
+                    ThinkingBlock::Thinking {
+                        text: "step by step".to_string(),
+                        signature: Some("sig_abc".to_string()),
+                    },
+                ],
                 tool_calls: vec![RecordedToolCall {
                     id: ToolCallId::parse("call-1").expect("valid call id"),
                     name: "read".to_string(),
@@ -105,6 +269,7 @@ mod tests {
         let json = serde_json::to_string(&entry).expect("serialize journal entry");
         assert!(json.contains("\"parent_id\":\"entry-1\""));
         assert!(json.contains("\"type\":\"assistant_message\""));
+        assert!(json.contains("\"thinking_blocks\""));
 
         let decoded: JournalEntry = serde_json::from_str(&json).expect("deserialize journal entry");
         assert_eq!(decoded, entry);
@@ -131,13 +296,35 @@ mod tests {
         assert!(matches!(
             decoded.payload,
             JournalPayload::AssistantMessage {
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking,
+                thinking_blocks,
                 tool_calls,
                 ..
-            } if tool_calls.is_empty() && redacted_thinking.is_empty()
+            } if tool_calls.is_empty() && thinking_blocks.is_empty()
         ));
+
+        let legacy_flat_thinking = r#"{"id":"e3","parent_id":"e2","payload":{"type":"assistant_message","turn_id":"t1","content":"done","thinking":"plan first","thinking_signature":"sig-legacy","redacted_thinking":["blob-a","blob-b"],"tool_calls":[]}}"#;
+        let decoded_flat: JournalEntry = serde_json::from_str(legacy_flat_thinking)
+            .expect("deserialize legacy flat thinking fields");
+        assert_eq!(
+            decoded_flat.payload,
+            JournalPayload::AssistantMessage {
+                turn_id: TurnId::parse("t1").expect("turn id"),
+                content: "done".to_string(),
+                thinking_blocks: vec![
+                    ThinkingBlock::Thinking {
+                        text: "plan first".to_string(),
+                        signature: Some("sig-legacy".to_string()),
+                    },
+                    ThinkingBlock::Redacted {
+                        data: "blob-a".to_string(),
+                    },
+                    ThinkingBlock::Redacted {
+                        data: "blob-b".to_string(),
+                    },
+                ],
+                tool_calls: Vec::new(),
+            }
+        );
     }
 
     #[test]
@@ -147,5 +334,8 @@ mod tests {
 
         let raw_payload = r#"{"id":"e1","parent_id":null,"payload":{"type":"turn_completed","turn_id":"t1","extra":1}}"#;
         assert!(serde_json::from_str::<JournalEntry>(raw_payload).is_err());
+
+        let raw_block = r#"{"id":"e1","parent_id":null,"payload":{"type":"assistant_message","turn_id":"t1","content":"x","thinking_blocks":[{"type":"thinking","text":"t","extra":1}]}}"#;
+        assert!(serde_json::from_str::<JournalEntry>(raw_block).is_err());
     }
 }

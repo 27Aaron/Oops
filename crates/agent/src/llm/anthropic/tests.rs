@@ -21,9 +21,7 @@ fn sample_request() -> CompletionRequest {
             },
             Message::Assistant {
                 content: String::new(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
+                thinking_blocks: Vec::new(),
                 tool_calls: vec![
                     ToolCallRequest {
                         id: ToolCallId::parse("toolu_1").expect("id"),
@@ -174,9 +172,7 @@ async fn coerces_non_object_tool_input_avoids_empty_text_and_errors_on_max_token
             },
             Message::Assistant {
                 content: String::new(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
+                thinking_blocks: Vec::new(),
                 tool_calls: Vec::new(),
             },
             Message::User {
@@ -184,9 +180,7 @@ async fn coerces_non_object_tool_input_avoids_empty_text_and_errors_on_max_token
             },
             Message::Assistant {
                 content: String::new(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
+                thinking_blocks: Vec::new(),
                 tool_calls: vec![ToolCallRequest {
                     id: ToolCallId::parse("toolu_bad").expect("id"),
                     name: "read".to_string(),
@@ -410,9 +404,15 @@ async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_t
             },
             Message::Assistant {
                 content: "using tool".to_string(),
-                thinking: Some("plan first".to_string()),
-                thinking_signature: Some("sig-valid-123".to_string()),
-                redacted_thinking: vec!["opaque-blob".to_string()],
+                thinking_blocks: vec![
+                    ThinkingBlock::Thinking {
+                        text: "plan first".to_string(),
+                        signature: Some("sig-valid-123".to_string()),
+                    },
+                    ThinkingBlock::Redacted {
+                        data: "opaque-blob".to_string(),
+                    },
+                ],
                 tool_calls: vec![],
             },
             Message::User {
@@ -420,9 +420,10 @@ async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_t
             },
             Message::Assistant {
                 content: "cross-provider reply".to_string(),
-                thinking: Some("openai thought without signature".to_string()),
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
+                thinking_blocks: vec![ThinkingBlock::Thinking {
+                    text: "openai thought without signature".to_string(),
+                    signature: None,
+                }],
                 tool_calls: vec![],
             },
             Message::User {
@@ -485,11 +486,206 @@ async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_t
         events,
         vec![
             ProviderEvent::ThinkingDelta("analyze ".to_string()),
-            ProviderEvent::ThinkingSignature("sig_part1".to_string()),
-            ProviderEvent::RedactedThinking("enc_blob".to_string()),
             ProviderEvent::TextDelta("answer".to_string()),
+            ProviderEvent::ThinkingBlock(ThinkingBlock::Thinking {
+                text: "analyze ".to_string(),
+                signature: Some("sig_part1".to_string()),
+            }),
+            ProviderEvent::ThinkingBlock(ThinkingBlock::Redacted {
+                data: "enc_blob".to_string(),
+            }),
         ]
     );
+}
+
+#[tokio::test]
+async fn preserves_redacted_before_thinking_and_multiple_thinking_blocks_without_concatenation() {
+    let redacted_first_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"enc_first\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"after redaction\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_after\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_r1\",\"name\":\"read\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let (ep, _, srv) =
+        spawn_single_response_server("/v1/messages", vec![redacted_first_sse], false, None).await;
+    let provider =
+        AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024).expect("p");
+    let (tx, mut rx) = mpsc::channel(16);
+    provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .expect("stream redacted-first");
+    srv.await.expect("join");
+
+    let mut streamed_blocks = Vec::new();
+    let mut streamed_calls = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            ProviderEvent::ThinkingBlock(b) => streamed_blocks.push(b),
+            ProviderEvent::ToolCall(tc) => streamed_calls.push(tc),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        streamed_blocks,
+        vec![
+            ThinkingBlock::Redacted {
+                data: "enc_first".to_string(),
+            },
+            ThinkingBlock::Thinking {
+                text: "after redaction".to_string(),
+                signature: Some("sig_after".to_string()),
+            },
+        ]
+    );
+    assert_eq!(streamed_calls.len(), 1);
+
+    let replay_redacted_first = CompletionRequest {
+        model: "claude-sonnet-4".to_string(),
+        system_prompt: "stable".to_string(),
+        tools: tools::catalog(),
+        reasoning_effort: Some(ReasoningEffort::Medium),
+        messages: vec![
+            Message::User {
+                content: "inspect".to_string(),
+            },
+            Message::Assistant {
+                content: String::new(),
+                thinking_blocks: streamed_blocks,
+                tool_calls: streamed_calls,
+            },
+            Message::Tool {
+                tool_call_id: ToolCallId::parse("toolu_r1").expect("id"),
+                ok: true,
+                content: "1| ok\n".to_string(),
+            },
+        ],
+    };
+    let wire_rf = build_wire_request(&replay_redacted_first).expect("wire rf");
+    let json_rf = serde_json::to_value(&wire_rf).expect("json rf");
+    let blocks_rf = json_rf["messages"][1]["content"]
+        .as_array()
+        .expect("assistant blocks");
+    assert_eq!(blocks_rf.len(), 3);
+    assert_eq!(blocks_rf[0]["type"], "redacted_thinking");
+    assert_eq!(blocks_rf[0]["data"], "enc_first");
+    assert_eq!(blocks_rf[1]["type"], "thinking");
+    assert_eq!(blocks_rf[1]["thinking"], "after redaction");
+    assert_eq!(blocks_rf[1]["signature"], "sig_after");
+    assert_eq!(blocks_rf[2]["type"], "tool_use");
+
+    let multi_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first \"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"thought\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_1a\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"_1b\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"mid_blob\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second thought\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_2\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let (ep, _, srv) =
+        spawn_single_response_server("/v1/messages", vec![multi_sse], false, None).await;
+    let provider =
+        AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024).expect("p");
+    let (tx, mut rx) = mpsc::channel(16);
+    provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .expect("stream multi-block");
+    srv.await.expect("join");
+
+    let mut deltas = Vec::new();
+    let mut blocks = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            ProviderEvent::ThinkingDelta(d) => deltas.push(d),
+            ProviderEvent::ThinkingBlock(b) => blocks.push(b),
+            _ => {}
+        }
+    }
+    assert_eq!(deltas, vec!["first ", "thought", "second thought"]);
+    assert_eq!(
+        blocks,
+        vec![
+            ThinkingBlock::Thinking {
+                text: "first thought".to_string(),
+                signature: Some("sig_1a_1b".to_string()),
+            },
+            ThinkingBlock::Redacted {
+                data: "mid_blob".to_string(),
+            },
+            ThinkingBlock::Thinking {
+                text: "second thought".to_string(),
+                signature: Some("sig_2".to_string()),
+            },
+        ]
+    );
+
+    let replay_multi = CompletionRequest {
+        model: "claude-sonnet-4".to_string(),
+        system_prompt: "stable".to_string(),
+        tools: tools::catalog(),
+        reasoning_effort: Some(ReasoningEffort::Medium),
+        messages: vec![
+            Message::User {
+                content: "step 1".to_string(),
+            },
+            Message::Assistant {
+                content: "reply".to_string(),
+                thinking_blocks: blocks,
+                tool_calls: Vec::new(),
+            },
+            Message::User {
+                content: "step 2".to_string(),
+            },
+        ],
+    };
+    let wire_multi = build_wire_request(&replay_multi).expect("wire multi");
+    let json_multi = serde_json::to_value(&wire_multi).expect("json multi");
+    let out_blocks = json_multi["messages"][1]["content"]
+        .as_array()
+        .expect("multi blocks");
+    assert_eq!(out_blocks.len(), 4);
+    assert_eq!(out_blocks[0]["type"], "thinking");
+    assert_eq!(out_blocks[0]["thinking"], "first thought");
+    assert_eq!(out_blocks[0]["signature"], "sig_1a_1b");
+    assert_eq!(out_blocks[1]["type"], "redacted_thinking");
+    assert_eq!(out_blocks[1]["data"], "mid_blob");
+    assert_eq!(out_blocks[2]["type"], "thinking");
+    assert_eq!(out_blocks[2]["thinking"], "second thought");
+    assert_eq!(out_blocks[2]["signature"], "sig_2");
+    assert_eq!(out_blocks[3]["type"], "text");
 }
 
 #[tokio::test]

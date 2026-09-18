@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use oops_proto::{
     Command, Config, ConfigLayer, Event, ProviderKind, ProviderProfileLayer, SecretString,
+    ThinkingBlock,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -39,10 +40,15 @@ impl Provider for CaptureProvider {
                     .send(ProviderEvent::ThinkingDelta("plan".to_string()))
                     .await;
                 let _ = tx
-                    .send(ProviderEvent::ThinkingSignature("sig-ant-1".to_string()))
+                    .send(ProviderEvent::ThinkingBlock(ThinkingBlock::Thinking {
+                        text: "plan".to_string(),
+                        signature: Some("sig-ant-1".to_string()),
+                    }))
                     .await;
                 let _ = tx
-                    .send(ProviderEvent::RedactedThinking("blob-1".to_string()))
+                    .send(ProviderEvent::ThinkingBlock(ThinkingBlock::Redacted {
+                        data: "blob-1".to_string(),
+                    }))
                     .await;
             }
             let _ = tx.send(ProviderEvent::TextDelta("ok".to_string())).await;
@@ -163,15 +169,17 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].model, "claude-sonnet-4");
         assert_eq!(seen[1].model, "gpt-5");
-        assert!(matches!(
-            &seen[1].messages[1],
+        assert_eq!(
+            seen[1].messages[1],
             Message::Assistant {
-                thinking: Some(t),
-                thinking_signature: None,
-                redacted_thinking,
-                ..
-            } if t == "plan" && redacted_thinking.is_empty()
-        ));
+                content: "ok".to_string(),
+                thinking_blocks: vec![ThinkingBlock::Thinking {
+                    text: "plan".to_string(),
+                    signature: None,
+                }],
+                tool_calls: Vec::new(),
+            }
+        );
     }
 
     let raw = std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
@@ -220,13 +228,15 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
     resumed.shutdown().await.expect("shutdown resumed");
     let seen2 = p2.seen.lock().expect("lock");
     assert_eq!(seen2[0].model, "gpt-5");
-    assert!(matches!(
-        &seen2[0].messages[1],
+    assert_eq!(
+        seen2[0].messages[1],
         Message::Assistant {
-            thinking: Some(t),
-            thinking_signature: None,
-            redacted_thinking,
-            ..
-        } if t == "plan" && redacted_thinking.is_empty()
-    ));
+            content: "ok".to_string(),
+            thinking_blocks: vec![ThinkingBlock::Thinking {
+                text: "plan".to_string(),
+                signature: None,
+            }],
+            tool_calls: Vec::new(),
+        }
+    );
 }

@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oops_proto::{
-    EntryId, HistoryItem, JournalEntry, JournalPayload, ProviderKind, SessionId, ToolKind, TurnId,
+    EntryId, HistoryItem, JournalEntry, JournalPayload, ProviderKind, SessionId, ThinkingBlock,
+    ToolKind, TurnId,
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
 use crate::AgentError;
-use crate::llm::{Message, ToolCallRequest};
+use crate::llm::{Message, ToolCallRequest, strip_thinking_signatures};
 
 const PROMPT_PREVIEW_CHARS: usize = 80;
 
@@ -74,6 +75,12 @@ pub(crate) struct SessionJournal {
 pub(crate) struct CompletedTurn {
     pub(crate) turn_id: TurnId,
     pub(crate) messages: Vec<Message>,
+}
+
+pub(crate) fn strip_provider_specific_signatures(turns: &mut [CompletedTurn]) {
+    for turn in turns {
+        strip_thinking_signatures(&mut turn.messages);
+    }
 }
 
 pub(crate) struct JournalReplay {
@@ -407,9 +414,7 @@ fn parse_and_replay(
             JournalPayload::AssistantMessage {
                 turn_id,
                 content,
-                thinking,
-                thinking_signature,
-                redacted_thinking,
+                thinking_blocks,
                 tool_calls,
             } => {
                 let calls = tool_calls
@@ -421,10 +426,14 @@ fn parse_and_replay(
                     })
                     .collect();
                 let (msgs, items) = pending.entry(turn_id).or_default();
-                if let Some(thought) = thinking.as_ref().filter(|s| !s.is_empty()) {
-                    items.push(HistoryItem::Thinking {
-                        content: thought.clone(),
-                    });
+                for block in &thinking_blocks {
+                    if let ThinkingBlock::Thinking { text, .. } = block
+                        && !text.is_empty()
+                    {
+                        items.push(HistoryItem::Thinking {
+                            content: text.clone(),
+                        });
+                    }
                 }
                 if !content.is_empty() {
                     items.push(HistoryItem::Assistant {
@@ -433,9 +442,7 @@ fn parse_and_replay(
                 }
                 msgs.push(Message::Assistant {
                     content,
-                    thinking,
-                    thinking_signature,
-                    redacted_thinking,
+                    thinking_blocks,
                     tool_calls: calls,
                 });
             }
@@ -481,19 +488,7 @@ fn parse_and_replay(
             }
             JournalPayload::ConfigChanged { provider, model } => {
                 if active_provider != Some(provider) {
-                    for turn in &mut active_turns {
-                        for msg in &mut turn.messages {
-                            if let Message::Assistant {
-                                thinking_signature,
-                                redacted_thinking,
-                                ..
-                            } = msg
-                            {
-                                *thinking_signature = None;
-                                redacted_thinking.clear();
-                            }
-                        }
-                    }
+                    strip_provider_specific_signatures(&mut active_turns);
                     active_provider = Some(provider);
                 }
                 last_config_change = Some((provider, model));

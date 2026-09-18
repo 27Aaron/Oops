@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use oops_proto::{Config, ReasoningEffort, SecretString, TokenUsage, ToolCallId};
+use oops_proto::{Config, ReasoningEffort, SecretString, ThinkingBlock, TokenUsage, ToolCallId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -83,6 +83,8 @@ impl AnthropicProvider {
             tx: tx.clone(),
             cancel: cancel.clone(),
             stop_reason: None,
+            partial_thinking: BTreeMap::new(),
+            last_thinking_index: None,
             partial_calls: BTreeMap::new(),
             uncached_input_tokens: 0,
             cache_read_tokens: 0,
@@ -130,6 +132,11 @@ impl Provider for AnthropicProvider {
     }
 }
 
+enum PartialThinkingBlock {
+    Thinking { text: String, signature: String },
+    Redacted { data: String },
+}
+
 #[derive(Default)]
 struct PartialToolUse {
     id: String,
@@ -142,6 +149,8 @@ struct AnthropicSseDecoder {
     tx: mpsc::Sender<ProviderEvent>,
     cancel: CancellationToken,
     stop_reason: Option<String>,
+    partial_thinking: BTreeMap<usize, PartialThinkingBlock>,
+    last_thinking_index: Option<usize>,
     partial_calls: BTreeMap<usize, PartialToolUse>,
     uncached_input_tokens: u64,
     cache_read_tokens: u64,
@@ -151,6 +160,13 @@ struct AnthropicSseDecoder {
 }
 
 impl AnthropicSseDecoder {
+    fn next_thinking_index(&self) -> usize {
+        self.partial_thinking
+            .keys()
+            .next_back()
+            .map_or(0, |last| last.saturating_add(1))
+    }
+
     fn record_usage(&mut self, usage: &WireAnthropicUsage) {
         if let Some(v) = usage.input_tokens {
             self.uncached_input_tokens = v;
@@ -228,16 +244,34 @@ impl SseDecoder for AnthropicSseDecoder {
                                 entry.initial_input_json = Some(serialized);
                             }
                         }
+                        "thinking" => {
+                            let idx = event.index.unwrap_or_else(|| self.next_thinking_index());
+                            self.last_thinking_index = Some(idx);
+                            let initial_text = block.thinking.unwrap_or_default();
+                            let initial_sig = block.signature.unwrap_or_default();
+                            if !initial_text.is_empty() {
+                                send_event(
+                                    &self.tx,
+                                    &self.cancel,
+                                    ProviderEvent::ThinkingDelta(initial_text.clone()),
+                                )
+                                .await?;
+                            }
+                            self.partial_thinking.insert(
+                                idx,
+                                PartialThinkingBlock::Thinking {
+                                    text: initial_text,
+                                    signature: initial_sig,
+                                },
+                            );
+                        }
                         "redacted_thinking" => {
                             if let Some(data) = block.data
                                 && !data.is_empty()
                             {
-                                send_event(
-                                    &self.tx,
-                                    &self.cancel,
-                                    ProviderEvent::RedactedThinking(data),
-                                )
-                                .await?;
+                                let idx = event.index.unwrap_or_else(|| self.next_thinking_index());
+                                self.partial_thinking
+                                    .insert(idx, PartialThinkingBlock::Redacted { data });
                             }
                         }
                         _ => {}
@@ -259,6 +293,21 @@ impl SseDecoder for AnthropicSseDecoder {
                             if let Some(thinking) = delta.thinking
                                 && !thinking.is_empty()
                             {
+                                let idx = event
+                                    .index
+                                    .unwrap_or_else(|| self.last_thinking_index.unwrap_or(0));
+                                self.last_thinking_index = Some(idx);
+                                match self.partial_thinking.entry(idx).or_insert_with(|| {
+                                    PartialThinkingBlock::Thinking {
+                                        text: String::new(),
+                                        signature: String::new(),
+                                    }
+                                }) {
+                                    PartialThinkingBlock::Thinking { text, .. } => {
+                                        text.push_str(&thinking);
+                                    }
+                                    PartialThinkingBlock::Redacted { .. } => {}
+                                }
                                 send_event(
                                     &self.tx,
                                     &self.cancel,
@@ -271,12 +320,21 @@ impl SseDecoder for AnthropicSseDecoder {
                             if let Some(sig) = delta.signature
                                 && !sig.is_empty()
                             {
-                                send_event(
-                                    &self.tx,
-                                    &self.cancel,
-                                    ProviderEvent::ThinkingSignature(sig),
-                                )
-                                .await?;
+                                let idx = event
+                                    .index
+                                    .unwrap_or_else(|| self.last_thinking_index.unwrap_or(0));
+                                self.last_thinking_index = Some(idx);
+                                match self.partial_thinking.entry(idx).or_insert_with(|| {
+                                    PartialThinkingBlock::Thinking {
+                                        text: String::new(),
+                                        signature: String::new(),
+                                    }
+                                }) {
+                                    PartialThinkingBlock::Thinking { signature, .. } => {
+                                        signature.push_str(&sig);
+                                    }
+                                    PartialThinkingBlock::Redacted { .. } => {}
+                                }
                             }
                         }
                         Some("input_json_delta") => {
@@ -327,6 +385,27 @@ impl SseDecoder for AnthropicSseDecoder {
             return Err(AgentError::Provider {
                 message: format!("response incomplete: stop_reason={reason}"),
             });
+        }
+
+        for (_, partial) in std::mem::take(&mut self.partial_thinking) {
+            let block = match partial {
+                PartialThinkingBlock::Thinking { text, signature } => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    ThinkingBlock::Thinking {
+                        text,
+                        signature: (!signature.is_empty()).then_some(signature),
+                    }
+                }
+                PartialThinkingBlock::Redacted { data } => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    ThinkingBlock::Redacted { data }
+                }
+            };
+            send_event(&self.tx, &self.cancel, ProviderEvent::ThinkingBlock(block)).await?;
         }
 
         for (_, partial) in std::mem::take(&mut self.partial_calls) {
@@ -383,25 +462,32 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
             }
             Message::Assistant {
                 content,
-                thinking,
-                thinking_signature,
-                redacted_thinking,
+                thinking_blocks,
                 tool_calls,
             } => {
                 let mut blocks = Vec::new();
-                // Anthropic requires thinking blocks to carry a valid signature on replay; omit unsigned ones.
-                if let (Some(thought), Some(sig)) = (thinking, thinking_signature)
-                    && !thought.is_empty()
-                    && !sig.is_empty()
-                {
-                    blocks.push(WireContentBlock::Thinking {
-                        thinking: thought.clone(),
-                        signature: sig.clone(),
-                    });
-                }
-                for data in redacted_thinking {
-                    if !data.is_empty() {
-                        blocks.push(WireContentBlock::RedactedThinking { data: data.clone() });
+                // Anthropic requires thinking blocks to carry a valid signature and keep exact
+                // original block order on replay; omit unsigned thinking blocks.
+                for block in thinking_blocks {
+                    match block {
+                        ThinkingBlock::Thinking { text, signature } => {
+                            if let Some(sig) = signature
+                                && !text.is_empty()
+                                && !sig.is_empty()
+                            {
+                                blocks.push(WireContentBlock::Thinking {
+                                    thinking: text.clone(),
+                                    signature: sig.clone(),
+                                });
+                            }
+                        }
+                        ThinkingBlock::Redacted { data } => {
+                            if !data.is_empty() {
+                                blocks.push(WireContentBlock::RedactedThinking {
+                                    data: data.clone(),
+                                });
+                            }
+                        }
                     }
                 }
                 if !content.trim().is_empty() {
@@ -656,6 +742,8 @@ struct WireContentBlockStart {
     id: Option<String>,
     name: Option<String>,
     input: Option<serde_json::Value>,
+    thinking: Option<String>,
+    signature: Option<String>,
     data: Option<String>,
 }
 

@@ -387,3 +387,126 @@ async fn list_and_latest_sort_same_second_sessions_by_subsecond_mtime() {
         .expect("some latest");
     assert_eq!(latest.session_id, newer_id);
 }
+
+#[tokio::test]
+async fn replays_legacy_flat_thinking_and_ordered_multi_block_thinking_journals() {
+    let dir = tempfile::TempDir::new().expect("sessions dir");
+
+    let legacy_id = SessionId::parse("legacy-thinking").expect("id");
+    let legacy_jsonl = concat!(
+        "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"legacy-thinking\",\"model\":\"claude-sonnet-4\",\"provider\":\"anthropic\"}}\n",
+        "{\"id\":\"e2\",\"parent_id\":\"e1\",\"payload\":{\"type\":\"user_message\",\"turn_id\":\"t1\",\"content\":\"hi\"}}\n",
+        "{\"id\":\"e3\",\"parent_id\":\"e2\",\"payload\":{\"type\":\"assistant_message\",\"turn_id\":\"t1\",\"content\":\"done\",\"thinking\":\"legacy plan\",\"thinking_signature\":\"sig-old\",\"redacted_thinking\":[\"blob-old\"],\"tool_calls\":[]}}\n",
+        "{\"id\":\"e4\",\"parent_id\":\"e3\",\"payload\":{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}\n"
+    );
+    fs::write(journal_path(dir.path(), &legacy_id), legacy_jsonl)
+        .await
+        .expect("write legacy");
+
+    let (_journal, replay) = SessionJournal::open_existing(dir.path(), &legacy_id)
+        .await
+        .expect("open legacy thinking");
+    assert_eq!(replay.active_turns.len(), 1);
+    assert_eq!(
+        replay.active_turns[0].messages[1],
+        Message::Assistant {
+            content: "done".to_string(),
+            thinking_blocks: vec![
+                ThinkingBlock::Thinking {
+                    text: "legacy plan".to_string(),
+                    signature: Some("sig-old".to_string()),
+                },
+                ThinkingBlock::Redacted {
+                    data: "blob-old".to_string(),
+                },
+            ],
+            tool_calls: Vec::new(),
+        }
+    );
+    assert_eq!(
+        replay.transcript,
+        vec![
+            HistoryItem::User {
+                content: "hi".to_string(),
+            },
+            HistoryItem::Thinking {
+                content: "legacy plan".to_string(),
+            },
+            HistoryItem::Assistant {
+                content: "done".to_string(),
+            },
+        ]
+    );
+
+    let ordered_id = SessionId::parse("ordered-thinking").expect("id");
+    let ws = tempfile::TempDir::new().expect("ws");
+    let mut j = SessionJournal::create(
+        dir.path(),
+        &ordered_id,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4",
+        ws.path(),
+    )
+    .await
+    .expect("create ordered");
+    let turn_id = TurnId::parse("t-ord").expect("turn");
+    j.append(JournalPayload::UserMessage {
+        turn_id: turn_id.clone(),
+        content: "check".to_string(),
+    })
+    .await
+    .expect("append user");
+    let expected_blocks = vec![
+        ThinkingBlock::Redacted {
+            data: "enc-0".to_string(),
+        },
+        ThinkingBlock::Thinking {
+            text: "part 1".to_string(),
+            signature: Some("sig-1".to_string()),
+        },
+        ThinkingBlock::Thinking {
+            text: "part 2".to_string(),
+            signature: Some("sig-2".to_string()),
+        },
+    ];
+    j.append(JournalPayload::AssistantMessage {
+        turn_id: turn_id.clone(),
+        content: "answer".to_string(),
+        thinking_blocks: expected_blocks.clone(),
+        tool_calls: Vec::new(),
+    })
+    .await
+    .expect("append assistant");
+    j.append(JournalPayload::TurnCompleted { turn_id })
+        .await
+        .expect("append completed");
+
+    let (_reopened, replay_ord) = SessionJournal::open_existing(dir.path(), &ordered_id)
+        .await
+        .expect("reopen ordered");
+    assert_eq!(
+        replay_ord.active_turns[0].messages[1],
+        Message::Assistant {
+            content: "answer".to_string(),
+            thinking_blocks: expected_blocks,
+            tool_calls: Vec::new(),
+        }
+    );
+    assert_eq!(
+        replay_ord.transcript,
+        vec![
+            HistoryItem::User {
+                content: "check".to_string(),
+            },
+            HistoryItem::Thinking {
+                content: "part 1".to_string(),
+            },
+            HistoryItem::Thinking {
+                content: "part 2".to_string(),
+            },
+            HistoryItem::Assistant {
+                content: "answer".to_string(),
+            },
+        ]
+    );
+}
