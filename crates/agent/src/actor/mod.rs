@@ -159,12 +159,14 @@ impl SessionActor {
                                             break;
                                         }
                                     }
-                                    Some(Command::SubmitPrompt { .. })
-                                    | Some(Command::SwitchModel { .. })
-                                    | Some(Command::SwitchProvider { .. })
-                                    | Some(Command::Compact { .. }) => {
+                                    Some(
+                                        cmd @ (Command::SubmitPrompt { .. }
+                                        | Command::SwitchModel { .. }
+                                        | Command::SwitchProvider { .. }
+                                        | Command::Compact { .. }),
+                                    ) => {
                                         turn.phase = TurnPhase::Streaming(step);
-                                        if !self.reject_concurrent_prompt().await {
+                                        if !self.reject_busy_turn_command(&cmd).await {
                                             if let TurnPhase::Streaming(s) = turn.phase {
                                                 Self::abort_stream(s).await;
                                             }
@@ -285,12 +287,14 @@ impl SessionActor {
                                             break;
                                         }
                                     }
-                                    Some(Command::SubmitPrompt { .. })
-                                    | Some(Command::SwitchModel { .. })
-                                    | Some(Command::SwitchProvider { .. })
-                                    | Some(Command::Compact { .. }) => {
+                                    Some(
+                                        cmd @ (Command::SubmitPrompt { .. }
+                                        | Command::SwitchModel { .. }
+                                        | Command::SwitchProvider { .. }
+                                        | Command::Compact { .. }),
+                                    ) => {
                                         turn.phase = TurnPhase::AwaitingApproval(pending);
-                                        if !self.reject_concurrent_prompt().await {
+                                        if !self.reject_busy_turn_command(&cmd).await {
                                             break;
                                         }
                                         active_work = Some(ActiveWork::Turn(turn));
@@ -373,12 +377,14 @@ impl SessionActor {
                                             ToolRecordOutcome::ChannelClosed => break,
                                         }
                                     }
-                                    Some(Command::SubmitPrompt { .. })
-                                    | Some(Command::SwitchModel { .. })
-                                    | Some(Command::SwitchProvider { .. })
-                                    | Some(Command::Compact { .. }) => {
+                                    Some(
+                                        cmd @ (Command::SubmitPrompt { .. }
+                                        | Command::SwitchModel { .. }
+                                        | Command::SwitchProvider { .. }
+                                        | Command::Compact { .. }),
+                                    ) => {
                                         turn.phase = TurnPhase::RunningTool(running);
-                                        if !self.reject_concurrent_prompt().await {
+                                        if !self.reject_busy_turn_command(&cmd).await {
                                             if let TurnPhase::RunningTool(r) = turn.phase {
                                                 Self::abort_running_tool(r).await;
                                             }
@@ -505,16 +511,13 @@ impl SessionActor {
                                         break;
                                     }
                                 }
-                                Some(Command::SubmitPrompt { .. })
-                                | Some(Command::SwitchModel { .. })
-                                | Some(Command::SwitchProvider { .. })
-                                | Some(Command::Compact { .. }) => {
-                                    if !self
-                                        .emit(Event::CommandRejected {
-                                            reason: "context compaction is already in progress".to_string(),
-                                        })
-                                        .await
-                                    {
+                                Some(
+                                    cmd @ (Command::SubmitPrompt { .. }
+                                    | Command::SwitchModel { .. }
+                                    | Command::SwitchProvider { .. }
+                                    | Command::Compact { .. }),
+                                ) => {
+                                    if !self.reject_compacting_command(&cmd).await {
                                         Self::abort_compaction(step).await;
                                         break;
                                     }
@@ -745,9 +748,38 @@ impl SessionActor {
         }
     }
 
-    async fn reject_concurrent_prompt(&self) -> bool {
+    async fn reject_busy_turn_command(&self, command: &Command) -> bool {
+        let reason = match command {
+            Command::SwitchModel { .. } => "cannot switch model while a turn is in progress",
+            Command::SwitchProvider { .. } => "cannot switch provider while a turn is in progress",
+            Command::Compact { .. } => "cannot compact context while a turn is in progress",
+            Command::SubmitPrompt { .. }
+            | Command::ResolveApproval { .. }
+            | Command::CancelTurn => "another turn is already in progress",
+        };
         self.emit(Event::CommandRejected {
-            reason: "another turn is already in progress".to_string(),
+            reason: reason.to_string(),
+        })
+        .await
+    }
+
+    async fn reject_compacting_command(&self, command: &Command) -> bool {
+        let reason = match command {
+            Command::SubmitPrompt { .. } => {
+                "cannot submit prompt while context compaction is in progress"
+            }
+            Command::SwitchModel { .. } => {
+                "cannot switch model while context compaction is in progress"
+            }
+            Command::SwitchProvider { .. } => {
+                "cannot switch provider while context compaction is in progress"
+            }
+            Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
+                "context compaction is already in progress"
+            }
+        };
+        self.emit(Event::CommandRejected {
+            reason: reason.to_string(),
         })
         .await
     }
