@@ -92,9 +92,9 @@ impl Provider for BlockingProvider {
     }
 }
 
-fn test_session_config(sessions_dir: &Path) -> SessionConfig {
+fn test_session_config(workspace_root: &Path, sessions_dir: &Path) -> SessionConfig {
     SessionConfig {
-        workspace_root: std::env::temp_dir(),
+        workspace_root: workspace_root.to_path_buf(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
@@ -141,10 +141,11 @@ async fn start_session_rejects_missing_workspace_root() {
 
 #[tokio::test]
 async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
+    let ws = TempDir::new().expect("ws");
     let dir = TempDir::new().expect("temp dir");
     let provider1 = ScriptedProvider::ok(&["Hello", ", ", "Oops!"]);
     let mut handle = AgentRuntime::start_session_with_provider(
-        test_session_config(dir.path()),
+        test_session_config(ws.path(), dir.path()),
         provider1.clone(),
     )
     .await
@@ -213,7 +214,7 @@ async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
     ));
 
     let provider2 = ScriptedProvider::ok(&["Resumed!"]);
-    let mut resume_cfg = test_session_config(dir.path());
+    let mut resume_cfg = test_session_config(ws.path(), dir.path());
     resume_cfg.resume_session = Some(session_id.clone());
 
     let mut resumed = AgentRuntime::start_session_with_provider(resume_cfg, provider2.clone())
@@ -288,12 +289,15 @@ async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
 
 #[tokio::test]
 async fn provider_error_journals_turn_failed_and_does_not_pollute_resumed_history() {
+    let ws = TempDir::new().expect("ws");
     let dir = TempDir::new().expect("temp dir");
     let provider = ScriptedProvider::failing_after(&["hi"], "upstream closed");
-    let mut handle =
-        AgentRuntime::start_session_with_provider(test_session_config(dir.path()), provider)
-            .await
-            .expect("start session");
+    let mut handle = AgentRuntime::start_session_with_provider(
+        test_session_config(ws.path(), dir.path()),
+        provider,
+    )
+    .await
+    .expect("start session");
 
     let session_id = handle.session_id().clone();
     let _ = handle.next_event().await;
@@ -337,7 +341,7 @@ async fn provider_error_journals_turn_failed_and_does_not_pollute_resumed_histor
     handle.shutdown().await.expect("shutdown");
 
     let ok_provider = ScriptedProvider::ok(&["fresh"]);
-    let mut resume_cfg = test_session_config(dir.path());
+    let mut resume_cfg = test_session_config(ws.path(), dir.path());
     resume_cfg.resume_session = Some(session_id);
 
     let mut resumed = AgentRuntime::start_session_with_provider(resume_cfg, ok_provider.clone())
@@ -370,6 +374,7 @@ async fn provider_error_journals_turn_failed_and_does_not_pollute_resumed_histor
 
 #[tokio::test]
 async fn cancel_turn_aborts_in_flight_provider_and_journals_turn_failed() {
+    let ws = TempDir::new().expect("ws");
     let dir = TempDir::new().expect("temp dir");
     let started = Arc::new(Notify::new());
     let cancelled = Arc::new(Notify::new());
@@ -378,10 +383,12 @@ async fn cancel_turn_aborts_in_flight_provider_and_journals_turn_failed() {
         cancelled: Arc::clone(&cancelled),
     });
 
-    let mut handle =
-        AgentRuntime::start_session_with_provider(test_session_config(dir.path()), provider)
-            .await
-            .expect("start session");
+    let mut handle = AgentRuntime::start_session_with_provider(
+        test_session_config(ws.path(), dir.path()),
+        provider,
+    )
+    .await
+    .expect("start session");
 
     let session_id = handle.session_id().clone();
     let _ = handle.next_event().await;
@@ -429,9 +436,10 @@ async fn cancel_turn_aborts_in_flight_provider_and_journals_turn_failed() {
 
 #[tokio::test]
 async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data() {
+    let ws = TempDir::new().expect("ws");
     let dir = TempDir::new().expect("temp dir");
     let missing_id = SessionId::parse("sess-missing").expect("valid id");
-    let mut missing_cfg = test_session_config(dir.path());
+    let mut missing_cfg = test_session_config(ws.path(), dir.path());
     missing_cfg.resume_session = Some(missing_id.clone());
 
     let err = AgentRuntime::start_session_with_provider(missing_cfg, ScriptedProvider::ok(&[]))
@@ -448,7 +456,7 @@ async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data()
     let original_bytes = "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"sess-corrupt\",\"model\":\"m\"}}\n{not-json\n";
     std::fs::write(&corrupt_path, original_bytes).expect("write corrupt journal");
 
-    let mut corrupt_cfg = test_session_config(dir.path());
+    let mut corrupt_cfg = test_session_config(ws.path(), dir.path());
     corrupt_cfg.resume_session = Some(corrupt_id.clone());
 
     let err = AgentRuntime::start_session_with_provider(corrupt_cfg, ScriptedProvider::ok(&[]))
@@ -472,7 +480,7 @@ async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data()
     );
     std::fs::write(&broken_path, broken_bytes).expect("write broken parent journal");
 
-    let mut broken_cfg = test_session_config(dir.path());
+    let mut broken_cfg = test_session_config(ws.path(), dir.path());
     broken_cfg.resume_session = Some(broken_id.clone());
     let err = AgentRuntime::start_session_with_provider(broken_cfg, ScriptedProvider::ok(&[]))
         .await
@@ -490,7 +498,7 @@ async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data()
         "{\"id\":\"e2\",\"parent_id\":\"e2\",\"payload\":{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}\n"
     );
     std::fs::write(&self_ref_path, self_ref_bytes).expect("write self-ref journal");
-    let mut self_ref_cfg = test_session_config(dir.path());
+    let mut self_ref_cfg = test_session_config(ws.path(), dir.path());
     self_ref_cfg.resume_session = Some(self_ref_id.clone());
     let err = AgentRuntime::start_session_with_provider(self_ref_cfg, ScriptedProvider::ok(&[]))
         .await
@@ -508,7 +516,7 @@ async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data()
         "{\"id\":\"e2\",\"parent_id\":\"e1\",\"payload\":{\"type\":\"session_created\",\"session_id\":\"sess-dup-root\",\"model\":\"m\"}}\n"
     );
     std::fs::write(&dup_root_path, dup_root_bytes).expect("write dup-root journal");
-    let mut dup_root_cfg = test_session_config(dir.path());
+    let mut dup_root_cfg = test_session_config(ws.path(), dir.path());
     dup_root_cfg.resume_session = Some(dup_root_id.clone());
     let err = AgentRuntime::start_session_with_provider(dup_root_cfg, ScriptedProvider::ok(&[]))
         .await
@@ -522,6 +530,7 @@ async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data()
 
 #[tokio::test]
 async fn concurrent_prompt_emits_command_rejected_without_disrupting_active_turn() {
+    let ws = TempDir::new().expect("ws");
     let dir = TempDir::new().expect("temp dir");
     let started = Arc::new(Notify::new());
     let cancelled = Arc::new(Notify::new());
@@ -530,10 +539,12 @@ async fn concurrent_prompt_emits_command_rejected_without_disrupting_active_turn
         cancelled: Arc::clone(&cancelled),
     });
 
-    let mut handle =
-        AgentRuntime::start_session_with_provider(test_session_config(dir.path()), provider)
-            .await
-            .expect("start session");
+    let mut handle = AgentRuntime::start_session_with_provider(
+        test_session_config(ws.path(), dir.path()),
+        provider,
+    )
+    .await
+    .expect("start session");
     let _ = handle.next_event().await;
 
     handle
@@ -733,9 +744,10 @@ async fn session_tracks_latest_step_and_cumulative_token_usage() {
         }
     }
 
+    let ws = TempDir::new().expect("ws");
     let sessions = TempDir::new().expect("sessions");
     let mut handle = AgentRuntime::start_session_with_provider(
-        test_session_config(sessions.path()),
+        test_session_config(ws.path(), sessions.path()),
         Arc::new(UsageProvider {
             step: std::sync::atomic::AtomicUsize::new(0),
         }),
@@ -820,12 +832,13 @@ async fn session_persists_and_replays_signed_thinking_blocks_across_resume() {
         }
     }
 
+    let ws = TempDir::new().expect("ws");
     let sessions = TempDir::new().expect("sessions");
     let p1 = Arc::new(ThinkingProvider {
         seen: Mutex::new(Vec::new()),
     });
     let mut s1 = AgentRuntime::start_session_with_provider(
-        test_session_config(sessions.path()),
+        test_session_config(ws.path(), sessions.path()),
         Arc::clone(&p1) as Arc<dyn Provider>,
     )
     .await
@@ -854,7 +867,7 @@ async fn session_persists_and_replays_signed_thinking_blocks_across_resume() {
     let p2 = Arc::new(ThinkingProvider {
         seen: Mutex::new(Vec::new()),
     });
-    let mut cfg = test_session_config(sessions.path());
+    let mut cfg = test_session_config(ws.path(), sessions.path());
     cfg.resume_session = Some(session_id);
     let mut s2 =
         AgentRuntime::start_session_with_provider(cfg, Arc::clone(&p2) as Arc<dyn Provider>)
