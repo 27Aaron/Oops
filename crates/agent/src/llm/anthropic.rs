@@ -390,7 +390,7 @@ impl SseDecoder for AnthropicSseDecoder {
         for (_, partial) in std::mem::take(&mut self.partial_thinking) {
             let block = match partial {
                 PartialThinkingBlock::Thinking { text, signature } => {
-                    if text.is_empty() {
+                    if text.is_empty() && signature.is_empty() {
                         continue;
                     }
                     ThinkingBlock::Thinking {
@@ -472,7 +472,6 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
                     match block {
                         ThinkingBlock::Thinking { text, signature } => {
                             if let Some(sig) = signature
-                                && !text.is_empty()
                                 && !sig.is_empty()
                             {
                                 blocks.push(WireContentBlock::Thinking {

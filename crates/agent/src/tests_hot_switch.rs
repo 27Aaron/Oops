@@ -240,3 +240,174 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         }
     );
 }
+
+#[tokio::test]
+async fn anthropic_empty_signed_thinking_replays_across_tool_step_and_resume() {
+    use oops_proto::{HistoryItem, ReasoningEffort};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let step1_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_omitted_42\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_read1\",\"name\":\"read\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let final_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+    let responses = vec![step1_sse, final_sse.clone(), final_sse];
+    let server = tokio::spawn(async move {
+        for resp in responses {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_length = 0usize;
+            let mut header_end = None;
+            while let Ok(n) = socket.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && req_buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let raw = String::from_utf8_lossy(&req_buf);
+            let body = raw.split_once("\r\n\r\n").expect("http body").1;
+            let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
+            captured_clone.lock().expect("lock").push(parsed);
+            let _ = socket.write_all(&resp).await;
+            let _ = socket.flush().await;
+        }
+    });
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::write(ws.path().join("note.txt"), "hello world\n").expect("write note");
+
+    let cfg = Config::resolve([ConfigLayer {
+        provider: Some(ProviderKind::Anthropic),
+        base_url: Some(format!("http://{addr}/v1")),
+        model: Some("claude-sonnet-4".to_string()),
+        reasoning_effort: Some(ReasoningEffort::Low),
+        max_retries: Some(0),
+        ..ConfigLayer::default()
+    }])
+    .expect("resolve config");
+
+    let mut handle = AgentRuntime::start_session(SessionConfig {
+        workspace_root: ws.path().to_path_buf(),
+        yolo: true,
+        config: cfg.clone(),
+        sessions_dir: Some(sessions.path().to_path_buf()),
+        resume_session: None,
+        global_instructions_path: None,
+    })
+    .await
+    .expect("start session");
+    let session_id = handle.session_id().clone();
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "read note.txt".to_string(),
+        })
+        .await
+        .expect("submit turn 1");
+    while let Some(ev) = handle.next_event().await {
+        assert!(!matches!(ev, Event::ThinkingDelta { .. }));
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let mut resumed = AgentRuntime::start_session(SessionConfig {
+        workspace_root: ws.path().to_path_buf(),
+        yolo: true,
+        config: cfg,
+        sessions_dir: Some(sessions.path().to_path_buf()),
+        resume_session: Some(session_id),
+        global_instructions_path: None,
+    })
+    .await
+    .expect("resume session");
+    let _ = resumed.next_event().await;
+    let Some(Event::SessionHistory { items }) = resumed.next_event().await else {
+        panic!("expected SessionHistory");
+    };
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, HistoryItem::Thinking { .. })),
+        "empty signed thinking must not produce blank HistoryItem::Thinking"
+    );
+
+    resumed
+        .send(Command::SubmitPrompt {
+            prompt: "follow up".to_string(),
+        })
+        .await
+        .expect("submit turn 2");
+    while let Some(ev) = resumed.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    resumed.shutdown().await.expect("shutdown resumed");
+    server.await.expect("server join");
+
+    let reqs = captured.lock().expect("lock");
+    assert_eq!(reqs.len(), 3);
+    for req_idx in [1usize, 2usize] {
+        let blocks = reqs[req_idx]["messages"][1]["content"]
+            .as_array()
+            .expect("assistant blocks");
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["thinking"], "");
+        assert_eq!(blocks[0]["signature"], "sig_omitted_42");
+        assert_eq!(blocks[1]["type"], "tool_use");
+    }
+}

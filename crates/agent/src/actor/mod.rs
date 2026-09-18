@@ -201,8 +201,11 @@ impl SessionActor {
                                     }
                                     Some(ProviderEvent::ThinkingBlock(block)) => {
                                         let keep = match &block {
-                                            ThinkingBlock::Thinking { text, .. } => {
+                                            ThinkingBlock::Thinking { text, signature } => {
                                                 !text.is_empty()
+                                                    || signature
+                                                        .as_deref()
+                                                        .is_some_and(|s| !s.is_empty())
                                             }
                                             ThinkingBlock::Redacted { data } => !data.is_empty(),
                                         };
