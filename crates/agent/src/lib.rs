@@ -109,7 +109,7 @@ impl AgentRuntime {
             resumed_config_notice,
         ) = match config.resume_session.clone() {
             Some(existing_id) => {
-                let (journal, replay) =
+                let (journal, mut replay) =
                     SessionJournal::open_existing(&sessions_dir, &existing_id).await?;
                 let mut config_notice = None;
                 if let Some((saved_provider, saved_model)) = replay.last_config_change
@@ -119,6 +119,9 @@ impl AgentRuntime {
                         .is_ok()
                 {
                     config_notice = Some((config.config.provider, config.config.model.clone()));
+                }
+                if replay.active_provider != Some(config.config.provider) {
+                    journal::strip_provider_specific_signatures(&mut replay.active_turns);
                 }
                 (
                     existing_id,

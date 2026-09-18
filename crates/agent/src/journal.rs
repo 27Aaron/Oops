@@ -87,6 +87,7 @@ pub(crate) struct JournalReplay {
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) transcript: Vec<HistoryItem>,
+    pub(crate) active_provider: Option<ProviderKind>,
     pub(crate) last_config_change: Option<(ProviderKind, String)>,
 }
 
@@ -522,6 +523,7 @@ fn parse_and_replay(
             compaction_summary,
             active_turns,
             transcript,
+            active_provider,
             last_config_change,
         },
     ))
