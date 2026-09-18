@@ -1,3 +1,5 @@
+mod edge_cases;
+
 use std::sync::{Arc, Mutex};
 
 use oops_proto::{Command, Config, ConfigLayer, Event, HistoryItem, ProviderKind, TokenUsage};

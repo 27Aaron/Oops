@@ -66,6 +66,8 @@ pub(crate) struct SessionJournal {
     #[cfg(test)]
     fail_on_tool_result: bool,
     #[cfg(test)]
+    fail_on_context_compacted: bool,
+    #[cfg(test)]
     inject_partial_write: bool,
     #[cfg(test)]
     inject_rollback_failure: bool,
@@ -127,6 +129,8 @@ impl SessionJournal {
             #[cfg(test)]
             fail_on_tool_result: false,
             #[cfg(test)]
+            fail_on_context_compacted: false,
+            #[cfg(test)]
             inject_partial_write: false,
             #[cfg(test)]
             inject_rollback_failure: false,
@@ -148,6 +152,11 @@ impl SessionJournal {
     #[cfg(test)]
     pub(crate) fn set_fail_on_tool_result(&mut self, fail: bool) {
         self.fail_on_tool_result = fail;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_on_context_compacted(&mut self, fail: bool) {
+        self.fail_on_context_compacted = fail;
     }
 
     pub(crate) async fn open_existing(
@@ -190,6 +199,8 @@ impl SessionJournal {
                 #[cfg(test)]
                 fail_on_tool_result: false,
                 #[cfg(test)]
+                fail_on_context_compacted: false,
+                #[cfg(test)]
                 inject_partial_write: false,
                 #[cfg(test)]
                 inject_rollback_failure: false,
@@ -213,6 +224,15 @@ impl SessionJournal {
             return Err(AgentError::JournalIo {
                 path: self.path.clone(),
                 source: std::io::Error::other("injected tool_result write failure"),
+            });
+        }
+        #[cfg(test)]
+        if self.fail_on_context_compacted
+            && matches!(payload, JournalPayload::ContextCompacted { .. })
+        {
+            return Err(AgentError::JournalIo {
+                path: self.path.clone(),
+                source: std::io::Error::other("injected context_compacted write failure"),
             });
         }
 
