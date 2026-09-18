@@ -66,6 +66,7 @@ fn cfg(workspace: &TempDir, sessions: &TempDir, yolo: bool) -> SessionConfig {
         workspace_root: workspace.path().to_path_buf(),
         yolo,
         config: Config::default(),
+        cli_overrides: Default::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: None,
         global_instructions_path: None,

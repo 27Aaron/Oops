@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use oops_agent::{
     AgentRuntime, SessionConfig, SessionHandle, SessionSummary, default_global_instructions_path,
     default_sessions_dir, delete_session, inspect_session, latest_session_for_workspace,
-    list_sessions, load_config_with_overrides,
+    list_sessions, load_config_with_override_provenance,
 };
 use oops_proto::{ApprovalDecision, ApprovalRequest, Command, Event, ProviderKind, SessionId};
 use tokio::sync::mpsc;
@@ -126,11 +126,13 @@ async fn run_cli() -> Result<ExitCode> {
         cli.session.map(SessionId::parse).transpose()?
     };
 
-    let config = load_config_with_overrides(&workspace_root, cli_provider, cli.model)?;
+    let (config, cli_overrides) =
+        load_config_with_override_provenance(&workspace_root, cli_provider, cli.model)?;
     let session_config = SessionConfig {
         workspace_root,
         yolo: cli.yolo,
         config,
+        cli_overrides,
         sessions_dir: None,
         resume_session,
         global_instructions_path: default_global_instructions_path(),

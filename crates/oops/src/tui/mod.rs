@@ -27,8 +27,8 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use oops_agent::{
-    AgentError, AgentRuntime, SessionConfig, SessionHandle, default_sessions_dir, list_sessions,
-    list_workspace_files,
+    AgentError, AgentRuntime, CliOverrides, SessionConfig, SessionHandle, default_sessions_dir,
+    list_sessions, list_workspace_files,
 };
 use oops_proto::SessionId;
 use ratatui::Terminal;
@@ -322,6 +322,7 @@ where
 {
     let mut next_config = config.clone();
     next_config.resume_session = next_resume;
+    next_config.cli_overrides = CliOverrides::default();
     match start(next_config.clone()).await {
         Ok(mut next_session) => {
             if let Err(err) = session.shutdown().await {

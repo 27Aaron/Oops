@@ -71,6 +71,7 @@ fn test_session_config(workspace: &Path, sessions_dir: &Path) -> SessionConfig {
         workspace_root: workspace.to_path_buf(),
         yolo: false,
         config: Config::default(),
+        cli_overrides: Default::default(),
         sessions_dir: Some(sessions_dir.to_path_buf()),
         resume_session: None,
         global_instructions_path: None,
