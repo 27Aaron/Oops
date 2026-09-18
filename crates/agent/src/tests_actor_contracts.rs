@@ -1,0 +1,217 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use oops_proto::{Command, Config, Event, ToolCallId};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture, ToolCallRequest};
+use crate::{AgentRuntime, CliOverrides, SessionConfig, journal_path};
+
+#[tokio::test]
+async fn max_tool_steps_fails_before_executing_or_approving_step_32_tools() {
+    struct StepCapProvider {
+        step: AtomicUsize,
+        emit_tools_on_step_32: bool,
+    }
+
+    impl Provider for StepCapProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let current = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+            let emit_tools_on_step_32 = self.emit_tools_on_step_32;
+            Box::pin(async move {
+                if current < 32 {
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse(format!("call-read-{current}")).expect("id"),
+                            name: "read".to_string(),
+                            arguments_json: r#"{"path":"seed.txt"}"#.to_string(),
+                        }))
+                        .await;
+                } else if emit_tools_on_step_32 {
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("call-write-32").expect("id"),
+                            name: "write".to_string(),
+                            arguments_json: r#"{"path":"step32.txt","content":"must not exist"}"#
+                                .to_string(),
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("call-bash-32").expect("id"),
+                            name: "bash".to_string(),
+                            arguments_json: r#"{"command":"touch bash32.txt"}"#.to_string(),
+                        }))
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta("done at step 32".to_string()))
+                        .await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    // 1. With yolo=true, step 32 tool calls must fail immediately without executing write or bash.
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::write(ws.path().join("seed.txt"), "seed\n").expect("write seed");
+
+    let mut yolo_handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: true,
+            config: Config::default(),
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(StepCapProvider {
+            step: AtomicUsize::new(0),
+            emit_tools_on_step_32: true,
+        }),
+    )
+    .await
+    .expect("start yolo session");
+    let yolo_id = yolo_handle.session_id().clone();
+    let _ = yolo_handle.next_event().await;
+
+    yolo_handle
+        .send(Command::SubmitPrompt {
+            prompt: "loop forever".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut completed_tools = 0usize;
+    let mut failed_reason = None;
+    while let Some(ev) = yolo_handle.next_event().await {
+        match ev {
+            Event::ToolCallStarted { tool_call_id, .. } => {
+                assert_ne!(tool_call_id.as_str(), "call-write-32");
+                assert_ne!(tool_call_id.as_str(), "call-bash-32");
+            }
+            Event::ToolCallCompleted { tool_call_id, .. } => {
+                assert_ne!(tool_call_id.as_str(), "call-write-32");
+                assert_ne!(tool_call_id.as_str(), "call-bash-32");
+                completed_tools += 1;
+            }
+            Event::TurnFailed { reason, .. } => {
+                failed_reason = Some(reason);
+                break;
+            }
+            Event::TurnCompleted { .. } => panic!("step 32 with tools must fail"),
+            _ => {}
+        }
+    }
+    yolo_handle.shutdown().await.expect("shutdown yolo");
+
+    assert_eq!(completed_tools, 31);
+    assert!(
+        failed_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("exceeded maximum tool steps per turn (32)"))
+    );
+    assert!(!ws.path().join("step32.txt").exists());
+    assert!(!ws.path().join("bash32.txt").exists());
+    let raw_journal =
+        std::fs::read_to_string(journal_path(sessions.path(), &yolo_id)).expect("journal");
+    assert!(!raw_journal.contains("call-write-32\",\"tool_name\":\"write\",\"ok\""));
+    assert!(!raw_journal.contains("call-bash-32\",\"tool_name\":\"bash\",\"ok\""));
+
+    // 2. With yolo=false, step 32 gated tools fail without prompting for approval.
+    let mut gated_handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(StepCapProvider {
+            step: AtomicUsize::new(0),
+            emit_tools_on_step_32: true,
+        }),
+    )
+    .await
+    .expect("start gated session");
+    let _ = gated_handle.next_event().await;
+    gated_handle
+        .send(Command::SubmitPrompt {
+            prompt: "loop gated".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut saw_failed = false;
+    while let Some(ev) = gated_handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                panic!("step 32 must fail before requesting approval: {request:?}");
+            }
+            Event::TurnFailed { reason, .. } => {
+                assert!(reason.contains("exceeded maximum tool steps per turn (32)"));
+                saw_failed = true;
+                break;
+            }
+            Event::TurnCompleted { .. } => panic!("expected TurnFailed"),
+            _ => {}
+        }
+    }
+    assert!(saw_failed);
+    gated_handle.shutdown().await.expect("shutdown gated");
+
+    // 3. Exact boundary: 31 tool steps followed by a final text answer on step 32 succeeds.
+    let mut ok_handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(StepCapProvider {
+            step: AtomicUsize::new(0),
+            emit_tools_on_step_32: false,
+        }),
+    )
+    .await
+    .expect("start boundary session");
+    let _ = ok_handle.next_event().await;
+    ok_handle
+        .send(Command::SubmitPrompt {
+            prompt: "finish at 32".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut text = String::new();
+    let mut saw_completed = false;
+    while let Some(ev) = ok_handle.next_event().await {
+        match ev {
+            Event::TextDelta { delta, .. } => text.push_str(&delta),
+            Event::TurnCompleted { .. } => {
+                saw_completed = true;
+                break;
+            }
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(saw_completed);
+    assert_eq!(text, "done at step 32");
+    ok_handle.shutdown().await.expect("shutdown ok");
+}
