@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 532" width="860" height="532" role="img" aria-label="Oops interactive TUI preview">
+  <defs>
+    <linearGradient id="win-border" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.45" />
+      <stop offset="50%" stop-color="#30363D" stop-opacity="0.9" />
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.4" />
+    </linearGradient>
+    <clipPath id="win-clip">
+      <rect x="4" y="4" width="852" height="524" rx="14" />
+    </clipPath>
+    <style>
+      .mono {
+        font-family: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+        font-size: 13px;
+      }
+      .title {
+        font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+        font-size: 12px;
+      }
+      .footer {
+        font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+        font-size: 11.5px;
+      }
+      .blink {
+        animation: cursor-blink 1.1s steps(2, start) infinite;
+      }
+      @keyframes cursor-blink {
+        0%, 49% { opacity: 1; }
+        50%, 100% { opacity: 0.15; }
+      }
+    </style>
+  </defs>
+
+  <!-- Terminal window -->
+  <g clip-path="url(#win-clip)">
+    <rect x="4" y="4" width="852" height="524" fill="#0D1117" />
+    <!-- Title bar -->
+    <rect x="4" y="4" width="852" height="34" fill="#161B22" />
+    <line x1="4" y1="38" x2="856" y2="38" stroke="#21262D" stroke-width="1" />
+    <circle cx="24" cy="21" r="5.5" fill="#FF5F56" />
+    <circle cx="42" cy="21" r="5.5" fill="#FFBD2E" />
+    <circle cx="60" cy="21" r="5.5" fill="#27C93F" />
+    <text x="430" y="25" text-anchor="middle" fill="#8B949E" class="title">oops — ~/workspace/Oops</text>
+
+    <!-- Status bar (faithful to crates/oops/src/tui/ui.rs) -->
+    <rect x="18" y="47" width="54" height="19" rx="2" fill="#22D3EE" />
+    <text x="45" y="61" text-anchor="middle" fill="#0B0F17" font-weight="700" class="mono">Oops</text>
+    <text x="80" y="61" class="mono"><tspan fill="#34D399" font-weight="700">IDLE</tspan><tspan fill="#6E7681"> | </tspan><tspan fill="#F0F6FC">anthropic:claude-sonnet-4</tspan><tspan fill="#6E7681"> | </tspan><tspan fill="#FBBF24">ctx 12.4k</tspan><tspan fill="#34D399"> (89% hit)</tspan><tspan fill="#6E7681"> | </tspan><tspan fill="#60A5FA">Oops</tspan><tspan fill="#6E7681"> | 768c02f7</tspan></text>
+
+    <!-- Transcript: User prompt -->
+    <text x="18" y="92" fill="#22D3EE" font-weight="700" class="mono">You</text>
+    <text x="18" y="110" fill="#E6EDF3" class="mono">Harden lexical path checks in @crates/agent/src/workspace.rs and run tests.</text>
+
+    <!-- Transcript: Collapsible thinking block -->
+    <text x="18" y="136" class="mono"><tspan fill="#6E7681">▸ </tspan><tspan fill="#E879F9" font-weight="700">[thinking] </tspan><tspan fill="#6E7681">12 lines (Ctrl+T to toggle)</tspan></text>
+
+    <!-- Transcript: Auto-allowed read-only tool -->
+    <text x="18" y="160" class="mono"><tspan fill="#6E7681">▸ </tspan><tspan fill="#34D399" font-weight="700">[ok] </tspan><tspan fill="#F0F6FC">grep canonicalize in crates/agent</tspan></text>
+
+    <!-- Transcript: Expanded edit with colorized unified diff -->
+    <text x="18" y="184" class="mono"><tspan fill="#6E7681">▾ </tspan><tspan fill="#34D399" font-weight="700">[ok] </tspan><tspan fill="#F0F6FC">edit crates/agent/src/workspace.rs</tspan></text>
+    <text x="30" y="202" fill="#22D3EE" class="mono">@@ -44,6 +44,9 @@ impl Workspace</text>
+    <text x="30" y="220" fill="#F87171" class="mono">-    let canonical = fs::canonicalize(&amp;candidate).await?;</text>
+    <text x="30" y="238" fill="#4ADE80" class="mono">+    reject_lexical_escape(&amp;self.root, trimmed)?;</text>
+    <text x="30" y="256" fill="#4ADE80" class="mono">+    let canonical = fs::canonicalize(&amp;candidate).await?;</text>
+
+    <!-- Transcript: Completed bash command -->
+    <text x="18" y="282" class="mono"><tspan fill="#6E7681">▸ </tspan><tspan fill="#34D399" font-weight="700">[ok] </tspan><tspan fill="#F0F6FC">bash: cargo test --locked --workspace</tspan></text>
+
+    <!-- Transcript: Assistant response -->
+    <text x="18" y="308" fill="#34D399" font-weight="700" class="mono">Oops</text>
+    <text x="18" y="326" fill="#E6EDF3" class="mono">Added lexical boundary checks before canonicalize() so outside path existence</text>
+    <text x="18" y="344" fill="#E6EDF3" class="mono">is never leaked. All workspace tests pass.</text>
+
+    <!-- Floating @path fuzzy completion popup (anchored above composer) -->
+    <rect x="18" y="362" width="468" height="76" rx="4" fill="#0F1623" stroke="#22D3EE" stroke-width="1.25" />
+    <rect x="28" y="355" width="292" height="14" fill="#0D1117" />
+    <text x="34" y="366" fill="#22D3EE" class="title">@work (Tab/Enter: insert, Esc: close)</text>
+    <rect x="24" y="374" width="456" height="19" rx="2" fill="#22D3EE" />
+    <text x="30" y="388" fill="#0B0F17" font-weight="700" class="mono">@crates/agent/src/workspace.rs</text>
+    <text x="30" y="408" fill="#E6EDF3" class="mono">@crates/agent/src/tests_tools.rs</text>
+    <text x="30" y="426" fill="#8B949E" class="mono">@crates/agent/src/tools/search.rs</text>
+
+    <!-- Prompt composer box -->
+    <rect x="18" y="446" width="824" height="48" rx="4" fill="#0D1117" stroke="#22D3EE" stroke-width="1.25" />
+    <rect x="28" y="439" width="60" height="14" fill="#0D1117" />
+    <text x="35" y="450" fill="#22D3EE" class="title">Prompt</text>
+    <text x="30" y="475" fill="#F0F6FC" class="mono">Add symlink escape regression tests for @work<tspan class="blink" fill="#22D3EE">█</tspan></text>
+
+    <!-- Footer hint bar -->
+    <text x="20" y="514" fill="#6E7681" class="footer">[↑/↓] Select file · [Tab/Enter] Insert @path · [Esc] Dismiss</text>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="4" y="4" width="852" height="524" rx="14" fill="none" stroke="url(#win-border)" stroke-width="1.5" />
+</svg>
