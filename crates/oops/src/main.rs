@@ -456,6 +456,20 @@ async fn run_headless_loop(
                             writeln!(stderr, "[tool error] {output}")?;
                         }
                     }
+                    Event::LocalShellStarted { command } => {
+                        if wrote_output {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                            wrote_output = false;
+                        }
+                        writeln!(stderr, "[! shell] {}", sanitize_command_line(&command, false))?;
+                    }
+                    Event::LocalShellOutputDelta { .. } => {}
+                    Event::LocalShellCompleted { ok, output, .. } => {
+                        if !ok {
+                            writeln!(stderr, "[! shell error] {output}")?;
+                        }
+                    }
                     Event::ApprovalRequested { request, .. } => {
                         if wrote_output {
                             writeln!(stdout)?;

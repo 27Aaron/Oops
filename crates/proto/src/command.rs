@@ -48,6 +48,10 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus: Option<String>,
     },
+    /// Executes a user-authored local shell command inside the workspace root while idle.
+    RunLocalShell {
+        command: String,
+    },
 }
 
 #[cfg(test)]
@@ -90,5 +94,14 @@ mod tests {
         assert!(fb_json.contains("\"feedback\":\"use cargo test --locked instead\""));
         let decoded_fb: Command = serde_json::from_str(&fb_json).expect("deserialize feedback");
         assert_eq!(decoded_fb, with_feedback);
+
+        let local_shell = Command::RunLocalShell {
+            command: "git status --short".to_string(),
+        };
+        let shell_json = serde_json::to_string(&local_shell).expect("serialize local shell");
+        assert!(shell_json.contains("\"type\":\"run_local_shell\""));
+        let decoded_shell: Command =
+            serde_json::from_str(&shell_json).expect("deserialize local shell");
+        assert_eq!(decoded_shell, local_shell);
     }
 }

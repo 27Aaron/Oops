@@ -7,12 +7,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::app::{AppState, ToolStatus, TranscriptItem};
-use crate::tui::markdown::render_markdown_lines;
+use crate::tui::app::AppState;
 use crate::tui::modals;
+use crate::tui::transcript::build_transcript_lines;
+pub(super) use crate::tui::transcript::style_diff_line;
 
-const MAX_EXPANDED_TOOL_OUTPUT_LINES: usize = 40;
-const MAX_RUNNING_TOOL_TAIL_LINES: usize = 8;
 const MAX_COMPOSER_VISIBLE_LINES: usize = 4;
 
 pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
@@ -204,265 +203,6 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut AppState) {
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
-fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> {
-    if items.is_empty() {
-        return vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "Ready. Type a prompt below and press Enter.",
-                Style::default().fg(Color::DarkGray),
-            )),
-        ];
-    }
-
-    let mut lines: Vec<Line<'_>> = Vec::new();
-    for item in items {
-        match item {
-            TranscriptItem::User(text) => {
-                lines.push(Line::from(Span::styled(
-                    "You",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                for line in text.split('\n') {
-                    lines.push(Line::from(strip_ansi_escapes(line)));
-                }
-                lines.push(Line::from(""));
-            }
-            TranscriptItem::Thinking { content, expanded } => {
-                let arrow = if *expanded { "▾ " } else { "▸ " };
-                let line_count = content.lines().count().max(1);
-                lines.push(Line::from(vec![
-                    Span::styled(arrow, Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        "[thinking] ",
-                        Style::default()
-                            .fg(Color::Magenta)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{line_count} lines (Ctrl+T to toggle)"),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]));
-                if *expanded {
-                    let mut shown = 0usize;
-                    let mut total = 0usize;
-                    for thought_line in content.lines() {
-                        total += 1;
-                        if shown < MAX_EXPANDED_TOOL_OUTPUT_LINES {
-                            lines.push(Line::from(vec![
-                                Span::raw("  "),
-                                Span::styled(
-                                    strip_ansi_escapes(thought_line),
-                                    Style::default()
-                                        .fg(Color::DarkGray)
-                                        .add_modifier(Modifier::ITALIC),
-                                ),
-                            ]));
-                            shown += 1;
-                        }
-                    }
-                    let omitted = total.saturating_sub(shown);
-                    if omitted > 0 {
-                        lines.push(Line::from(Span::styled(
-                            format!("  ... [{omitted} more lines omitted]"),
-                            Style::default().fg(Color::Yellow),
-                        )));
-                    }
-                }
-                lines.push(Line::from(""));
-            }
-            TranscriptItem::Assistant(text) => {
-                lines.push(Line::from(Span::styled(
-                    "Oops",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                lines.extend(render_markdown_lines(text));
-                lines.push(Line::from(""));
-            }
-            TranscriptItem::Tool {
-                summary,
-                diff_preview,
-                output,
-                status,
-                expanded,
-                ..
-            } => {
-                let arrow = if *expanded { "▾ " } else { "▸ " };
-                let (badge, badge_color) = match status {
-                    ToolStatus::Running => ("[running] ", Color::Yellow),
-                    ToolStatus::Succeeded => ("[ok] ", Color::Green),
-                    ToolStatus::Failed => ("[err] ", Color::Red),
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(arrow, Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        badge,
-                        Style::default()
-                            .fg(badge_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        strip_ansi_escapes(summary),
-                        Style::default().fg(Color::White),
-                    ),
-                ]));
-
-                if *expanded {
-                    if let Some(diff) = diff_preview {
-                        for diff_line in diff.lines() {
-                            lines.push(style_diff_line(diff_line));
-                        }
-                    }
-                    if !output.is_empty() {
-                        let mut shown = 0usize;
-                        let mut total = 0usize;
-                        for out_line in output.lines() {
-                            total += 1;
-                            if shown < MAX_EXPANDED_TOOL_OUTPUT_LINES {
-                                let clean = strip_ansi_escapes(out_line);
-                                lines.push(Line::from(vec![
-                                    Span::raw("  "),
-                                    Span::styled(clean, Style::default().fg(Color::DarkGray)),
-                                ]));
-                                shown += 1;
-                            }
-                        }
-                        let omitted = total.saturating_sub(shown);
-                        if omitted > 0 {
-                            lines.push(Line::from(Span::styled(
-                                format!("  ... [{omitted} more lines omitted]"),
-                                Style::default().fg(Color::Yellow),
-                            )));
-                        }
-                    }
-                } else if *status == ToolStatus::Running && !output.is_empty() {
-                    let all_lines: Vec<&str> = output.lines().collect();
-                    let skipped = all_lines.len().saturating_sub(MAX_RUNNING_TOOL_TAIL_LINES);
-                    if skipped > 0 {
-                        lines.push(Line::from(Span::styled(
-                            format!("  ... [{skipped} earlier lines]"),
-                            Style::default().fg(Color::DarkGray),
-                        )));
-                    }
-                    for out_line in &all_lines[skipped..] {
-                        let clean = strip_ansi_escapes(out_line);
-                        lines.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled(clean, Style::default().fg(Color::DarkGray)),
-                        ]));
-                    }
-                }
-                lines.push(Line::from(""));
-            }
-            TranscriptItem::Compacted { summary, expanded } => {
-                let arrow = if *expanded { "▾ " } else { "▸ " };
-                lines.push(Line::from(vec![
-                    Span::styled("─── ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(arrow, Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        "[context compacted] ",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "(Ctrl+T to toggle summary) ───",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]));
-                if *expanded {
-                    let mut shown = 0usize;
-                    let mut total = 0usize;
-                    for summary_line in summary.lines() {
-                        total += 1;
-                        if shown < MAX_EXPANDED_TOOL_OUTPUT_LINES {
-                            lines.push(Line::from(vec![
-                                Span::raw("  "),
-                                Span::styled(
-                                    strip_ansi_escapes(summary_line),
-                                    Style::default().fg(Color::DarkGray),
-                                ),
-                            ]));
-                            shown += 1;
-                        }
-                    }
-                    let omitted = total.saturating_sub(shown);
-                    if omitted > 0 {
-                        lines.push(Line::from(Span::styled(
-                            format!("  ... [{omitted} more lines omitted]"),
-                            Style::default().fg(Color::Yellow),
-                        )));
-                    }
-                }
-                lines.push(Line::from(""));
-            }
-            TranscriptItem::Notice(msg) => {
-                for (i, line) in msg.split('\n').enumerate() {
-                    if i == 0 {
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                "[info] ",
-                                Style::default()
-                                    .fg(Color::Cyan)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                strip_ansi_escapes(line),
-                                Style::default().fg(Color::White),
-                            ),
-                        ]));
-                    } else {
-                        lines.push(Line::from(Span::styled(
-                            strip_ansi_escapes(line),
-                            Style::default().fg(Color::Gray),
-                        )));
-                    }
-                }
-                lines.push(Line::from(""));
-            }
-            TranscriptItem::Error(reason) => {
-                for (i, line) in reason.split('\n').enumerate() {
-                    if i == 0 {
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                "Error: ",
-                                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(strip_ansi_escapes(line), Style::default().fg(Color::Red)),
-                        ]));
-                    } else {
-                        lines.push(Line::from(Span::styled(
-                            strip_ansi_escapes(line),
-                            Style::default().fg(Color::Red),
-                        )));
-                    }
-                }
-                lines.push(Line::from(""));
-            }
-        }
-    }
-    lines
-}
-
-pub(super) fn style_diff_line(line: &str) -> Line<'_> {
-    let clean = strip_ansi_escapes(line);
-    let style = if clean.starts_with('+') && !clean.starts_with("+++") {
-        Style::default().fg(Color::Green)
-    } else if clean.starts_with('-') && !clean.starts_with("---") {
-        Style::default().fg(Color::Red)
-    } else if clean.starts_with("@@") {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    Line::from(vec![Span::raw("  "), Span::styled(clean, style)])
-}
-
 pub(super) struct ComposerLayout<'a> {
     pub(super) lines: Vec<&'a str>,
     pub(super) cursor_row: usize,
@@ -620,7 +360,10 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
     } else {
         ""
     };
-    let title = if app.compacting {
+    let shell_mode = app.composer.is_shell_mode();
+    let title = if shell_mode {
+        format!(" Shell (!command) {stash_tag}(Esc/Backspace exits) ")
+    } else if app.compacting {
         format!(" Prompt {stash_tag}(compacting — Ctrl+C to cancel) ")
     } else if app.busy {
         format!(" Prompt {stash_tag}(working — Enter queues · Ctrl+C to cancel) ")
@@ -631,6 +374,8 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
     };
     let border_color = if app.approval_modal.is_some() {
         Color::DarkGray
+    } else if shell_mode {
+        Color::Magenta
     } else if app.busy {
         Color::Yellow
     } else {
@@ -654,8 +399,13 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         .saturating_sub(visible_height.saturating_sub(1));
 
     if app.composer.text().is_empty() && !app.busy {
+        let placeholder_text = if shell_mode {
+            "Run local shell command in workspace (Tab for history)..."
+        } else {
+            "Ask Oops to inspect, edit, or run commands..."
+        };
         let placeholder = Paragraph::new(Span::styled(
-            "Ask Oops to inspect, edit, or run commands...",
+            placeholder_text,
             Style::default().fg(Color::DarkGray),
         ));
         frame.render_widget(placeholder, inner);
@@ -703,8 +453,10 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
         " [↑/↓/j/k] Select session · [Enter] Switch · [Esc/q/Ctrl+C] Close "
     } else if app.completion_popup.is_some() {
         " [↑/↓/Ctrl+P/N] Select · [Tab/Enter] Complete · [Esc] Dismiss "
+    } else if app.composer.is_shell_mode() {
+        " [Enter] Run in workspace · [Tab] Shell history · [Esc/Backspace] Exit shell mode "
     } else {
-        " Enter send · / commands · @path · ? help · ↑/↓ history · Ctrl+T toggle · Ctrl+C cancel/quit "
+        " Enter send · / cmd · ! shell · @path · ? help · Ctrl+T toggle · Ctrl+C cancel/quit "
     };
     let footer = Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     frame.render_widget(footer, area);

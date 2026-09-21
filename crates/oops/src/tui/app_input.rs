@@ -83,6 +83,14 @@ impl AppState {
             self.pause_queue_on_interruption();
             return vec![AppEffect::SendCommand(Command::CancelTurn)];
         }
+        if self.composer.is_shell_mode() {
+            self.composer.clear();
+            self.composer.exit_shell_mode();
+            self.completion_popup = None;
+            self.dismissed_completion = None;
+            self.footer_notice = Some("Exited shell mode. Press Ctrl+C again to quit.".to_string());
+            return Vec::new();
+        }
         if !self.composer.is_empty() {
             self.composer.clear();
             self.completion_popup = None;
@@ -288,6 +296,14 @@ impl AppState {
                     popup.kind,
                     crate::tui::completion::CompletionKind::FileMention
                 );
+                let is_shell_history = matches!(
+                    popup.kind,
+                    crate::tui::completion::CompletionKind::ShellHistory
+                );
+                if is_shell_history && is_enter && !self.composer.is_empty() && !popup.navigated {
+                    self.completion_popup = None;
+                    return None;
+                }
                 if let Some(selected) = popup.selected_item().cloned() {
                     let start = popup.replace_start;
                     let end = popup.replace_end.min(self.composer.cursor_byte());
@@ -322,6 +338,22 @@ impl AppState {
     }
 
     fn submit_composer_prompt(&mut self) -> Vec<AppEffect> {
+        if self.composer.is_shell_mode() {
+            if self.busy {
+                self.footer_notice = Some(
+                    "Wait for the active turn to finish before running ! commands.".to_string(),
+                );
+                return Vec::new();
+            }
+            if let Some(command) = self.composer.take_shell_command() {
+                self.completion_popup = None;
+                self.dismissed_completion = None;
+                self.busy = true;
+                self.follow_tail = true;
+                return vec![AppEffect::SendCommand(Command::RunLocalShell { command })];
+            }
+            return Vec::new();
+        }
         if self.busy {
             if self.composer.text().trim().is_empty() {
                 return Vec::new();
@@ -375,7 +407,10 @@ impl AppState {
                 }
             },
             ComposerAction::PopQueuedPrompt => {
-                if self.composer.is_empty()
+                if self.composer.is_shell_mode() && self.composer.is_empty() {
+                    self.composer.exit_shell_mode();
+                    self.sync_completion_popup();
+                } else if self.composer.is_empty()
                     && let Some(prompt) = self.queued_prompts.pop_back()
                 {
                     self.composer.set_text(prompt);
@@ -399,7 +434,11 @@ impl AppState {
                 return self.submit_composer_prompt();
             }
             ComposerAction::Backspace => {
-                self.composer.backspace();
+                if self.composer.is_shell_mode() && self.composer.is_empty() {
+                    self.composer.exit_shell_mode();
+                } else {
+                    self.composer.backspace();
+                }
                 self.sync_completion_popup();
             }
             ComposerAction::Delete => {
@@ -484,8 +523,16 @@ impl AppState {
                 self.scroll_offset = self.max_scroll;
                 self.follow_tail = true;
             }
-            ComposerAction::InsertChar('?') if self.composer.is_empty() => {
+            ComposerAction::InsertChar('?')
+                if self.composer.is_empty() && !self.composer.is_shell_mode() =>
+            {
                 self.help_modal = Some(HelpModal::default());
+            }
+            ComposerAction::InsertChar('!')
+                if self.composer.is_empty() && !self.composer.is_shell_mode() =>
+            {
+                self.composer.enter_shell_mode();
+                self.sync_completion_popup();
             }
             ComposerAction::InsertChar(ch) => {
                 self.composer.insert_char(ch);

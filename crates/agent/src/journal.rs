@@ -14,6 +14,27 @@ use crate::AgentError;
 use crate::llm::{Message, ToolCallRequest, strip_thinking_signatures};
 
 const PROMPT_PREVIEW_CHARS: usize = 80;
+const MAX_LOCAL_SHELL_CONTEXT_BYTES: usize = 8 * 1024;
+
+/// Formats a user-initiated local shell execution as bounded `Message::User` context for subsequent turns.
+#[must_use]
+pub(crate) fn format_local_shell_context(command: &str, ok: bool, output: &str) -> Message {
+    let status = if ok { "succeeded" } else { "failed" };
+    let bounded_output = if output.len() <= MAX_LOCAL_SHELL_CONTEXT_BYTES {
+        output.to_string()
+    } else {
+        let mut cut = MAX_LOCAL_SHELL_CONTEXT_BYTES;
+        while cut > 0 && !output.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}\n[truncated for model context]", &output[..cut])
+    };
+    Message::User {
+        content: format!(
+            "[Local shell command executed by user]\n$ {command}\nStatus: {status}\n{bounded_output}"
+        ),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -67,6 +88,8 @@ pub(crate) struct SessionJournal {
     fail_on_tool_result: bool,
     #[cfg(test)]
     fail_on_context_compacted: bool,
+    #[cfg(test)]
+    fail_on_local_shell: bool,
     #[cfg(test)]
     inject_partial_write: bool,
     #[cfg(test)]
@@ -132,6 +155,8 @@ impl SessionJournal {
             #[cfg(test)]
             fail_on_context_compacted: false,
             #[cfg(test)]
+            fail_on_local_shell: false,
+            #[cfg(test)]
             inject_partial_write: false,
             #[cfg(test)]
             inject_rollback_failure: false,
@@ -158,6 +183,11 @@ impl SessionJournal {
     #[cfg(test)]
     pub(crate) fn set_fail_on_context_compacted(&mut self, fail: bool) {
         self.fail_on_context_compacted = fail;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_on_local_shell(&mut self, fail: bool) {
+        self.fail_on_local_shell = fail;
     }
 
     pub(crate) async fn open_existing(
@@ -202,6 +232,8 @@ impl SessionJournal {
                 #[cfg(test)]
                 fail_on_context_compacted: false,
                 #[cfg(test)]
+                fail_on_local_shell: false,
+                #[cfg(test)]
                 inject_partial_write: false,
                 #[cfg(test)]
                 inject_rollback_failure: false,
@@ -234,6 +266,13 @@ impl SessionJournal {
             return Err(AgentError::JournalIo {
                 path: self.path.clone(),
                 source: std::io::Error::other("injected context_compacted write failure"),
+            });
+        }
+        #[cfg(test)]
+        if self.fail_on_local_shell && matches!(payload, JournalPayload::LocalShell { .. }) {
+            return Err(AgentError::JournalIo {
+                path: self.path.clone(),
+                source: std::io::Error::other("injected local_shell write failure"),
             });
         }
 
@@ -552,6 +591,24 @@ fn parse_and_replay(
                 compaction_summary = Some(summary.clone());
                 transcript.push(HistoryItem::Compacted { summary });
             }
+            JournalPayload::LocalShell {
+                command,
+                ok,
+                output,
+            } => {
+                active_turns.push((
+                    CompletedTurn {
+                        turn_id: TurnId::from(&entry.id),
+                        messages: vec![format_local_shell_context(&command, ok, &output)],
+                    },
+                    false,
+                ));
+                transcript.push(HistoryItem::LocalShell {
+                    command,
+                    ok,
+                    output,
+                });
+            }
         }
 
         head_id = Some(entry.id);
@@ -783,7 +840,8 @@ fn summarize_journal_content(
             | JournalPayload::ToolResult { .. }
             | JournalPayload::TurnFailed { .. }
             | JournalPayload::ReasoningEffortChanged { .. }
-            | JournalPayload::ContextCompacted { .. } => {}
+            | JournalPayload::ContextCompacted { .. }
+            | JournalPayload::LocalShell { .. } => {}
         }
     }
 

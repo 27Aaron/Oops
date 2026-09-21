@@ -107,6 +107,10 @@ pub(super) const SHORTCUT_HELP_ROWS: &[(&str, &str)] = &[
         "Slash command and workspace path completion",
     ),
     (
+        "!command",
+        "Enter local shell mode on empty input (Tab for shell history)",
+    ),
+    (
         "Tab / Shift+Tab / Ctrl+P / Ctrl+N",
         "Navigate & accept completion",
     ),
