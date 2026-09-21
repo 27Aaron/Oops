@@ -1,4 +1,26 @@
 const MAX_HISTORY_ENTRIES: usize = 200;
+pub(super) const LARGE_PASTE_LINE_THRESHOLD: usize = 10;
+pub(super) const LARGE_PASTE_BYTE_THRESHOLD: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PastedSegment {
+    token: String,
+    content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StashedDraft {
+    text: String,
+    cursor: usize,
+    pasted_segments: Vec<PastedSegment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ManualStashOutcome {
+    Stashed,
+    Restored,
+    Empty,
+}
 
 /// Bounded single-line UTF-8 text input with cursor navigation and word/line editing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +151,10 @@ pub(super) struct Composer {
     preferred_col: Option<usize>,
     history: Vec<String>,
     history_index: Option<usize>,
-    draft_stash: String,
+    draft_stash: Option<StashedDraft>,
+    manual_stash: Option<StashedDraft>,
+    pasted_segments: Vec<PastedSegment>,
+    next_paste_id: usize,
 }
 
 impl Composer {
@@ -148,12 +173,60 @@ impl Composer {
         self.cursor
     }
 
+    #[must_use]
+    pub(super) fn has_manual_stash(&self) -> bool {
+        self.manual_stash.is_some()
+    }
+
+    #[must_use]
+    pub(super) fn active_paste_tokens(&self) -> Vec<&str> {
+        self.pasted_segments
+            .iter()
+            .map(|seg| seg.token.as_str())
+            .collect()
+    }
+
     pub(super) fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
         self.preferred_col = None;
         self.history_index = None;
-        self.draft_stash.clear();
+        self.draft_stash = None;
+        self.pasted_segments.clear();
+    }
+
+    pub(super) fn set_text(&mut self, text: String) {
+        self.text = text;
+        self.cursor = self.text.len();
+        self.preferred_col = None;
+        self.history_index = None;
+        self.draft_stash = None;
+        self.pasted_segments.clear();
+    }
+
+    pub(super) fn toggle_manual_stash(&mut self) -> ManualStashOutcome {
+        if !self.text.is_empty() {
+            self.manual_stash = Some(StashedDraft {
+                text: std::mem::take(&mut self.text),
+                cursor: self.cursor,
+                pasted_segments: std::mem::take(&mut self.pasted_segments),
+            });
+            self.cursor = 0;
+            self.preferred_col = None;
+            self.history_index = None;
+            self.draft_stash = None;
+            ManualStashOutcome::Stashed
+        } else if let Some(stashed) = self.manual_stash.take() {
+            self.text = stashed.text;
+            self.cursor = stashed.cursor.min(self.text.len());
+            self.pasted_segments = stashed.pasted_segments;
+            self.preferred_col = None;
+            self.history_index = None;
+            self.draft_stash = None;
+            ManualStashOutcome::Restored
+        } else {
+            ManualStashOutcome::Empty
+        }
     }
 
     pub(super) fn seed_history(&mut self, prompt: &str) {
@@ -178,30 +251,48 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub(super) fn insert_str(&mut self, raw: &str) {
-        let mut normalized = String::with_capacity(raw.len());
-        let mut chars = raw.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    normalized.push('\n');
-                }
-                '\n' => normalized.push('\n'),
-                '\t' => normalized.push_str("    "),
-                c if c.is_control() => {}
-                c => normalized.push(c),
-            }
-        }
+    pub(super) fn insert_paste(&mut self, raw: &str) -> bool {
+        let normalized = normalize_paste(raw);
         if normalized.is_empty() {
-            return;
+            return false;
         }
+        let line_count = normalized.split('\n').count();
+        if line_count > LARGE_PASTE_LINE_THRESHOLD || normalized.len() > LARGE_PASTE_BYTE_THRESHOLD
+        {
+            self.detach_history();
+            let token = self.allocate_paste_token(line_count, normalized.len());
+            self.text.insert_str(self.cursor, &token);
+            self.cursor += token.len();
+            self.pasted_segments.push(PastedSegment {
+                token,
+                content: normalized,
+            });
+            self.preferred_col = None;
+            return true;
+        }
+
         self.detach_history();
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
         self.preferred_col = None;
+        false
+    }
+
+    fn allocate_paste_token(&mut self, line_count: usize, byte_len: usize) -> String {
+        loop {
+            self.next_paste_id = self.next_paste_id.saturating_add(1);
+            let id = self.next_paste_id;
+            let token = if line_count > 1 {
+                format!("[Pasted #{id} · {line_count} lines]")
+            } else {
+                format!("[Pasted #{id} · {byte_len} bytes]")
+            };
+            if !self.text.contains(&token)
+                && !self.pasted_segments.iter().any(|seg| seg.token == token)
+            {
+                return token;
+            }
+        }
     }
 
     pub(super) fn insert_newline(&mut self) {
@@ -225,9 +316,17 @@ impl Composer {
             return;
         }
         self.detach_history();
+        if let Some((start, end)) = self.badge_ending_at(self.cursor) {
+            self.text.drain(start..end);
+            self.cursor = start;
+            self.prune_unused_segments();
+            self.preferred_col = None;
+            return;
+        }
         if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
             self.text.drain(prev_idx..self.cursor);
             self.cursor = prev_idx;
+            self.prune_unused_segments();
         }
         self.preferred_col = None;
     }
@@ -237,27 +336,57 @@ impl Composer {
             return;
         }
         self.detach_history();
+        if let Some((start, end)) = self.badge_starting_at(self.cursor) {
+            self.text.drain(start..end);
+            self.prune_unused_segments();
+            self.preferred_col = None;
+            return;
+        }
         if let Some(ch) = self.text[self.cursor..].chars().next() {
             self.text.drain(self.cursor..self.cursor + ch.len_utf8());
+            self.prune_unused_segments();
         }
         self.preferred_col = None;
     }
 
     pub(super) fn delete_word_back(&mut self) {
-        let start = prev_word_boundary(&self.text, self.cursor);
+        if let Some((start, end)) = self.badge_ending_at(self.cursor) {
+            self.detach_history();
+            self.text.drain(start..end);
+            self.cursor = start;
+            self.prune_unused_segments();
+            self.preferred_col = None;
+            return;
+        }
+        let mut start = prev_word_boundary(&self.text, self.cursor);
+        if let Some((badge_start, _)) = self.badge_containing(start) {
+            start = badge_start;
+        }
         if start < self.cursor {
             self.detach_history();
             self.text.drain(start..self.cursor);
             self.cursor = start;
+            self.prune_unused_segments();
             self.preferred_col = None;
         }
     }
 
     pub(super) fn delete_word_forward(&mut self) {
-        let end = next_word_boundary(&self.text, self.cursor);
+        if let Some((start, end)) = self.badge_starting_at(self.cursor) {
+            self.detach_history();
+            self.text.drain(start..end);
+            self.prune_unused_segments();
+            self.preferred_col = None;
+            return;
+        }
+        let mut end = next_word_boundary(&self.text, self.cursor);
+        if let Some((_, badge_end)) = self.badge_containing(end) {
+            end = badge_end;
+        }
         if end > self.cursor {
             self.detach_history();
             self.text.drain(self.cursor..end);
+            self.prune_unused_segments();
             self.preferred_col = None;
         }
     }
@@ -276,6 +405,7 @@ impl Composer {
             self.detach_history();
             self.text.drain(remove_from..self.cursor);
             self.cursor = remove_from;
+            self.prune_unused_segments();
             self.preferred_col = None;
         }
     }
@@ -293,31 +423,62 @@ impl Composer {
         if remove_to > self.cursor {
             self.detach_history();
             self.text.drain(self.cursor..remove_to);
+            self.prune_unused_segments();
             self.preferred_col = None;
         }
     }
 
     pub(super) fn move_left(&mut self) {
+        if let Some((start, _)) = self.badge_ending_at(self.cursor) {
+            self.cursor = start;
+            self.preferred_col = None;
+            return;
+        }
         if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
             self.cursor = prev_idx;
+            if let Some((start, _)) = self.badge_containing(self.cursor) {
+                self.cursor = start;
+            }
         }
         self.preferred_col = None;
     }
 
     pub(super) fn move_right(&mut self) {
+        if let Some((_, end)) = self.badge_starting_at(self.cursor) {
+            self.cursor = end;
+            self.preferred_col = None;
+            return;
+        }
         if let Some(ch) = self.text[self.cursor..].chars().next() {
             self.cursor += ch.len_utf8();
+            if let Some((_, end)) = self.badge_containing(self.cursor) {
+                self.cursor = end;
+            }
         }
         self.preferred_col = None;
     }
 
     pub(super) fn move_word_left(&mut self) {
-        self.cursor = prev_word_boundary(&self.text, self.cursor);
+        if let Some((start, _)) = self.badge_ending_at(self.cursor) {
+            self.cursor = start;
+        } else {
+            self.cursor = prev_word_boundary(&self.text, self.cursor);
+            if let Some((start, _)) = self.badge_containing(self.cursor) {
+                self.cursor = start;
+            }
+        }
         self.preferred_col = None;
     }
 
     pub(super) fn move_word_right(&mut self) {
-        self.cursor = next_word_boundary(&self.text, self.cursor);
+        if let Some((_, end)) = self.badge_starting_at(self.cursor) {
+            self.cursor = end;
+        } else {
+            self.cursor = next_word_boundary(&self.text, self.cursor);
+            if let Some((_, end)) = self.badge_containing(self.cursor) {
+                self.cursor = end;
+            }
+        }
         self.preferred_col = None;
     }
 
@@ -349,6 +510,9 @@ impl Composer {
             self.preferred_col = Some(target_col);
             let (start, end) = lines[row - 1];
             self.cursor = byte_offset_for_char_col(&self.text[start..end], start, target_col);
+            if let Some((badge_start, _)) = self.badge_containing(self.cursor) {
+                self.cursor = badge_start;
+            }
             return true;
         }
 
@@ -357,7 +521,11 @@ impl Composer {
         }
         let next_idx = match self.history_index {
             None => {
-                self.draft_stash = self.text.clone();
+                self.draft_stash = Some(StashedDraft {
+                    text: self.text.clone(),
+                    cursor: self.cursor,
+                    pasted_segments: std::mem::take(&mut self.pasted_segments),
+                });
                 self.history.len() - 1
             }
             Some(0) => return false,
@@ -379,6 +547,9 @@ impl Composer {
             self.preferred_col = Some(target_col);
             let (start, end) = lines[row + 1];
             self.cursor = byte_offset_for_char_col(&self.text[start..end], start, target_col);
+            if let Some((badge_start, _)) = self.badge_containing(self.cursor) {
+                self.cursor = badge_start;
+            }
             return true;
         }
 
@@ -392,8 +563,15 @@ impl Composer {
             self.cursor = self.text.len();
         } else {
             self.history_index = None;
-            self.text = std::mem::take(&mut self.draft_stash);
-            self.cursor = self.text.len();
+            if let Some(stashed) = self.draft_stash.take() {
+                self.text = stashed.text;
+                self.cursor = self.text.len();
+                self.pasted_segments = stashed.pasted_segments;
+            } else {
+                self.text.clear();
+                self.cursor = 0;
+                self.pasted_segments.clear();
+            }
         }
         self.preferred_col = None;
         true
@@ -437,18 +615,47 @@ impl Composer {
         self.detach_history();
         self.text.replace_range(start_byte..end_byte, replacement);
         self.cursor = start_byte + replacement.len();
+        self.prune_unused_segments();
         self.preferred_col = None;
     }
 
+    #[must_use]
+    pub(super) fn expanded_text(&self) -> String {
+        if self.pasted_segments.is_empty() {
+            return self.text.clone();
+        }
+        let mut out = String::with_capacity(self.text.len());
+        let mut pos = 0usize;
+        while pos < self.text.len() {
+            let rest = &self.text[pos..];
+            let earliest = self
+                .pasted_segments
+                .iter()
+                .filter_map(|seg| rest.find(&seg.token).map(|rel| (rel, seg)))
+                .min_by_key(|(rel, _)| *rel);
+            if let Some((rel, seg)) = earliest {
+                out.push_str(&rest[..rel]);
+                out.push_str(&seg.content);
+                pos += rel + seg.token.len();
+            } else {
+                out.push_str(rest);
+                break;
+            }
+        }
+        out
+    }
+
     pub(super) fn take_prompt(&mut self) -> Option<String> {
-        if self.text.trim().is_empty() {
+        let prompt = self.expanded_text();
+        if prompt.trim().is_empty() {
             return None;
         }
-        let prompt = std::mem::take(&mut self.text);
+        self.text.clear();
         self.cursor = 0;
         self.preferred_col = None;
         self.history_index = None;
-        self.draft_stash.clear();
+        self.draft_stash = None;
+        self.pasted_segments.clear();
         self.seed_history(&prompt);
         Some(prompt)
     }
@@ -456,9 +663,56 @@ impl Composer {
     fn detach_history(&mut self) {
         if self.history_index.is_some() {
             self.history_index = None;
-            self.draft_stash.clear();
+            self.draft_stash = None;
         }
     }
+
+    fn badge_ending_at(&self, cursor: usize) -> Option<(usize, usize)> {
+        self.pasted_segments.iter().find_map(|seg| {
+            let start = cursor.checked_sub(seg.token.len())?;
+            (self.text.get(start..cursor) == Some(seg.token.as_str())).then_some((start, cursor))
+        })
+    }
+
+    fn badge_starting_at(&self, cursor: usize) -> Option<(usize, usize)> {
+        self.pasted_segments.iter().find_map(|seg| {
+            let end = cursor.checked_add(seg.token.len())?;
+            (self.text.get(cursor..end) == Some(seg.token.as_str())).then_some((cursor, end))
+        })
+    }
+
+    fn badge_containing(&self, pos: usize) -> Option<(usize, usize)> {
+        self.pasted_segments.iter().find_map(|seg| {
+            let start = self.text.find(&seg.token)?;
+            let end = start + seg.token.len();
+            (start < pos && pos < end).then_some((start, end))
+        })
+    }
+
+    fn prune_unused_segments(&mut self) {
+        self.pasted_segments
+            .retain(|seg| self.text.contains(&seg.token));
+    }
+}
+
+fn normalize_paste(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                normalized.push('\n');
+            }
+            '\n' => normalized.push('\n'),
+            '\t' => normalized.push_str("    "),
+            c if c.is_control() => {}
+            c => normalized.push(c),
+        }
+    }
+    normalized
 }
 
 fn current_line_start(text: &str, cursor: usize) -> usize {

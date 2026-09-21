@@ -70,6 +70,8 @@ pub(super) enum CompletionPopupAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerAction {
     ToggleCollapsible,
+    ToggleDraftStash,
+    PopQueuedPrompt,
     Submit,
     InsertNewline,
     MoveLeft,
@@ -267,6 +269,7 @@ pub(super) fn resolve_composer_key(key: KeyEvent) -> Option<ComposerAction> {
     if ctrl && !alt && !super_key {
         return match key.code {
             KeyCode::Char('t' | 'T') => Some(ComposerAction::ToggleCollapsible),
+            KeyCode::Char('s' | 'S') => Some(ComposerAction::ToggleDraftStash),
             KeyCode::Char('j' | 'J') => Some(ComposerAction::InsertNewline),
             KeyCode::Char('a' | 'A') => Some(ComposerAction::MoveLineStart),
             KeyCode::Char('e' | 'E') => Some(ComposerAction::MoveLineEnd),
@@ -299,6 +302,7 @@ pub(super) fn resolve_composer_key(key: KeyEvent) -> Option<ComposerAction> {
     }
 
     match key.code {
+        KeyCode::Esc if is_plain(key.modifiers) => Some(ComposerAction::PopQueuedPrompt),
         KeyCode::Enter if shift => Some(ComposerAction::InsertNewline),
         KeyCode::Enter if !ctrl && !alt && !super_key => Some(ComposerAction::Submit),
         KeyCode::Backspace => Some(ComposerAction::Backspace),

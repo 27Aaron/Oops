@@ -21,6 +21,8 @@ mod tests_keymap;
 mod tests_lifecycle;
 #[cfg(test)]
 mod tests_markdown;
+#[cfg(test)]
+mod tests_queue;
 
 use std::future::Future;
 use std::io::{self, Stdout, Write};
@@ -339,6 +341,10 @@ async fn run_tui_loop(
                 {
                     break;
                 }
+                let queued_effects = app.take_queued_dispatch_effects();
+                if execute_app_effects(queued_effects, session, config, app, &mut guard).await? {
+                    break;
+                }
                 guard.draw(app)?;
                 if bell_enabled && app.take_pending_bell() {
                     let _ = guard.write_terminal_escape(b"\x07");
@@ -353,70 +359,7 @@ async fn run_tui_loop(
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
                         let effects = app.handle_key(key);
-                        let mut should_quit = false;
-                        for effect in effects {
-                            match effect {
-                                AppEffect::SendCommand(cmd) => {
-                                    if session.send(cmd).await.is_err() {
-                                        should_quit = true;
-                                        break;
-                                    }
-                                }
-                                AppEffect::ClearSession => {
-                                    clear_session(session, config, app).await?;
-                                }
-                                AppEffect::OpenSessionsPicker => {
-                                    let sessions_dir = match config.sessions_dir.clone() {
-                                        Some(dir) => Ok(dir),
-                                        None => default_sessions_dir(),
-                                    };
-                                    match sessions_dir {
-                                        Ok(dir) => {
-                                            match list_sessions(&dir, Some(&config.workspace_root))
-                                                .await
-                                            {
-                                                Ok(list) => app.open_sessions_modal(list),
-                                                Err(err) => app.push_error(format!(
-                                                    "failed to list sessions: {err}"
-                                                )),
-                                            }
-                                        }
-                                        Err(err) => app.push_error(err.to_string()),
-                                    }
-                                }
-                                AppEffect::SwitchSession(target_id) => {
-                                    switch_session(session, config, app, target_id)
-                                        .await?;
-                                }
-                                AppEffect::CopyToClipboard { label, content } => {
-                                    match clipboard::build_osc52_sequence(&content) {
-                                        Ok(seq) => {
-                                            if let Err(err) =
-                                                guard.write_terminal_escape(seq.as_bytes())
-                                            {
-                                                app.push_error(format!(
-                                                    "failed to write OSC 52 clipboard sequence: {err}"
-                                                ));
-                                            } else {
-                                                app.push_notice(format!(
-                                                    "Copied {label} ({} bytes) via OSC 52.",
-                                                    content.len()
-                                                ));
-                                            }
-                                        }
-                                        Err(reason) => app.push_error(reason),
-                                    }
-                                }
-                                AppEffect::Redraw => {
-                                    guard.clear()?;
-                                }
-                                AppEffect::Quit => {
-                                    should_quit = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if should_quit {
+                        if execute_app_effects(effects, session, config, app, &mut guard).await? {
                             break;
                         }
                         guard.draw(app)?;
@@ -435,6 +378,67 @@ async fn run_tui_loop(
     }
 
     Ok(())
+}
+
+async fn execute_app_effects(
+    effects: Vec<AppEffect>,
+    session: &mut SessionHandle,
+    config: &mut SessionConfig,
+    app: &mut AppState,
+    guard: &mut TerminalGuard,
+) -> Result<bool> {
+    for effect in effects {
+        match effect {
+            AppEffect::SendCommand(cmd) => {
+                if session.send(cmd).await.is_err() {
+                    return Ok(true);
+                }
+            }
+            AppEffect::ClearSession => {
+                clear_session(session, config, app).await?;
+            }
+            AppEffect::OpenSessionsPicker => {
+                let sessions_dir = match config.sessions_dir.clone() {
+                    Some(dir) => Ok(dir),
+                    None => default_sessions_dir(),
+                };
+                match sessions_dir {
+                    Ok(dir) => match list_sessions(&dir, Some(&config.workspace_root)).await {
+                        Ok(list) => app.open_sessions_modal(list),
+                        Err(err) => app.push_error(format!("failed to list sessions: {err}")),
+                    },
+                    Err(err) => app.push_error(err.to_string()),
+                }
+            }
+            AppEffect::SwitchSession(target_id) => {
+                switch_session(session, config, app, target_id).await?;
+            }
+            AppEffect::CopyToClipboard { label, content } => {
+                match clipboard::build_osc52_sequence(&content) {
+                    Ok(seq) => {
+                        if let Err(err) = guard.write_terminal_escape(seq.as_bytes()) {
+                            app.push_error(format!(
+                                "failed to write OSC 52 clipboard sequence: {err}"
+                            ));
+                        } else {
+                            app.push_notice(format!(
+                                "Copied {label} ({} bytes) via OSC 52.",
+                                content.len()
+                            ));
+                        }
+                    }
+                    Err(reason) => app.push_error(reason),
+                }
+            }
+            AppEffect::Redraw => {
+                guard.clear()?;
+            }
+            AppEffect::Quit => {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn clear_session(
