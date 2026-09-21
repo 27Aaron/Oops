@@ -1,11 +1,12 @@
 use crossterm::event::KeyEvent;
 use oops_proto::{ApprovalDecision, Command};
 
-use crate::tui::app::{AppEffect, AppState, TranscriptItem};
+use crate::tui::app::{AppEffect, AppState, HelpModal, TranscriptItem};
 use crate::tui::keymap::{
-    ApprovalAction, ApprovalFeedbackAction, ComposerAction, GlobalAction, MentionPopupAction,
-    SessionsModalAction, resolve_approval_feedback_key, resolve_approval_key, resolve_composer_key,
-    resolve_global_key, resolve_mention_popup_key, resolve_sessions_modal_key,
+    ApprovalAction, ApprovalFeedbackAction, CompletionPopupAction, ComposerAction, GlobalAction,
+    HelpModalAction, SessionsModalAction, resolve_approval_feedback_key, resolve_approval_key,
+    resolve_completion_popup_key, resolve_composer_key, resolve_global_key, resolve_help_modal_key,
+    resolve_sessions_modal_key,
 };
 use crate::tui::slash::parse_slash_command;
 
@@ -20,6 +21,11 @@ impl AppState {
             };
         }
 
+        if self.help_modal.is_some() {
+            self.handle_help_modal_key(key);
+            return Vec::new();
+        }
+
         if self.sessions_modal.is_some() {
             return self.handle_sessions_modal_key(key);
         }
@@ -28,8 +34,8 @@ impl AppState {
             return self.handle_approval_modal_key(key);
         }
 
-        if self.mention_popup.is_some()
-            && let Some(effects) = self.try_handle_mention_popup_key(key)
+        if self.completion_popup.is_some()
+            && let Some(effects) = self.try_handle_completion_popup_key(key)
         {
             return effects;
         }
@@ -39,7 +45,7 @@ impl AppState {
 
     pub(super) fn handle_paste(&mut self, text: &str) {
         self.footer_notice = None;
-        if self.sessions_modal.is_some() {
+        if self.help_modal.is_some() || self.sessions_modal.is_some() {
             return;
         }
         if let Some(modal) = &mut self.approval_modal {
@@ -49,10 +55,14 @@ impl AppState {
             return;
         }
         self.composer.insert_str(text);
-        self.sync_mention_popup();
+        self.sync_completion_popup();
     }
 
     fn handle_ctrl_c(&mut self) -> Vec<AppEffect> {
+        if self.help_modal.is_some() {
+            self.help_modal = None;
+            return Vec::new();
+        }
         if self.sessions_modal.is_some() {
             self.sessions_modal = None;
             return Vec::new();
@@ -63,12 +73,34 @@ impl AppState {
         }
         if !self.composer.is_empty() {
             self.composer.clear();
-            self.mention_popup = None;
-            self.dismissed_mention_at = None;
+            self.completion_popup = None;
+            self.dismissed_completion = None;
             self.footer_notice = Some("Input cleared. Press Ctrl+C again to quit.".to_string());
             return Vec::new();
         }
         vec![AppEffect::Quit]
+    }
+
+    fn handle_help_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = &mut self.help_modal else {
+            return;
+        };
+        let Some(action) = resolve_help_modal_key(key) else {
+            return;
+        };
+        match action {
+            HelpModalAction::Close => self.help_modal = None,
+            HelpModalAction::ScrollUp => modal.scroll = modal.scroll.saturating_sub(1),
+            HelpModalAction::ScrollDown => {
+                modal.scroll = modal.scroll.saturating_add(1).min(modal.max_scroll);
+            }
+            HelpModalAction::PageUp => modal.scroll = modal.scroll.saturating_sub(8),
+            HelpModalAction::PageDown => {
+                modal.scroll = modal.scroll.saturating_add(8).min(modal.max_scroll);
+            }
+            HelpModalAction::ScrollTop => modal.scroll = 0,
+            HelpModalAction::ScrollBottom => modal.scroll = modal.max_scroll,
+        }
     }
 
     fn handle_sessions_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
@@ -188,41 +220,71 @@ impl AppState {
         Vec::new()
     }
 
-    fn try_handle_mention_popup_key(&mut self, key: KeyEvent) -> Option<Vec<AppEffect>> {
-        let action = resolve_mention_popup_key(key)?;
-        let popup = self.mention_popup.as_mut()?;
+    fn try_handle_completion_popup_key(&mut self, key: KeyEvent) -> Option<Vec<AppEffect>> {
+        let action = resolve_completion_popup_key(key)?;
+        let popup = self.completion_popup.as_mut()?;
         match action {
-            MentionPopupAction::Dismiss => {
-                self.dismissed_mention_at = Some(popup.at_byte);
-                self.mention_popup = None;
+            CompletionPopupAction::Dismiss => {
+                self.dismissed_completion = Some((popup.kind.clone(), popup.replace_start));
+                self.completion_popup = None;
                 Some(Vec::new())
             }
-            MentionPopupAction::SelectPrev => {
+            CompletionPopupAction::SelectPrev => {
                 popup.select_prev();
                 Some(Vec::new())
             }
-            MentionPopupAction::SelectNext => {
+            CompletionPopupAction::SelectNext => {
                 popup.select_next();
                 Some(Vec::new())
             }
-            MentionPopupAction::AcceptTab | MentionPopupAction::AcceptEnter => {
-                if let Some(selected) = popup.selected_path().map(ToOwned::to_owned) {
-                    let start = popup.at_byte;
-                    let end = self.composer.cursor_byte();
-                    self.composer
-                        .replace_range(start, end, &format!("@{selected} "));
-                    self.mention_popup = None;
-                    self.dismissed_mention_at = None;
+            CompletionPopupAction::AcceptTab | CompletionPopupAction::AcceptEnter => {
+                let is_enter = matches!(action, CompletionPopupAction::AcceptEnter);
+                if let Some(selected) = popup.selected_item().cloned() {
+                    let start = popup.replace_start;
+                    let end = popup.replace_end.min(self.composer.cursor_byte());
+                    let replacement = if is_enter && selected.submit_on_enter {
+                        selected.insert_text.trim_end().to_string()
+                    } else {
+                        selected.insert_text
+                    };
+                    self.composer.replace_range(start, end, &replacement);
+                    self.completion_popup = None;
+                    self.dismissed_completion = None;
+
+                    if is_enter && selected.submit_on_enter {
+                        return Some(self.submit_composer_prompt());
+                    }
+                    if selected.reopen_after_insert {
+                        self.sync_completion_popup();
+                    }
                     return Some(Vec::new());
                 }
-                self.mention_popup = None;
-                if matches!(action, MentionPopupAction::AcceptTab) {
+                self.completion_popup = None;
+                if !is_enter {
                     return Some(Vec::new());
                 }
-                // Fall through on Enter so unmatched `@` text still submits.
+                // Fall through on Enter so unmatched `/typo`, custom `/model`, or raw `@` submits normally.
                 None
             }
         }
+    }
+
+    fn submit_composer_prompt(&mut self) -> Vec<AppEffect> {
+        if self.busy {
+            return Vec::new();
+        }
+        if let Some(prompt) = self.composer.take_prompt() {
+            self.completion_popup = None;
+            self.dismissed_completion = None;
+            if let Some(slash) = parse_slash_command(&prompt) {
+                return self.handle_slash_action(slash);
+            }
+            self.transcript.push(TranscriptItem::User(prompt.clone()));
+            self.follow_tail = true;
+            self.busy = true;
+            return vec![AppEffect::SendCommand(Command::SubmitPrompt { prompt })];
+        }
+        Vec::new()
     }
 
     fn handle_composer_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
@@ -233,35 +295,22 @@ impl AppState {
             ComposerAction::ToggleCollapsible => self.toggle_collapsible_items(),
             ComposerAction::InsertNewline => {
                 self.composer.insert_newline();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::Submit => {
                 if self.composer.convert_trailing_backslash_to_newline() {
-                    self.sync_mention_popup();
+                    self.sync_completion_popup();
                     return Vec::new();
                 }
-                if self.busy {
-                    return Vec::new();
-                }
-                if let Some(prompt) = self.composer.take_prompt() {
-                    self.mention_popup = None;
-                    self.dismissed_mention_at = None;
-                    if let Some(slash) = parse_slash_command(&prompt) {
-                        return self.handle_slash_action(slash);
-                    }
-                    self.transcript.push(TranscriptItem::User(prompt.clone()));
-                    self.follow_tail = true;
-                    self.busy = true;
-                    return vec![AppEffect::SendCommand(Command::SubmitPrompt { prompt })];
-                }
+                return self.submit_composer_prompt();
             }
             ComposerAction::Backspace => {
                 self.composer.backspace();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::Delete => {
                 self.composer.delete();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::DeleteOrQuit => {
                 if self.composer.is_empty() {
@@ -270,64 +319,64 @@ impl AppState {
                     }
                 } else {
                     self.composer.delete();
-                    self.sync_mention_popup();
+                    self.sync_completion_popup();
                 }
             }
             ComposerAction::DeleteWordBack => {
                 self.composer.delete_word_back();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::DeleteWordForward => {
                 self.composer.delete_word_forward();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::DeleteToLineStart => {
                 self.composer.delete_to_line_start();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::DeleteToLineEnd => {
                 self.composer.delete_to_line_end();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveLeft => {
                 self.composer.move_left();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveRight => {
                 self.composer.move_right();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveWordLeft => {
                 self.composer.move_word_left();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveWordRight => {
                 self.composer.move_word_right();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveLineStart => {
                 self.composer.move_line_start();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveLineEnd => {
                 self.composer.move_line_end();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveDocStart => {
                 self.composer.move_doc_start();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveDocEnd => {
                 self.composer.move_doc_end();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveUpOrHistory => {
                 self.composer.move_up_or_history();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::MoveDownOrHistory => {
                 self.composer.move_down_or_history();
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
             ComposerAction::ScrollTranscriptUp => self.scroll_up(1),
             ComposerAction::ScrollTranscriptDown => self.scroll_down(1),
@@ -341,9 +390,12 @@ impl AppState {
                 self.scroll_offset = self.max_scroll;
                 self.follow_tail = true;
             }
+            ComposerAction::InsertChar('?') if self.composer.is_empty() => {
+                self.help_modal = Some(HelpModal::default());
+            }
             ComposerAction::InsertChar(ch) => {
                 self.composer.insert_char(ch);
-                self.sync_mention_popup();
+                self.sync_completion_popup();
             }
         }
         Vec::new()

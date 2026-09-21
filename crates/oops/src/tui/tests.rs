@@ -729,11 +729,14 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
     ]);
 
     app.handle_paste("email dev@example.com ");
-    assert!(app.mention_popup.is_none());
+    assert!(app.completion_popup.is_none());
 
     app.handle_paste("@main");
-    let popup = app.mention_popup.as_ref().expect("popup open");
-    assert_eq!(popup.selected_path(), Some("crates/oops/src/main.rs"));
+    let popup = app.completion_popup.as_ref().expect("popup open");
+    assert_eq!(
+        popup.selected_item().map(|i| i.label.as_str()),
+        Some("@crates/oops/src/main.rs")
+    );
 
     let mut term = Terminal::new(TestBackend::new(80, 20)).expect("term");
     term.draw(|frame| ui::render(frame, &mut app))
@@ -742,26 +745,29 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
     assert!(screen.contains("@crates/oops/src/main.rs"));
 
     assert!(app.handle_key(key(KeyCode::Tab)).is_empty());
-    assert!(app.mention_popup.is_none());
+    assert!(app.completion_popup.is_none());
     assert_eq!(
         app.composer.text(),
         "email dev@example.com @crates/oops/src/main.rs "
     );
 
     app.handle_paste("@crates");
-    let popup = app.mention_popup.as_ref().expect("popup open for crates");
-    assert_eq!(popup.matches.len(), 2);
-    let second = popup.matches[1].clone();
+    let popup = app
+        .completion_popup
+        .as_ref()
+        .expect("popup open for crates");
+    assert_eq!(popup.items.len(), 2);
+    let second = popup.items[1].label.clone();
     assert!(app.handle_key(key(KeyCode::Down)).is_empty());
     assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
     assert!(!app.busy);
-    assert!(app.mention_popup.is_none());
-    assert!(app.composer.text().ends_with(&format!("@{second} ")));
+    assert!(app.completion_popup.is_none());
+    assert!(app.composer.text().ends_with(&format!("{second} ")));
 
     app.handle_paste("@Cargo");
-    assert!(app.mention_popup.is_some());
+    assert!(app.completion_popup.is_some());
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
-    assert!(app.mention_popup.is_none());
+    assert!(app.completion_popup.is_none());
     assert!(app.composer.text().ends_with("@Cargo"));
 }
 

@@ -1,30 +1,4 @@
 const MAX_HISTORY_ENTRIES: usize = 200;
-const MAX_MENTION_RESULTS: usize = 40;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MentionPopup {
-    pub(super) at_byte: usize,
-    pub(super) query: String,
-    pub(super) matches: Vec<String>,
-    pub(super) selected: usize,
-}
-
-impl MentionPopup {
-    #[must_use]
-    pub(super) fn selected_path(&self) -> Option<&str> {
-        self.matches.get(self.selected).map(String::as_str)
-    }
-
-    pub(super) fn select_prev(&mut self) {
-        self.selected = self.selected.saturating_sub(1);
-    }
-
-    pub(super) fn select_next(&mut self) {
-        if self.selected + 1 < self.matches.len() {
-            self.selected += 1;
-        }
-    }
-}
 
 /// Bounded single-line UTF-8 text input with cursor navigation and word/line editing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -568,71 +542,6 @@ fn next_word_boundary(text: &str, cursor: usize) -> usize {
         }
     }
     line_end
-}
-
-#[must_use]
-pub(super) fn fuzzy_match_paths(candidates: &[String], query: &str) -> Vec<String> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return candidates
-            .iter()
-            .take(MAX_MENTION_RESULTS)
-            .cloned()
-            .collect();
-    }
-
-    let query_lower: Vec<char> = trimmed.to_ascii_lowercase().chars().collect();
-    let mut scored: Vec<(i32, &str)> = candidates
-        .iter()
-        .filter_map(|path| fuzzy_score(path, &query_lower).map(|score| (score, path.as_str())))
-        .collect();
-
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    scored
-        .into_iter()
-        .take(MAX_MENTION_RESULTS)
-        .map(|(_, path)| path.to_string())
-        .collect()
-}
-
-fn fuzzy_score(candidate: &str, query: &[char]) -> Option<i32> {
-    let lower_chars: Vec<char> = candidate.to_ascii_lowercase().chars().collect();
-    let mut q_idx = 0usize;
-    let mut score: i32 = 0;
-    let mut prev_matched = false;
-    let file_name_start = candidate
-        .rfind('/')
-        .map(|pos| candidate[..=pos].chars().count())
-        .unwrap_or(0);
-
-    for (idx, &ch) in lower_chars.iter().enumerate() {
-        if q_idx < query.len() && ch == query[q_idx] {
-            score += 10;
-            if prev_matched {
-                score += 8;
-            }
-            if idx == 0
-                || idx == file_name_start
-                || matches!(lower_chars[idx - 1], '/' | '_' | '-' | '.')
-            {
-                score += 12;
-            }
-            if idx >= file_name_start {
-                score += 4;
-            }
-            q_idx += 1;
-            prev_matched = true;
-        } else {
-            prev_matched = false;
-        }
-    }
-
-    if q_idx != query.len() {
-        return None;
-    }
-
-    let len_penalty = i32::try_from(lower_chars.len()).unwrap_or(i32::MAX / 4);
-    Some(score * 4 - len_penalty)
 }
 
 fn line_byte_ranges(text: &str) -> Vec<(usize, usize)> {
