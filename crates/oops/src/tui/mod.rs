@@ -20,8 +20,11 @@ mod tests_lifecycle;
 
 use std::future::Future;
 use std::io::{self, Stdout};
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::cursor::Show;
@@ -35,12 +38,12 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use oops_agent::{
     AgentError, AgentRuntime, CliOverrides, SessionConfig, SessionHandle, default_sessions_dir,
-    list_sessions, list_workspace_files,
+    list_sessions, list_workspace_paths,
 };
-use oops_proto::SessionId;
+use oops_proto::{Event, SessionId, ToolKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -48,6 +51,7 @@ use app::{AppEffect, AppState};
 use completion::ProviderProfileSummary;
 
 const MAX_INDEXED_WORKSPACE_FILES: usize = 5_000;
+const INDEX_REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
@@ -123,6 +127,69 @@ impl Drop for TerminalGuard {
     }
 }
 
+struct WorkspaceIndexer {
+    root: PathBuf,
+    tx: mpsc::Sender<Vec<String>>,
+    rx: mpsc::Receiver<Vec<String>>,
+    active_cancel: Option<CancellationToken>,
+    active_task: Option<JoinHandle<()>>,
+    debounce: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl WorkspaceIndexer {
+    fn new(root: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel(2);
+        let mut indexer = Self {
+            root,
+            tx,
+            rx,
+            active_cancel: None,
+            active_task: None,
+            debounce: None,
+        };
+        indexer.spawn_scan();
+        indexer
+    }
+
+    fn schedule_refresh(&mut self) {
+        self.debounce = Some(Box::pin(tokio::time::sleep(INDEX_REFRESH_DEBOUNCE)));
+    }
+
+    fn spawn_scan(&mut self) {
+        self.debounce = None;
+        if let Some(prev_cancel) = self.active_cancel.take() {
+            prev_cancel.cancel();
+        }
+        // Reap any already-finished handle; in-flight scans exit promptly on cancel.
+        if let Some(prev_task) = self.active_task.take() {
+            prev_task.abort();
+        }
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let root = self.root.clone();
+        let tx = self.tx.clone();
+        let task = tokio::spawn(async move {
+            if let Ok(paths) =
+                list_workspace_paths(&root, MAX_INDEXED_WORKSPACE_FILES, task_cancel).await
+            {
+                let _ = tx.send(paths).await;
+            }
+        });
+        self.active_cancel = Some(cancel);
+        self.active_task = Some(task);
+    }
+
+    async fn shutdown(&mut self) {
+        self.debounce = None;
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(task) = self.active_task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
 pub(crate) async fn run(mut config: SessionConfig, initial_prompt: Option<String>) -> Result<()> {
     let mut app = AppState::new(
         config.config.provider,
@@ -145,24 +212,26 @@ pub(crate) async fn run(mut config: SessionConfig, initial_prompt: Option<String
     );
 
     let mut session = AgentRuntime::start_session(config.clone()).await?;
-    let index_cancel = CancellationToken::new();
-    let (files_tx, files_rx) = oneshot::channel();
-    let index_root = config.workspace_root.clone();
-    let index_task_cancel = index_cancel.clone();
-    let index_task = tokio::spawn(async move {
-        if let Ok(files) =
-            list_workspace_files(&index_root, MAX_INDEXED_WORKSPACE_FILES, index_task_cancel).await
-        {
-            let _ = files_tx.send(files);
-        }
-    });
+    let mut indexer = WorkspaceIndexer::new(config.workspace_root.clone());
 
-    run_with_cleanup(&mut session, &index_cancel, index_task, async |session| {
-        run_tui_loop(session, &mut config, &mut app, files_rx, initial_prompt).await
-    })
-    .await
+    let run_result = run_tui_loop(
+        &mut session,
+        &mut config,
+        &mut app,
+        &mut indexer,
+        initial_prompt,
+    )
+    .await;
+
+    indexer.shutdown().await;
+    let shutdown_result = session.shutdown().await;
+
+    run_result?;
+    shutdown_result?;
+    Ok(())
 }
 
+#[cfg(test)]
 async fn run_with_cleanup<F>(
     session: &mut SessionHandle,
     index_cancel: &CancellationToken,
@@ -184,14 +253,24 @@ where
     Ok(())
 }
 
+fn should_refresh_workspace_index(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ToolCallCompleted {
+            tool: ToolKind::Write | ToolKind::Bash,
+            ok: true,
+            ..
+        }
+    )
+}
+
 async fn run_tui_loop(
     session: &mut SessionHandle,
     config: &mut SessionConfig,
     app: &mut AppState,
-    files_rx: oneshot::Receiver<Vec<String>>,
+    indexer: &mut WorkspaceIndexer,
     initial_prompt: Option<String>,
 ) -> Result<()> {
-    let mut files_rx_opt = Some(files_rx);
     let mut pending_initial_prompt = initial_prompt.filter(|p| !p.trim().is_empty());
     let mut guard = TerminalGuard::enter()?;
     let mut input_events = EventStream::new();
@@ -200,25 +279,33 @@ async fn run_tui_loop(
 
     loop {
         tokio::select! {
-            maybe_files = async {
-                match &mut files_rx_opt {
-                    Some(rx) => rx.await.ok(),
-                    None => std::future::pending().await,
-                }
-            }, if files_rx_opt.is_some() => {
-                files_rx_opt = None;
+            maybe_files = indexer.rx.recv() => {
                 if let Some(files) = maybe_files {
                     app.set_workspace_files(files);
                     guard.draw(app)?;
                 }
             }
+            () = async {
+                match &mut indexer.debounce {
+                    Some(sleep) => sleep.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            }, if indexer.debounce.is_some() => {
+                indexer.spawn_scan();
+            }
             maybe_agent_event = session.next_event() => {
                 let Some(event) = maybe_agent_event else {
                     break;
                 };
+                if should_refresh_workspace_index(&event) {
+                    indexer.schedule_refresh();
+                }
                 sync_runtime_config(config, &event);
                 app.apply_agent_event(event);
                 while let Some(queued) = session.try_next_event() {
+                    if should_refresh_workspace_index(&queued) {
+                        indexer.schedule_refresh();
+                    }
                     sync_runtime_config(config, &queued);
                     app.apply_agent_event(queued);
                 }

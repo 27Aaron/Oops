@@ -239,10 +239,17 @@ impl AppState {
             }
             CompletionPopupAction::AcceptTab | CompletionPopupAction::AcceptEnter => {
                 let is_enter = matches!(action, CompletionPopupAction::AcceptEnter);
+                let is_mention = matches!(
+                    popup.kind,
+                    crate::tui::completion::CompletionKind::FileMention
+                );
                 if let Some(selected) = popup.selected_item().cloned() {
                     let start = popup.replace_start;
                     let end = popup.replace_end.min(self.composer.cursor_byte());
-                    let replacement = if is_enter && selected.submit_on_enter {
+                    let is_dir_mention = is_mention && selected.insert_text.ends_with('/');
+                    let replacement = if is_enter && is_dir_mention {
+                        format!("{} ", selected.insert_text)
+                    } else if is_enter && selected.submit_on_enter {
                         selected.insert_text.trim_end().to_string()
                     } else {
                         selected.insert_text
@@ -254,7 +261,7 @@ impl AppState {
                     if is_enter && selected.submit_on_enter {
                         return Some(self.submit_composer_prompt());
                     }
-                    if selected.reopen_after_insert {
+                    if selected.reopen_after_insert && !(is_enter && is_dir_mention) {
                         self.sync_completion_popup();
                     }
                     return Some(Vec::new());
