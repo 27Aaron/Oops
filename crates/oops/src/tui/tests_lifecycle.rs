@@ -860,7 +860,12 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
         Some(TranscriptItem::Error(msg)) if msg.contains("context compaction cancelled")
     ));
 
-    // Once idle, Ctrl+C quits normally.
+    // Once idle with a non-empty draft, first Ctrl+C clears the draft and second Ctrl+C quits.
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .is_empty()
+    );
+    assert!(app.composer.is_empty());
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         vec![AppEffect::Quit]

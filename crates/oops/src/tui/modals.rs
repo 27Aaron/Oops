@@ -105,20 +105,15 @@ pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut A
 
     let actions = if modal.feedback_mode {
         let prefix = "Deny reason: ";
-        let cursor = "_ ";
-        let hint = "(Enter send / Esc back)";
+        let hint = " (Enter send / Esc back)";
         let total_w = sections[2].width as usize;
-        let show_hint = total_w >= prefix.len() + cursor.len() + hint.len() + 4;
-        let reserved = prefix.len() + cursor.len() + if show_hint { hint.len() } else { 0 };
+        let show_hint = total_w >= prefix.len() + hint.len() + 6;
+        let reserved = prefix.len() + if show_hint { hint.len() } else { 0 };
         let avail = total_w.saturating_sub(reserved);
-        let clean = strip_ansi_escapes(&modal.feedback_input);
-        let visible_input = if UnicodeWidthStr::width(clean.as_ref()) <= avail {
-            clean.into_owned()
-        } else if avail > 1 {
-            format!("…{}", tail_to_display_width(clean.as_ref(), avail - 1))
-        } else {
-            tail_to_display_width(clean.as_ref(), avail).to_string()
-        };
+        let raw_text = modal.feedback_input.text();
+        let cursor_byte = modal.feedback_input.cursor_byte().min(raw_text.len());
+        let (before_cursor, after_cursor) =
+            slice_line_input_window(raw_text, cursor_byte, avail.saturating_sub(1));
 
         let mut spans = vec![
             Span::styled(
@@ -127,8 +122,14 @@ pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut A
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(visible_input, Style::default().fg(Color::White)),
-            Span::styled(cursor, Style::default().fg(Color::Cyan)),
+            Span::styled(before_cursor, Style::default().fg(Color::White)),
+            Span::styled(
+                "▏",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(after_cursor, Style::default().fg(Color::White)),
         ];
         if show_hint {
             spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
@@ -306,6 +307,60 @@ fn style_command_preview(command: &str) -> Vec<Line<'_>> {
             ])
         })
         .collect()
+}
+
+fn slice_line_input_window(text: &str, cursor_byte: usize, max_width: usize) -> (String, String) {
+    if max_width == 0 || text.is_empty() {
+        return (String::new(), String::new());
+    }
+    let prefix = strip_ansi_escapes(&text[..cursor_byte]);
+    let suffix = strip_ansi_escapes(&text[cursor_byte..]);
+    let prefix_w = UnicodeWidthStr::width(prefix.as_ref());
+    let suffix_w = UnicodeWidthStr::width(suffix.as_ref());
+
+    if prefix_w + suffix_w <= max_width {
+        return (prefix.into_owned(), suffix.into_owned());
+    }
+
+    let suffix_budget = (max_width / 3).min(suffix_w);
+    let prefix_budget = max_width.saturating_sub(suffix_budget);
+    let vis_prefix = if prefix_w <= prefix_budget {
+        prefix.into_owned()
+    } else if prefix_budget > 1 {
+        format!(
+            "…{}",
+            tail_to_display_width(prefix.as_ref(), prefix_budget - 1)
+        )
+    } else {
+        tail_to_display_width(prefix.as_ref(), prefix_budget).to_string()
+    };
+    let used_prefix = UnicodeWidthStr::width(vis_prefix.as_str());
+    let rem = max_width.saturating_sub(used_prefix);
+    let vis_suffix = if suffix_w <= rem {
+        suffix.into_owned()
+    } else if rem > 1 {
+        format!("{}…", head_to_display_width(suffix.as_ref(), rem - 1))
+    } else {
+        head_to_display_width(suffix.as_ref(), rem).to_string()
+    };
+    (vis_prefix, vis_suffix)
+}
+
+fn head_to_display_width(text: &str, max_width: usize) -> &str {
+    if max_width == 0 || text.is_empty() {
+        return "";
+    }
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_w > max_width {
+            break;
+        }
+        used += ch_w;
+        end = idx + ch.len_utf8();
+    }
+    &text[..end]
 }
 
 fn tail_to_display_width(text: &str, max_width: usize) -> &str {
