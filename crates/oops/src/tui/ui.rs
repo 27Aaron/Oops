@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::app::{AppState, ToolStatus, TranscriptItem};
+use crate::tui::markdown::render_markdown_lines;
 use crate::tui::modals;
 
 const MAX_EXPANDED_TOOL_OUTPUT_LINES: usize = 40;
@@ -51,6 +52,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
 
     if let Some(modal) = app.help_modal.as_mut() {
         modals::render_help_modal(frame, area, modal);
+    } else if let Some(modal) = app.copy_modal.as_ref() {
+        modals::render_copy_modal(frame, area, modal);
     } else if let Some(modal) = app.approval_modal.as_mut() {
         modals::render_approval_modal(frame, area, modal);
     } else if let Some(modal) = app.sessions_modal.as_ref() {
@@ -271,9 +274,7 @@ fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> {
                         .fg(Color::Green)
                         .add_modifier(Modifier::BOLD),
                 )));
-                for line in text.split('\n') {
-                    lines.push(Line::from(strip_ansi_escapes(line)));
-                }
+                lines.extend(render_markdown_lines(text));
                 lines.push(Line::from(""));
             }
             TranscriptItem::Tool {
@@ -558,7 +559,11 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         frame.render_widget(Paragraph::new(visible_lines), inner);
     }
 
-    if app.help_modal.is_none() && app.approval_modal.is_none() && app.sessions_modal.is_none() {
+    if app.help_modal.is_none()
+        && app.copy_modal.is_none()
+        && app.approval_modal.is_none()
+        && app.sessions_modal.is_none()
+    {
         let vis_row = layout.cursor_row.saturating_sub(scroll_y);
         let cx = inner.x + (layout.cursor_col as u16).min(inner.width.saturating_sub(1));
         let cy = inner.y + (vis_row as u16).min(inner.height.saturating_sub(1));
@@ -578,6 +583,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let hint = if app.help_modal.is_some() {
         " [↑/↓/j/k/PgUp/PgDn] Scroll help · [?/Esc/q] Close "
+    } else if app.copy_modal.is_some() {
+        " [↑/↓/j/k] Select block · [Enter] Copy via OSC 52 · [Esc/q] Close "
     } else if app.approval_modal.is_some() {
         " [a] Allow once · [s] Allow session · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll · [Ctrl+C] Cancel "
     } else if app.sessions_modal.is_some() {

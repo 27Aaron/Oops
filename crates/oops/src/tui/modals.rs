@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::app::{ApprovalModal, HelpModal, SessionsModal};
+use crate::tui::app::{ApprovalModal, CopyModal, HelpModal, SessionsModal};
 use crate::tui::completion::CompletionPopup;
 use crate::tui::slash::{SHORTCUT_HELP_ROWS, SLASH_COMMANDS};
 use crate::tui::ui::{strip_ansi_escapes, style_diff_line, wrap_styled_lines};
@@ -227,6 +227,55 @@ pub(super) fn render_sessions_modal(
             style,
         )));
     }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(super) fn render_copy_modal(frame: &mut Frame, area: Rect, modal: &CopyModal) {
+    let popup_w = area.width.saturating_sub(6).clamp(26, 88).min(area.width);
+    let popup_h = (modal.entries.len().min(12) as u16 + 2)
+        .clamp(4, 16)
+        .min(area.height.saturating_sub(2).max(3));
+    let popup_x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let popup_y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let popup_area = Rect::new(popup_x, popup_y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(" Copy to Clipboard (Enter: copy, Esc: close) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let visible_rows = inner.height as usize;
+    let start = modal
+        .selected
+        .saturating_sub(visible_rows.saturating_sub(1));
+    let lines: Vec<Line<'_>> = modal
+        .entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_rows)
+        .map(|(idx, entry)| {
+            let style = if idx == modal.selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            Line::from(Span::styled(
+                format!(" [{}] {}", idx + 1, strip_ansi_escapes(&entry.label)),
+                style,
+            ))
+        })
+        .collect();
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
