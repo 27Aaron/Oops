@@ -119,7 +119,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub(crate) async fn run(mut config: SessionConfig) -> Result<()> {
+pub(crate) async fn run(mut config: SessionConfig, initial_prompt: Option<String>) -> Result<()> {
     let mut app = AppState::new(
         config.config.provider,
         config.config.model.clone(),
@@ -142,7 +142,7 @@ pub(crate) async fn run(mut config: SessionConfig) -> Result<()> {
     });
 
     run_with_cleanup(&mut session, &index_cancel, index_task, async |session| {
-        run_tui_loop(session, &mut config, &mut app, files_rx).await
+        run_tui_loop(session, &mut config, &mut app, files_rx, initial_prompt).await
     })
     .await
 }
@@ -173,8 +173,10 @@ async fn run_tui_loop(
     config: &mut SessionConfig,
     app: &mut AppState,
     files_rx: oneshot::Receiver<Vec<String>>,
+    initial_prompt: Option<String>,
 ) -> Result<()> {
     let mut files_rx_opt = Some(files_rx);
+    let mut pending_initial_prompt = initial_prompt.filter(|p| !p.trim().is_empty());
     let mut guard = TerminalGuard::enter()?;
     let mut input_events = EventStream::new();
 
@@ -203,6 +205,13 @@ async fn run_tui_loop(
                 while let Some(queued) = session.try_next_event() {
                     sync_runtime_config(config, &queued);
                     app.apply_agent_event(queued);
+                }
+                if app.session_id.is_some()
+                    && let Some(prompt) = pending_initial_prompt.take()
+                    && let Some(cmd) = app.submit_initial_prompt(prompt)
+                    && session.send(cmd).await.is_err()
+                {
+                    break;
                 }
                 guard.draw(app)?;
             }
