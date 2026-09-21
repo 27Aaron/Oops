@@ -101,6 +101,7 @@ pub(super) const SHORTCUT_HELP_ROWS: &[(&str, &str)] = &[
     ),
     ("Ctrl+U / Ctrl+K", "Delete to line start / end"),
     ("Ctrl+S", "Stash or restore composer draft"),
+    ("Ctrl+G", "Edit current draft in external $VISUAL / $EDITOR"),
     ("Esc (empty input)", "Pop last queued prompt back to edit"),
     (
         "/cmd & @path",

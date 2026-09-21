@@ -406,6 +406,18 @@ impl AppState {
                     self.footer_notice = Some("Nothing to stash or restore.".to_string());
                 }
             },
+            ComposerAction::OpenExternalEditor => {
+                if self.busy {
+                    self.footer_notice = Some(
+                        "Wait for the active turn to finish before opening external editor."
+                            .to_string(),
+                    );
+                    return Vec::new();
+                }
+                self.completion_popup = None;
+                self.dismissed_completion = None;
+                return vec![AppEffect::OpenExternalEditor];
+            }
             ComposerAction::PopQueuedPrompt => {
                 if self.composer.is_shell_mode() && self.composer.is_empty() {
                     self.composer.exit_shell_mode();

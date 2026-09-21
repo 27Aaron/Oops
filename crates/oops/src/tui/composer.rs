@@ -252,6 +252,15 @@ impl Composer {
         self.pasted_segments.clear();
     }
 
+    pub(super) fn apply_external_editor_text(&mut self, raw: &str) {
+        let normalized = normalize_paste(raw);
+        let trimmed_eof = normalized
+            .strip_suffix('\n')
+            .unwrap_or(normalized.as_str())
+            .to_string();
+        self.set_text(trimmed_eof);
+    }
+
     pub(super) fn toggle_manual_stash(&mut self) -> ManualStashOutcome {
         if !self.text.is_empty() {
             self.manual_stash = Some(StashedDraft {

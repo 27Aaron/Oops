@@ -28,6 +28,7 @@ pub(super) enum AppEffect {
     OpenSessionsPicker,
     SwitchSession(SessionId),
     CopyToClipboard { label: String, content: String },
+    OpenExternalEditor,
     Redraw,
     Quit,
 }
