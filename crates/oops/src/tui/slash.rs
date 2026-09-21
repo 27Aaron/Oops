@@ -1,4 +1,4 @@
-use oops_proto::ProviderKind;
+use oops_proto::{ProviderKind, ReasoningEffort};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SlashAction {
@@ -10,6 +10,7 @@ pub(super) enum SlashAction {
         provider: ProviderKind,
         model: Option<String>,
     },
+    SwitchEffort(Option<ReasoningEffort>),
     Compact(Option<String>),
     Invalid(String),
 }
@@ -64,6 +65,19 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
                 "Usage: /provider <openai_chat|openai_responses|anthropic> [model]".to_string(),
             ),
         },
+        "/effort" => match rest.as_slice() {
+            [raw] => match raw.trim().to_ascii_lowercase().as_str() {
+                "off" | "none" => SlashAction::SwitchEffort(None),
+                other => match ReasoningEffort::parse(other) {
+                    Ok(effort) => SlashAction::SwitchEffort(Some(effort)),
+                    Err(_) => SlashAction::Invalid(
+                        "Unknown reasoning effort. Expected `off`, `low`, `medium`, or `high`."
+                            .to_string(),
+                    ),
+                },
+            },
+            _ => SlashAction::Invalid("Usage: /effort <off|low|medium|high>".to_string()),
+        },
         other => SlashAction::Invalid(format!(
             "Unknown command `{other}`. Run `/help` to list available commands."
         )),
@@ -77,6 +91,7 @@ pub(super) fn help_text() -> String {
         "  /help                                  Show commands and shortcuts\n",
         "  /model <name>                          Switch active model in place\n",
         "  /provider <kind> [model]               Switch provider (openai_chat | openai_responses | anthropic)\n",
+        "  /effort <off|low|medium|high>          Switch reasoning effort in place\n",
         "  /sessions                              Pick and switch to a saved workspace session\n",
         "  /compact [focus]                       Compact older turns into a summary\n",
         "  /clear                                 Start a fresh session (preserves prior session)\n",

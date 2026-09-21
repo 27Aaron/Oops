@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use oops_proto::{
-    Command, Config, Event, HistoryItem, JournalPayload, ProviderKind, SessionId, ThinkingBlock,
-    TokenUsage, TurnId,
+    Command, Config, Event, HistoryItem, JournalPayload, ProviderKind, ReasoningEffort, SessionId,
+    ThinkingBlock, TokenUsage, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -22,7 +22,6 @@ use crate::{AgentError, SessionConfig};
 
 const PROVIDER_CHANNEL_CAPACITY: usize = 64;
 const TOOL_OUTPUT_CHANNEL_CAPACITY: usize = 32;
-const MAX_TOOL_STEPS_PER_TURN: usize = 32;
 
 struct StreamingStep {
     cancel: CancellationToken,
@@ -103,7 +102,7 @@ pub(crate) struct SessionActor {
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) replayed_items: Vec<HistoryItem>,
-    pub(crate) resumed_config_notice: Option<(ProviderKind, String)>,
+    pub(crate) resumed_config_notice: Option<(ProviderKind, String, Option<ReasoningEffort>)>,
     pub(crate) session_usage: TokenUsage,
     pub(crate) latest_context_tokens: u64,
     pub(crate) turn_baseline_context_tokens: Option<u64>,
@@ -130,8 +129,14 @@ impl SessionActor {
             }
         }
 
-        if let Some((provider, model)) = self.resumed_config_notice.take()
-            && !self.emit(Event::ConfigUpdated { provider, model }).await
+        if let Some((provider, model, reasoning_effort)) = self.resumed_config_notice.take()
+            && !self
+                .emit(Event::ConfigUpdated {
+                    provider,
+                    model,
+                    reasoning_effort,
+                })
+                .await
         {
             return;
         }
@@ -163,6 +168,7 @@ impl SessionActor {
                                         cmd @ (Command::SubmitPrompt { .. }
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
+                                        | Command::SwitchReasoningEffort { .. }
                                         | Command::Compact { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::Streaming(step);
@@ -291,6 +297,7 @@ impl SessionActor {
                                         cmd @ (Command::SubmitPrompt { .. }
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
+                                        | Command::SwitchReasoningEffort { .. }
                                         | Command::Compact { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::AwaitingApproval(pending);
@@ -381,6 +388,7 @@ impl SessionActor {
                                         cmd @ (Command::SubmitPrompt { .. }
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
+                                        | Command::SwitchReasoningEffort { .. }
                                         | Command::Compact { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningTool(running);
@@ -515,6 +523,7 @@ impl SessionActor {
                                     cmd @ (Command::SubmitPrompt { .. }
                                     | Command::SwitchModel { .. }
                                     | Command::SwitchProvider { .. }
+                                    | Command::SwitchReasoningEffort { .. }
                                     | Command::Compact { .. }),
                                 ) => {
                                     if !self.reject_compacting_command(&cmd).await {
@@ -648,6 +657,9 @@ impl SessionActor {
                 }
                 self.apply_config_switch(next_cfg).await
             }
+            Command::SwitchReasoningEffort { effort } => {
+                self.apply_reasoning_effort_switch(effort).await
+            }
             Command::Compact { focus } => match self.plan_compaction(focus.as_deref(), false) {
                 Ok(plan) => {
                     if !self
@@ -691,11 +703,39 @@ impl SessionActor {
         if next_provider != previous_provider {
             strip_provider_specific_signatures(&mut self.active_turns);
         }
+        let next_effort = next_cfg.reasoning_effort;
         self.config.config = next_cfg;
         if self
             .emit(Event::ConfigUpdated {
                 provider: next_provider,
                 model: next_model,
+                reasoning_effort: next_effort,
+            })
+            .await
+        {
+            TurnStepOutcome::Finished
+        } else {
+            TurnStepOutcome::StopActor
+        }
+    }
+
+    async fn apply_reasoning_effort_switch(
+        &mut self,
+        effort: Option<ReasoningEffort>,
+    ) -> TurnStepOutcome {
+        if let Err(err) = self
+            .journal
+            .append(JournalPayload::ReasoningEffortChanged { effort })
+            .await
+        {
+            return self.reject_command(err.to_string()).await;
+        }
+        self.config.config.switch_reasoning_effort(effort);
+        if self
+            .emit(Event::ConfigUpdated {
+                provider: self.config.config.provider,
+                model: self.config.config.model.clone(),
+                reasoning_effort: effort,
             })
             .await
         {
@@ -752,6 +792,9 @@ impl SessionActor {
         let reason = match command {
             Command::SwitchModel { .. } => "cannot switch model while a turn is in progress",
             Command::SwitchProvider { .. } => "cannot switch provider while a turn is in progress",
+            Command::SwitchReasoningEffort { .. } => {
+                "cannot change reasoning effort while a turn is in progress"
+            }
             Command::Compact { .. } => "cannot compact context while a turn is in progress",
             Command::SubmitPrompt { .. }
             | Command::ResolveApproval { .. }
@@ -773,6 +816,9 @@ impl SessionActor {
             }
             Command::SwitchProvider { .. } => {
                 "cannot switch provider while context compaction is in progress"
+            }
+            Command::SwitchReasoningEffort { .. } => {
+                "cannot change reasoning effort while context compaction is in progress"
             }
             Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
                 "context compaction is already in progress"

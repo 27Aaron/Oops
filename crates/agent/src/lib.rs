@@ -16,6 +16,8 @@ mod tests_bash;
 #[cfg(test)]
 mod tests_compaction;
 #[cfg(test)]
+mod tests_ergonomics;
+#[cfg(test)]
 mod tests_hot_switch;
 #[cfg(test)]
 mod tests_instructions;
@@ -128,8 +130,11 @@ impl AgentRuntime {
                             config
                                 .config
                                 .switch_provider(saved_provider, Some(saved_model))?;
-                            config_notice =
-                                Some((config.config.provider, config.config.model.clone()));
+                            config_notice = Some((
+                                config.config.provider,
+                                config.config.model.clone(),
+                                config.config.reasoning_effort,
+                            ));
                         }
                         (false, true) => {
                             let explicit_model = config.config.model.clone();
@@ -137,19 +142,36 @@ impl AgentRuntime {
                                 .config
                                 .switch_provider(saved_provider, Some(explicit_model))?;
                             if saved_provider != prev_provider {
-                                config_notice =
-                                    Some((config.config.provider, config.config.model.clone()));
+                                config_notice = Some((
+                                    config.config.provider,
+                                    config.config.model.clone(),
+                                    config.config.reasoning_effort,
+                                ));
                             }
                         }
                         (true, false) => {
                             if saved_provider == config.config.provider {
                                 config.config.switch_model(saved_model)?;
-                                config_notice =
-                                    Some((config.config.provider, config.config.model.clone()));
+                                config_notice = Some((
+                                    config.config.provider,
+                                    config.config.model.clone(),
+                                    config.config.reasoning_effort,
+                                ));
                             }
                         }
                         (true, true) => {}
                     }
+                }
+                if let Some(saved_effort) = replay.last_reasoning_effort
+                    && (!config.cli_overrides.provider
+                        || replay.active_provider == Some(config.config.provider))
+                {
+                    config.config.switch_reasoning_effort(saved_effort);
+                    config_notice = Some((
+                        config.config.provider,
+                        config.config.model.clone(),
+                        config.config.reasoning_effort,
+                    ));
                 }
                 if replay.active_provider != Some(config.config.provider) {
                     journal::strip_provider_specific_signatures(&mut replay.active_turns);

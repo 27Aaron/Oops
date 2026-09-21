@@ -14,6 +14,8 @@ struct EditInput {
     path: String,
     old_text: String,
     new_text: String,
+    #[serde(default)]
+    replace_all: bool,
 }
 
 pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> PreparedTool {
@@ -121,7 +123,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
             },
         };
     }
-    if match_count > 1 {
+    if !input.replace_all && match_count > 1 {
         return PreparedTool::Immediate {
             tool: ToolKind::Edit,
             summary: format!("edit {rel}"),
@@ -134,7 +136,11 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         };
     }
 
-    let new_content = old_content.replacen(&input.old_text, &input.new_text, 1);
+    let new_content = if input.replace_all {
+        old_content.replace(&input.old_text, &input.new_text)
+    } else {
+        old_content.replacen(&input.old_text, &input.new_text, 1)
+    };
     let diff_preview =
         render_unified_diff_async(rel.clone(), old_content.clone(), new_content.clone()).await;
 

@@ -384,6 +384,18 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
         None => None,
     };
 
+    let max_tool_steps = match env_non_empty("OOPS_MAX_TOOL_STEPS") {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<usize>()
+                .map_err(|_| ProtoError::InvalidConfig {
+                    field: "max_tool_steps",
+                    reason: "must be a positive integer",
+                })?,
+        ),
+        None => None,
+    };
+
     let max_response_bytes = match env_non_empty("OOPS_MAX_RESPONSE_BYTES") {
         Some(raw) => Some(
             raw.trim()
@@ -444,6 +456,7 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
         api_key: None,
         timeout_secs,
         max_retries,
+        max_tool_steps,
         max_response_bytes,
         bash_timeout_secs,
         bash_max_output_bytes,
