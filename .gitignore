@@ -5,9 +5,8 @@ target/
 .oops/*
 !.oops/config.toml
 
-# Local development notes and scratchpads (tracked ADRs live in docs/adr/).
-docs/local/
-.scratch/
+# Local docs and development notes.
+docs/
 
 # Local environment and worktree metadata.
 .direnv/

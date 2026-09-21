@@ -4,11 +4,10 @@ Root working contract for **Oops**. Applies repository-wide.
 
 ## Scope & Authoritative Sources
 
-- Keep this file limited to stable, repeatable repository rules (regular UTF-8 file, never a symlink). Put temporary drafts, scratch notes, and local plans in ignored directories (`docs/local/`, `.scratch/`).
+- Keep this file limited to stable, repeatable repository rules (regular UTF-8 file, never a symlink). Put temporary drafts, scratch notes, and local plans in `docs/`.
 - **Authoritative sources** (verify against these before acting):
   - `Cargo.toml` — workspace members, Rust edition (`2024`), resolver (`3`), shared dependencies, lints, and release profiles.
   - `GLOSSARY.md` — canonical domain vocabulary for Oops.
-  - `docs/adr/` — accepted Architecture Decision Records (do not re-litigate settled decisions without writing a superseding ADR).
   - `.github/workflows/ci.yml` — required CI verification gates.
 - **Workflow**: Check `git status --short --branch` first and preserve dirty changes. Inspect existing modules before adding helpers; implement minimal vertical slices; verify touched scope and full workspace gates before reporting; report changed files, verification results, and any unrun checks honestly.
 
@@ -23,7 +22,7 @@ Oops is **engine-first** with a thin composition root so both the terminal front
 | **`oops`** | `crates/oops` | Composition root: `clap` CLI (`oops run`), interactive `ratatui` TUI, configuration wiring, and future server/protocol subcommands | Second runtime state, duplicate permission/workspace policy, or raw provider wire types |
 
 - **One-way dependency rule**: `oops` → `oops-agent` → `oops-proto`. Never introduce circular dependencies or bypass `oops-proto` contracts with raw JSON blobs.
-- **Deep modules over shallow crates**: Add a new workspace crate only for a genuinely distinct ownership, dependency, or external consumer boundary (record the rationale in `docs/adr/`). Prefer cohesive internal modules inside `oops-agent` until a second real consumer or build boundary justifies extraction.
+- **Deep modules over shallow crates**: Add a new workspace crate only for a genuinely distinct ownership, dependency, or external consumer boundary. Prefer cohesive internal modules inside `oops-agent` until a second real consumer or build boundary justifies extraction.
 - **Additive Cargo features**: Keep optional Cargo features additive, never mutually exclusive.
 
 ## Runtime, Context & Prompt-Cache Contracts
@@ -78,4 +77,4 @@ cargo test --locked --workspace
 - Branch naming: `<type>/<short-description>` (e.g., `feat/openai-stream`, `fix/path-escape`). One logical change per branch; avoid committing unfinished work directly to `main`.
 - Use Conventional Commits in `<type>(<scope>): <description>` form (scopes like `proto`, `agent`, `llm`, `tools`, `config`, `cli`, `tui`, `ci`, `deps`; omit scope only for repo-wide changes): keep the whole subject ≤ 50 characters when possible (never over 72), imperative, lowercase, with no trailing period; add a 72-char wrapped body only when *why* needs explanation.
 - Prefer fast-forward integration (`git merge --ff-only`). Never run destructive git commands (`reset --hard`, `clean -fd`, force-push) without explicit approval.
-- Review staged diffs before committing; never commit secrets, `.scratch/`, or `docs/local/`.
+- Review staged diffs before committing; never commit secrets or `docs/`.
