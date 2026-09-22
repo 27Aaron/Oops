@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oops_proto::{
-    EntryId, HistoryItem, JournalEntry, JournalPayload, ProviderKind, ReasoningEffort, SessionId,
-    ThinkingBlock, ToolKind, TurnId,
+    EntryId, HistoryItem, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, ProviderKind,
+    ReasoningEffort, SessionId, ThinkingBlock, ToolKind, TurnId,
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -49,7 +49,7 @@ pub struct SessionSummary {
     pub first_prompt: Option<String>,
 }
 
-/// Returns `$XDG_DATA_HOME/oops/sessions` or `$HOME/.local/share/oops/sessions`.
+/// Returns `$XDG_DATA_HOME/oops/sessions` when set, otherwise `$HOME/.oops/sessions`.
 pub fn default_sessions_dir() -> Result<PathBuf, AgentError> {
     resolve_xdg_sessions_dir(|key| std::env::var(key).ok())
 }
@@ -62,13 +62,7 @@ fn resolve_xdg_sessions_dir(
     }
     env_get("HOME")
         .filter(|v| !v.trim().is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("oops")
-                .join("sessions")
-        })
+        .map(|home| PathBuf::from(home).join(".oops").join("sessions"))
         .ok_or(AgentError::SessionsDirUnavailable)
 }
 
@@ -278,6 +272,7 @@ impl SessionJournal {
 
         let id = EntryId::generate();
         let entry = JournalEntry {
+            version: JOURNAL_SCHEMA_VERSION,
             id: id.clone(),
             parent_id: self.head_id.clone(),
             payload,
@@ -367,6 +362,14 @@ impl JournalChainValidator {
         line_no: usize,
         entry: &JournalEntry,
     ) -> Result<(), AgentError> {
+        if entry.version == 0 || entry.version > JOURNAL_SCHEMA_VERSION {
+            return Err(AgentError::CorruptedJournal {
+                session_id: expected_session_id.clone(),
+                line: line_no,
+                message: format!("unsupported journal entry version `{}`", entry.version),
+            });
+        }
+
         if self.seen_ids.contains(&entry.id) {
             return Err(AgentError::CorruptedJournal {
                 session_id: expected_session_id.clone(),

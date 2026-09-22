@@ -25,10 +25,19 @@ pub enum ThinkingBlock {
     },
 }
 
+/// Current JSONL session journal record schema version.
+pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
+
+const fn default_journal_version() -> u32 {
+    JOURNAL_SCHEMA_VERSION
+}
+
 /// Append-only JSONL node in a session journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalEntry {
+    #[serde(default = "default_journal_version")]
+    pub version: u32,
     pub id: EntryId,
     /// `None` only for the root session entry.
     pub parent_id: Option<EntryId>,
@@ -289,6 +298,7 @@ mod tests {
     #[test]
     fn journal_entry_round_trips_with_explicit_type_tag() {
         let entry = JournalEntry {
+            version: JOURNAL_SCHEMA_VERSION,
             id: EntryId::parse("entry-2").expect("valid entry id"),
             parent_id: Some(EntryId::parse("entry-1").expect("valid parent id")),
             payload: JournalPayload::AssistantMessage {
@@ -312,6 +322,7 @@ mod tests {
         };
 
         let json = serde_json::to_string(&entry).expect("serialize journal entry");
+        assert!(json.contains("\"version\":1"));
         assert!(json.contains("\"parent_id\":\"entry-1\""));
         assert!(json.contains("\"type\":\"assistant_message\""));
         assert!(json.contains("\"thinking_blocks\""));
@@ -320,6 +331,7 @@ mod tests {
         assert_eq!(decoded, entry);
 
         let local_shell = JournalEntry {
+            version: JOURNAL_SCHEMA_VERSION,
             id: EntryId::parse("entry-3").expect("valid entry id"),
             parent_id: Some(EntryId::parse("entry-2").expect("valid parent id")),
             payload: JournalPayload::LocalShell {
@@ -416,6 +428,7 @@ mod tests {
         assert!(!serialized_plain.contains("mentions_expanded"));
 
         let expanded_user = JournalEntry {
+            version: JOURNAL_SCHEMA_VERSION,
             id: EntryId::parse("e6").expect("id"),
             parent_id: Some(EntryId::parse("e5").expect("parent")),
             payload: JournalPayload::UserMessage {

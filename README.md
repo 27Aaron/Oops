@@ -74,7 +74,7 @@ oops sessions rm <session-id>
 - **Prompt-cache stable 7-tool catalog**: Sent in a fixed deterministic order across turns, with workspace-bounded read-only tools auto-allowed and mutating/shell tools gated by runtime admission rather than dynamic tool mutation.
 - **Context & instructions**: Loads immutable `AGENTS.md` layers at session start (`$XDG_CONFIG_HOME/oops/AGENTS.md`, `<workspace>/AGENTS.md`, `<workspace>/.oops/AGENTS.md`), expands `@path` mentions (files, directories, and `#L` line ranges) within a 24 KiB per-turn byte budget, and supports manual (`/compact`) and token-threshold auto-compaction.
 - **Hardened workspace & shell execution**: File operations reject lexical and canonical `..` traversal, symlink escapes, special files (such as FIFOs), and `write`/`edit` mutations whose target changed during approval. `bash` runs in the workspace root with closed stdin, provider API keys stripped from the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OOPS_API_KEY`), full-command approval previews, live output streaming, timeouts, per-stream byte caps, and Unix process-group cleanup.
-- **Append-only JSONL sessions**: Records flush durably to `$XDG_DATA_HOME/oops/sessions/<id>.jsonl` before observable events are emitted, supporting hash-chain validation, resume, in-place provider/model hot switching, and full transcript replay.
+- **Append-only JSONL sessions**: Records carry schema version metadata and flush durably to `~/.oops/sessions/<id>.jsonl` (or `$XDG_DATA_HOME/oops/sessions/<id>.jsonl`) before observable events are emitted, supporting hash-chain validation, resume, in-place provider/model hot switching, and full transcript replay.
 
 | Order | Tool | Scope | Approval Policy |
 | :---: | --- | --- | --- |

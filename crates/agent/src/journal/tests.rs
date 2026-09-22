@@ -12,10 +12,7 @@ fn resolves_xdg_data_home_before_home_fallback() {
     let home_only = HashMap::from([("HOME", "/home/tester")]);
     let fallback = resolve_xdg_sessions_dir(|k| home_only.get(k).map(|v| (*v).to_string()))
         .expect("home fallback");
-    assert_eq!(
-        fallback,
-        PathBuf::from("/home/tester/.local/share/oops/sessions")
-    );
+    assert_eq!(fallback, PathBuf::from("/home/tester/.oops/sessions"));
 
     let err = resolve_xdg_sessions_dir(|_| None).unwrap_err();
     assert!(matches!(err, AgentError::SessionsDirUnavailable));
@@ -296,6 +293,13 @@ async fn inspect_and_list_reject_structurally_corrupted_journals() {
             "root-with-parent",
             format!(
                 "{{\"id\":\"e1\",\"parent_id\":\"e0\",\"payload\":{{\"type\":\"session_created\",\"session_id\":\"root-with-parent\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n"
+            ),
+            1usize,
+        ),
+        (
+            "unsupported-version",
+            format!(
+                "{{\"version\":99,\"id\":\"e1\",\"parent_id\":null,\"payload\":{{\"type\":\"session_created\",\"session_id\":\"unsupported-version\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n"
             ),
             1usize,
         ),
