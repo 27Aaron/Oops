@@ -16,7 +16,7 @@ pub struct CliOverrides {
     pub model: bool,
 }
 
-/// Precedence: defaults -> XDG user config -> `<workspace>/.oops/config.toml` -> env vars.
+/// Precedence: defaults -> XDG user config -> `~/.oops/config.toml` -> `<workspace>/.oops/config.toml` -> env vars.
 pub fn load_config(workspace_root: &Path) -> Result<Config, AgentError> {
     load_config_with_overrides(workspace_root, None, None)
 }
@@ -27,9 +27,9 @@ pub fn load_config_with_overrides(
     cli_provider: Option<ProviderKind>,
     cli_model: Option<String>,
 ) -> Result<Config, AgentError> {
-    let user_config_path = resolve_xdg_config_path(|key| std::env::var(key).ok());
-    load_config_with_cli(
-        user_config_path.as_deref(),
+    let user_config_paths = resolve_user_config_paths(|key| std::env::var(key).ok());
+    load_config_with_user_paths(
+        &user_config_paths,
         workspace_root,
         |key| std::env::var(key).ok(),
         ConfigLayer {
@@ -46,16 +46,25 @@ pub fn load_config_with_override_provenance(
     cli_provider: Option<ProviderKind>,
     cli_model: Option<String>,
 ) -> Result<(Config, CliOverrides), AgentError> {
-    let user_config_path = resolve_xdg_config_path(|key| std::env::var(key).ok());
-    load_config_with_cli_provenance(
-        user_config_path.as_deref(),
+    let user_config_paths = resolve_user_config_paths(|key| std::env::var(key).ok());
+    let overrides = CliOverrides {
+        provider: cli_provider.is_some(),
+        model: cli_model.is_some(),
+    };
+    let config = load_config_with_user_paths(
+        &user_config_paths,
         workspace_root,
         |key| std::env::var(key).ok(),
-        cli_provider,
-        cli_model,
-    )
+        ConfigLayer {
+            provider: cli_provider,
+            model: cli_model,
+            ..ConfigLayer::default()
+        },
+    )?;
+    Ok((config, overrides))
 }
 
+#[cfg(test)]
 pub(crate) fn load_config_with_cli_provenance(
     user_config_path: Option<&Path>,
     workspace_root: &Path,
@@ -80,18 +89,27 @@ pub(crate) fn load_config_with_cli_provenance(
     Ok((config, overrides))
 }
 
-fn resolve_xdg_config_path(env_get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+fn resolve_user_config_paths(env_get: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
     if let Some(xdg) = env_get("XDG_CONFIG_HOME").filter(|v| !v.trim().is_empty()) {
-        return Some(PathBuf::from(xdg).join("oops").join("config.toml"));
-    }
-    env_get("HOME")
-        .filter(|v| !v.trim().is_empty())
-        .map(|home| {
+        paths.push(PathBuf::from(xdg).join("oops").join("config.toml"));
+    } else if let Some(home) = env_get("HOME").filter(|v| !v.trim().is_empty()) {
+        paths.push(
             PathBuf::from(home)
                 .join(".config")
                 .join("oops")
-                .join("config.toml")
-        })
+                .join("config.toml"),
+        );
+    }
+
+    if let Some(home) = env_get("HOME").filter(|v| !v.trim().is_empty()) {
+        let dot_oops = PathBuf::from(home).join(".oops").join("config.toml");
+        if !paths.contains(&dot_oops) {
+            paths.push(dot_oops);
+        }
+    }
+
+    paths
 }
 
 /// [`load_config`] with explicit user config path and env lookup.
@@ -115,12 +133,25 @@ pub fn load_config_with_cli(
     env_get: impl Fn(&str) -> Option<String>,
     cli_layer: ConfigLayer,
 ) -> Result<Config, AgentError> {
-    let mut layers = Vec::with_capacity(4);
+    let user_paths: Vec<PathBuf> = user_config_path
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    load_config_with_user_paths(&user_paths, workspace_root, env_get, cli_layer)
+}
 
-    if let Some(path) = user_config_path
-        && let Some(layer) = read_optional_user_toml_layer(path)?
-    {
-        layers.push(layer);
+fn load_config_with_user_paths(
+    user_config_paths: &[PathBuf],
+    workspace_root: &Path,
+    env_get: impl Fn(&str) -> Option<String>,
+    cli_layer: ConfigLayer,
+) -> Result<Config, AgentError> {
+    let mut layers = Vec::with_capacity(user_config_paths.len() + 3);
+
+    for path in user_config_paths {
+        if let Some(layer) = read_optional_user_toml_layer(path)? {
+            layers.push(layer);
+        }
     }
 
     if let Some(layer) = read_optional_repo_toml_layer(workspace_root)? {
@@ -867,5 +898,71 @@ api_key = "sk-openai-user-secret"
             );
             assert!(!debug.contains(secret), "debug leaked secret: {debug}");
         }
+    }
+
+    #[test]
+    fn resolves_and_layers_home_dot_oops_config_above_xdg_and_below_repo_env_cli() {
+        let dir = TempDir::new().expect("temp dir");
+        let home = dir.path().join("home");
+        let xdg = dir.path().join("xdg");
+        let xdg_cfg = xdg.join("oops").join("config.toml");
+        let dot_oops_cfg = home.join(".oops").join("config.toml");
+        let workspace = dir.path().join("repo");
+        let repo_cfg = workspace.join(".oops").join("config.toml");
+
+        std::fs::create_dir_all(xdg_cfg.parent().expect("xdg parent")).expect("mkdir xdg");
+        std::fs::create_dir_all(dot_oops_cfg.parent().expect("dot parent")).expect("mkdir dot");
+        std::fs::create_dir_all(repo_cfg.parent().expect("repo parent")).expect("mkdir repo");
+
+        std::fs::write(
+            &xdg_cfg,
+            "base_url = \"https://xdg.example/v1\"\nmodel = \"xdg-model\"\ntimeout_secs = 20\nmax_response_bytes = 1024\n",
+        )
+        .expect("write xdg");
+        std::fs::write(
+            &dot_oops_cfg,
+            "base_url = \"https://dot-oops.example/v1\"\nmodel = \"dot-oops-model\"\ntimeout_secs = 40\n",
+        )
+        .expect("write dot oops");
+        std::fs::write(&repo_cfg, "model = \"repo-model\"\ntimeout_secs = 60\n")
+            .expect("write repo");
+
+        let env = HashMap::from([
+            ("HOME", home.to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME", xdg.to_string_lossy().into_owned()),
+            ("OOPS_TIMEOUT_SECS", "80".to_string()),
+            ("OOPS_MODEL", "env-model".to_string()),
+        ]);
+
+        let paths = resolve_user_config_paths(|k| env.get(k).cloned());
+        assert_eq!(paths, vec![xdg_cfg.clone(), dot_oops_cfg.clone()]);
+
+        let resolved = load_config_with_user_paths(
+            &paths,
+            &workspace,
+            |k| env.get(k).cloned(),
+            ConfigLayer {
+                model: Some("cli-model".to_string()),
+                ..ConfigLayer::default()
+            },
+        )
+        .expect("resolve layered config");
+
+        assert_eq!(resolved.max_response_bytes, 1024);
+        assert_eq!(resolved.base_url, "https://dot-oops.example/v1");
+        assert_eq!(resolved.timeout_secs, 80);
+        assert_eq!(resolved.model, "cli-model");
+
+        let home_only = resolve_user_config_paths(|k| match k {
+            "HOME" => Some("/home/tester".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            home_only,
+            vec![
+                PathBuf::from("/home/tester/.config/oops/config.toml"),
+                PathBuf::from("/home/tester/.oops/config.toml"),
+            ]
+        );
     }
 }

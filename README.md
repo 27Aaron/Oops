@@ -139,7 +139,7 @@ Apply to `oops` and `oops run` (`--workspace` also applies to `oops sessions`):
 
 ## Configuration
 
-Precedence: built-in defaults → `$XDG_CONFIG_HOME/oops/config.toml` → `<workspace>/.oops/config.toml` → environment variables → CLI `--provider` / `--model` (explicit CLI flags also beat saved session switches on resume). Unknown keys are rejected (`deny_unknown_fields`), all `[providers.<kind>]` profiles are validated eagerly, and top-level `base_url`/`model`/`api_key` apply only to each layer's effective provider. Repository-local `.oops/config.toml` is constrained to regular files inside the workspace (max 64 KiB) and rejects `base_url` and `api_key`.
+Precedence: built-in defaults → `$XDG_CONFIG_HOME/oops/config.toml` → `~/.oops/config.toml` → `<workspace>/.oops/config.toml` → environment variables → CLI `--provider` / `--model` (explicit CLI flags also beat saved session switches on resume). Unknown keys are rejected (`deny_unknown_fields`), all `[providers.<kind>]` profiles are validated eagerly, and top-level `base_url`/`model`/`api_key` apply only to each layer's effective provider. Repository-local `.oops/config.toml` is constrained to regular files inside the workspace (max 64 KiB) and rejects `base_url` and `api_key`.
 
 <details>
 <summary>Multi-provider config.toml example and environment variables</summary>
