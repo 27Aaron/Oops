@@ -6,12 +6,13 @@ use tokio::fs;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::{
-    BoundedReadError, MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome, read_file_string_bounded,
+    BoundedReadError, MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome, read_file_bytes_bounded,
 };
 use crate::workspace::Workspace;
 
 const DEFAULT_LINE_LIMIT: usize = 200;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,16 +136,16 @@ pub(crate) async fn execute(task: PreparedRead, cancel: CancellationToken) -> To
         };
     }
 
-    let content = match tokio::select! {
+    let bytes = match tokio::select! {
         () = cancel.cancelled() => {
             return ToolOutcome {
                 ok: false,
                 output: "read cancelled".to_string(),
             };
         }
-        res = read_file_string_bounded(&resolved, MAX_FILE_READ_BYTES) => res,
+        res = read_file_bytes_bounded(&resolved, MAX_FILE_READ_BYTES) => res,
     } {
-        Ok(text) => text,
+        Ok(bytes) => bytes,
         Err(BoundedReadError::TooLarge) => {
             return ToolOutcome {
                 ok: false,
@@ -154,6 +155,24 @@ pub(crate) async fn execute(task: PreparedRead, cancel: CancellationToken) -> To
             };
         }
         Err(BoundedReadError::Io(err)) => {
+            return ToolOutcome {
+                ok: false,
+                output: format!("failed to read `{rel}`: {err}"),
+            };
+        }
+    };
+
+    let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
+    if bytes[..sniff_len].contains(&0) {
+        return ToolOutcome {
+            ok: false,
+            output: format!("file `{rel}` appears to be a binary file and cannot be read as text"),
+        };
+    }
+
+    let content = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => {
             return ToolOutcome {
                 ok: false,
                 output: format!("failed to read `{rel}` as UTF-8 text: {err}"),
@@ -212,4 +231,34 @@ pub(crate) async fn execute(task: PreparedRead, cancel: CancellationToken) -> To
     }
 
     ToolOutcome { ok: true, output }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn read_rejects_binary_files_with_nul_bytes_or_invalid_utf8() {
+        let dir = TempDir::new().expect("temp dir");
+        std::fs::write(dir.path().join("nul.bin"), b"ASCII_HEADER\0\0PAYLOAD").expect("write nul");
+        std::fs::write(dir.path().join("bad_utf8.bin"), [0xff, 0xfe, 0x80]).expect("write utf8");
+
+        let ws = Workspace::new(dir.path()).await.expect("workspace");
+
+        let PreparedTool::Read(nul_task) = prepare(&ws, r#"{"path":"nul.bin"}"#).await else {
+            panic!("expected PreparedTool::Read");
+        };
+        let nul_out = execute(nul_task, CancellationToken::new()).await;
+        assert!(!nul_out.ok);
+        assert!(nul_out.output.contains("binary file"));
+
+        let PreparedTool::Read(utf8_task) = prepare(&ws, r#"{"path":"bad_utf8.bin"}"#).await else {
+            panic!("expected PreparedTool::Read");
+        };
+        let utf8_out = execute(utf8_task, CancellationToken::new()).await;
+        assert!(!utf8_out.ok);
+        assert!(utf8_out.output.contains("UTF-8"));
+    }
 }
