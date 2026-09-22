@@ -195,6 +195,7 @@ impl SessionActor {
         let batch_cancel = self.cancel.child_token();
         let task_cancel = batch_cancel.clone();
         let workspace_root = self.workspace.root().to_path_buf();
+        let allowed_roots = self.workspace.allowed_roots();
 
         let task = tokio::spawn(async move {
             let total = slots.len();
@@ -246,6 +247,7 @@ impl SessionActor {
                         let sem = Arc::clone(&semaphore);
                         let cancel = task_cancel.clone();
                         let root = workspace_root.clone();
+                        let roots = allowed_roots.clone();
                         join_set.spawn(async move {
                             let _permit = match tokio::select! {
                                 () = cancel.cancelled() => return (idx, ToolOutcome {
@@ -265,7 +267,7 @@ impl SessionActor {
                                     );
                                 }
                             };
-                            let outcome = tools::execute_search(root, task, cancel).await;
+                            let outcome = tools::execute_search(root, roots, task, cancel).await;
                             (idx, outcome)
                         });
                     }

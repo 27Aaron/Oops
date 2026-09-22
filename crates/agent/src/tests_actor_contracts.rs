@@ -68,6 +68,7 @@ async fn max_tool_steps_fails_before_executing_or_approving_step_32_tools() {
     let mut yolo_handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
@@ -132,6 +133,7 @@ async fn max_tool_steps_fails_before_executing_or_approving_step_32_tools() {
     let mut gated_handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
@@ -176,6 +178,7 @@ async fn max_tool_steps_fails_before_executing_or_approving_step_32_tools() {
     let mut ok_handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
@@ -327,6 +330,7 @@ async fn failed_and_cancelled_turns_restore_latest_context_tokens_preventing_spu
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: cfg,
             cli_overrides: CliOverrides::default(),
@@ -495,6 +499,7 @@ async fn active_turn_rejects_concurrent_commands_with_command_specific_reasons()
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
@@ -647,6 +652,7 @@ async fn readonly_batch_preserves_deterministic_order_and_causal_ordering_around
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
@@ -779,6 +785,7 @@ async fn custom_max_tool_steps_stops_cleanly_and_leaves_session_reusable() {
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: cfg,
             cli_overrides: CliOverrides::default(),

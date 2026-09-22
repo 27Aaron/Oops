@@ -391,10 +391,11 @@ pub(crate) async fn execute_read(task: PreparedRead, cancel: CancellationToken) 
 
 pub(crate) async fn execute_search(
     workspace_root: PathBuf,
+    allowed_roots: Vec<PathBuf>,
     task: PreparedSearch,
     cancel: CancellationToken,
 ) -> ToolOutcome {
-    search::execute(workspace_root, task, cancel).await
+    search::execute(workspace_root, allowed_roots, task, cancel).await
 }
 
 pub(crate) async fn render_unified_diff_async(

@@ -24,6 +24,7 @@ fn test_config(
     .expect("resolve config");
     SessionConfig {
         workspace_root: ws.to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: true,
         config,
         cli_overrides: Default::default(),
@@ -496,6 +497,7 @@ async fn compaction_strips_pre_compaction_thinking_signatures_live_and_on_resume
     .expect("resolve anthropic config");
     let make_session_cfg = |resume| SessionConfig {
         workspace_root: ws.path().to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: true,
         config: ant_cfg.clone(),
         cli_overrides: Default::default(),

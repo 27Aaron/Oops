@@ -17,6 +17,10 @@ fn parses_headless_run_with_global_flags_and_session() {
         "--yolo",
         "--max-turns",
         "12",
+        "--add-dir",
+        "/tmp/extra-a",
+        "--add-dir",
+        "/tmp/extra-b",
         "--provider",
         "anthropic",
         "--model",
@@ -29,6 +33,10 @@ fn parses_headless_run_with_global_flags_and_session() {
     .expect("valid cli invocation");
     assert!(cli.yolo);
     assert_eq!(cli.max_turns, Some(12));
+    assert_eq!(
+        cli.add_dirs,
+        vec![PathBuf::from("/tmp/extra-a"), PathBuf::from("/tmp/extra-b")]
+    );
     assert_eq!(cli.provider.as_deref(), Some("anthropic"));
     assert_eq!(cli.model.as_deref(), Some("claude-sonnet-4"));
     assert_eq!(cli.session.as_deref(), Some("sess-42"));
@@ -231,6 +239,7 @@ async fn run_headless_shuts_down_session_when_stdout_write_fails() {
     let session = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: workspace,
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -306,6 +315,7 @@ async fn persistent_ctrl_c_delivers_buffered_signal_and_disables_on_close() {
     let session = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: workspace,
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -411,6 +421,7 @@ async fn headless_approval_prints_full_untruncated_multiline_bash_command() {
     let session = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: workspace.clone(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -571,6 +582,7 @@ async fn run_headless_awaits_auto_compaction_completion_and_failure_with_pure_st
     let session = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: workspace.clone(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: cfg.clone(),
             cli_overrides: Default::default(),
@@ -615,6 +627,7 @@ async fn run_headless_awaits_auto_compaction_completion_and_failure_with_pure_st
     let fail_session = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: workspace,
+            additional_dirs: Vec::new(),
             yolo: false,
             config: cfg,
             cli_overrides: Default::default(),

@@ -63,9 +63,11 @@ use workspace::Workspace;
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct SessionConfig {
     pub workspace_root: PathBuf,
+    /// Additional whitelisted directories outside `workspace_root` (from `--add-dir`).
+    pub additional_dirs: Vec<PathBuf>,
     /// Skips interactive approval prompts for gated tools.
     pub yolo: bool,
     pub config: Config,
@@ -100,7 +102,9 @@ impl AgentRuntime {
         injected_provider: Option<Arc<dyn Provider>>,
         provider_factory: Option<actor::ProviderFactory>,
     ) -> Result<SessionHandle, AgentError> {
-        let workspace = Workspace::new(&config.workspace_root).await?;
+        let workspace =
+            Workspace::with_additional_dirs(&config.workspace_root, &config.additional_dirs)
+                .await?;
         let system_prompt = instructions::compose_system_prompt(
             &config.config.system_prompt,
             config.global_instructions_path.as_deref(),

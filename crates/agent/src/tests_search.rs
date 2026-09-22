@@ -57,6 +57,7 @@ fn call_ev(id: &str, name: &str, args: &str) -> ProviderEvent {
 fn cfg(ws: &TempDir, sessions: &TempDir, resume: Option<oops_proto::SessionId>) -> SessionConfig {
     SessionConfig {
         workspace_root: ws.path().to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
@@ -501,7 +502,8 @@ async fn search_tools_honor_cancellation_for_ls_glob_and_grep() {
         };
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let outcome = execute_search(ws.root().to_path_buf(), task, cancel).await;
+        let outcome =
+            execute_search(ws.root().to_path_buf(), ws.allowed_roots(), task, cancel).await;
         assert!(!outcome.ok, "{name} should fail when cancelled");
         assert_eq!(outcome.output, expected_msg);
     }
@@ -524,7 +526,13 @@ async fn glob_reports_truncation_even_when_path_contains_truncated_marker() {
     else {
         panic!("expected PreparedTool::Search");
     };
-    let outcome = execute_search(ws.root().to_path_buf(), task, CancellationToken::new()).await;
+    let outcome = execute_search(
+        ws.root().to_path_buf(),
+        ws.allowed_roots(),
+        task,
+        CancellationToken::new(),
+    )
+    .await;
     assert!(outcome.ok);
     assert!(outcome.output.contains("000_[truncated:fake.txt"));
     assert!(
@@ -533,5 +541,112 @@ async fn glob_reports_truncation_even_when_path_contains_truncated_marker() {
             .ends_with("[truncated: showing first 200 files]\n"),
         "expected trailing count truncation notice, got tail: {:?}",
         &outcome.output[outcome.output.len().saturating_sub(120)..]
+    );
+}
+
+#[tokio::test]
+async fn additional_dirs_allow_file_and_search_tools_while_blocking_siblings() {
+    let parent = TempDir::new().expect("parent");
+    let ws_dir = parent.path().join("ws");
+    let extra_dir = parent.path().join("extra");
+    let sibling_dir = parent.path().join("sibling");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+    std::fs::create_dir_all(&extra_dir).expect("mkdir extra");
+    std::fs::create_dir_all(&sibling_dir).expect("mkdir sibling");
+    std::fs::write(extra_dir.join("note.txt"), "needle_in_extra\n").expect("write extra");
+    std::fs::write(sibling_dir.join("secret.txt"), "hidden\n").expect("write sibling");
+
+    let extra_str = extra_dir.to_string_lossy().into_owned();
+    let extra_file = extra_dir.join("note.txt").to_string_lossy().into_owned();
+    let sibling_file = sibling_dir
+        .join("secret.txt")
+        .to_string_lossy()
+        .into_owned();
+
+    let provider = StepProvider::new(vec![
+        vec![
+            call_ev(
+                "r-ok",
+                "read",
+                &serde_json::json!({ "path": extra_file }).to_string(),
+            ),
+            call_ev(
+                "ls-ok",
+                "ls",
+                &serde_json::json!({ "path": extra_str }).to_string(),
+            ),
+            call_ev(
+                "g-ok",
+                "grep",
+                &serde_json::json!({ "pattern": "needle_in_extra", "path": extra_str }).to_string(),
+            ),
+            call_ev(
+                "e-ok",
+                "edit",
+                &serde_json::json!({
+                    "path": extra_file,
+                    "old_text": "needle_in_extra",
+                    "new_text": "updated_in_extra"
+                })
+                .to_string(),
+            ),
+            call_ev(
+                "r-deny",
+                "read",
+                &serde_json::json!({ "path": sibling_file }).to_string(),
+            ),
+        ],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]);
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws_dir,
+            additional_dirs: vec![extra_dir.clone()],
+            yolo: true,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        provider,
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "check extra dir".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut outcomes = Vec::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ToolCallCompleted {
+                tool_call_id,
+                ok,
+                output,
+                ..
+            } => outcomes.push((tool_call_id.as_str().to_string(), ok, output)),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert_eq!(outcomes.len(), 5);
+    assert!(outcomes[0].1 && outcomes[0].2.contains("needle_in_extra"));
+    assert!(outcomes[1].1 && outcomes[1].2.contains("note.txt"));
+    assert!(outcomes[2].1 && outcomes[2].2.contains("needle_in_extra"));
+    assert!(outcomes[3].1);
+    assert!(!outcomes[4].1 && outcomes[4].2.contains("escapes workspace boundary"));
+    assert_eq!(
+        std::fs::read_to_string(extra_dir.join("note.txt")).expect("read edited"),
+        "updated_in_extra\n"
     );
 }

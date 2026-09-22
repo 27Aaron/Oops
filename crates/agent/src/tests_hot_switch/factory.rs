@@ -118,6 +118,7 @@ async fn hot_switch_rebuilds_real_provider_client_and_routes_to_switched_protoco
 
     let mut handle = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws.path().to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: true,
         config: cfg,
         cli_overrides: CliOverrides::default(),
@@ -229,6 +230,7 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
         session_id: session_id.clone(),
         config: SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: cfg.clone(),
             cli_overrides: CliOverrides::default(),
@@ -333,6 +335,7 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
     let mut busy_handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: cfg,
             cli_overrides: CliOverrides::default(),

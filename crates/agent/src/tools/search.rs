@@ -326,6 +326,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
 
 pub(crate) async fn execute(
     workspace_root: PathBuf,
+    allowed_roots: Vec<PathBuf>,
     task: PreparedSearch,
     cancel: CancellationToken,
 ) -> ToolOutcome {
@@ -333,19 +334,20 @@ pub(crate) async fn execute(
         SearchKind::Ls {
             dir,
             include_hidden,
-        } => run_ls(&workspace_root, &dir, include_hidden, &cancel),
+        } => run_ls(&allowed_roots, &dir, include_hidden, &cancel),
         SearchKind::Glob {
             search_root,
             matcher,
             include_ignored,
         } => run_glob(
             &workspace_root,
+            &allowed_roots,
             &search_root,
             &matcher,
             include_ignored,
             &cancel,
         ),
-        SearchKind::Grep(grep) => run_grep(&workspace_root, &grep, &cancel),
+        SearchKind::Grep(grep) => run_grep(&workspace_root, &allowed_roots, &grep, &cancel),
     })
     .await
     .unwrap_or_else(|_| ToolOutcome {
@@ -387,6 +389,7 @@ async fn walk_workspace_paths(
     let root = workspace.root().to_path_buf();
 
     let entries = tokio::task::spawn_blocking(move || {
+        let allowed_roots = [root.clone()];
         let mut results = Vec::new();
         for entry in build_walker(&root, false).build().flatten() {
             if cancel.is_cancelled() || results.len() >= max_entries {
@@ -396,9 +399,11 @@ async fn walk_workspace_paths(
             if path == root {
                 continue;
             }
-            if is_safe_workspace_regular_file(&root, path, entry.path_is_symlink()) {
+            if is_safe_workspace_regular_file(&allowed_roots, path, entry.path_is_symlink()) {
                 results.push(display_relative_posix(&root, path));
-            } else if include_dirs && is_safe_workspace_dir(&root, path, entry.path_is_symlink()) {
+            } else if include_dirs
+                && is_safe_workspace_dir(&allowed_roots, path, entry.path_is_symlink())
+            {
                 results.push(format!("{}/", display_relative_posix(&root, path)));
             }
         }
@@ -432,34 +437,42 @@ fn build_walker(root: &Path, include_ignored: bool) -> WalkBuilder {
     builder
 }
 
-fn is_safe_workspace_regular_file(workspace_root: &Path, path: &Path, is_symlink: bool) -> bool {
+fn is_within_roots(allowed_roots: &[PathBuf], path: &Path) -> bool {
+    allowed_roots.iter().any(|root| path.starts_with(root))
+}
+
+fn is_safe_workspace_regular_file(
+    allowed_roots: &[PathBuf],
+    path: &Path,
+    is_symlink: bool,
+) -> bool {
     if is_symlink {
         let Ok(canonical) = fs::canonicalize(path) else {
             return false;
         };
-        if !canonical.starts_with(workspace_root) {
+        if !is_within_roots(allowed_roots, &canonical) {
             return false;
         }
         return fs::metadata(&canonical).is_ok_and(|meta| meta.is_file());
     }
-    path.starts_with(workspace_root) && fs::metadata(path).is_ok_and(|meta| meta.is_file())
+    is_within_roots(allowed_roots, path) && fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-fn is_safe_workspace_dir(workspace_root: &Path, path: &Path, is_symlink: bool) -> bool {
+fn is_safe_workspace_dir(allowed_roots: &[PathBuf], path: &Path, is_symlink: bool) -> bool {
     if is_symlink {
         let Ok(canonical) = fs::canonicalize(path) else {
             return false;
         };
-        if !canonical.starts_with(workspace_root) {
+        if !is_within_roots(allowed_roots, &canonical) {
             return false;
         }
         return fs::metadata(&canonical).is_ok_and(|meta| meta.is_dir());
     }
-    path.starts_with(workspace_root) && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+    is_within_roots(allowed_roots, path) && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 fn run_ls(
-    workspace_root: &Path,
+    allowed_roots: &[PathBuf],
     dir: &Path,
     include_hidden: bool,
     cancel: &CancellationToken,
@@ -497,7 +510,7 @@ fn run_ls(
             let Ok(canonical) = fs::canonicalize(&path) else {
                 continue;
             };
-            if !canonical.starts_with(workspace_root) {
+            if !is_within_roots(allowed_roots, &canonical) {
                 continue;
             }
             if fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
@@ -532,6 +545,7 @@ fn run_ls(
 
 fn run_glob(
     workspace_root: &Path,
+    allowed_roots: &[PathBuf],
     search_root: &Path,
     matcher: &GlobMatcher,
     include_ignored: bool,
@@ -551,7 +565,7 @@ fn run_glob(
         if path == search_root {
             continue;
         }
-        if !is_safe_workspace_regular_file(workspace_root, path, entry.path_is_symlink()) {
+        if !is_safe_workspace_regular_file(allowed_roots, path, entry.path_is_symlink()) {
             continue;
         }
         let rel_search = display_relative_posix(search_root, path);
@@ -580,7 +594,12 @@ fn run_glob(
     )
 }
 
-fn run_grep(workspace_root: &Path, task: &GrepTask, cancel: &CancellationToken) -> ToolOutcome {
+fn run_grep(
+    workspace_root: &Path,
+    allowed_roots: &[PathBuf],
+    task: &GrepTask,
+    cancel: &CancellationToken,
+) -> ToolOutcome {
     let target = task.target.as_path();
     let regex = &task.regex;
     let file_glob = task.file_glob.as_ref();
@@ -595,7 +614,7 @@ fn run_grep(workspace_root: &Path, task: &GrepTask, cancel: &CancellationToken) 
         if cancel.is_cancelled() {
             return Err("grep cancelled");
         }
-        if !is_safe_workspace_regular_file(workspace_root, file_path, is_symlink) {
+        if !is_safe_workspace_regular_file(allowed_roots, file_path, is_symlink) {
             return Ok(true);
         }
         let Ok(meta) = fs::metadata(file_path) else {

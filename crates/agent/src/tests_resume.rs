@@ -114,6 +114,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: initial_cfg,
             cli_overrides: CliOverrides::default(),
@@ -162,6 +163,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
     let mut resumed_both = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: multi_provider_config(ProviderKind::OpenaiResponses, Some("gpt-5-cli")),
             cli_overrides: CliOverrides {
@@ -225,6 +227,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
     let mut resumed_prov = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: multi_provider_config(ProviderKind::OpenaiResponses, None),
             cli_overrides: CliOverrides {
@@ -275,6 +278,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
     let mut resumed_same = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: multi_provider_config(ProviderKind::Anthropic, None),
             cli_overrides: CliOverrides {
@@ -337,6 +341,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
     let mut resumed_model = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: multi_provider_config(ProviderKind::OpenaiChat, Some("claude-haiku-cli")),
             cli_overrides: CliOverrides {
@@ -393,6 +398,7 @@ async fn resume_propagates_invalid_saved_config_changed_errors_instead_of_swallo
     let err = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
@@ -428,6 +434,7 @@ async fn resume_propagates_invalid_saved_config_changed_errors_instead_of_swallo
     let profile_err = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: cfg,
             cli_overrides: CliOverrides::default(),
@@ -452,6 +459,7 @@ async fn resume_propagates_invalid_saved_config_changed_errors_instead_of_swallo
     let mut rescued = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: multi_provider_config(ProviderKind::OpenaiResponses, Some("gpt-5-rescue")),
             cli_overrides: CliOverrides {

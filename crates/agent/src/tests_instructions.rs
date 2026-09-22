@@ -112,6 +112,7 @@ async fn composes_three_tier_instructions_in_order_and_keeps_prefix_immutable() 
     let mut session = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: config.clone(),
             cli_overrides: Default::default(),
@@ -164,6 +165,7 @@ async fn composes_three_tier_instructions_in_order_and_keeps_prefix_immutable() 
     let mut resumed = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config,
             cli_overrides: Default::default(),
@@ -193,6 +195,7 @@ async fn skips_missing_instructions_and_truncates_oversized_utf8_cleanly() {
     let mut s1 = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -218,6 +221,7 @@ async fn skips_missing_instructions_and_truncates_oversized_utf8_cleanly() {
     let mut s2 = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -248,6 +252,7 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
     let err = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -273,6 +278,7 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
     let err = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -305,6 +311,7 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
         let err = AgentRuntime::start_session_with_provider(
             SessionConfig {
                 workspace_root: ws.path().to_path_buf(),
+                additional_dirs: Vec::new(),
                 yolo: false,
                 config: Config::default(),
                 cli_overrides: Default::default(),
@@ -337,6 +344,7 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
         let err = AgentRuntime::start_session_with_provider(
             SessionConfig {
                 workspace_root: ws.path().to_path_buf(),
+                additional_dirs: Vec::new(),
                 yolo: false,
                 config: Config::default(),
                 cli_overrides: Default::default(),
@@ -368,6 +376,7 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
         let err = AgentRuntime::start_session_with_provider(
             SessionConfig {
                 workspace_root: ws.path().to_path_buf(),
+                additional_dirs: Vec::new(),
                 yolo: false,
                 config: Config::default(),
                 cli_overrides: Default::default(),

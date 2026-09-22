@@ -69,6 +69,7 @@ impl Provider for StaticReplyProvider {
 fn test_session_config(workspace: &Path, sessions_dir: &Path) -> SessionConfig {
     SessionConfig {
         workspace_root: workspace.to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),

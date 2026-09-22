@@ -39,6 +39,7 @@ impl Provider for RecordingProvider {
 fn base_session_config(workspace: &std::path::Path, sessions: &std::path::Path) -> SessionConfig {
     SessionConfig {
         workspace_root: workspace.to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config {
             provider: ProviderKind::OpenaiResponses,

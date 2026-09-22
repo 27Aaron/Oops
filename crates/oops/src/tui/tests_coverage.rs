@@ -50,6 +50,7 @@ impl Drop for CoverageTempDir {
 fn sync_runtime_config_updates_provider_and_model_only_on_config_updated() {
     let mut cfg = SessionConfig {
         workspace_root: PathBuf::from("/tmp/ws"),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
@@ -106,6 +107,7 @@ async fn switch_session_rejects_corrupted_journal_without_dropping_live_session(
 
     let mut config = SessionConfig {
         workspace_root: workspace,
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
@@ -150,6 +152,7 @@ async fn index_task_teardown_cancels_and_joins_real_workspace_indexer() {
 
     let config = SessionConfig {
         workspace_root: workspace.clone(),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
@@ -275,6 +278,7 @@ async fn run_headless_keeps_stdout_pure_and_returns_expected_exit_codes() {
 
     let base_config = SessionConfig {
         workspace_root: workspace.clone(),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
@@ -390,6 +394,7 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
     // Create one session in ws_a and one in ws_b.
     let mut s_a = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws_a.clone(),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
@@ -404,6 +409,7 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
 
     let mut s_b = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws_b.clone(),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),

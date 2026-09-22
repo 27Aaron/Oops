@@ -7,10 +7,18 @@ use crate::AgentError;
 #[derive(Debug, Clone)]
 pub(crate) struct Workspace {
     root: PathBuf,
+    additional_dirs: Vec<PathBuf>,
 }
 
 impl Workspace {
     pub(crate) async fn new(root: &Path) -> Result<Self, AgentError> {
+        Self::with_additional_dirs(root, &[]).await
+    }
+
+    pub(crate) async fn with_additional_dirs(
+        root: &Path,
+        additional_dirs: &[PathBuf],
+    ) -> Result<Self, AgentError> {
         let canonical =
             fs::canonicalize(root)
                 .await
@@ -28,12 +36,62 @@ impl Workspace {
                 path: root.to_path_buf(),
             });
         }
-        Ok(Self { root: canonical })
+
+        let mut canonical_extras = Vec::with_capacity(additional_dirs.len());
+        for dir in additional_dirs {
+            let extra =
+                fs::canonicalize(dir)
+                    .await
+                    .map_err(|_| AgentError::InvalidWorkspaceRoot {
+                        path: dir.to_path_buf(),
+                    })?;
+            let extra_meta =
+                fs::metadata(&extra)
+                    .await
+                    .map_err(|_| AgentError::InvalidWorkspaceRoot {
+                        path: dir.to_path_buf(),
+                    })?;
+            if !extra_meta.is_dir() {
+                return Err(AgentError::InvalidWorkspaceRoot {
+                    path: dir.to_path_buf(),
+                });
+            }
+            if extra != canonical && !canonical_extras.contains(&extra) {
+                canonical_extras.push(extra);
+            }
+        }
+
+        Ok(Self {
+            root: canonical,
+            additional_dirs: canonical_extras,
+        })
     }
 
     #[must_use]
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    #[must_use]
+    pub(crate) fn allowed_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::with_capacity(1 + self.additional_dirs.len());
+        roots.push(self.root.clone());
+        roots.extend(self.additional_dirs.iter().cloned());
+        roots
+    }
+
+    fn containing_root(&self, path: &Path) -> Option<&Path> {
+        if path.starts_with(&self.root) {
+            return Some(&self.root);
+        }
+        self.additional_dirs
+            .iter()
+            .find(|dir| path.starts_with(dir))
+            .map(PathBuf::as_path)
+    }
+
+    fn is_within_allowed_roots(&self, path: &Path) -> bool {
+        self.containing_root(path).is_some()
     }
 
     pub(crate) async fn resolve_existing_file(&self, raw_path: &str) -> Result<PathBuf, String> {
@@ -63,14 +121,14 @@ impl Workspace {
         let candidate = self.root.join(trimmed);
         let normalized = normalize_lexical(&candidate)
             .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
-        if !normalized.starts_with(&self.root) {
+        if !self.is_within_allowed_roots(&normalized) {
             return Err(format!("path `{trimmed}` escapes workspace boundary"));
         }
 
         let canonical = fs::canonicalize(&candidate)
             .await
             .map_err(|err| format!("failed to resolve `{trimmed}`: {err}"))?;
-        if !canonical.starts_with(&self.root) {
+        if !self.is_within_allowed_roots(&canonical) {
             return Err(format!("path `{trimmed}` escapes workspace boundary"));
         }
 
@@ -86,22 +144,29 @@ impl Workspace {
         let candidate = self.root.join(trimmed);
         let normalized = normalize_lexical(&candidate)
             .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
-        if !normalized.starts_with(&self.root) {
-            return Err(format!("path `{trimmed}` escapes workspace boundary"));
-        }
+        let base_root = self
+            .containing_root(&normalized)
+            .ok_or_else(|| format!("path `{trimmed}` escapes workspace boundary"))?
+            .to_path_buf();
 
         let rel = normalized
-            .strip_prefix(&self.root)
+            .strip_prefix(&base_root)
             .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
-        self.resolve_write_components(rel, trimmed).await
+        self.resolve_write_components(&base_root, rel, trimmed)
+            .await
     }
 
-    async fn resolve_write_components(&self, rel: &Path, display: &str) -> Result<PathBuf, String> {
+    async fn resolve_write_components(
+        &self,
+        base_root: &Path,
+        rel: &Path,
+        display: &str,
+    ) -> Result<PathBuf, String> {
         if rel.as_os_str().is_empty() {
             return Err("target path cannot be the workspace root directory".to_string());
         }
 
-        let mut current = self.root.clone();
+        let mut current = base_root.to_path_buf();
         for comp in rel.components() {
             let Component::Normal(seg) = comp else {
                 return Err(format!("path `{display}` contains an invalid component"));
@@ -113,7 +178,7 @@ impl Workspace {
                     let target = fs::canonicalize(&current).await.map_err(|_| {
                         format!("path `{display}` contains a symlink that cannot be verified inside workspace")
                     })?;
-                    if !target.starts_with(&self.root) {
+                    if !self.is_within_allowed_roots(&target) {
                         return Err(format!(
                             "path `{display}` escapes workspace boundary via symlink"
                         ));
@@ -148,12 +213,18 @@ impl Workspace {
         create_parents: bool,
         content: &str,
     ) -> Result<(), String> {
+        let base_root = self
+            .containing_root(expected_target)
+            .ok_or_else(|| "target path escapes workspace boundary".to_string())?
+            .to_path_buf();
         let rel = expected_target
-            .strip_prefix(&self.root)
+            .strip_prefix(&base_root)
             .map_err(|_| "target path escapes workspace boundary".to_string())?;
         let display = self.display_relative(expected_target);
-        let verified = self.resolve_write_components(rel, &display).await?;
-        if !verified.starts_with(&self.root) {
+        let verified = self
+            .resolve_write_components(&base_root, rel, &display)
+            .await?;
+        if !self.is_within_allowed_roots(&verified) {
             return Err("target path escapes workspace boundary".to_string());
         }
         if verified != expected_target {
@@ -163,7 +234,7 @@ impl Workspace {
         }
         if create_parents
             && let Some(parent) = verified.parent()
-            && parent != self.root
+            && parent != base_root
         {
             fs::create_dir_all(parent)
                 .await
@@ -323,5 +394,91 @@ mod tests {
             std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700))
                 .expect("restore permissions");
         }
+    }
+
+    #[tokio::test]
+    async fn additional_dirs_allow_whitelisted_paths_and_reject_unauthorized_siblings_and_escapes()
+    {
+        let parent = TempDir::new().expect("parent");
+        let primary = parent.path().join("primary");
+        let allowed = parent.path().join("allowed-extra");
+        let forbidden = parent.path().join("forbidden-sibling");
+        std::fs::create_dir_all(&primary).expect("mkdir primary");
+        std::fs::create_dir_all(&allowed).expect("mkdir allowed");
+        std::fs::create_dir_all(&forbidden).expect("mkdir forbidden");
+        std::fs::write(allowed.join("shared.txt"), "ok\n").expect("write allowed");
+        std::fs::write(forbidden.join("secret.txt"), "nope\n").expect("write forbidden");
+
+        let ws = Workspace::with_additional_dirs(&primary, std::slice::from_ref(&allowed))
+            .await
+            .expect("workspace with extra dir");
+
+        let resolved_abs = ws
+            .resolve_existing_file(&allowed.join("shared.txt").to_string_lossy())
+            .await
+            .expect("absolute allowed file");
+        assert!(resolved_abs.ends_with("shared.txt"));
+
+        let resolved_rel = ws
+            .resolve_existing_file("../allowed-extra/shared.txt")
+            .await
+            .expect("relative allowed file");
+        assert_eq!(resolved_rel, resolved_abs);
+
+        let new_file = allowed.join("nested").join("created.txt");
+        let write_target = ws
+            .resolve_write_target(&new_file.to_string_lossy())
+            .await
+            .expect("write target in allowed dir");
+        ws.write_verified_target(&write_target, true, "hello extra\n")
+            .await
+            .expect("write inside allowed dir");
+        assert_eq!(
+            std::fs::read_to_string(&new_file).expect("read written"),
+            "hello extra\n"
+        );
+
+        let forbidden_path = forbidden.join("secret.txt").to_string_lossy().into_owned();
+        assert!(
+            ws.resolve_existing_file(&forbidden_path)
+                .await
+                .unwrap_err()
+                .contains("escapes workspace boundary")
+        );
+        assert!(
+            ws.resolve_write_target(&forbidden.join("new.txt").to_string_lossy())
+                .await
+                .unwrap_err()
+                .contains("escapes workspace boundary")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let escape_link = allowed.join("escape_link.txt");
+            symlink(forbidden.join("secret.txt"), &escape_link).expect("symlink escape");
+            assert!(
+                ws.resolve_existing_file(&escape_link.to_string_lossy())
+                    .await
+                    .unwrap_err()
+                    .contains("escapes workspace boundary")
+            );
+            assert!(
+                ws.resolve_write_target(&escape_link.to_string_lossy())
+                    .await
+                    .unwrap_err()
+                    .contains("escapes workspace boundary")
+            );
+        }
+
+        // Invalid or non-directory additional_dir fails Workspace construction.
+        let invalid =
+            Workspace::with_additional_dirs(&primary, &[parent.path().join("does-not-exist")])
+                .await;
+        assert!(matches!(
+            invalid,
+            Err(AgentError::InvalidWorkspaceRoot { .. })
+        ));
     }
 }

@@ -31,6 +31,10 @@ struct Cli {
     #[arg(long, global = true)]
     workspace: Option<PathBuf>,
 
+    /// Additional allowed directory outside the workspace root (may be passed multiple times).
+    #[arg(long = "add-dir", value_name = "PATH", global = true)]
+    add_dirs: Vec<PathBuf>,
+
     /// Override the model protocol (`openai_chat`, `openai_responses`, or `anthropic`).
     #[arg(long, global = true)]
     provider: Option<String>,
@@ -153,6 +157,7 @@ async fn run_cli() -> Result<ExitCode> {
     )?;
     let session_config = SessionConfig {
         workspace_root,
+        additional_dirs: cli.add_dirs,
         yolo: cli.yolo,
         config,
         cli_overrides,

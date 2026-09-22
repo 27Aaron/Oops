@@ -129,6 +129,7 @@ Bracketed paste is enabled, ANSI escapes are stripped from tool/model output, an
 Apply to `oops` and `oops run` (`--workspace` also applies to `oops sessions`):
 
 - `--workspace <PATH>`: workspace root directory (defaults to current working directory)
+- `--add-dir <PATH>`: allow file/search access to an additional directory outside the workspace root (repeatable)
 - `--provider <KIND>`: override provider protocol (`openai_chat`, `openai_responses`, or `anthropic`)
 - `--model <MODEL>`: override model identifier
 - `--max-turns <N>`: override maximum model/tool steps per turn (1..=256)

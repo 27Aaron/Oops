@@ -68,6 +68,7 @@ async fn reasoning_effort_hot_switch_persists_replays_and_supports_turning_off()
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: cfg.clone(),
             cli_overrides: Default::default(),
@@ -151,6 +152,7 @@ async fn reasoning_effort_hot_switch_persists_replays_and_supports_turning_off()
     let mut resumed = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: resume_cfg,
             cli_overrides: Default::default(),
@@ -237,6 +239,7 @@ async fn edit_replace_all_and_grep_context_and_output_modes_work_end_to_end() {
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -373,6 +376,7 @@ async fn max_tool_steps_is_configurable_validated_and_enforced() {
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: small_cfg,
             cli_overrides: Default::default(),

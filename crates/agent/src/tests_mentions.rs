@@ -61,6 +61,7 @@ async fn mentions_inline_small_files_enforce_24k_budget_summarize_dirs_and_block
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -154,6 +155,7 @@ async fn mentions_inline_small_files_enforce_24k_budget_summarize_dirs_and_block
     let mut resumed = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: Config::default(),
             cli_overrides: Default::default(),

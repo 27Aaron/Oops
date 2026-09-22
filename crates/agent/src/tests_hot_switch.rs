@@ -99,6 +99,7 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: cfg.clone(),
             cli_overrides: Default::default(),
@@ -199,6 +200,7 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
     let mut resumed = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: cfg,
             cli_overrides: Default::default(),
@@ -346,6 +348,7 @@ async fn anthropic_empty_signed_thinking_replays_across_tool_step_and_resume() {
 
     let mut handle = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws.path().to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: true,
         config: cfg.clone(),
         cli_overrides: Default::default(),
@@ -374,6 +377,7 @@ async fn anthropic_empty_signed_thinking_replays_across_tool_step_and_resume() {
 
     let mut resumed = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws.path().to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: true,
         config: cfg,
         cli_overrides: Default::default(),
@@ -443,6 +447,7 @@ async fn cross_provider_resume_without_config_changed_strips_thinking_signatures
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: anthropic_cfg.clone(),
             cli_overrides: Default::default(),
@@ -478,6 +483,7 @@ async fn cross_provider_resume_without_config_changed_strips_thinking_signatures
     let mut same = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: anthropic_cfg,
             cli_overrides: Default::default(),
@@ -527,6 +533,7 @@ async fn cross_provider_resume_without_config_changed_strips_thinking_signatures
     let mut other = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: openai_cfg,
             cli_overrides: Default::default(),
@@ -630,6 +637,7 @@ async fn mention_expanded_turn_keeps_raw_journal_and_strips_affected_signatures_
     let mut handle = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: cfg.clone(),
             cli_overrides: Default::default(),
@@ -702,6 +710,7 @@ async fn mention_expanded_turn_keeps_raw_journal_and_strips_affected_signatures_
     let mut resumed = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: cfg,
             cli_overrides: Default::default(),

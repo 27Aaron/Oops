@@ -64,6 +64,7 @@ fn call(id: &str, name: &str, args: &str) -> ProviderEvent {
 fn cfg(workspace: &TempDir, sessions: &TempDir, yolo: bool) -> SessionConfig {
     SessionConfig {
         workspace_root: workspace.path().to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo,
         config: Config::default(),
         cli_overrides: Default::default(),

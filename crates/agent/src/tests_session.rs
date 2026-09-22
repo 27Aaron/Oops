@@ -95,6 +95,7 @@ impl Provider for BlockingProvider {
 fn test_session_config(workspace_root: &Path, sessions_dir: &Path) -> SessionConfig {
     SessionConfig {
         workspace_root: workspace_root.to_path_buf(),
+        additional_dirs: Vec::new(),
         yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
@@ -120,6 +121,7 @@ async fn start_session_rejects_missing_workspace_root() {
     let err = AgentRuntime::start_session_with_provider(
         SessionConfig {
             workspace_root: missing.clone(),
+            additional_dirs: Vec::new(),
             yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
@@ -640,6 +642,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         session_id: session_id.clone(),
         config: SessionConfig {
             workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
             yolo: true,
             config: Config::default(),
             cli_overrides: Default::default(),
