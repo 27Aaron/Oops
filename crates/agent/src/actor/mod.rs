@@ -53,6 +53,7 @@ enum TurnPhase {
     Streaming(StreamingStep),
     AwaitingApproval(PendingApproval),
     RunningTool(RunningToolStep),
+    RunningToolBatch(turn::RunningToolBatch),
 }
 
 struct ActiveTurn {
@@ -502,6 +503,74 @@ impl SessionActor {
                             }
                         }
                     }
+                    TurnPhase::RunningToolBatch(mut batch) => {
+                        tokio::select! {
+                            () = self.cancel.cancelled() => {
+                                let _ = Self::abort_readonly_batch(batch).await;
+                                break;
+                            }
+                            maybe_cmd = self.cmd_rx.recv() => {
+                                match maybe_cmd {
+                                    None => {
+                                        let _ = Self::abort_readonly_batch(batch).await;
+                                        break;
+                                    }
+                                    Some(Command::CancelTurn) => {
+                                        if !self
+                                            .cancel_readonly_batch(
+                                                turn.turn_id,
+                                                turn.turn_messages,
+                                                batch,
+                                            )
+                                            .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Some(
+                                        cmd @ (Command::SubmitPrompt { .. }
+                                        | Command::RunLocalShell { .. }
+                                        | Command::SwitchModel { .. }
+                                        | Command::SwitchProvider { .. }
+                                        | Command::SwitchReasoningEffort { .. }
+                                        | Command::Compact { .. }),
+                                    ) => {
+                                        turn.phase = TurnPhase::RunningToolBatch(batch);
+                                        if !self.reject_busy_turn_command(&cmd).await {
+                                            if let TurnPhase::RunningToolBatch(b) = turn.phase {
+                                                let _ = Self::abort_readonly_batch(b).await;
+                                            }
+                                            break;
+                                        }
+                                        active_work = Some(ActiveWork::Turn(turn));
+                                    }
+                                    Some(Command::ResolveApproval { .. }) => {
+                                        turn.phase = TurnPhase::RunningToolBatch(batch);
+                                        active_work = Some(ActiveWork::Turn(turn));
+                                    }
+                                }
+                            }
+                            join_res = &mut batch.task => {
+                                let results = join_res.unwrap_or_default();
+                                match self
+                                    .finish_readonly_batch(
+                                        turn.turn_id,
+                                        turn.step_count,
+                                        turn.turn_messages,
+                                        results,
+                                        batch.remaining_calls,
+                                    )
+                                    .await
+                                {
+                                    TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
+                                    TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
+                                    TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
+                                    TurnStepOutcome::Finished => {}
+                                    TurnStepOutcome::StopActor => break,
+                                }
+                            }
+                        }
+                    }
                 },
                 Some(ActiveWork::Compacting(mut step)) => {
                     tokio::select! {
@@ -880,68 +949,6 @@ impl SessionActor {
         } else {
             TurnStepOutcome::StopActor
         }
-    }
-
-    async fn reject_busy_turn_command(&self, command: &Command) -> bool {
-        let reason = match command {
-            Command::SwitchModel { .. } => "cannot switch model while a turn is in progress",
-            Command::SwitchProvider { .. } => "cannot switch provider while a turn is in progress",
-            Command::SwitchReasoningEffort { .. } => {
-                "cannot change reasoning effort while a turn is in progress"
-            }
-            Command::Compact { .. } => "cannot compact context while a turn is in progress",
-            Command::RunLocalShell { .. } => {
-                "cannot run local shell command while a turn is in progress"
-            }
-            Command::SubmitPrompt { .. }
-            | Command::ResolveApproval { .. }
-            | Command::CancelTurn => "another turn is already in progress",
-        };
-        self.emit(Event::CommandRejected {
-            reason: reason.to_string(),
-        })
-        .await
-    }
-
-    async fn reject_compacting_command(&self, command: &Command) -> bool {
-        let reason = match command {
-            Command::SubmitPrompt { .. } => {
-                "cannot submit prompt while context compaction is in progress"
-            }
-            Command::RunLocalShell { .. } => {
-                "cannot run local shell command while context compaction is in progress"
-            }
-            Command::SwitchModel { .. } => {
-                "cannot switch model while context compaction is in progress"
-            }
-            Command::SwitchProvider { .. } => {
-                "cannot switch provider while context compaction is in progress"
-            }
-            Command::SwitchReasoningEffort { .. } => {
-                "cannot change reasoning effort while context compaction is in progress"
-            }
-            Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
-                "context compaction is already in progress"
-            }
-        };
-        self.emit(Event::CommandRejected {
-            reason: reason.to_string(),
-        })
-        .await
-    }
-
-    async fn abort_stream(mut step: StreamingStep) {
-        step.cancel.cancel();
-        step.delta_rx.close();
-        let _ = step.task.await;
-    }
-
-    async fn abort_running_tool(running: RunningToolStep) -> ToolOutcome {
-        running.cancel.cancel();
-        running.task.await.unwrap_or_else(|_| ToolOutcome {
-            ok: false,
-            output: "command cancelled".to_string(),
-        })
     }
 
     async fn emit(&self, event: Event) -> bool {

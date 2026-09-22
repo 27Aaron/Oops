@@ -4,6 +4,7 @@ mod read;
 mod search;
 mod write;
 
+pub(crate) use read::PreparedRead;
 pub(crate) use search::PreparedSearch;
 pub use search::{list_workspace_files, list_workspace_paths};
 
@@ -204,6 +205,7 @@ pub(crate) enum PreparedTool {
         summary: String,
         outcome: ToolOutcome,
     },
+    Read(PreparedRead),
     Search(PreparedSearch),
     Mutation(PreparedMutation),
     Command(PreparedCommand),
@@ -216,7 +218,7 @@ pub(crate) async fn prepare_tool_call(
     arguments_json: &str,
 ) -> PreparedTool {
     match name {
-        "read" => read::execute(workspace, arguments_json).await,
+        "read" => read::prepare(workspace, arguments_json).await,
         "ls" => search::prepare_ls(workspace, arguments_json).await,
         "glob" => search::prepare_glob(workspace, arguments_json).await,
         "grep" => search::prepare_grep(workspace, arguments_json).await,
@@ -381,6 +383,10 @@ pub(crate) async fn execute_command(
     cancel: CancellationToken,
 ) -> ToolOutcome {
     bash::execute(workspace_root, command, output_tx, cancel).await
+}
+
+pub(crate) async fn execute_read(task: PreparedRead, cancel: CancellationToken) -> ToolOutcome {
+    read::execute(task, cancel).await
 }
 
 pub(crate) async fn execute_search(

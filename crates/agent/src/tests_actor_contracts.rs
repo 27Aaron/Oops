@@ -570,3 +570,270 @@ async fn active_turn_rejects_concurrent_commands_with_command_specific_reasons()
     );
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn readonly_batch_preserves_deterministic_order_and_causal_ordering_around_mutations() {
+    use std::sync::Mutex;
+
+    use crate::llm::Message;
+
+    struct MixedBatchProvider {
+        step: AtomicUsize,
+        seen_requests: Arc<Mutex<Vec<CompletionRequest>>>,
+    }
+
+    impl Provider for MixedBatchProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            self.seen_requests.lock().expect("lock").push(request);
+            let step = self.step.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match step {
+                    // Step 0: [grep, read, glob, edit, read] in one model response.
+                    // Leading [grep, read, glob] run as a read-only batch, then `edit` mutates,
+                    // then the trailing `read` observes the edited file!
+                    0 => {
+                        for call in [
+                            ToolCallRequest {
+                                id: ToolCallId::parse("c1-grep").expect("id"),
+                                name: "grep".to_string(),
+                                arguments_json: r#"{"pattern":"OLD_VALUE"}"#.to_string(),
+                            },
+                            ToolCallRequest {
+                                id: ToolCallId::parse("c2-read-before").expect("id"),
+                                name: "read".to_string(),
+                                arguments_json: r#"{"path":"target.txt"}"#.to_string(),
+                            },
+                            ToolCallRequest {
+                                id: ToolCallId::parse("c3-glob").expect("id"),
+                                name: "glob".to_string(),
+                                arguments_json: r#"{"pattern":"*.txt"}"#.to_string(),
+                            },
+                            ToolCallRequest {
+                                id: ToolCallId::parse("c4-edit").expect("id"),
+                                name: "edit".to_string(),
+                                arguments_json: r#"{"path":"target.txt","old_text":"OLD_VALUE","new_text":"NEW_VALUE"}"#.to_string(),
+                            },
+                            ToolCallRequest {
+                                id: ToolCallId::parse("c5-read-after").expect("id"),
+                                name: "read".to_string(),
+                                arguments_json: r#"{"path":"target.txt"}"#.to_string(),
+                            },
+                        ] {
+                            let _ = tx.send(ProviderEvent::ToolCall(call)).await;
+                        }
+                    }
+                    _ => {
+                        let _ = tx
+                            .send(ProviderEvent::TextDelta("all steps complete".to_string()))
+                            .await;
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::write(ws.path().join("target.txt"), "line1\nOLD_VALUE\n").expect("write target");
+    std::fs::write(ws.path().join("other.txt"), "hello\n").expect("write other");
+
+    let seen_requests = Arc::new(Mutex::new(Vec::new()));
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: true,
+            config: Config::default(),
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(MixedBatchProvider {
+            step: AtomicUsize::new(0),
+            seen_requests: Arc::clone(&seen_requests),
+        }),
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "inspect and edit".to_string(),
+        })
+        .await
+        .expect("submit");
+
+    let mut started_ids = Vec::new();
+    let mut completed_ids = Vec::new();
+    let mut final_text = String::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ToolCallStarted { tool_call_id, .. } => {
+                started_ids.push(tool_call_id.as_str().to_string());
+            }
+            Event::ToolCallCompleted {
+                tool_call_id, ok, ..
+            } => {
+                assert!(ok, "tool {} should succeed", tool_call_id);
+                completed_ids.push(tool_call_id.as_str().to_string());
+            }
+            Event::TextDelta { delta, .. } => final_text.push_str(&delta),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+
+    handle.shutdown().await.expect("shutdown");
+
+    let expected_order = vec![
+        "c1-grep",
+        "c2-read-before",
+        "c3-glob",
+        "c4-edit",
+        "c5-read-after",
+    ];
+    assert_eq!(started_ids, expected_order);
+    assert_eq!(completed_ids, expected_order);
+    assert_eq!(final_text, "all steps complete");
+
+    let reqs = seen_requests.lock().expect("lock");
+    assert_eq!(reqs.len(), 2);
+    let tool_outputs: Vec<(&str, &str)> = reqs[1]
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => Some((tool_call_id.as_str(), content.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_outputs.len(), 5);
+    assert_eq!(tool_outputs[1].0, "c2-read-before");
+    assert!(tool_outputs[1].1.contains("OLD_VALUE"));
+    assert_eq!(tool_outputs[4].0, "c5-read-after");
+    assert!(
+        tool_outputs[4].1.contains("NEW_VALUE"),
+        "post-edit read must observe mutation from edit: {:?}",
+        tool_outputs[4].1
+    );
+}
+
+#[tokio::test]
+async fn custom_max_tool_steps_stops_cleanly_and_leaves_session_reusable() {
+    use oops_proto::ConfigLayer;
+
+    struct CustomLimitProvider {
+        step: AtomicUsize,
+    }
+
+    impl Provider for CustomLimitProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let step = self.step.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if step < 2 {
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse(format!("call-{step}")).expect("id"),
+                            name: "read".to_string(),
+                            arguments_json: r#"{"path":"a.txt"}"#.to_string(),
+                        }))
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta(
+                            "recovered on next turn".to_string(),
+                        ))
+                        .await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::write(ws.path().join("a.txt"), "hello\n").expect("write a");
+
+    let cfg = Config::resolve([ConfigLayer {
+        max_tool_steps: Some(2),
+        ..ConfigLayer::default()
+    }])
+    .expect("resolve config");
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: true,
+            config: cfg,
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(CustomLimitProvider {
+            step: AtomicUsize::new(0),
+        }),
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "hit limit".to_string(),
+        })
+        .await
+        .expect("submit 1");
+    let mut failed_reason = None;
+    while let Some(ev) = handle.next_event().await {
+        if let Event::TurnFailed { reason, .. } = ev {
+            failed_reason = Some(reason);
+            break;
+        }
+    }
+    assert!(
+        failed_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("exceeded maximum tool steps per turn (2)"))
+    );
+
+    // Session remains reusable after hitting max_tool_steps.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "follow up".to_string(),
+        })
+        .await
+        .expect("submit 2");
+    let mut reply = String::new();
+    let mut completed = false;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::TextDelta { delta, .. } => reply.push_str(&delta),
+            Event::TurnCompleted { .. } => {
+                completed = true;
+                break;
+            }
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(completed);
+    assert_eq!(reply, "recovered on next turn");
+    handle.shutdown().await.expect("shutdown");
+}

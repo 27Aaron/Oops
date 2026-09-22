@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 
 use actor::SessionActor;
 pub use config::{
-    CliOverrides, load_config, load_config_with, load_config_with_cli,
+    CliOverrides, load_config, load_config_with, load_config_with_cli, load_config_with_cli_layer,
     load_config_with_override_provenance, load_config_with_overrides,
 };
 pub use error::AgentError;

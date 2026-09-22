@@ -17,9 +17,11 @@ use clap::{Parser, Subcommand};
 use oops_agent::{
     AgentRuntime, SessionConfig, SessionHandle, SessionSummary, default_global_instructions_path,
     default_sessions_dir, delete_session, inspect_session, latest_session_for_workspace,
-    list_sessions, load_config_with_override_provenance,
+    list_sessions, load_config_with_cli_layer,
 };
-use oops_proto::{ApprovalDecision, ApprovalRequest, Command, Event, ProviderKind, SessionId};
+use oops_proto::{
+    ApprovalDecision, ApprovalRequest, Command, ConfigLayer, Event, ProviderKind, SessionId,
+};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -36,6 +38,10 @@ struct Cli {
     /// Override the model identifier.
     #[arg(long, global = true)]
     model: Option<String>,
+
+    /// Maximum model/tool steps allowed per turn (1..=256).
+    #[arg(long, global = true)]
+    max_turns: Option<usize>,
 
     /// Skip interactive approval prompts for gated tools.
     #[arg(long, global = true)]
@@ -136,8 +142,15 @@ async fn run_cli() -> Result<ExitCode> {
         cli.session.map(SessionId::parse).transpose()?
     };
 
-    let (config, cli_overrides) =
-        load_config_with_override_provenance(&workspace_root, cli_provider, cli.model)?;
+    let (config, cli_overrides) = load_config_with_cli_layer(
+        &workspace_root,
+        ConfigLayer {
+            provider: cli_provider,
+            model: cli.model,
+            max_tool_steps: cli.max_turns,
+            ..ConfigLayer::default()
+        },
+    )?;
     let session_config = SessionConfig {
         workspace_root,
         yolo: cli.yolo,

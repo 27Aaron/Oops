@@ -46,20 +46,32 @@ pub fn load_config_with_override_provenance(
     cli_provider: Option<ProviderKind>,
     cli_model: Option<String>,
 ) -> Result<(Config, CliOverrides), AgentError> {
-    let user_config_paths = resolve_user_config_paths(|key| std::env::var(key).ok());
-    let overrides = CliOverrides {
-        provider: cli_provider.is_some(),
-        model: cli_model.is_some(),
-    };
-    let config = load_config_with_user_paths(
-        &user_config_paths,
+    load_config_with_cli_layer(
         workspace_root,
-        |key| std::env::var(key).ok(),
         ConfigLayer {
             provider: cli_provider,
             model: cli_model,
             ..ConfigLayer::default()
         },
+    )
+}
+
+/// Loads layered config with an explicit highest-precedence CLI [`ConfigLayer`]
+/// and returns [`CliOverrides`] provenance for resume handling.
+pub fn load_config_with_cli_layer(
+    workspace_root: &Path,
+    cli_layer: ConfigLayer,
+) -> Result<(Config, CliOverrides), AgentError> {
+    let user_config_paths = resolve_user_config_paths(|key| std::env::var(key).ok());
+    let overrides = CliOverrides {
+        provider: cli_layer.provider.is_some(),
+        model: cli_layer.model.is_some(),
+    };
+    let config = load_config_with_user_paths(
+        &user_config_paths,
+        workspace_root,
+        |key| std::env::var(key).ok(),
+        cli_layer,
     )?;
     Ok((config, overrides))
 }

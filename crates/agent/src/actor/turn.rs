@@ -1,8 +1,12 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use oops_proto::{Event, JournalPayload, RecordedToolCall, ThinkingBlock, TurnId};
-use tokio::sync::mpsc;
+use oops_proto::{
+    Command, Event, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKind, TurnId,
+};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     ActiveTurn, AdmitOutcome, PROVIDER_CHANNEL_CAPACITY, RunningToolStep, SessionActor,
@@ -11,8 +15,36 @@ use super::{
 use crate::journal::CompletedTurn;
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
 use crate::tools::{
-    self, PendingAction, PreparedCommand, PreparedSearch, PreparedTool, ToolOutcome,
+    self, PendingAction, PreparedCommand, PreparedRead, PreparedSearch, PreparedTool, ToolOutcome,
 };
+
+const MAX_CONCURRENT_READONLY_TOOLS: usize = 8;
+
+pub(super) struct RunningToolBatch {
+    pub(super) cancel: CancellationToken,
+    pub(super) task: JoinHandle<Vec<(ToolCallRequest, ToolKind, ToolOutcome)>>,
+    pub(super) remaining_calls: VecDeque<ToolCallRequest>,
+}
+
+enum ReadOnlySlot {
+    Immediate {
+        call: ToolCallRequest,
+        tool: ToolKind,
+        outcome: ToolOutcome,
+    },
+    Read {
+        call: ToolCallRequest,
+        task: PreparedRead,
+    },
+    Search {
+        call: ToolCallRequest,
+        task: PreparedSearch,
+    },
+}
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(name, "read" | "ls" | "glob" | "grep")
+}
 
 impl SessionActor {
     pub(super) async fn finish_streaming_step(
@@ -155,28 +187,179 @@ impl SessionActor {
         }
     }
 
-    fn spawn_search_step(
+    fn spawn_readonly_batch(
         &self,
-        tool_call: ToolCallRequest,
-        search: PreparedSearch,
+        slots: Vec<ReadOnlySlot>,
         remaining_calls: VecDeque<ToolCallRequest>,
-    ) -> RunningToolStep {
-        let tool = search.tool();
-        let tool_cancel = self.cancel.child_token();
-        let task_cancel = tool_cancel.clone();
+    ) -> RunningToolBatch {
+        let batch_cancel = self.cancel.child_token();
+        let task_cancel = batch_cancel.clone();
         let workspace_root = self.workspace.root().to_path_buf();
+
         let task = tokio::spawn(async move {
-            tools::execute_search(workspace_root, search, task_cancel).await
+            let total = slots.len();
+            let mut metadata: Vec<(ToolCallRequest, ToolKind)> = Vec::with_capacity(total);
+            let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; total];
+            let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_READONLY_TOOLS));
+            let mut join_set: JoinSet<(usize, ToolOutcome)> = JoinSet::new();
+
+            for (idx, slot) in slots.into_iter().enumerate() {
+                match slot {
+                    ReadOnlySlot::Immediate {
+                        call,
+                        tool,
+                        outcome,
+                    } => {
+                        metadata.push((call, tool));
+                        outcomes[idx] = Some(outcome);
+                    }
+                    ReadOnlySlot::Read { call, task } => {
+                        metadata.push((call, ToolKind::Read));
+                        let sem = Arc::clone(&semaphore);
+                        let cancel = task_cancel.clone();
+                        join_set.spawn(async move {
+                            let _permit = match tokio::select! {
+                                () = cancel.cancelled() => return (idx, ToolOutcome {
+                                    ok: false,
+                                    output: "read cancelled".to_string(),
+                                }),
+                                permit = sem.acquire_owned() => permit,
+                            } {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    return (
+                                        idx,
+                                        ToolOutcome {
+                                            ok: false,
+                                            output: "read cancelled".to_string(),
+                                        },
+                                    );
+                                }
+                            };
+                            let outcome = tools::execute_read(task, cancel).await;
+                            (idx, outcome)
+                        });
+                    }
+                    ReadOnlySlot::Search { call, task } => {
+                        let tool = task.tool();
+                        metadata.push((call, tool));
+                        let sem = Arc::clone(&semaphore);
+                        let cancel = task_cancel.clone();
+                        let root = workspace_root.clone();
+                        join_set.spawn(async move {
+                            let _permit = match tokio::select! {
+                                () = cancel.cancelled() => return (idx, ToolOutcome {
+                                    ok: false,
+                                    output: "search cancelled".to_string(),
+                                }),
+                                permit = sem.acquire_owned() => permit,
+                            } {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    return (
+                                        idx,
+                                        ToolOutcome {
+                                            ok: false,
+                                            output: "search cancelled".to_string(),
+                                        },
+                                    );
+                                }
+                            };
+                            let outcome = tools::execute_search(root, task, cancel).await;
+                            (idx, outcome)
+                        });
+                    }
+                }
+            }
+
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((idx, outcome)) = res
+                    && idx < outcomes.len()
+                {
+                    outcomes[idx] = Some(outcome);
+                }
+            }
+
+            metadata
+                .into_iter()
+                .zip(outcomes)
+                .map(|((call, tool), outcome)| {
+                    (
+                        call,
+                        tool,
+                        outcome.unwrap_or_else(|| ToolOutcome {
+                            ok: false,
+                            output: "tool task terminated unexpectedly".to_string(),
+                        }),
+                    )
+                })
+                .collect()
         });
 
-        RunningToolStep {
-            tool_call,
-            tool,
-            cancel: tool_cancel,
-            output_rx: None,
+        RunningToolBatch {
+            cancel: batch_cancel,
             task,
             remaining_calls,
         }
+    }
+
+    pub(super) async fn abort_readonly_batch(
+        batch: RunningToolBatch,
+    ) -> Vec<(ToolCallRequest, ToolKind, ToolOutcome)> {
+        batch.cancel.cancel();
+        batch.task.await.unwrap_or_default()
+    }
+
+    pub(super) async fn cancel_readonly_batch(
+        &mut self,
+        turn_id: TurnId,
+        mut turn_messages: Vec<Message>,
+        batch: RunningToolBatch,
+    ) -> bool {
+        let outcomes = Self::abort_readonly_batch(batch).await;
+        let mut journal_err = None;
+        for (call, tool, outcome) in outcomes {
+            match self
+                .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
+                .await
+            {
+                ToolRecordOutcome::Recorded => {}
+                ToolRecordOutcome::JournalFailed(err) => {
+                    journal_err = Some(err);
+                    break;
+                }
+                ToolRecordOutcome::ChannelClosed => return false,
+            }
+        }
+        let reason = match journal_err {
+            Some(err) => format!("turn cancelled (failed to persist tool result: {err})"),
+            None => "turn cancelled".to_string(),
+        };
+        self.fail_turn(turn_id, reason).await
+    }
+
+    pub(super) async fn finish_readonly_batch(
+        &mut self,
+        turn_id: TurnId,
+        step_count: usize,
+        mut turn_messages: Vec<Message>,
+        results: Vec<(ToolCallRequest, ToolKind, ToolOutcome)>,
+        remaining_calls: VecDeque<ToolCallRequest>,
+    ) -> TurnStepOutcome {
+        for (call, tool, outcome) in results {
+            match self
+                .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
+                .await
+            {
+                ToolRecordOutcome::Recorded => {}
+                ToolRecordOutcome::JournalFailed(err) => {
+                    return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                }
+                ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+            }
+        }
+        self.process_tool_queue(turn_id, step_count, turn_messages, remaining_calls)
+            .await
     }
 
     pub(super) async fn process_tool_queue(
@@ -196,7 +379,133 @@ impl SessionActor {
             };
         }
 
-        while let Some(call) = queue.pop_front() {
+        while let Some(front) = queue.front() {
+            if is_read_only_tool(&front.name) {
+                let mut batch_calls = Vec::new();
+                while queue
+                    .front()
+                    .is_some_and(|call| is_read_only_tool(&call.name))
+                {
+                    if let Some(call) = queue.pop_front() {
+                        batch_calls.push(call);
+                    }
+                }
+
+                let mut slots = Vec::with_capacity(batch_calls.len());
+                let mut has_async_work = false;
+                for call in batch_calls {
+                    match tools::prepare_tool_call(
+                        &self.workspace,
+                        &self.config.config,
+                        &call.name,
+                        &call.arguments_json,
+                    )
+                    .await
+                    {
+                        PreparedTool::Immediate {
+                            tool,
+                            summary,
+                            outcome,
+                        } => {
+                            if !self
+                                .emit(Event::ToolCallStarted {
+                                    turn_id: turn_id.clone(),
+                                    tool_call_id: call.id.clone(),
+                                    tool,
+                                    summary,
+                                })
+                                .await
+                            {
+                                return TurnStepOutcome::StopActor;
+                            }
+                            slots.push(ReadOnlySlot::Immediate {
+                                call,
+                                tool,
+                                outcome,
+                            });
+                        }
+                        PreparedTool::Read(read) => {
+                            if !self
+                                .emit(Event::ToolCallStarted {
+                                    turn_id: turn_id.clone(),
+                                    tool_call_id: call.id.clone(),
+                                    tool: ToolKind::Read,
+                                    summary: read.summary().to_string(),
+                                })
+                                .await
+                            {
+                                return TurnStepOutcome::StopActor;
+                            }
+                            has_async_work = true;
+                            slots.push(ReadOnlySlot::Read { call, task: read });
+                        }
+                        PreparedTool::Search(search) => {
+                            let tool = search.tool();
+                            if !self
+                                .emit(Event::ToolCallStarted {
+                                    turn_id: turn_id.clone(),
+                                    tool_call_id: call.id.clone(),
+                                    tool,
+                                    summary: search.summary().to_string(),
+                                })
+                                .await
+                            {
+                                return TurnStepOutcome::StopActor;
+                            }
+                            has_async_work = true;
+                            slots.push(ReadOnlySlot::Search { call, task: search });
+                        }
+                        PreparedTool::Mutation(_) | PreparedTool::Command(_) => {
+                            unreachable!("read-only tools never prepare mutations or commands")
+                        }
+                    }
+                }
+
+                if !has_async_work {
+                    for slot in slots {
+                        if let ReadOnlySlot::Immediate {
+                            call,
+                            tool,
+                            outcome,
+                        } = slot
+                        {
+                            match self
+                                .record_and_emit_tool_result(
+                                    &turn_id,
+                                    &call,
+                                    tool,
+                                    outcome,
+                                    &mut turn_messages,
+                                )
+                                .await
+                            {
+                                ToolRecordOutcome::Recorded => {}
+                                ToolRecordOutcome::JournalFailed(err) => {
+                                    return self
+                                        .emit_turn_failed_only(turn_id, err.to_string())
+                                        .await;
+                                }
+                                ToolRecordOutcome::ChannelClosed => {
+                                    return TurnStepOutcome::StopActor;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let running = self.spawn_readonly_batch(slots, queue);
+                return TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                    turn_id,
+                    step_count,
+                    turn_messages,
+                    phase: TurnPhase::RunningToolBatch(running),
+                }));
+            }
+
+            let Some(call) = queue.pop_front() else {
+                break;
+            };
             match tools::prepare_tool_call(
                 &self.workspace,
                 &self.config.config,
@@ -238,26 +547,8 @@ impl SessionActor {
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
                 }
-                PreparedTool::Search(search) => {
-                    let tool = search.tool();
-                    if !self
-                        .emit(Event::ToolCallStarted {
-                            turn_id: turn_id.clone(),
-                            tool_call_id: call.id.clone(),
-                            tool,
-                            summary: search.summary().to_string(),
-                        })
-                        .await
-                    {
-                        return TurnStepOutcome::StopActor;
-                    }
-                    let running = self.spawn_search_step(call, search, queue);
-                    return TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                        turn_id,
-                        step_count,
-                        turn_messages,
-                        phase: TurnPhase::RunningTool(running),
-                    }));
+                PreparedTool::Read(_) | PreparedTool::Search(_) => {
+                    unreachable!("non-read-only tools never prepare read or search tasks")
                 }
                 PreparedTool::Mutation(mutation) => {
                     let action = PendingAction::Mutation(mutation);
@@ -384,5 +675,67 @@ impl SessionActor {
             thinking_blocks: Vec::new(),
             tool_calls: Vec::new(),
         }
+    }
+
+    pub(super) async fn reject_busy_turn_command(&self, command: &Command) -> bool {
+        let reason = match command {
+            Command::SwitchModel { .. } => "cannot switch model while a turn is in progress",
+            Command::SwitchProvider { .. } => "cannot switch provider while a turn is in progress",
+            Command::SwitchReasoningEffort { .. } => {
+                "cannot change reasoning effort while a turn is in progress"
+            }
+            Command::Compact { .. } => "cannot compact context while a turn is in progress",
+            Command::RunLocalShell { .. } => {
+                "cannot run local shell command while a turn is in progress"
+            }
+            Command::SubmitPrompt { .. }
+            | Command::ResolveApproval { .. }
+            | Command::CancelTurn => "another turn is already in progress",
+        };
+        self.emit(Event::CommandRejected {
+            reason: reason.to_string(),
+        })
+        .await
+    }
+
+    pub(super) async fn reject_compacting_command(&self, command: &Command) -> bool {
+        let reason = match command {
+            Command::SubmitPrompt { .. } => {
+                "cannot submit prompt while context compaction is in progress"
+            }
+            Command::RunLocalShell { .. } => {
+                "cannot run local shell command while context compaction is in progress"
+            }
+            Command::SwitchModel { .. } => {
+                "cannot switch model while context compaction is in progress"
+            }
+            Command::SwitchProvider { .. } => {
+                "cannot switch provider while context compaction is in progress"
+            }
+            Command::SwitchReasoningEffort { .. } => {
+                "cannot change reasoning effort while context compaction is in progress"
+            }
+            Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
+                "context compaction is already in progress"
+            }
+        };
+        self.emit(Event::CommandRejected {
+            reason: reason.to_string(),
+        })
+        .await
+    }
+
+    pub(super) async fn abort_stream(mut step: StreamingStep) {
+        step.cancel.cancel();
+        step.delta_rx.close();
+        let _ = step.task.await;
+    }
+
+    pub(super) async fn abort_running_tool(running: RunningToolStep) -> ToolOutcome {
+        running.cancel.cancel();
+        running.task.await.unwrap_or_else(|_| ToolOutcome {
+            ok: false,
+            output: "command cancelled".to_string(),
+        })
     }
 }

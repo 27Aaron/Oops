@@ -15,6 +15,8 @@ fn parses_headless_run_with_global_flags_and_session() {
     let cli = Cli::try_parse_from([
         "oops",
         "--yolo",
+        "--max-turns",
+        "12",
         "--provider",
         "anthropic",
         "--model",
@@ -26,6 +28,7 @@ fn parses_headless_run_with_global_flags_and_session() {
     ])
     .expect("valid cli invocation");
     assert!(cli.yolo);
+    assert_eq!(cli.max_turns, Some(12));
     assert_eq!(cli.provider.as_deref(), Some("anthropic"));
     assert_eq!(cli.model.as_deref(), Some("claude-sonnet-4"));
     assert_eq!(cli.session.as_deref(), Some("sess-42"));
