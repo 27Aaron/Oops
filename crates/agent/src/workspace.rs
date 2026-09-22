@@ -1,6 +1,8 @@
 use std::path::{Component, Path, PathBuf};
 
+use oops_proto::EntryId;
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 
 use crate::AgentError;
 
@@ -240,9 +242,7 @@ impl Workspace {
                 .await
                 .map_err(|err| format!("failed to create parent directory: {err}"))?;
         }
-        fs::write(&verified, content.as_bytes())
-            .await
-            .map_err(|err| format!("failed to write file: {err}"))
+        atomic_write_file(&verified, content.as_bytes()).await
     }
 
     pub(crate) async fn resolve_existing_dir(
@@ -337,6 +337,42 @@ fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
         out.push(comp.as_os_str());
     }
     Ok(out)
+}
+
+/// Writes `bytes` via a sibling temporary file + `sync_data` + `rename` to prevent partial-write
+/// corruption, preserving existing file permissions on overwrite.
+async fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "target path has no parent directory".to_string())?;
+    let existing_perms = fs::metadata(target).await.ok().map(|m| m.permissions());
+
+    let tmp_name = format!(".oops-write-{}.tmp", EntryId::generate());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res: std::io::Result<()> = async {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .await?;
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms).await?;
+        }
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        file.sync_data().await?;
+        drop(file);
+        fs::rename(&tmp_path, target).await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(format!("failed to write file: {err}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -480,5 +516,50 @@ mod tests {
             invalid,
             Err(AgentError::InvalidWorkspaceRoot { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn atomic_write_replaces_file_preserves_permissions_and_leaves_no_temp_files() {
+        let dir = TempDir::new().expect("ws");
+        let target_path = dir.path().join("script.sh");
+        std::fs::write(&target_path, "#!/bin/sh\necho old\n").expect("seed file");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+
+        let ws = Workspace::new(dir.path()).await.expect("workspace");
+        let resolved = ws
+            .resolve_write_target("script.sh")
+            .await
+            .expect("resolve target");
+        ws.write_verified_target(&resolved, false, "#!/bin/sh\necho new\n")
+            .await
+            .expect("atomic overwrite");
+
+        assert_eq!(
+            std::fs::read_to_string(&target_path).expect("read overwritten"),
+            "#!/bin/sh\necho new\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755, "overwrite must preserve existing permissions");
+        }
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["script.sh".to_string()]);
     }
 }
