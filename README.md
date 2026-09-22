@@ -135,7 +135,8 @@ Apply to `oops` and `oops run` (`--workspace` also applies to `oops sessions`):
 - `--max-turns <N>`: override maximum model/tool steps per turn (1..=256)
 - `--session <ID>`: resume an existing session (conflicts with `-c`/`--continue`)
 - `-c`, `--continue`: resume the most recently updated session for the current workspace
-- `--yolo`: skip interactive approval prompts for gated tools
+- `--permission-mode <MODE>`: permission admission mode (`default` or `bypass`; conflicts with `--yolo`)
+- `--yolo`: skip interactive approval prompts for gated tools (alias for `--permission-mode bypass`)
 
 </details>
 

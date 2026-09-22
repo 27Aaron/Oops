@@ -100,6 +100,36 @@ impl ReasoningEffort {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    #[default]
+    Default,
+    Bypass,
+}
+
+impl PermissionMode {
+    /// Case-insensitive parser for `default` and `bypass`.
+    pub fn parse(value: &str) -> Result<Self, ProtoError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "bypass" => Ok(Self::Bypass),
+            _ => Err(ProtoError::InvalidConfig {
+                field: "permission_mode",
+                reason: "expected one of `default` or `bypass`",
+            }),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Bypass => "bypass",
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -579,6 +609,21 @@ mod tests {
         assert!(matches!(
             bad_model,
             Err(ProtoError::InvalidConfig { field: "model", .. })
+        ));
+
+        assert_eq!(
+            PermissionMode::parse("default"),
+            Ok(PermissionMode::Default)
+        );
+        assert_eq!(PermissionMode::parse("BYPASS"), Ok(PermissionMode::Bypass));
+        assert_eq!(PermissionMode::Default.as_str(), "default");
+        assert_eq!(PermissionMode::Bypass.as_str(), "bypass");
+        assert!(matches!(
+            PermissionMode::parse("unknown"),
+            Err(ProtoError::InvalidConfig {
+                field: "permission_mode",
+                ..
+            })
         ));
 
         let bad_timeout = Config::resolve([ConfigLayer {

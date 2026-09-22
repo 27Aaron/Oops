@@ -20,7 +20,8 @@ use oops_agent::{
     list_sessions, load_config_with_cli_layer,
 };
 use oops_proto::{
-    ApprovalDecision, ApprovalRequest, Command, ConfigLayer, Event, ProviderKind, SessionId,
+    ApprovalDecision, ApprovalRequest, Command, ConfigLayer, Event, PermissionMode, ProviderKind,
+    SessionId,
 };
 use tokio::sync::mpsc;
 
@@ -47,7 +48,11 @@ struct Cli {
     #[arg(long, global = true)]
     max_turns: Option<usize>,
 
-    /// Skip interactive approval prompts for gated tools.
+    /// Permission admission mode (`default` or `bypass`).
+    #[arg(long, global = true, conflicts_with = "yolo")]
+    permission_mode: Option<String>,
+
+    /// Skip interactive approval prompts for gated tools (alias for `--permission-mode bypass`).
     #[arg(long, global = true)]
     yolo: bool,
 
@@ -146,6 +151,14 @@ async fn run_cli() -> Result<ExitCode> {
         cli.session.map(SessionId::parse).transpose()?
     };
 
+    let permission_mode = if cli.yolo {
+        PermissionMode::Bypass
+    } else if let Some(raw) = cli.permission_mode.as_deref() {
+        PermissionMode::parse(raw)?
+    } else {
+        PermissionMode::Default
+    };
+
     let (config, cli_overrides) = load_config_with_cli_layer(
         &workspace_root,
         ConfigLayer {
@@ -158,7 +171,7 @@ async fn run_cli() -> Result<ExitCode> {
     let session_config = SessionConfig {
         workspace_root,
         additional_dirs: cli.add_dirs,
-        yolo: cli.yolo,
+        yolo: permission_mode == PermissionMode::Bypass,
         config,
         cli_overrides,
         sessions_dir: None,
@@ -771,7 +784,7 @@ async fn prompt_approval(
         HeadlessStdin::NonInteractive => {
             writeln!(
                 stderr,
-                "oops: non-interactive stdin; denying `{}` (pass --yolo to auto-approve)",
+                "oops: non-interactive stdin; denying `{}` (pass --permission-mode bypass or --yolo to auto-approve)",
                 sanitize_command_line(&request.summary, false)
             )?;
             return Ok(Some((ApprovalDecision::Deny, None)));
