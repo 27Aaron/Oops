@@ -97,6 +97,7 @@ pub(crate) async fn execute(
     output_tx: mpsc::Sender<String>,
     cancel: CancellationToken,
 ) -> ToolOutcome {
+    let started = tokio::time::Instant::now();
     let mut cmd = build_command(&workspace_root, &prepared.command);
 
     let mut child = match cmd.spawn() {
@@ -149,8 +150,12 @@ pub(crate) async fn execute(
             match drain_pipes(stdout_task, stderr_task, &pipe_cancel, deadline, &cancel).await {
                 PipeDrainOutcome::Completed(stdout, stderr) => {
                     let code = status.code().unwrap_or(-1);
-                    let output =
-                        format_command_output(format!("exit_code: {code}"), &stdout, &stderr);
+                    let elapsed_ms = started.elapsed().as_millis();
+                    let output = format_command_output(
+                        format!("exit_code: {code}\nduration_ms: {elapsed_ms}"),
+                        &stdout,
+                        &stderr,
+                    );
                     ToolOutcome {
                         ok: status.success(),
                         output,
@@ -551,5 +556,28 @@ mod tests {
             }
             _ => panic!("expected PreparedTool::Command"),
         }
+    }
+
+    #[tokio::test]
+    async fn execute_reports_exit_code_duration_and_streams() {
+        let ws = TempDir::new().expect("ws");
+        let prepared = PreparedCommand {
+            summary: "bash: echo ok".to_string(),
+            command: "printf 'out\\n'; printf 'err\\n' >&2".to_string(),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 1024,
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let outcome = execute(
+            ws.path().to_path_buf(),
+            prepared,
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(outcome.ok);
+        assert!(outcome.output.contains("exit_code: 0\nduration_ms: "));
+        assert!(outcome.output.contains("--- stdout ---\nout\n"));
+        assert!(outcome.output.contains("--- stderr ---\nerr\n"));
     }
 }
