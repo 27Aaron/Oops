@@ -844,3 +844,115 @@ async fn custom_max_tool_steps_stops_cleanly_and_leaves_session_reusable() {
     assert_eq!(reply, "recovered on next turn");
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn consecutive_turns_preserve_byte_identical_system_prefix_and_tool_schemas() {
+    use std::sync::Mutex;
+
+    use oops_proto::TokenUsage;
+
+    type CapturedPrefixes = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    struct PrefixCaptureProvider {
+        captured: CapturedPrefixes,
+        turn: AtomicUsize,
+    }
+
+    impl Provider for PrefixCaptureProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let tool_json = serde_json::to_vec(
+                &request
+                    .tools
+                    .iter()
+                    .map(|t| (t.name, t.description, t.parameters_schema))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("serialize tool definitions");
+            self.captured
+                .lock()
+                .expect("lock")
+                .push((request.system_prompt, tool_json));
+            let turn = self.turn.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let usage = if turn == 0 {
+                    TokenUsage {
+                        input_tokens: 1200,
+                        output_tokens: 40,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 1000,
+                    }
+                } else {
+                    TokenUsage {
+                        input_tokens: 1350,
+                        output_tokens: 55,
+                        cache_read_tokens: 1000,
+                        cache_write_tokens: 0,
+                    }
+                };
+                let _ = tx.send(ProviderEvent::Usage(usage)).await;
+                let _ = tx
+                    .send(ProviderEvent::TextDelta(format!("reply-{turn}")))
+                    .await;
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::write(ws.path().join("AGENTS.md"), "Always run tests.\n").expect("write AGENTS");
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(PrefixCaptureProvider {
+            captured: Arc::clone(&captured),
+            turn: AtomicUsize::new(0),
+        }),
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+
+    let mut latest_session_usage = TokenUsage::default();
+    for prompt in ["turn one", "turn two"] {
+        handle
+            .send(Command::SubmitPrompt {
+                prompt: prompt.to_string(),
+            })
+            .await
+            .expect("submit");
+        while let Some(ev) = handle.next_event().await {
+            match ev {
+                Event::UsageUpdated { session_usage, .. } => latest_session_usage = session_usage,
+                Event::TurnCompleted { .. } => break,
+                Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+                _ => {}
+            }
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let reqs = captured.lock().expect("lock");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].0.as_bytes(), reqs[1].0.as_bytes());
+    assert_eq!(reqs[0].1, reqs[1].1);
+    assert_eq!(latest_session_usage.input_tokens, 2550);
+    assert_eq!(latest_session_usage.output_tokens, 95);
+    assert_eq!(latest_session_usage.cache_read_tokens, 1000);
+    assert_eq!(latest_session_usage.cache_write_tokens, 1000);
+}
