@@ -1,7 +1,10 @@
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use oops_proto::{Config, ConfigLayer, ProtoError, ProviderKind, ReasoningEffort, SecretString};
+use oops_proto::{
+    Config, ConfigLayer, PermissionMode, PermissionRules, ProtoError, ProviderKind,
+    ReasoningEffort, SecretString,
+};
 
 use crate::AgentError;
 
@@ -162,11 +165,13 @@ fn load_config_with_user_paths(
 
     for path in user_config_paths {
         if let Some(layer) = read_optional_user_toml_layer(path)? {
+            validate_file_permission_mode(&layer)?;
             layers.push(layer);
         }
     }
 
     if let Some(layer) = read_optional_repo_toml_layer(workspace_root)? {
+        validate_file_permission_mode(&layer)?;
         validate_repo_layer(&layer)?;
         layers.push(layer);
     }
@@ -174,6 +179,16 @@ fn load_config_with_user_paths(
     layers.push(read_env_layer(env_get)?);
     layers.push(cli_layer);
     Ok(Config::resolve(layers)?)
+}
+
+fn validate_file_permission_mode(layer: &ConfigLayer) -> Result<(), ProtoError> {
+    if layer.permission_mode == Some(PermissionMode::Bypass) {
+        return Err(ProtoError::InvalidConfig {
+            field: "permission_mode",
+            reason: "`bypass` mode may only be enabled via explicit CLI flag",
+        });
+    }
+    Ok(())
 }
 
 fn validate_repo_layer(layer: &ConfigLayer) -> Result<(), ProtoError> {
@@ -506,6 +521,8 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
         system_prompt: None,
         reasoning_effort,
         auto_compact_tokens,
+        permission_mode: None,
+        permissions: PermissionRules::default(),
         providers,
     })
 }

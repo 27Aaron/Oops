@@ -37,7 +37,7 @@ mod tests_tools;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use oops_proto::{Command, Config, Event, SessionId, TokenUsage};
+use oops_proto::{Command, Config, Event, PermissionMode, SessionId, TokenUsage};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -213,7 +213,13 @@ impl AgentRuntime {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
-        let permissions = PermissionGate::new(config.yolo);
+        let effective_mode = if config.yolo {
+            PermissionMode::Bypass
+        } else {
+            config.config.permission_mode
+        };
+        config.config.permission_mode = effective_mode;
+        let permissions = PermissionGate::new(effective_mode, &config.config.permissions);
 
         let actor = SessionActor {
             session_id: session_id.clone(),

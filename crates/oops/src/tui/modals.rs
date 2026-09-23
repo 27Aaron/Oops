@@ -153,6 +153,13 @@ pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut A
             ),
             Span::raw(" Session  "),
             Span::styled(
+                "[p]",
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Project  "),
+            Span::styled(
                 "[d]",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),

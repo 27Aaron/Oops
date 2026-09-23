@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ProviderKind, ReasoningEffort, ToolCallId};
+use crate::{PermissionMode, ProviderKind, ReasoningEffort, ToolCallId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -8,6 +8,8 @@ pub enum ApprovalDecision {
     AllowOnce,
     /// Permits this tool kind for the remainder of the session.
     AllowSession,
+    /// Persists an allow rule into `<workspace>/.oops/config.toml` and permits the action.
+    AllowProject,
     Deny,
 }
 
@@ -41,6 +43,10 @@ pub enum Command {
     SwitchReasoningEffort {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<ReasoningEffort>,
+    },
+    /// Switches the active runtime permission admission mode while idle.
+    SwitchPermissionMode {
+        mode: PermissionMode,
     },
     /// Compacts earlier turns into a summary while preserving recent turns.
     Compact {

@@ -174,6 +174,7 @@ impl SessionActor {
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
+                                        | Command::SwitchPermissionMode { .. }
                                         | Command::Compact { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::Streaming(step);
@@ -305,6 +306,7 @@ impl SessionActor {
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
+                                        | Command::SwitchPermissionMode { .. }
                                         | Command::Compact { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::AwaitingApproval(pending);
@@ -398,6 +400,7 @@ impl SessionActor {
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
+                                        | Command::SwitchPermissionMode { .. }
                                         | Command::Compact { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningTool(running);
@@ -533,6 +536,7 @@ impl SessionActor {
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
+                                        | Command::SwitchPermissionMode { .. }
                                         | Command::Compact { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningToolBatch(batch);
@@ -603,6 +607,7 @@ impl SessionActor {
                                     | Command::SwitchModel { .. }
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
+                                    | Command::SwitchPermissionMode { .. }
                                     | Command::Compact { .. }),
                                 ) => {
                                     if !self.reject_compacting_command(&cmd).await {
@@ -663,6 +668,7 @@ impl SessionActor {
                                     | Command::SwitchModel { .. }
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
+                                    | Command::SwitchPermissionMode { .. }
                                     | Command::Compact { .. },
                                 ) => {
                                     if !self
@@ -821,6 +827,15 @@ impl SessionActor {
             }
             Command::SwitchReasoningEffort { effort } => {
                 self.apply_reasoning_effort_switch(effort).await
+            }
+            Command::SwitchPermissionMode { mode } => {
+                self.permissions.set_mode(mode);
+                self.config.config.permission_mode = mode;
+                if self.emit(Event::PermissionModeUpdated { mode }).await {
+                    TurnStepOutcome::Finished
+                } else {
+                    TurnStepOutcome::StopActor
+                }
             }
             Command::Compact { focus } => match self.plan_compaction(focus.as_deref(), false) {
                 Ok(plan) => {

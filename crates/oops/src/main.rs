@@ -49,7 +49,7 @@ struct Cli {
     #[arg(long, global = true)]
     max_turns: Option<usize>,
 
-    /// Permission admission mode (`default` or `bypass`).
+    /// Permission admission mode (`plan`, `default`, `accept-edits`, or `bypass`).
     #[arg(long, global = true, conflicts_with = "yolo")]
     permission_mode: Option<String>,
 
@@ -163,12 +163,13 @@ async fn run_cli() -> Result<ExitCode> {
         cli.session.map(SessionId::parse).transpose()?
     };
 
-    let permission_mode = if cli.yolo {
-        PermissionMode::Bypass
-    } else if let Some(raw) = cli.permission_mode.as_deref() {
-        PermissionMode::parse(raw)?
+    let cli_permission_mode = if cli.yolo {
+        Some(PermissionMode::Bypass)
     } else {
-        PermissionMode::Default
+        cli.permission_mode
+            .as_deref()
+            .map(PermissionMode::parse)
+            .transpose()?
     };
 
     let cli_effort = match cli.effort.as_deref() {
@@ -186,6 +187,7 @@ async fn run_cli() -> Result<ExitCode> {
             model: cli.model,
             max_tool_steps: cli.max_turns,
             reasoning_effort: cli_effort.flatten(),
+            permission_mode: cli_permission_mode,
             ..ConfigLayer::default()
         },
     )?;
@@ -195,7 +197,7 @@ async fn run_cli() -> Result<ExitCode> {
     let session_config = SessionConfig {
         workspace_root,
         additional_dirs: cli.add_dirs,
-        yolo: permission_mode == PermissionMode::Bypass,
+        yolo: config.permission_mode == PermissionMode::Bypass,
         config,
         cli_overrides,
         sessions_dir: None,

@@ -410,3 +410,194 @@ async fn max_tool_steps_is_configurable_validated_and_enforced() {
         Some("exceeded maximum tool steps per turn (2)")
     );
 }
+
+#[tokio::test]
+async fn allow_project_persists_rule_for_next_session_and_mode_switch_preserves_tool_catalog() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use oops_proto::{ApprovalDecision, PermissionMode, ToolCallId};
+
+    use crate::llm::ToolCallRequest;
+    use crate::load_config_with;
+
+    struct ScriptedWriteProvider {
+        step: AtomicUsize,
+        tool_names_per_req: Arc<std::sync::Mutex<Vec<Vec<&'static str>>>>,
+    }
+
+    impl Provider for ScriptedWriteProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let names: Vec<&'static str> = request.tools.iter().map(|t| t.name).collect();
+            self.tool_names_per_req.lock().expect("lock").push(names);
+            let step = self.step.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if step.is_multiple_of(2) {
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse(format!("call-w-{step}")).expect("id"),
+                            name: "write".to_string(),
+                            arguments_json: r#"{"path":"notes.txt","content":"persisted\n"}"#
+                                .to_string(),
+                        }))
+                        .await;
+                } else {
+                    let _ = tx.send(ProviderEvent::TextDelta("done".to_string())).await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let tool_names = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    // Session 1: starts in default mode -> write triggers approval -> user chooses AllowProject.
+    let mut s1 = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(ScriptedWriteProvider {
+            step: AtomicUsize::new(0),
+            tool_names_per_req: Arc::clone(&tool_names),
+        }),
+    )
+    .await
+    .expect("start s1");
+    let _ = s1.next_event().await;
+
+    s1.send(Command::SubmitPrompt {
+        prompt: "write notes".to_string(),
+    })
+    .await
+    .expect("submit s1");
+    let mut saw_approval = false;
+    while let Some(ev) = s1.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                saw_approval = true;
+                s1.send(Command::ResolveApproval {
+                    tool_call_id: request.tool_call_id,
+                    decision: ApprovalDecision::AllowProject,
+                    feedback: None,
+                })
+                .await
+                .expect("approve project");
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(saw_approval);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("notes.txt")).expect("read notes"),
+        "persisted\n"
+    );
+
+    // Switch to Plan mode mid-session: write is blocked at runtime while tool catalog stays identical!
+    s1.send(Command::SwitchPermissionMode {
+        mode: PermissionMode::Plan,
+    })
+    .await
+    .expect("switch plan");
+    assert_eq!(
+        s1.next_event().await,
+        Some(Event::PermissionModeUpdated {
+            mode: PermissionMode::Plan,
+        })
+    );
+    s1.send(Command::SubmitPrompt {
+        prompt: "try write in plan".to_string(),
+    })
+    .await
+    .expect("submit plan");
+    let mut blocked_in_plan = false;
+    while let Some(ev) = s1.next_event().await {
+        match ev {
+            Event::ApprovalRequested { .. } => panic!("plan mode must deny, not prompt"),
+            Event::ToolCallCompleted { ok, output, .. } => {
+                assert!(!ok);
+                assert!(output.contains("plan (read-only) mode"));
+                blocked_in_plan = true;
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(blocked_in_plan);
+    s1.shutdown().await.expect("shutdown s1");
+
+    // Verify tool catalog was identical across default and plan modes.
+    {
+        let recorded = tool_names.lock().expect("lock");
+        assert!(recorded.len() >= 4);
+        for names in recorded.iter() {
+            assert_eq!(names, &recorded[0]);
+        }
+    }
+
+    // Session 2: freshly loads `.oops/config.toml` -> `write(notes.txt)` auto-executes without approval!
+    let reloaded = load_config_with(None, ws.path(), |_| None).expect("reload repo config");
+    assert!(
+        reloaded
+            .permissions
+            .allow
+            .iter()
+            .any(|r| r == "write(notes.txt)")
+    );
+    let mut s2 = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: reloaded,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(ScriptedWriteProvider {
+            step: AtomicUsize::new(0),
+            tool_names_per_req: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+    )
+    .await
+    .expect("start s2");
+    let _ = s2.next_event().await;
+    s2.send(Command::SubmitPrompt {
+        prompt: "write notes again".to_string(),
+    })
+    .await
+    .expect("submit s2");
+    let mut auto_succeeded = false;
+    while let Some(ev) = s2.next_event().await {
+        match ev {
+            Event::ApprovalRequested { .. } => {
+                panic!("persisted project rule must auto-allow write(notes.txt)")
+            }
+            Event::ToolCallCompleted { ok, .. } => {
+                assert!(ok);
+                auto_succeeded = true;
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(auto_succeeded);
+    s2.shutdown().await.expect("shutdown s2");
+}

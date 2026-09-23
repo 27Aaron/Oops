@@ -3,7 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::ProtoError;
+use crate::{PermissionMode, PermissionRules, ProtoError};
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -100,36 +100,6 @@ impl ReasoningEffort {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PermissionMode {
-    #[default]
-    Default,
-    Bypass,
-}
-
-impl PermissionMode {
-    /// Case-insensitive parser for `default` and `bypass`.
-    pub fn parse(value: &str) -> Result<Self, ProtoError> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "default" => Ok(Self::Default),
-            "bypass" => Ok(Self::Bypass),
-            _ => Err(ProtoError::InvalidConfig {
-                field: "permission_mode",
-                reason: "expected one of `default` or `bypass`",
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Bypass => "bypass",
-        }
-    }
-}
-
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -187,6 +157,11 @@ pub struct ConfigLayer {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Context token threshold for automatic compaction (`None` disables).
     pub auto_compact_tokens: Option<u64>,
+    /// Active permission admission mode.
+    pub permission_mode: Option<PermissionMode>,
+    /// Fine-grained allow/ask/deny rules under `[permissions]`.
+    #[serde(default)]
+    pub permissions: PermissionRules,
     #[serde(default)]
     pub providers: BTreeMap<ProviderKind, ProviderProfileLayer>,
 }
@@ -222,6 +197,10 @@ pub struct Config {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Context token threshold for automatic compaction (`None` disables).
     pub auto_compact_tokens: Option<u64>,
+    /// Active permission admission mode.
+    pub permission_mode: PermissionMode,
+    /// Merged fine-grained allow/ask/deny permission rules.
+    pub permissions: PermissionRules,
     /// Retained profiles keyed by provider for in-place switching.
     pub provider_profiles: BTreeMap<ProviderKind, ResolvedProviderProfile>,
 }
@@ -242,6 +221,8 @@ impl Default for Config {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             reasoning_effort: None,
             auto_compact_tokens: None,
+            permission_mode: PermissionMode::default(),
+            permissions: PermissionRules::default(),
             provider_profiles: default_provider_profiles(),
         }
     }
@@ -325,6 +306,10 @@ impl Config {
             if let Some(auto_compact_tokens) = layer.auto_compact_tokens {
                 resolved.auto_compact_tokens = Some(auto_compact_tokens);
             }
+            if let Some(permission_mode) = layer.permission_mode {
+                resolved.permission_mode = permission_mode;
+            }
+            resolved.permissions.merge_from(&layer.permissions);
 
             if layer.base_url.is_some() || layer.model.is_some() || layer.api_key.is_some() {
                 let entry = resolved
@@ -491,6 +476,8 @@ impl Config {
             });
         }
 
+        self.permissions.validate()?;
+
         Ok(())
     }
 }
@@ -609,21 +596,6 @@ mod tests {
         assert!(matches!(
             bad_model,
             Err(ProtoError::InvalidConfig { field: "model", .. })
-        ));
-
-        assert_eq!(
-            PermissionMode::parse("default"),
-            Ok(PermissionMode::Default)
-        );
-        assert_eq!(PermissionMode::parse("BYPASS"), Ok(PermissionMode::Bypass));
-        assert_eq!(PermissionMode::Default.as_str(), "default");
-        assert_eq!(PermissionMode::Bypass.as_str(), "bypass");
-        assert!(matches!(
-            PermissionMode::parse("unknown"),
-            Err(ProtoError::InvalidConfig {
-                field: "permission_mode",
-                ..
-            })
         ));
 
         let bad_timeout = Config::resolve([ConfigLayer {

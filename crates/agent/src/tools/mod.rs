@@ -161,6 +161,8 @@ pub(crate) struct PreparedCommand {
 
 #[derive(Debug, Clone)]
 pub(crate) enum PendingAction {
+    Read(PreparedRead),
+    Search(PreparedSearch),
     Mutation(PreparedMutation),
     Command(PreparedCommand),
 }
@@ -169,6 +171,8 @@ impl PendingAction {
     #[must_use]
     pub(crate) fn tool(&self) -> ToolKind {
         match self {
+            Self::Read(_) => ToolKind::Read,
+            Self::Search(s) => s.tool(),
             Self::Mutation(m) => m.tool,
             Self::Command(_) => ToolKind::Bash,
         }
@@ -177,8 +181,20 @@ impl PendingAction {
     #[must_use]
     pub(crate) fn summary(&self) -> &str {
         match self {
+            Self::Read(r) => r.summary(),
+            Self::Search(s) => s.summary(),
             Self::Mutation(m) => &m.summary,
             Self::Command(c) => &c.summary,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn target(&self) -> &str {
+        match self {
+            Self::Read(r) => r.target_display(),
+            Self::Search(s) => s.target_display(),
+            Self::Mutation(m) => &m.relative_display,
+            Self::Command(c) => &c.command,
         }
     }
 
@@ -186,15 +202,15 @@ impl PendingAction {
     pub(crate) fn diff_preview(&self) -> Option<String> {
         match self {
             Self::Mutation(m) => Some(m.diff_preview.clone()),
-            Self::Command(_) => None,
+            Self::Read(_) | Self::Search(_) | Self::Command(_) => None,
         }
     }
 
     #[must_use]
     pub(crate) fn command(&self) -> Option<String> {
         match self {
-            Self::Mutation(_) => None,
             Self::Command(c) => Some(c.command.clone()),
+            Self::Read(_) | Self::Search(_) | Self::Mutation(_) => None,
         }
     }
 }

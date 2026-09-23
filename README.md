@@ -139,7 +139,7 @@ Apply to `oops` and `oops run` (`--workspace` also applies to `oops sessions`):
 - `-c`, `--continue`: resume the most recently updated session for the current workspace
 - `-p`, `--print`: run a single non-interactive turn and print the result (reads piped stdin when present)
 - `--output-format <FORMAT>`: headless output format (`text`, `json`, or `stream-json`; exit codes: `0` success, `1` failure, `2` max turns, `130` cancelled)
-- `--permission-mode <MODE>`: permission admission mode (`default` or `bypass`; conflicts with `--yolo`)
+- `--permission-mode <MODE>`: permission admission mode (`plan`, `default`, `accept-edits`, or `bypass`; conflicts with `--yolo`)
 - `--yolo`: skip interactive approval prompts for gated tools (alias for `--permission-mode bypass`)
 
 </details>

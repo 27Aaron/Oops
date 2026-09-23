@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ProviderKind, ReasoningEffort, SessionId, ToolCallId, TurnId};
+use crate::{PermissionMode, ProviderKind, ReasoningEffort, SessionId, ToolCallId, TurnId};
 
 /// Normalized token and prompt-cache counts for a model step or session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +186,10 @@ pub enum Event {
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<ReasoningEffort>,
+    },
+    /// Emitted when the active runtime permission admission mode changes.
+    PermissionModeUpdated {
+        mode: PermissionMode,
     },
     /// Emitted when manual (`auto: false`) or automatic (`auto: true`) context compaction begins.
     ContextCompactionStarted {

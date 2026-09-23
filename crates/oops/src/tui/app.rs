@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use oops_agent::SessionSummary;
 use oops_proto::{
-    ApprovalRequest, Command, Event, HistoryItem, ProviderKind, ReasoningEffort, SessionId,
-    TokenUsage, ToolCallId, TurnId,
+    ApprovalRequest, Command, Event, HistoryItem, PermissionMode, ProviderKind, ReasoningEffort,
+    SessionId, TokenUsage, ToolCallId, TurnId,
 };
 
 use crate::tui::completion::{
@@ -104,6 +104,7 @@ pub(super) struct AppState {
     pub(super) model: String,
     pub(super) reasoning_effort: Option<ReasoningEffort>,
     pub(super) workspace_label: String,
+    pub(super) permission_mode: PermissionMode,
     pub(super) yolo: bool,
     pub(super) session_id: Option<SessionId>,
     pub(super) active_turn_id: Option<TurnId>,
@@ -163,6 +164,11 @@ impl AppState {
             model,
             reasoning_effort: None,
             workspace_label,
+            permission_mode: if yolo {
+                PermissionMode::Bypass
+            } else {
+                PermissionMode::Default
+            },
             yolo,
             session_id: None,
             active_turn_id: None,
@@ -631,6 +637,15 @@ impl AppState {
                 self.transcript.push(TranscriptItem::Notice(format!(
                     "Active model: {}:{}{}",
                     self.provider_label, model, effort_suffix
+                )));
+                self.follow_tail = true;
+            }
+            Event::PermissionModeUpdated { mode } => {
+                self.permission_mode = mode;
+                self.yolo = mode == PermissionMode::Bypass;
+                self.transcript.push(TranscriptItem::Notice(format!(
+                    "Permission mode: {}",
+                    mode.as_str()
                 )));
                 self.follow_tail = true;
             }

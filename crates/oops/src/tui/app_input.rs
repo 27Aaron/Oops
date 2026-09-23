@@ -249,6 +249,15 @@ impl AppState {
                     feedback: None,
                 })];
             }
+            ApprovalAction::AllowProject => {
+                let id = modal.request.tool_call_id.clone();
+                self.approval_modal = None;
+                return vec![AppEffect::SendCommand(Command::ResolveApproval {
+                    tool_call_id: id,
+                    decision: ApprovalDecision::AllowProject,
+                    feedback: None,
+                })];
+            }
             ApprovalAction::Deny => {
                 let id = modal.request.tool_call_id.clone();
                 self.approval_modal = None;

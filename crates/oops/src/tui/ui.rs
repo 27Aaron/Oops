@@ -448,7 +448,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
     } else if app.copy_modal.is_some() {
         " [↑/↓/j/k] Select block · [Enter] Copy via OSC 52 · [Esc/q] Close "
     } else if app.approval_modal.is_some() {
-        " [a] Allow once · [s] Allow session · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll · [Ctrl+C] Cancel "
+        " [a] Allow once · [s] Session · [p] Project · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll "
     } else if app.sessions_modal.is_some() {
         " [↑/↓/j/k] Select session · [Enter] Switch · [Esc/q/Ctrl+C] Close "
     } else if app.completion_popup.is_some() {

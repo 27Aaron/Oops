@@ -652,7 +652,10 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         },
         system_prompt: Config::default().system_prompt,
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
-        permissions: PermissionGate::new(true),
+        permissions: PermissionGate::new(
+            oops_proto::PermissionMode::Bypass,
+            &oops_proto::PermissionRules::default(),
+        ),
         provider: Arc::new(SingleToolProvider),
         provider_factory: None,
         journal,

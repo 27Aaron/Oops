@@ -4,6 +4,7 @@ mod error;
 mod event;
 mod id;
 mod journal;
+mod permission;
 
 pub use command::{ApprovalDecision, Command};
 pub use config::{
@@ -11,7 +12,7 @@ pub use config::{
     DEFAULT_BASH_MAX_OUTPUT_BYTES, DEFAULT_BASH_TIMEOUT_SECS, DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOOL_STEPS, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
     DEFAULT_SYSTEM_PROMPT, DEFAULT_TIMEOUT_SECS, MAX_ALLOWED_RETRIES, MAX_ALLOWED_TOOL_STEPS,
-    MAX_INSTRUCTIONS_BYTES, PermissionMode, ProviderKind, ProviderProfileLayer, ReasoningEffort,
+    MAX_INSTRUCTIONS_BYTES, ProviderKind, ProviderProfileLayer, ReasoningEffort,
     ResolvedProviderProfile, SecretString,
 };
 pub use error::ProtoError;
@@ -20,3 +21,4 @@ pub use id::{EntryId, SessionId, ToolCallId, TurnId};
 pub use journal::{
     JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, RecordedToolCall, ThinkingBlock,
 };
+pub use permission::{PermissionMode, PermissionRules};

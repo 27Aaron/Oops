@@ -349,7 +349,8 @@ async fn run_headless_loop(
                     | Event::TurnStarted { .. }
                     | Event::ThinkingDelta { .. }
                     | Event::ToolOutputDelta { .. }
-                    | Event::ConfigUpdated { .. } => {}
+                    | Event::ConfigUpdated { .. }
+                    | Event::PermissionModeUpdated { .. } => {}
                 }
             }
         }
@@ -610,7 +611,7 @@ pub(crate) async fn read_approval_choice(
     loop {
         write!(
             stderr,
-            "Allow? [a]llow once / [s]ession allow / [d]eny [reason] (default: deny): "
+            "Allow? [a]llow once / [s]ession allow / [p]roject allow / [d]eny [reason] (default: deny): "
         )?;
         stderr.flush()?;
 
@@ -628,7 +629,7 @@ pub(crate) async fn read_approval_choice(
         }
         writeln!(
             stderr,
-            "Please enter `a` (allow once), `s` (allow session), `d` (deny), or `n <reason>`."
+            "Please enter `a` (allow once), `s` (allow session), `p` (allow project), `d` (deny), or `n <reason>`."
         )?;
     }
 }
@@ -639,6 +640,7 @@ pub(crate) fn parse_approval_input(raw: &str) -> Option<(ApprovalDecision, Optio
     match lower.as_str() {
         "a" | "y" | "yes" | "once" => return Some((ApprovalDecision::AllowOnce, None)),
         "s" | "session" | "always" => return Some((ApprovalDecision::AllowSession, None)),
+        "p" | "project" | "persist" => return Some((ApprovalDecision::AllowProject, None)),
         "" | "d" | "n" | "no" | "deny" => return Some((ApprovalDecision::Deny, None)),
         _ => {}
     }

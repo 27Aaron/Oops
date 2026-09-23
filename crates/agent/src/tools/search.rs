@@ -73,6 +73,7 @@ const fn default_true() -> bool {
 pub(crate) struct PreparedSearch {
     tool: ToolKind,
     summary: String,
+    target_display: String,
     kind: SearchKind,
 }
 
@@ -85,6 +86,11 @@ impl PreparedSearch {
     #[must_use]
     pub(crate) fn summary(&self) -> &str {
         &self.summary
+    }
+
+    #[must_use]
+    pub(crate) fn target_display(&self) -> &str {
+        &self.target_display
     }
 }
 
@@ -138,6 +144,7 @@ pub(crate) async fn prepare_ls(workspace: &Workspace, arguments_json: &str) -> P
     PreparedTool::Search(PreparedSearch {
         tool: ToolKind::Ls,
         summary: format!("ls {rel}"),
+        target_display: rel,
         kind: SearchKind::Ls {
             dir,
             include_hidden: input.include_hidden,
@@ -203,6 +210,7 @@ pub(crate) async fn prepare_glob(workspace: &Workspace, arguments_json: &str) ->
     PreparedTool::Search(PreparedSearch {
         tool: ToolKind::Glob,
         summary,
+        target_display: rel,
         kind: SearchKind::Glob {
             search_root,
             matcher,
@@ -313,6 +321,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
     PreparedTool::Search(PreparedSearch {
         tool: ToolKind::Grep,
         summary,
+        target_display: rel,
         kind: SearchKind::Grep(GrepTask {
             target,
             regex,

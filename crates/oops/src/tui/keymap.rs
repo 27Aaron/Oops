@@ -18,6 +18,7 @@ pub(super) enum SessionsModalAction {
 pub(super) enum ApprovalAction {
     AllowOnce,
     AllowSession,
+    AllowProject,
     Deny,
     EnterFeedback,
     ScrollUp,
@@ -203,6 +204,7 @@ pub(super) fn resolve_approval_key(key: KeyEvent) -> Option<ApprovalAction> {
     match key.code {
         KeyCode::Char('a' | 'A' | 'y' | 'Y') if plain => Some(ApprovalAction::AllowOnce),
         KeyCode::Char('s' | 'S') if plain => Some(ApprovalAction::AllowSession),
+        KeyCode::Char('p' | 'P') if plain => Some(ApprovalAction::AllowProject),
         KeyCode::Char('d' | 'D' | 'n' | 'N') | KeyCode::Esc if plain => Some(ApprovalAction::Deny),
         KeyCode::Char('r' | 'R') if plain => Some(ApprovalAction::EnterFeedback),
         KeyCode::Up => Some(ApprovalAction::ScrollUp),

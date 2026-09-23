@@ -239,6 +239,7 @@ pub(crate) async fn run(mut config: SessionConfig, initial_prompt: Option<String
         config.yolo,
     );
     app.reasoning_effort = config.config.reasoning_effort;
+    app.permission_mode = config.config.permission_mode;
     app.set_provider_profiles(
         config
             .config
@@ -600,15 +601,21 @@ where
 }
 
 fn sync_runtime_config(config: &mut SessionConfig, event: &oops_proto::Event) {
-    if let oops_proto::Event::ConfigUpdated {
-        provider,
-        model,
-        reasoning_effort,
-    } = event
-    {
-        let _ = config
-            .config
-            .switch_provider(*provider, Some(model.clone()));
-        config.config.switch_reasoning_effort(*reasoning_effort);
+    match event {
+        oops_proto::Event::ConfigUpdated {
+            provider,
+            model,
+            reasoning_effort,
+        } => {
+            let _ = config
+                .config
+                .switch_provider(*provider, Some(model.clone()));
+            config.config.switch_reasoning_effort(*reasoning_effort);
+        }
+        oops_proto::Event::PermissionModeUpdated { mode } => {
+            config.config.permission_mode = *mode;
+            config.yolo = *mode == oops_proto::PermissionMode::Bypass;
+        }
+        _ => {}
     }
 }

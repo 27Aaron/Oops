@@ -36,6 +36,11 @@ impl PreparedRead {
     pub(crate) fn summary(&self) -> &str {
         &self.summary
     }
+
+    #[must_use]
+    pub(crate) fn target_display(&self) -> &str {
+        &self.rel
+    }
 }
 
 pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> PreparedTool {

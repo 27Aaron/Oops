@@ -312,7 +312,10 @@ async fn local_shell_journal_failure_rejects_without_emitting_completed() {
         config: base_session_config(ws.path(), sessions.path()),
         system_prompt: Config::default().system_prompt,
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
-        permissions: PermissionGate::new(false),
+        permissions: PermissionGate::new(
+            oops_proto::PermissionMode::Default,
+            &oops_proto::PermissionRules::default(),
+        ),
         provider: Arc::new(RecordingProvider::default()),
         provider_factory: None,
         journal,

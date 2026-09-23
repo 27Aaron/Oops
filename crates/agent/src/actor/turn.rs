@@ -14,6 +14,7 @@ use super::{
 };
 use crate::journal::CompletedTurn;
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
+use crate::permission::PermissionCheck;
 use crate::tools::{
     self, PendingAction, PreparedCommand, PreparedRead, PreparedSearch, PreparedTool, ToolOutcome,
 };
@@ -395,7 +396,9 @@ impl SessionActor {
 
                 let mut slots = Vec::with_capacity(batch_calls.len());
                 let mut has_async_work = false;
-                for call in batch_calls {
+                let mut deferred_call: Option<(ToolCallRequest, PendingAction)> = None;
+                let mut batch_iter = batch_calls.into_iter();
+                while let Some(call) = batch_iter.next() {
                     match tools::prepare_tool_call(
                         &self.workspace,
                         &self.config.config,
@@ -427,39 +430,109 @@ impl SessionActor {
                             });
                         }
                         PreparedTool::Read(read) => {
-                            if !self
-                                .emit(Event::ToolCallStarted {
-                                    turn_id: turn_id.clone(),
-                                    tool_call_id: call.id.clone(),
-                                    tool: ToolKind::Read,
-                                    summary: read.summary().to_string(),
-                                })
-                                .await
+                            match self
+                                .permissions
+                                .check(ToolKind::Read, Some(read.target_display()))
                             {
-                                return TurnStepOutcome::StopActor;
+                                PermissionCheck::Allowed => {
+                                    if !self
+                                        .emit(Event::ToolCallStarted {
+                                            turn_id: turn_id.clone(),
+                                            tool_call_id: call.id.clone(),
+                                            tool: ToolKind::Read,
+                                            summary: read.summary().to_string(),
+                                        })
+                                        .await
+                                    {
+                                        return TurnStepOutcome::StopActor;
+                                    }
+                                    has_async_work = true;
+                                    slots.push(ReadOnlySlot::Read { call, task: read });
+                                }
+                                PermissionCheck::Denied(reason) => {
+                                    let output = format!("blocked {}: {reason}", read.summary());
+                                    slots.push(ReadOnlySlot::Immediate {
+                                        call,
+                                        tool: ToolKind::Read,
+                                        outcome: ToolOutcome { ok: false, output },
+                                    });
+                                }
+                                PermissionCheck::NeedsApproval => {
+                                    let rest: Vec<ToolCallRequest> = batch_iter.collect();
+                                    for pending_call in rest.into_iter().rev() {
+                                        queue.push_front(pending_call);
+                                    }
+                                    if slots.is_empty() {
+                                        deferred_call = Some((call, PendingAction::Read(read)));
+                                    } else {
+                                        queue.push_front(call);
+                                    }
+                                    break;
+                                }
                             }
-                            has_async_work = true;
-                            slots.push(ReadOnlySlot::Read { call, task: read });
                         }
                         PreparedTool::Search(search) => {
                             let tool = search.tool();
-                            if !self
-                                .emit(Event::ToolCallStarted {
-                                    turn_id: turn_id.clone(),
-                                    tool_call_id: call.id.clone(),
-                                    tool,
-                                    summary: search.summary().to_string(),
-                                })
-                                .await
-                            {
-                                return TurnStepOutcome::StopActor;
+                            match self.permissions.check(tool, Some(search.target_display())) {
+                                PermissionCheck::Allowed => {
+                                    if !self
+                                        .emit(Event::ToolCallStarted {
+                                            turn_id: turn_id.clone(),
+                                            tool_call_id: call.id.clone(),
+                                            tool,
+                                            summary: search.summary().to_string(),
+                                        })
+                                        .await
+                                    {
+                                        return TurnStepOutcome::StopActor;
+                                    }
+                                    has_async_work = true;
+                                    slots.push(ReadOnlySlot::Search { call, task: search });
+                                }
+                                PermissionCheck::Denied(reason) => {
+                                    let output = format!("blocked {}: {reason}", search.summary());
+                                    slots.push(ReadOnlySlot::Immediate {
+                                        call,
+                                        tool,
+                                        outcome: ToolOutcome { ok: false, output },
+                                    });
+                                }
+                                PermissionCheck::NeedsApproval => {
+                                    let rest: Vec<ToolCallRequest> = batch_iter.collect();
+                                    for pending_call in rest.into_iter().rev() {
+                                        queue.push_front(pending_call);
+                                    }
+                                    if slots.is_empty() {
+                                        deferred_call = Some((call, PendingAction::Search(search)));
+                                    } else {
+                                        queue.push_front(call);
+                                    }
+                                    break;
+                                }
                             }
-                            has_async_work = true;
-                            slots.push(ReadOnlySlot::Search { call, task: search });
                         }
                         PreparedTool::Mutation(_) | PreparedTool::Command(_) => {
                             unreachable!("read-only tools never prepare mutations or commands")
                         }
+                    }
+                }
+
+                if let Some((call, action)) = deferred_call {
+                    match self
+                        .admit_action(turn_id, step_count, turn_messages, call, action, queue)
+                        .await
+                    {
+                        AdmitOutcome::ContinueLoop {
+                            turn_id: tid,
+                            turn_messages: msgs,
+                            remaining,
+                        } => {
+                            turn_id = tid;
+                            turn_messages = msgs;
+                            queue = remaining;
+                            continue;
+                        }
+                        AdmitOutcome::Return(outcome) => return outcome,
                     }
                 }
 
@@ -686,6 +759,9 @@ impl SessionActor {
             Command::SwitchReasoningEffort { .. } => {
                 "cannot change reasoning effort while a turn is in progress"
             }
+            Command::SwitchPermissionMode { .. } => {
+                "cannot change permission mode while a turn is in progress"
+            }
             Command::Compact { .. } => "cannot compact context while a turn is in progress",
             Command::RunLocalShell { .. } => {
                 "cannot run local shell command while a turn is in progress"
@@ -716,6 +792,9 @@ impl SessionActor {
             }
             Command::SwitchReasoningEffort { .. } => {
                 "cannot change reasoning effort while context compaction is in progress"
+            }
+            Command::SwitchPermissionMode { .. } => {
+                "cannot change permission mode while context compaction is in progress"
             }
             Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
                 "context compaction is already in progress"

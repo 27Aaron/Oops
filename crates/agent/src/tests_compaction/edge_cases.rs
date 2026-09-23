@@ -110,7 +110,10 @@ async fn compaction_error_empty_summary_and_journal_failure_roll_back_cleanly() 
         },
         system_prompt: cfg.system_prompt,
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
-        permissions: PermissionGate::new(true),
+        permissions: PermissionGate::new(
+            oops_proto::PermissionMode::Bypass,
+            &oops_proto::PermissionRules::default(),
+        ),
         provider: Arc::clone(&provider) as Arc<dyn Provider>,
         provider_factory: None,
         journal,

@@ -142,6 +142,10 @@ fn approval_input_defaults_to_deny_and_parses_explicit_choices() {
         Some((ApprovalDecision::AllowSession, None))
     );
     assert_eq!(
+        parse_approval_input("p\n"),
+        Some((ApprovalDecision::AllowProject, None))
+    );
+    assert_eq!(
         parse_approval_input("\n"),
         Some((ApprovalDecision::Deny, None))
     );

@@ -240,7 +240,10 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
         },
         system_prompt: cfg.system_prompt.clone(),
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
-        permissions: PermissionGate::new(true),
+        permissions: PermissionGate::new(
+            oops_proto::PermissionMode::Bypass,
+            &oops_proto::PermissionRules::default(),
+        ),
         provider: Arc::clone(&provider) as Arc<dyn Provider>,
         provider_factory: Some(failing_factory),
         journal,
