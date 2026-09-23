@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ActiveTurn, AdmitOutcome, PROVIDER_CHANNEL_CAPACITY, RunningToolStep, SessionActor,
-    StreamingStep, TOOL_OUTPUT_CHANNEL_CAPACITY, ToolRecordOutcome, TurnPhase, TurnStepOutcome,
+    StreamingStep, TOOL_OUTPUT_CHANNEL_CAPACITY, ToolRecordOutcome, TurnContext, TurnPhase,
+    TurnStepOutcome,
 };
 use crate::journal::CompletedTurn;
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
@@ -50,9 +51,7 @@ fn is_read_only_tool(name: &str) -> bool {
 impl SessionActor {
     pub(super) async fn finish_streaming_step(
         &mut self,
-        turn_id: TurnId,
-        step_count: usize,
-        mut turn_messages: Vec<Message>,
+        mut ctx: TurnContext,
         step: StreamingStep,
     ) -> TurnStepOutcome {
         match step.task.await {
@@ -81,17 +80,19 @@ impl SessionActor {
                 if let Err(err) = self
                     .journal
                     .append(JournalPayload::AssistantMessage {
-                        turn_id: turn_id.clone(),
+                        turn_id: ctx.turn_id.clone(),
                         content: step.text_buf.clone(),
                         thinking_blocks: thinking_blocks.clone(),
                         tool_calls: recorded_calls,
                     })
                     .await
                 {
-                    return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                    return self
+                        .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                        .await;
                 }
 
-                turn_messages.push(Message::Assistant {
+                ctx.turn_messages.push(Message::Assistant {
                     content: step.text_buf,
                     thinking_blocks,
                     tool_calls: step.tool_calls.clone(),
@@ -101,15 +102,18 @@ impl SessionActor {
                     if let Err(err) = self
                         .journal
                         .append(JournalPayload::TurnCompleted {
-                            turn_id: turn_id.clone(),
+                            turn_id: ctx.turn_id.clone(),
+                            usage: (!ctx.turn_usage.is_empty()).then_some(ctx.turn_usage),
                         })
                         .await
                     {
-                        return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                        return self
+                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await;
                     }
                     self.active_turns.push(CompletedTurn {
-                        turn_id: turn_id.clone(),
-                        messages: turn_messages,
+                        turn_id: ctx.turn_id.clone(),
+                        messages: ctx.turn_messages,
                     });
                     self.turn_baseline_context_tokens = None;
                     let compaction_plan = if self.should_auto_compact() {
@@ -120,7 +124,7 @@ impl SessionActor {
                     let auto_compacting = compaction_plan.is_some();
                     if !self
                         .emit(Event::TurnCompleted {
-                            turn_id,
+                            turn_id: ctx.turn_id,
                             auto_compacting,
                         })
                         .await
@@ -141,11 +145,10 @@ impl SessionActor {
                 }
 
                 let queue = VecDeque::from(step.tool_calls);
-                self.process_tool_queue(turn_id, step_count, turn_messages, queue)
-                    .await
+                self.process_tool_queue(ctx, queue).await
             }
             Ok(Err(err)) => {
-                if self.fail_turn(turn_id, err.to_string()).await {
+                if self.fail_turn(ctx.turn_id, err.to_string()).await {
                     TurnStepOutcome::Finished
                 } else {
                     TurnStepOutcome::StopActor
@@ -153,7 +156,10 @@ impl SessionActor {
             }
             Err(_) => {
                 if self
-                    .fail_turn(turn_id, "provider task terminated unexpectedly".to_string())
+                    .fail_turn(
+                        ctx.turn_id,
+                        "provider task terminated unexpectedly".to_string(),
+                    )
                     .await
                 {
                     TurnStepOutcome::Finished
@@ -343,39 +349,42 @@ impl SessionActor {
 
     pub(super) async fn finish_readonly_batch(
         &mut self,
-        turn_id: TurnId,
-        step_count: usize,
-        mut turn_messages: Vec<Message>,
+        mut ctx: TurnContext,
         results: Vec<(ToolCallRequest, ToolKind, ToolOutcome)>,
         remaining_calls: VecDeque<ToolCallRequest>,
     ) -> TurnStepOutcome {
         for (call, tool, outcome) in results {
             match self
-                .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
+                .record_and_emit_tool_result(
+                    &ctx.turn_id,
+                    &call,
+                    tool,
+                    outcome,
+                    &mut ctx.turn_messages,
+                )
                 .await
             {
                 ToolRecordOutcome::Recorded => {}
                 ToolRecordOutcome::JournalFailed(err) => {
-                    return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                    return self
+                        .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                        .await;
                 }
                 ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
             }
         }
-        self.process_tool_queue(turn_id, step_count, turn_messages, remaining_calls)
-            .await
+        self.process_tool_queue(ctx, remaining_calls).await
     }
 
     pub(super) async fn process_tool_queue(
         &mut self,
-        mut turn_id: TurnId,
-        step_count: usize,
-        mut turn_messages: Vec<Message>,
+        mut ctx: TurnContext,
         mut queue: VecDeque<ToolCallRequest>,
     ) -> TurnStepOutcome {
         let max_steps = self.config.config.max_tool_steps;
-        if step_count >= max_steps {
+        if ctx.step_count >= max_steps {
             let reason = format!("exceeded maximum tool steps per turn ({max_steps})");
-            return if self.fail_turn(turn_id, reason).await {
+            return if self.fail_turn(ctx.turn_id, reason).await {
                 TurnStepOutcome::Finished
             } else {
                 TurnStepOutcome::StopActor
@@ -414,7 +423,7 @@ impl SessionActor {
                         } => {
                             if !self
                                 .emit(Event::ToolCallStarted {
-                                    turn_id: turn_id.clone(),
+                                    turn_id: ctx.turn_id.clone(),
                                     tool_call_id: call.id.clone(),
                                     tool,
                                     summary,
@@ -437,7 +446,7 @@ impl SessionActor {
                                 PermissionCheck::Allowed => {
                                     if !self
                                         .emit(Event::ToolCallStarted {
-                                            turn_id: turn_id.clone(),
+                                            turn_id: ctx.turn_id.clone(),
                                             tool_call_id: call.id.clone(),
                                             tool: ToolKind::Read,
                                             summary: read.summary().to_string(),
@@ -477,7 +486,7 @@ impl SessionActor {
                                 PermissionCheck::Allowed => {
                                     if !self
                                         .emit(Event::ToolCallStarted {
-                                            turn_id: turn_id.clone(),
+                                            turn_id: ctx.turn_id.clone(),
                                             tool_call_id: call.id.clone(),
                                             tool,
                                             summary: search.summary().to_string(),
@@ -518,17 +527,12 @@ impl SessionActor {
                 }
 
                 if let Some((call, action)) = deferred_call {
-                    match self
-                        .admit_action(turn_id, step_count, turn_messages, call, action, queue)
-                        .await
-                    {
+                    match self.admit_action(ctx, call, action, queue).await {
                         AdmitOutcome::ContinueLoop {
-                            turn_id: tid,
-                            turn_messages: msgs,
+                            ctx: next_ctx,
                             remaining,
                         } => {
-                            turn_id = tid;
-                            turn_messages = msgs;
+                            ctx = next_ctx;
                             queue = remaining;
                             continue;
                         }
@@ -546,18 +550,18 @@ impl SessionActor {
                         {
                             match self
                                 .record_and_emit_tool_result(
-                                    &turn_id,
+                                    &ctx.turn_id,
                                     &call,
                                     tool,
                                     outcome,
-                                    &mut turn_messages,
+                                    &mut ctx.turn_messages,
                                 )
                                 .await
                             {
                                 ToolRecordOutcome::Recorded => {}
                                 ToolRecordOutcome::JournalFailed(err) => {
                                     return self
-                                        .emit_turn_failed_only(turn_id, err.to_string())
+                                        .emit_turn_failed_only(ctx.turn_id, err.to_string())
                                         .await;
                                 }
                                 ToolRecordOutcome::ChannelClosed => {
@@ -571,9 +575,7 @@ impl SessionActor {
 
                 let running = self.spawn_readonly_batch(slots, queue);
                 return TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                    turn_id,
-                    step_count,
-                    turn_messages,
+                    ctx,
                     phase: TurnPhase::RunningToolBatch(running),
                 }));
             }
@@ -596,7 +598,7 @@ impl SessionActor {
                 } => {
                     if !self
                         .emit(Event::ToolCallStarted {
-                            turn_id: turn_id.clone(),
+                            turn_id: ctx.turn_id.clone(),
                             tool_call_id: call.id.clone(),
                             tool,
                             summary,
@@ -607,17 +609,19 @@ impl SessionActor {
                     }
                     match self
                         .record_and_emit_tool_result(
-                            &turn_id,
+                            &ctx.turn_id,
                             &call,
                             tool,
                             outcome,
-                            &mut turn_messages,
+                            &mut ctx.turn_messages,
                         )
                         .await
                     {
                         ToolRecordOutcome::Recorded => {}
                         ToolRecordOutcome::JournalFailed(err) => {
-                            return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                            return self
+                                .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                .await;
                         }
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
@@ -627,17 +631,12 @@ impl SessionActor {
                 }
                 PreparedTool::Mutation(mutation) => {
                     let action = PendingAction::Mutation(mutation);
-                    match self
-                        .admit_action(turn_id, step_count, turn_messages, call, action, queue)
-                        .await
-                    {
+                    match self.admit_action(ctx, call, action, queue).await {
                         AdmitOutcome::ContinueLoop {
-                            turn_id: tid,
-                            turn_messages: msgs,
+                            ctx: next_ctx,
                             remaining,
                         } => {
-                            turn_id = tid;
-                            turn_messages = msgs;
+                            ctx = next_ctx;
                             queue = remaining;
                         }
                         AdmitOutcome::Return(outcome) => return outcome,
@@ -645,17 +644,12 @@ impl SessionActor {
                 }
                 PreparedTool::Command(command) => {
                     let action = PendingAction::Command(command);
-                    match self
-                        .admit_action(turn_id, step_count, turn_messages, call, action, queue)
-                        .await
-                    {
+                    match self.admit_action(ctx, call, action, queue).await {
                         AdmitOutcome::ContinueLoop {
-                            turn_id: tid,
-                            turn_messages: msgs,
+                            ctx: next_ctx,
                             remaining,
                         } => {
-                            turn_id = tid;
-                            turn_messages = msgs;
+                            ctx = next_ctx;
                             queue = remaining;
                         }
                         AdmitOutcome::Return(outcome) => return outcome,
@@ -664,11 +658,10 @@ impl SessionActor {
             }
         }
 
-        let next_step = self.spawn_model_step(&turn_messages);
+        let next_step = self.spawn_model_step(&ctx.turn_messages);
+        ctx.step_count += 1;
         TurnStepOutcome::Continue(Box::new(ActiveTurn {
-            turn_id,
-            step_count: step_count + 1,
-            turn_messages,
+            ctx,
             phase: TurnPhase::Streaming(next_step),
         }))
     }

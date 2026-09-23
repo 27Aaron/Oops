@@ -1,6 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{EntryId, ProviderKind, ReasoningEffort, SessionId, ToolCallId, TurnId};
+use crate::{EntryId, ProviderKind, ReasoningEffort, SessionId, TokenUsage, ToolCallId, TurnId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +84,8 @@ pub enum JournalPayload {
     },
     TurnCompleted {
         turn_id: TurnId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
     },
     TurnFailed {
         turn_id: TurnId,
@@ -154,6 +156,8 @@ enum RawJournalPayload {
     },
     TurnCompleted {
         turn_id: TurnId,
+        #[serde(default)]
+        usage: Option<TokenUsage>,
     },
     TurnFailed {
         turn_id: TurnId,
@@ -252,7 +256,9 @@ impl From<RawJournalPayload> for JournalPayload {
                 ok,
                 output,
             },
-            RawJournalPayload::TurnCompleted { turn_id } => Self::TurnCompleted { turn_id },
+            RawJournalPayload::TurnCompleted { turn_id, usage } => {
+                Self::TurnCompleted { turn_id, usage }
+            }
             RawJournalPayload::TurnFailed { turn_id, reason } => {
                 Self::TurnFailed { turn_id, reason }
             }

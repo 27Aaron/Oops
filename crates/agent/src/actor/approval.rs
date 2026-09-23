@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 
-use oops_proto::{ApprovalDecision, ApprovalRequest, Event, ToolCallId, TurnId};
+use oops_proto::{ApprovalDecision, ApprovalRequest, Event, ToolCallId};
 
 use super::{
-    ActiveTurn, AdmitOutcome, PendingApproval, SessionActor, ToolRecordOutcome, TurnPhase,
-    TurnStepOutcome,
+    ActiveTurn, AdmitOutcome, PendingApproval, SessionActor, ToolRecordOutcome, TurnContext,
+    TurnPhase, TurnStepOutcome,
 };
-use crate::llm::{Message, ToolCallRequest};
+use crate::llm::ToolCallRequest;
 use crate::permission::{PermissionCheck, build_project_allow_rule, persist_project_allow_rule};
 use crate::tools::{self, PendingAction, ToolOutcome};
 
@@ -21,17 +21,13 @@ pub(super) struct ApprovalResolution {
 impl SessionActor {
     pub(super) async fn handle_approval(
         &mut self,
-        turn_id: TurnId,
-        step_count: usize,
-        mut turn_messages: Vec<Message>,
+        mut ctx: TurnContext,
         pending: PendingApproval,
         resolution: ApprovalResolution,
     ) -> TurnStepOutcome {
         if pending.tool_call.id != resolution.tool_call_id {
             return TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                turn_id,
-                step_count,
-                turn_messages,
+                ctx,
                 phase: TurnPhase::AwaitingApproval(pending),
             }));
         }
@@ -49,9 +45,7 @@ impl SessionActor {
         if permitted {
             return self
                 .execute_permitted_action(
-                    turn_id,
-                    step_count,
-                    turn_messages,
+                    ctx,
                     pending.tool_call,
                     pending.action,
                     pending.remaining_calls,
@@ -67,30 +61,29 @@ impl SessionActor {
 
         match self
             .record_and_emit_tool_result(
-                &turn_id,
+                &ctx.turn_id,
                 &pending.tool_call,
                 tool,
                 outcome,
-                &mut turn_messages,
+                &mut ctx.turn_messages,
             )
             .await
         {
             ToolRecordOutcome::Recorded => {}
             ToolRecordOutcome::JournalFailed(err) => {
-                return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                return self
+                    .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                    .await;
             }
             ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
         }
 
-        self.process_tool_queue(turn_id, step_count, turn_messages, pending.remaining_calls)
-            .await
+        self.process_tool_queue(ctx, pending.remaining_calls).await
     }
 
     pub(super) async fn execute_permitted_action(
         &mut self,
-        turn_id: TurnId,
-        step_count: usize,
-        mut turn_messages: Vec<Message>,
+        mut ctx: TurnContext,
         call: ToolCallRequest,
         action: PendingAction,
         remaining_calls: VecDeque<ToolCallRequest>,
@@ -98,7 +91,7 @@ impl SessionActor {
         let tool = action.tool();
         if !self
             .emit(Event::ToolCallStarted {
-                turn_id: turn_id.clone(),
+                turn_id: ctx.turn_id.clone(),
                 tool_call_id: call.id.clone(),
                 tool,
                 summary: action.summary().to_string(),
@@ -112,17 +105,24 @@ impl SessionActor {
             PendingAction::Read(read) => {
                 let outcome = tools::execute_read(read, self.cancel.child_token()).await;
                 match self
-                    .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
+                    .record_and_emit_tool_result(
+                        &ctx.turn_id,
+                        &call,
+                        tool,
+                        outcome,
+                        &mut ctx.turn_messages,
+                    )
                     .await
                 {
                     ToolRecordOutcome::Recorded => {}
                     ToolRecordOutcome::JournalFailed(err) => {
-                        return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                        return self
+                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await;
                     }
                     ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                 }
-                self.process_tool_queue(turn_id, step_count, turn_messages, remaining_calls)
-                    .await
+                self.process_tool_queue(ctx, remaining_calls).await
             }
             PendingAction::Search(search) => {
                 let outcome = tools::execute_search(
@@ -133,39 +133,51 @@ impl SessionActor {
                 )
                 .await;
                 match self
-                    .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
+                    .record_and_emit_tool_result(
+                        &ctx.turn_id,
+                        &call,
+                        tool,
+                        outcome,
+                        &mut ctx.turn_messages,
+                    )
                     .await
                 {
                     ToolRecordOutcome::Recorded => {}
                     ToolRecordOutcome::JournalFailed(err) => {
-                        return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                        return self
+                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await;
                     }
                     ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                 }
-                self.process_tool_queue(turn_id, step_count, turn_messages, remaining_calls)
-                    .await
+                self.process_tool_queue(ctx, remaining_calls).await
             }
             PendingAction::Mutation(mutation) => {
                 let outcome = tools::apply_mutation(&self.workspace, &mutation).await;
                 match self
-                    .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
+                    .record_and_emit_tool_result(
+                        &ctx.turn_id,
+                        &call,
+                        tool,
+                        outcome,
+                        &mut ctx.turn_messages,
+                    )
                     .await
                 {
                     ToolRecordOutcome::Recorded => {}
                     ToolRecordOutcome::JournalFailed(err) => {
-                        return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                        return self
+                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await;
                     }
                     ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                 }
-                self.process_tool_queue(turn_id, step_count, turn_messages, remaining_calls)
-                    .await
+                self.process_tool_queue(ctx, remaining_calls).await
             }
             PendingAction::Command(command) => {
                 let running = self.spawn_command_step(call, command, remaining_calls);
                 TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                    turn_id,
-                    step_count,
-                    turn_messages,
+                    ctx,
                     phase: TurnPhase::RunningTool(running),
                 }))
             }
@@ -174,9 +186,7 @@ impl SessionActor {
 
     pub(super) async fn admit_action(
         &mut self,
-        turn_id: TurnId,
-        step_count: usize,
-        mut turn_messages: Vec<Message>,
+        mut ctx: TurnContext,
         call: ToolCallRequest,
         action: PendingAction,
         remaining: VecDeque<ToolCallRequest>,
@@ -187,7 +197,7 @@ impl SessionActor {
             PermissionCheck::Allowed => {
                 if !self
                     .emit(Event::ToolCallStarted {
-                        turn_id: turn_id.clone(),
+                        turn_id: ctx.turn_id.clone(),
                         tool_call_id: call.id.clone(),
                         tool,
                         summary: action.summary().to_string(),
@@ -201,29 +211,26 @@ impl SessionActor {
                         let outcome = tools::execute_read(read, self.cancel.child_token()).await;
                         match self
                             .record_and_emit_tool_result(
-                                &turn_id,
+                                &ctx.turn_id,
                                 &call,
                                 tool,
                                 outcome,
-                                &mut turn_messages,
+                                &mut ctx.turn_messages,
                             )
                             .await
                         {
                             ToolRecordOutcome::Recorded => {}
                             ToolRecordOutcome::JournalFailed(err) => {
                                 return AdmitOutcome::Return(
-                                    self.emit_turn_failed_only(turn_id, err.to_string()).await,
+                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                        .await,
                                 );
                             }
                             ToolRecordOutcome::ChannelClosed => {
                                 return AdmitOutcome::Return(TurnStepOutcome::StopActor);
                             }
                         }
-                        AdmitOutcome::ContinueLoop {
-                            turn_id,
-                            turn_messages,
-                            remaining,
-                        }
+                        AdmitOutcome::ContinueLoop { ctx, remaining }
                     }
                     PendingAction::Search(search) => {
                         let outcome = tools::execute_search(
@@ -235,64 +242,56 @@ impl SessionActor {
                         .await;
                         match self
                             .record_and_emit_tool_result(
-                                &turn_id,
+                                &ctx.turn_id,
                                 &call,
                                 tool,
                                 outcome,
-                                &mut turn_messages,
+                                &mut ctx.turn_messages,
                             )
                             .await
                         {
                             ToolRecordOutcome::Recorded => {}
                             ToolRecordOutcome::JournalFailed(err) => {
                                 return AdmitOutcome::Return(
-                                    self.emit_turn_failed_only(turn_id, err.to_string()).await,
+                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                        .await,
                                 );
                             }
                             ToolRecordOutcome::ChannelClosed => {
                                 return AdmitOutcome::Return(TurnStepOutcome::StopActor);
                             }
                         }
-                        AdmitOutcome::ContinueLoop {
-                            turn_id,
-                            turn_messages,
-                            remaining,
-                        }
+                        AdmitOutcome::ContinueLoop { ctx, remaining }
                     }
                     PendingAction::Mutation(mutation) => {
                         let outcome = tools::apply_mutation(&self.workspace, &mutation).await;
                         match self
                             .record_and_emit_tool_result(
-                                &turn_id,
+                                &ctx.turn_id,
                                 &call,
                                 tool,
                                 outcome,
-                                &mut turn_messages,
+                                &mut ctx.turn_messages,
                             )
                             .await
                         {
                             ToolRecordOutcome::Recorded => {}
                             ToolRecordOutcome::JournalFailed(err) => {
                                 return AdmitOutcome::Return(
-                                    self.emit_turn_failed_only(turn_id, err.to_string()).await,
+                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                        .await,
                                 );
                             }
                             ToolRecordOutcome::ChannelClosed => {
                                 return AdmitOutcome::Return(TurnStepOutcome::StopActor);
                             }
                         }
-                        AdmitOutcome::ContinueLoop {
-                            turn_id,
-                            turn_messages,
-                            remaining,
-                        }
+                        AdmitOutcome::ContinueLoop { ctx, remaining }
                     }
                     PendingAction::Command(command) => {
                         let running = self.spawn_command_step(call, command, remaining);
                         AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                            turn_id,
-                            step_count,
-                            turn_messages,
+                            ctx,
                             phase: TurnPhase::RunningTool(running),
                         })))
                     }
@@ -308,7 +307,7 @@ impl SessionActor {
                 };
                 if !self
                     .emit(Event::ApprovalRequested {
-                        turn_id: turn_id.clone(),
+                        turn_id: ctx.turn_id.clone(),
                         request,
                     })
                     .await
@@ -316,9 +315,7 @@ impl SessionActor {
                     return AdmitOutcome::Return(TurnStepOutcome::StopActor);
                 }
                 AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                    turn_id,
-                    step_count,
-                    turn_messages,
+                    ctx,
                     phase: TurnPhase::AwaitingApproval(PendingApproval {
                         tool_call: call,
                         action,
@@ -332,16 +329,19 @@ impl SessionActor {
                     output: format!("blocked {}: {reason}", action.summary()),
                 };
                 match self
-                    .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
+                    .record_and_emit_tool_result(
+                        &ctx.turn_id,
+                        &call,
+                        tool,
+                        outcome,
+                        &mut ctx.turn_messages,
+                    )
                     .await
                 {
-                    ToolRecordOutcome::Recorded => AdmitOutcome::ContinueLoop {
-                        turn_id,
-                        turn_messages,
-                        remaining,
-                    },
+                    ToolRecordOutcome::Recorded => AdmitOutcome::ContinueLoop { ctx, remaining },
                     ToolRecordOutcome::JournalFailed(err) => AdmitOutcome::Return(
-                        self.emit_turn_failed_only(turn_id, err.to_string()).await,
+                        self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await,
                     ),
                     ToolRecordOutcome::ChannelClosed => {
                         AdmitOutcome::Return(TurnStepOutcome::StopActor)

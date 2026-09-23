@@ -231,7 +231,11 @@ impl WorkspaceIndexer {
     }
 }
 
-pub(crate) async fn run(mut config: SessionConfig, initial_prompt: Option<String>) -> Result<()> {
+pub(crate) async fn run(
+    mut config: SessionConfig,
+    initial_prompt: Option<String>,
+    open_sessions_picker: bool,
+) -> Result<()> {
     let mut app = AppState::new(
         config.config.provider,
         config.config.model.clone(),
@@ -252,6 +256,16 @@ pub(crate) async fn run(mut config: SessionConfig, initial_prompt: Option<String
             })
             .collect(),
     );
+
+    if open_sessions_picker {
+        match default_sessions_dir() {
+            Ok(dir) => match list_sessions(&dir, Some(&config.workspace_root)).await {
+                Ok(sessions) => app.open_sessions_modal(sessions),
+                Err(err) => app.push_error(format!("Failed to list sessions: {err}")),
+            },
+            Err(err) => app.push_error(format!("Sessions directory unavailable: {err}")),
+        }
+    }
 
     let mut session = AgentRuntime::start_session(config.clone()).await?;
     let mut indexer = WorkspaceIndexer::new(config.workspace_root.clone());

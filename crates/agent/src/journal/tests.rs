@@ -54,9 +54,12 @@ async fn lists_inspects_finds_latest_and_deletes_mixed_v1_and_v2_sessions() {
     })
     .await
     .expect("append user");
-    j_a.append(JournalPayload::TurnCompleted { turn_id: turn_a })
-        .await
-        .expect("append completed");
+    j_a.append(JournalPayload::TurnCompleted {
+        turn_id: turn_a,
+        usage: None,
+    })
+    .await
+    .expect("append completed");
 
     let id_b = SessionId::parse("sess-b").expect("id b");
     let _j_b = SessionJournal::create(
@@ -127,7 +130,10 @@ async fn open_existing_inserts_newline_before_appending_to_unterminated_journal(
         .await
         .expect("append user message");
     journal
-        .append(JournalPayload::TurnCompleted { turn_id })
+        .append(JournalPayload::TurnCompleted {
+            turn_id,
+            usage: None,
+        })
         .await
         .expect("append turn completed");
 
@@ -189,7 +195,10 @@ async fn partial_write_rolls_back_and_unrecoverable_rollback_poisons_journal() {
         .await
         .expect("append after rollback must succeed");
     journal
-        .append(JournalPayload::TurnCompleted { turn_id: ok_turn })
+        .append(JournalPayload::TurnCompleted {
+            turn_id: ok_turn,
+            usage: None,
+        })
         .await
         .expect("append completion");
 
@@ -486,9 +495,12 @@ async fn replays_legacy_flat_thinking_and_ordered_multi_block_thinking_journals(
     })
     .await
     .expect("append assistant");
-    j.append(JournalPayload::TurnCompleted { turn_id })
-        .await
-        .expect("append completed");
+    j.append(JournalPayload::TurnCompleted {
+        turn_id,
+        usage: None,
+    })
+    .await
+    .expect("append completed");
 
     let (_reopened, replay_ord) = SessionJournal::open_existing(dir.path(), &ordered_id)
         .await
@@ -518,4 +530,95 @@ async fn replays_legacy_flat_thinking_and_ordered_multi_block_thinking_journals(
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn fork_session_copies_history_and_usage_without_mutating_source_journal() {
+    let dir = tempfile::TempDir::new().expect("sessions dir");
+    let ws = tempfile::TempDir::new().expect("ws");
+    let source_id = SessionId::parse("source-sess").expect("id");
+
+    let mut source = SessionJournal::create(
+        dir.path(),
+        &source_id,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4",
+        ws.path(),
+    )
+    .await
+    .expect("create source");
+    let t1 = TurnId::parse("turn-1").expect("turn 1");
+    source
+        .append(JournalPayload::UserMessage {
+            turn_id: t1.clone(),
+            content: "first prompt".to_string(),
+            mentions_expanded: false,
+        })
+        .await
+        .expect("append user");
+    source
+        .append(JournalPayload::AssistantMessage {
+            turn_id: t1.clone(),
+            content: "first answer".to_string(),
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+        })
+        .await
+        .expect("append assistant");
+    source
+        .append(JournalPayload::TurnCompleted {
+            turn_id: t1,
+            usage: Some(TokenUsage {
+                input_tokens: 500,
+                output_tokens: 120,
+                cache_read_tokens: 200,
+                cache_write_tokens: 50,
+            }),
+        })
+        .await
+        .expect("append completed");
+    drop(source);
+
+    let source_path = journal_path(dir.path(), &source_id);
+    let source_bytes_before = fs::read(&source_path).await.expect("read source before");
+
+    let forked_id = fork_session(dir.path(), &source_id)
+        .await
+        .expect("fork session");
+    assert_ne!(forked_id, source_id);
+
+    let (mut forked_journal, replay) = SessionJournal::open_existing(dir.path(), &forked_id)
+        .await
+        .expect("open forked");
+    assert_eq!(replay.active_turns.len(), 1);
+    assert_eq!(replay.session_usage.input_tokens, 500);
+    assert_eq!(replay.session_usage.output_tokens, 120);
+    assert_eq!(replay.session_usage.cache_read_tokens, 200);
+    assert_eq!(replay.session_usage.cache_write_tokens, 50);
+
+    let t2 = TurnId::parse("turn-2").expect("turn 2");
+    forked_journal
+        .append(JournalPayload::UserMessage {
+            turn_id: t2.clone(),
+            content: "forked follow-up".to_string(),
+            mentions_expanded: false,
+        })
+        .await
+        .expect("append fork turn");
+    forked_journal
+        .append(JournalPayload::TurnCompleted {
+            turn_id: t2,
+            usage: None,
+        })
+        .await
+        .expect("complete fork turn");
+
+    // Source journal remains byte-for-byte identical after forked session appends turns.
+    let source_bytes_after = fs::read(&source_path).await.expect("read source after");
+    assert_eq!(source_bytes_after, source_bytes_before);
+
+    let forked_summary = inspect_session(dir.path(), &forked_id)
+        .await
+        .expect("inspect forked");
+    assert_eq!(forked_summary.completed_turns, 2);
 }

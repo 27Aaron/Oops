@@ -1,3 +1,7 @@
+mod fork;
+
+pub use fork::fork_session;
+
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -5,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oops_proto::{
     EntryId, HistoryItem, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, ProviderKind,
-    ReasoningEffort, SessionId, ThinkingBlock, ToolKind, TurnId,
+    ReasoningEffort, SessionId, ThinkingBlock, TokenUsage, ToolKind, TurnId,
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -109,6 +113,7 @@ pub(crate) struct JournalReplay {
     pub(crate) active_provider: Option<ProviderKind>,
     pub(crate) last_config_change: Option<(ProviderKind, String)>,
     pub(crate) last_reasoning_effort: Option<Option<ReasoningEffort>>,
+    pub(crate) session_usage: TokenUsage,
 }
 
 impl SessionJournal {
@@ -456,6 +461,7 @@ fn parse_and_replay(
     let mut active_provider: Option<ProviderKind> = None;
     let mut last_config_change: Option<(ProviderKind, String)> = None;
     let mut last_reasoning_effort: Option<Option<ReasoningEffort>> = None;
+    let mut session_usage = TokenUsage::default();
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
@@ -554,7 +560,10 @@ fn parse_and_replay(
                     output,
                 });
             }
-            JournalPayload::TurnCompleted { turn_id } => {
+            JournalPayload::TurnCompleted { turn_id, usage } => {
+                if let Some(u) = usage {
+                    session_usage.accumulate(u);
+                }
                 if let Some(done) = pending.remove(&turn_id) {
                     active_turns.push((
                         CompletedTurn {
@@ -643,6 +652,7 @@ fn parse_and_replay(
             active_provider,
             last_config_change,
             last_reasoning_effort,
+            session_usage,
         },
     ))
 }

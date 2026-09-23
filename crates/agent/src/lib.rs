@@ -51,8 +51,8 @@ pub use error::AgentError;
 pub use instructions::default_global_instructions_path;
 use journal::SessionJournal;
 pub use journal::{
-    SessionSummary, default_sessions_dir, delete_session, inspect_session, journal_path,
-    latest_session_for_workspace, list_sessions,
+    SessionSummary, default_sessions_dir, delete_session, fork_session, inspect_session,
+    journal_path, latest_session_for_workspace, list_sessions,
 };
 use llm::Provider;
 pub use mentions::MAX_MENTION_INLINE_BYTES;
@@ -124,6 +124,7 @@ impl AgentRuntime {
             active_turns,
             replayed_items,
             resumed_config_notice,
+            session_usage,
         ) = match config.resume_session.clone() {
             Some(existing_id) => {
                 let (journal, mut replay) =
@@ -189,6 +190,7 @@ impl AgentRuntime {
                     replay.active_turns,
                     replay.transcript,
                     config_notice,
+                    replay.session_usage,
                 )
             }
             None => {
@@ -201,7 +203,15 @@ impl AgentRuntime {
                     workspace.root(),
                 )
                 .await?;
-                (new_id, journal, None, Vec::new(), Vec::new(), None)
+                (
+                    new_id,
+                    journal,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    TokenUsage::default(),
+                )
             }
         };
 
@@ -234,7 +244,7 @@ impl AgentRuntime {
             active_turns,
             replayed_items,
             resumed_config_notice,
-            session_usage: TokenUsage::default(),
+            session_usage,
             latest_context_tokens: 0,
             turn_baseline_context_tokens: None,
             cmd_rx,

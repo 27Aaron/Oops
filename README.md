@@ -58,9 +58,11 @@ oops -p "Summarize the workspace layout"
 git diff | oops -p "Review this diff" --output-format json
 oops run "Summarize the workspace layout" --output-format stream-json
 
-# Resume the latest workspace session or a specific session ID
+# Resume the latest workspace session, pick interactively, resume by ID, or fork
 oops -c
-oops --session <session-id>
+oops --resume
+oops --resume <session-id>
+oops --fork <session-id>
 oops --session <session-id> run "Inspect Cargo.toml"
 
 # List, inspect, or delete saved sessions (`oops sessions` defaults to `list`)
@@ -135,7 +137,9 @@ Apply to `oops` and `oops run` (`--workspace` also applies to `oops sessions`):
 - `--model <MODEL>`: override model identifier
 - `--effort <LEVEL>`: override reasoning/thinking effort (`off`, `low`, `medium`, or `high`)
 - `--max-turns <N>`: override maximum model/tool steps per turn (1..=256)
-- `--session <ID>`: resume an existing session (conflicts with `-c`/`--continue`)
+- `--session <ID>`: resume an existing session (conflicts with `-c`/`--continue`, `--resume`, `--fork`)
+- `--resume [ID]`: resume an existing session by ID, or open the interactive session picker when omitted
+- `--fork <ID>`: fork an existing session into a new session ID without modifying the source journal
 - `-c`, `--continue`: resume the most recently updated session for the current workspace
 - `-p`, `--print`: run a single non-interactive turn and print the result (reads piped stdin when present)
 - `--output-format <FORMAT>`: headless output format (`text`, `json`, or `stream-json`; exit codes: `0` success, `1` failure, `2` max turns, `130` cancelled)

@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use oops_agent::{
     SessionConfig, SessionSummary, default_global_instructions_path, default_sessions_dir,
-    delete_session, inspect_session, latest_session_for_workspace, list_sessions,
+    delete_session, fork_session, inspect_session, latest_session_for_workspace, list_sessions,
     load_config_with_cli_layer,
 };
 use oops_proto::{ConfigLayer, PermissionMode, ProviderKind, ReasoningEffort, SessionId};
@@ -66,8 +66,28 @@ struct Cli {
     output_format: OutputFormat,
 
     /// Resume an existing session by its identifier.
-    #[arg(long, global = true, conflicts_with = "continue_latest")]
+    #[arg(long, global = true, conflicts_with_all = ["continue_latest", "resume", "fork"])]
     session: Option<String>,
+
+    /// Resume an existing session by ID, or open the interactive session picker when omitted.
+    #[arg(
+        long,
+        value_name = "SESSION_ID",
+        num_args = 0..=1,
+        default_missing_value = "",
+        global = true,
+        conflicts_with_all = ["continue_latest", "session", "fork"]
+    )]
+    resume: Option<String>,
+
+    /// Fork an existing session into a new session ID without modifying the source journal.
+    #[arg(
+        long,
+        value_name = "SESSION_ID",
+        global = true,
+        conflicts_with_all = ["continue_latest", "session", "resume"]
+    )]
+    fork: Option<String>,
 
     /// Resume the most recently updated session for the current workspace.
     #[arg(short = 'c', long = "continue", global = true)]
@@ -149,6 +169,7 @@ async fn run_cli() -> Result<ExitCode> {
         .as_deref()
         .map(ProviderKind::parse)
         .transpose()?;
+    let mut open_sessions_picker = false;
     let resume_session = if cli.continue_latest {
         let sessions_dir = default_sessions_dir()?;
         let latest = latest_session_for_workspace(&sessions_dir, &workspace_root).await?;
@@ -159,6 +180,18 @@ async fn run_cli() -> Result<ExitCode> {
             );
         };
         Some(summary.session_id)
+    } else if let Some(fork_source) = cli.fork {
+        let source_id = SessionId::parse(fork_source)?;
+        let sessions_dir = default_sessions_dir()?;
+        let forked_id = fork_session(&sessions_dir, &source_id).await?;
+        Some(forked_id)
+    } else if let Some(resume_arg) = cli.resume {
+        if resume_arg.trim().is_empty() {
+            open_sessions_picker = true;
+            None
+        } else {
+            Some(SessionId::parse(resume_arg)?)
+        }
     } else {
         cli.session.map(SessionId::parse).transpose()?
     };
@@ -213,6 +246,11 @@ async fn run_cli() -> Result<ExitCode> {
     };
 
     if let Some(prompt) = headless_prompt {
+        if open_sessions_picker {
+            bail!(
+                "`--resume` without a session ID requires interactive TUI (pass `--resume <id>` or `-c`)"
+            );
+        }
         let piped = if io::stdin().is_terminal() {
             None
         } else {
@@ -230,7 +268,7 @@ async fn run_cli() -> Result<ExitCode> {
             "interactive TUI requires a terminal (use `oops -p \"<prompt>\"` or `oops run \"<prompt>\"` for headless mode)"
         );
     }
-    tui::run(session_config, cli.initial_prompt).await?;
+    tui::run(session_config, cli.initial_prompt, open_sessions_picker).await?;
     Ok(ExitCode::SUCCESS)
 }
 

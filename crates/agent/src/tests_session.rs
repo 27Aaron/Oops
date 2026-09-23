@@ -205,7 +205,7 @@ async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
     assert_eq!(entries.len(), 4);
     assert!(matches!(
         &entries[3].payload,
-        JournalPayload::TurnCompleted { turn_id } if turn_id == &turn1
+        JournalPayload::TurnCompleted { turn_id, .. } if turn_id == &turn1
     ));
 
     handle.shutdown().await.expect("first shutdown");

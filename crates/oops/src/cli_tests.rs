@@ -114,6 +114,14 @@ fn parses_headless_run_with_global_flags_and_session() {
     assert!(cont.continue_latest);
     assert!(Cli::try_parse_from(["oops", "-c", "--session", "s1"]).is_err());
 
+    let resume_picker = Cli::try_parse_from(["oops", "--resume"]).expect("resume without id");
+    assert_eq!(resume_picker.resume.as_deref(), Some(""));
+    let resume_id = Cli::try_parse_from(["oops", "--resume", "sess-99"]).expect("resume with id");
+    assert_eq!(resume_id.resume.as_deref(), Some("sess-99"));
+    let fork_id = Cli::try_parse_from(["oops", "--fork", "sess-99"]).expect("fork with id");
+    assert_eq!(fork_id.fork.as_deref(), Some("sess-99"));
+    assert!(Cli::try_parse_from(["oops", "--resume", "s1", "--fork", "s2"]).is_err());
+
     let sess_list =
         Cli::try_parse_from(["oops", "sessions", "list", "--all"]).expect("sessions list");
     assert!(matches!(

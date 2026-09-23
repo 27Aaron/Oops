@@ -56,10 +56,15 @@ enum TurnPhase {
     RunningToolBatch(turn::RunningToolBatch),
 }
 
+pub(super) struct TurnContext {
+    pub(super) turn_id: TurnId,
+    pub(super) step_count: usize,
+    pub(super) turn_messages: Vec<Message>,
+    pub(super) turn_usage: TokenUsage,
+}
+
 struct ActiveTurn {
-    turn_id: TurnId,
-    step_count: usize,
-    turn_messages: Vec<Message>,
+    ctx: TurnContext,
     phase: TurnPhase,
 }
 
@@ -79,8 +84,7 @@ enum TurnStepOutcome {
 
 enum AdmitOutcome {
     ContinueLoop {
-        turn_id: TurnId,
-        turn_messages: Vec<Message>,
+        ctx: TurnContext,
         remaining: VecDeque<ToolCallRequest>,
     },
     Return(TurnStepOutcome),
@@ -164,7 +168,7 @@ impl SessionActor {
                                     }
                                     Some(Command::CancelTurn) => {
                                         Self::abort_stream(step).await;
-                                        if !self.fail_turn(turn.turn_id, "turn cancelled".to_string()).await {
+                                        if !self.fail_turn(turn.ctx.turn_id, "turn cancelled".to_string()).await {
                                             break;
                                         }
                                     }
@@ -196,7 +200,7 @@ impl SessionActor {
                                 match maybe_event {
                                     Some(ProviderEvent::TextDelta(delta)) => {
                                         step.text_buf.push_str(&delta);
-                                        let turn_id = turn.turn_id.clone();
+                                        let turn_id = turn.ctx.turn_id.clone();
                                         if !self.emit(Event::TextDelta { turn_id, delta }).await {
                                             Self::abort_stream(step).await;
                                             break;
@@ -206,7 +210,7 @@ impl SessionActor {
                                     }
                                     Some(ProviderEvent::ThinkingDelta(delta)) => {
                                         step.thinking_buf.push_str(&delta);
-                                        let turn_id = turn.turn_id.clone();
+                                        let turn_id = turn.ctx.turn_id.clone();
                                         if !self.emit(Event::ThinkingDelta { turn_id, delta }).await {
                                             Self::abort_stream(step).await;
                                             break;
@@ -237,8 +241,9 @@ impl SessionActor {
                                     }
                                     Some(ProviderEvent::Usage(step_usage)) => {
                                         self.session_usage.accumulate(step_usage);
+                                        turn.ctx.turn_usage.accumulate(step_usage);
                                         self.latest_context_tokens = step_usage.context_tokens();
-                                        let turn_id = turn.turn_id.clone();
+                                        let turn_id = turn.ctx.turn_id.clone();
                                         if !self
                                             .emit(Event::UsageUpdated {
                                                 turn_id,
@@ -259,7 +264,7 @@ impl SessionActor {
                                         delay_ms,
                                         reason,
                                     }) => {
-                                        let turn_id = turn.turn_id.clone();
+                                        let turn_id = turn.ctx.turn_id.clone();
                                         if !self
                                             .emit(Event::RetryScheduled {
                                                 turn_id,
@@ -277,7 +282,7 @@ impl SessionActor {
                                         active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     None => {
-                                        match self.finish_streaming_step(turn.turn_id, turn.step_count, turn.turn_messages, step).await {
+                                        match self.finish_streaming_step(turn.ctx, step).await {
                                             TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
                                             TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
                                             TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
@@ -296,7 +301,7 @@ impl SessionActor {
                                 match maybe_cmd {
                                     None => break,
                                     Some(Command::CancelTurn) => {
-                                        if !self.fail_turn(turn.turn_id, "turn cancelled".to_string()).await {
+                                        if !self.fail_turn(turn.ctx.turn_id, "turn cancelled".to_string()).await {
                                             break;
                                         }
                                     }
@@ -326,13 +331,7 @@ impl SessionActor {
                                             feedback,
                                         };
                                         match self
-                                            .handle_approval(
-                                                turn.turn_id,
-                                                turn.step_count,
-                                                turn.turn_messages,
-                                                pending,
-                                                resolution,
-                                            )
+                                            .handle_approval(turn.ctx, pending, resolution)
                                             .await
                                         {
                                             TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
@@ -364,18 +363,18 @@ impl SessionActor {
                                         let outcome = Self::abort_running_tool(running).await;
                                         match self
                                             .record_and_emit_tool_result(
-                                                &turn.turn_id,
+                                                &turn.ctx.turn_id,
                                                 &tool_call,
                                                 tool,
                                                 outcome,
-                                                &mut turn.turn_messages,
+                                                &mut turn.ctx.turn_messages,
                                             )
                                             .await
                                         {
                                             ToolRecordOutcome::Recorded => {
                                                 if !self
                                                     .fail_turn(
-                                                        turn.turn_id,
+                                                        turn.ctx.turn_id,
                                                         "turn cancelled".to_string(),
                                                     )
                                                     .await
@@ -387,7 +386,7 @@ impl SessionActor {
                                                 let reason = format!(
                                                     "turn cancelled (failed to persist tool result: {err})"
                                                 );
-                                                if !self.fail_turn(turn.turn_id, reason).await {
+                                                if !self.fail_turn(turn.ctx.turn_id, reason).await {
                                                     break;
                                                 }
                                             }
@@ -423,7 +422,7 @@ impl SessionActor {
                                     Some(delta) => {
                                         if !self
                                             .emit(Event::ToolOutputDelta {
-                                                turn_id: turn.turn_id.clone(),
+                                                turn_id: turn.ctx.turn_id.clone(),
                                                 tool_call_id: running.tool_call.id.clone(),
                                                 delta,
                                             })
@@ -448,7 +447,7 @@ impl SessionActor {
                                     while let Ok(delta) = rx.try_recv() {
                                         if !self
                                             .emit(Event::ToolOutputDelta {
-                                                turn_id: turn.turn_id.clone(),
+                                                turn_id: turn.ctx.turn_id.clone(),
                                                 tool_call_id: running.tool_call.id.clone(),
                                                 delta,
                                             })
@@ -468,18 +467,18 @@ impl SessionActor {
                                 });
                                 match self
                                     .record_and_emit_tool_result(
-                                        &turn.turn_id,
+                                        &turn.ctx.turn_id,
                                         &running.tool_call,
                                         running.tool,
                                         outcome,
-                                        &mut turn.turn_messages,
+                                        &mut turn.ctx.turn_messages,
                                     )
                                     .await
                                 {
                                     ToolRecordOutcome::Recorded => {}
                                     ToolRecordOutcome::JournalFailed(err) => {
                                         if matches!(
-                                            self.emit_turn_failed_only(turn.turn_id, err.to_string()).await,
+                                            self.emit_turn_failed_only(turn.ctx.turn_id, err.to_string()).await,
                                             TurnStepOutcome::StopActor
                                         ) {
                                             break;
@@ -489,12 +488,7 @@ impl SessionActor {
                                     ToolRecordOutcome::ChannelClosed => break,
                                 }
                                 match self
-                                    .process_tool_queue(
-                                        turn.turn_id,
-                                        turn.step_count,
-                                        turn.turn_messages,
-                                        running.remaining_calls,
-                                    )
+                                    .process_tool_queue(turn.ctx, running.remaining_calls)
                                     .await
                                 {
                                     TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
@@ -521,8 +515,8 @@ impl SessionActor {
                                     Some(Command::CancelTurn) => {
                                         if !self
                                             .cancel_readonly_batch(
-                                                turn.turn_id,
-                                                turn.turn_messages,
+                                                turn.ctx.turn_id,
+                                                turn.ctx.turn_messages,
                                                 batch,
                                             )
                                             .await
@@ -558,9 +552,7 @@ impl SessionActor {
                                 let results = join_res.unwrap_or_default();
                                 match self
                                     .finish_readonly_batch(
-                                        turn.turn_id,
-                                        turn.step_count,
-                                        turn.turn_messages,
+                                        turn.ctx,
                                         results,
                                         batch.remaining_calls,
                                     )
@@ -805,9 +797,12 @@ impl SessionActor {
                 }];
                 let step = self.spawn_model_step(&turn_messages);
                 TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                    turn_id,
-                    step_count: 1,
-                    turn_messages,
+                    ctx: TurnContext {
+                        turn_id,
+                        step_count: 1,
+                        turn_messages,
+                        turn_usage: TokenUsage::default(),
+                    },
                     phase: TurnPhase::Streaming(step),
                 }))
             }
