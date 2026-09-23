@@ -95,6 +95,7 @@ async fn hot_switch_rebuilds_real_provider_client_and_routes_to_switched_protoco
         ProviderProfileLayer {
             base_url: Some(format!("http://{addr}/anthropic/v1")),
             model: Some("claude-sonnet-4".to_string()),
+            fast_model: None,
             api_key: Some(SecretString::new("sk-ant-test").expect("secret")),
             reasoning_effort: None,
         },
@@ -104,6 +105,7 @@ async fn hot_switch_rebuilds_real_provider_client_and_routes_to_switched_protoco
         ProviderProfileLayer {
             base_url: Some(format!("http://{addr}/openai/v1")),
             model: Some("gpt-5".to_string()),
+            fast_model: None,
             api_key: Some(SecretString::new("sk-oai-test").expect("secret")),
             reasoning_effort: None,
         },

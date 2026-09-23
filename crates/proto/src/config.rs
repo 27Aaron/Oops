@@ -132,6 +132,8 @@ impl ProviderKind {
 pub struct ProviderProfileLayer {
     pub base_url: Option<String>,
     pub model: Option<String>,
+    /// Optional lighter/faster model used for compaction and lightweight exploration tasks.
+    pub fast_model: Option<String>,
     pub api_key: Option<SecretString>,
     pub reasoning_effort: Option<ReasoningEffort>,
 }
@@ -143,6 +145,8 @@ pub struct ConfigLayer {
     pub provider: Option<ProviderKind>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    /// Optional lighter/faster model used for compaction and lightweight exploration tasks.
+    pub fast_model: Option<String>,
     pub api_key: Option<SecretString>,
     pub timeout_secs: Option<u64>,
     /// Pre-stream retries on transient HTTP/connection errors (`0` disables, max [`MAX_ALLOWED_RETRIES`]).
@@ -171,6 +175,8 @@ pub struct ConfigLayer {
 pub struct ResolvedProviderProfile {
     pub base_url: String,
     pub model: String,
+    /// Optional lighter/faster model used for compaction and lightweight exploration tasks.
+    pub fast_model: Option<String>,
     pub api_key: Option<SecretString>,
     pub reasoning_effort: Option<ReasoningEffort>,
 }
@@ -182,6 +188,8 @@ pub struct Config {
     /// Validated `http://` or `https://` URL without a trailing slash.
     pub base_url: String,
     pub model: String,
+    /// Optional lighter/faster model used for compaction and lightweight exploration tasks.
+    pub fast_model: Option<String>,
     pub api_key: Option<SecretString>,
     pub timeout_secs: u64,
     /// Pre-stream retries on transient HTTP/connection errors (`0` disables).
@@ -211,6 +219,7 @@ impl Default for Config {
             provider: ProviderKind::default(),
             base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
             model: DEFAULT_OPENAI_MODEL.to_string(),
+            fast_model: None,
             api_key: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_retries: DEFAULT_MAX_RETRIES,
@@ -233,12 +242,14 @@ fn default_provider_profile(kind: ProviderKind) -> ResolvedProviderProfile {
         ProviderKind::Anthropic => ResolvedProviderProfile {
             base_url: DEFAULT_ANTHROPIC_BASE_URL.to_string(),
             model: DEFAULT_ANTHROPIC_MODEL.to_string(),
+            fast_model: None,
             api_key: None,
             reasoning_effort: None,
         },
         ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => ResolvedProviderProfile {
             base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
             model: DEFAULT_OPENAI_MODEL.to_string(),
+            fast_model: None,
             api_key: None,
             reasoning_effort: None,
         },
@@ -311,7 +322,11 @@ impl Config {
             }
             resolved.permissions.merge_from(&layer.permissions);
 
-            if layer.base_url.is_some() || layer.model.is_some() || layer.api_key.is_some() {
+            if layer.base_url.is_some()
+                || layer.model.is_some()
+                || layer.fast_model.is_some()
+                || layer.api_key.is_some()
+            {
                 let entry = resolved
                     .provider_profiles
                     .entry(current_provider)
@@ -321,6 +336,9 @@ impl Config {
                 }
                 if let Some(model) = &layer.model {
                     entry.model = model.clone();
+                }
+                if let Some(fast_model) = &layer.fast_model {
+                    entry.fast_model = Some(fast_model.clone());
                 }
                 if let Some(api_key) = &layer.api_key {
                     entry.api_key = Some(api_key.clone());
@@ -338,6 +356,9 @@ impl Config {
                 if let Some(model) = &profile_layer.model {
                     entry.model = model.clone();
                 }
+                if let Some(fast_model) = &profile_layer.fast_model {
+                    entry.fast_model = Some(fast_model.clone());
+                }
                 if let Some(api_key) = &profile_layer.api_key {
                     entry.api_key = Some(api_key.clone());
                 }
@@ -349,6 +370,16 @@ impl Config {
 
         for profile in resolved.provider_profiles.values_mut() {
             validate_and_normalize_profile(&mut profile.base_url, &mut profile.model)?;
+            if let Some(fast) = &mut profile.fast_model {
+                let trimmed = fast.trim();
+                if trimmed.is_empty() {
+                    return Err(ProtoError::InvalidConfig {
+                        field: "fast_model",
+                        reason: "must not be empty",
+                    });
+                }
+                *fast = trimmed.to_string();
+            }
         }
 
         let active_profile = resolved
@@ -358,6 +389,7 @@ impl Config {
             .unwrap_or_else(|| default_provider_profile(active_provider));
         resolved.base_url = active_profile.base_url;
         resolved.model = active_profile.model;
+        resolved.fast_model = active_profile.fast_model;
         resolved.api_key = active_profile.api_key;
         resolved.reasoning_effort = active_profile.reasoning_effort;
 
@@ -408,6 +440,7 @@ impl Config {
             Some(m) => m,
             None => profile.model,
         };
+        next.fast_model = profile.fast_model;
         next.api_key = profile.api_key;
         next.reasoning_effort = profile.reasoning_effort;
         next.validate()?;
@@ -416,6 +449,7 @@ impl Config {
             ResolvedProviderProfile {
                 base_url: next.base_url.clone(),
                 model: next.model.clone(),
+                fast_model: next.fast_model.clone(),
                 api_key: next.api_key.clone(),
                 reasoning_effort: next.reasoning_effort,
             },
@@ -474,6 +508,17 @@ impl Config {
                 field: "auto_compact_tokens",
                 reason: "must be greater than zero",
             });
+        }
+
+        if let Some(fast_model) = &mut self.fast_model {
+            let trimmed = fast_model.trim();
+            if trimmed.is_empty() {
+                return Err(ProtoError::InvalidConfig {
+                    field: "fast_model",
+                    reason: "must not be empty",
+                });
+            }
+            *fast_model = trimmed.to_string();
         }
 
         self.permissions.validate()?;

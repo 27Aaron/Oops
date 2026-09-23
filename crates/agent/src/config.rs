@@ -394,12 +394,14 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
     };
 
     let model = env_non_empty("OOPS_MODEL").or_else(|| env_non_empty("MODEL"));
+    let fast_model = env_non_empty("OOPS_FAST_MODEL");
 
     let mut providers = std::collections::BTreeMap::new();
     if openai_base_url.is_some() || openai_api_key.is_some() {
         let layer = oops_proto::ProviderProfileLayer {
             base_url: openai_base_url,
             model: None,
+            fast_model: None,
             api_key: openai_api_key,
             reasoning_effort: None,
         };
@@ -412,6 +414,7 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
             oops_proto::ProviderProfileLayer {
                 base_url: anthropic_base_url,
                 model: None,
+                fast_model: None,
                 api_key: anthropic_api_key,
                 reasoning_effort: None,
             },
@@ -511,6 +514,7 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
         provider,
         base_url: None,
         model,
+        fast_model,
         api_key: None,
         timeout_secs,
         max_retries,

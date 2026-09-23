@@ -754,3 +754,92 @@ async fn auto_compaction_failure_emits_compaction_failed_not_command_rejected() 
     assert!(saw_completed_auto && saw_started_auto && saw_failed_auto);
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn compaction_prefers_configured_fast_model_over_primary_model() {
+    struct FastModelCompactProvider {
+        seen: Mutex<Vec<CompletionRequest>>,
+    }
+
+    impl Provider for FastModelCompactProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let is_compaction = request.messages.last().is_some_and(|m| match m {
+                Message::User { content } => content.contains("Compact the conversation history"),
+                _ => false,
+            });
+            self.seen.lock().expect("lock").push(request);
+            Box::pin(async move {
+                let text = if is_compaction {
+                    "FAST MODEL SUMMARY".to_string()
+                } else {
+                    "turn reply".to_string()
+                };
+                let _ = tx.send(ProviderEvent::TextDelta(text)).await;
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let provider = Arc::new(FastModelCompactProvider {
+        seen: Mutex::new(Vec::new()),
+    });
+    let cfg = Config::resolve([ConfigLayer {
+        model: Some("main-heavy-model".to_string()),
+        fast_model: Some("fast-mini-model".to_string()),
+        ..ConfigLayer::default()
+    }])
+    .expect("resolve config");
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 1".to_string(),
+        })
+        .await
+        .expect("submit");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    handle
+        .send(Command::Compact { focus: None })
+        .await
+        .expect("compact");
+    while let Some(ev) = handle.next_event().await {
+        if let Event::ContextCompacted { summary } = ev {
+            assert_eq!(summary, "FAST MODEL SUMMARY");
+            break;
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let seen = provider.seen.lock().expect("lock");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].model, "main-heavy-model");
+    assert_eq!(seen[1].model, "fast-mini-model");
+}

@@ -66,6 +66,7 @@ fn multi_provider_config(active_provider: ProviderKind, model_override: Option<&
         ProviderProfileLayer {
             base_url: Some("https://anthropic.example/v1".to_string()),
             model: Some("claude-sonnet-4".to_string()),
+            fast_model: None,
             api_key: Some(SecretString::new("sk-ant-resume").expect("secret")),
             reasoning_effort: None,
         },
@@ -75,6 +76,7 @@ fn multi_provider_config(active_provider: ProviderKind, model_override: Option<&
         ProviderProfileLayer {
             base_url: Some("https://openai.example/v1".to_string()),
             model: Some("gpt-5".to_string()),
+            fast_model: None,
             api_key: Some(SecretString::new("sk-oai-resume").expect("secret")),
             reasoning_effort: None,
         },
@@ -84,6 +86,7 @@ fn multi_provider_config(active_provider: ProviderKind, model_override: Option<&
         ProviderProfileLayer {
             base_url: Some("https://chat.example/v1".to_string()),
             model: Some("gpt-4.1".to_string()),
+            fast_model: None,
             api_key: Some(SecretString::new("sk-chat-resume").expect("secret")),
             reasoning_effort: None,
         },

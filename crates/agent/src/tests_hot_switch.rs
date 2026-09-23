@@ -66,6 +66,7 @@ fn multi_provider_config() -> Config {
         ProviderProfileLayer {
             base_url: Some("https://anthropic.example/v1".to_string()),
             model: Some("claude-sonnet-4".to_string()),
+            fast_model: None,
             api_key: Some(SecretString::new("sk-ant-hot").expect("secret")),
             reasoning_effort: None,
         },
@@ -75,6 +76,7 @@ fn multi_provider_config() -> Config {
         ProviderProfileLayer {
             base_url: Some("https://openai.example/v1".to_string()),
             model: Some("gpt-5".to_string()),
+            fast_model: None,
             api_key: Some(SecretString::new("sk-oai-hot").expect("secret")),
             reasoning_effort: None,
         },

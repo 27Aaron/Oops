@@ -105,9 +105,16 @@ impl SessionActor {
             content: build_compaction_prompt(focus),
         });
 
-        // Reuse the session system prompt and tool catalog to keep the prompt-cache prefix warm.
+        // Reuse the session system prompt and tool catalog to keep the prompt-cache prefix warm;
+        // prefer the configured `fast_model` when available.
+        let compaction_model = self
+            .config
+            .config
+            .fast_model
+            .clone()
+            .unwrap_or_else(|| self.config.config.model.clone());
         let request = CompletionRequest {
-            model: self.config.config.model.clone(),
+            model: compaction_model,
             system_prompt: self.system_prompt.clone(),
             tools: tools::catalog(),
             reasoning_effort: self.config.config.reasoning_effort,
