@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::AgentError;
 use crate::llm::http_support::{
     SseDecoder, SseEvent, SseLineOutcome, SseRequestOptions, build_http_client,
-    cached_tool_schemas, send_and_stream_sse, send_event,
+    cached_tool_schemas, is_unsupported_reasoning_error, send_and_stream_sse, send_event,
 };
 use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
@@ -67,11 +67,28 @@ impl OpenAiResponsesProvider {
 
     async fn run_stream(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         tx: mpsc::Sender<ProviderEvent>,
         cancel: CancellationToken,
     ) -> Result<(), AgentError> {
-        let payload = build_wire_request(&request)?;
+        let had_reasoning = request.reasoning_effort.is_some();
+        match self.run_stream_once(&request, &tx, &cancel).await {
+            Ok(()) => Ok(()),
+            Err(err) if had_reasoning && is_unsupported_reasoning_error(&err) => {
+                request.reasoning_effort = None;
+                self.run_stream_once(&request, &tx, &cancel).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn run_stream_once(
+        &self,
+        request: &CompletionRequest,
+        tx: &mpsc::Sender<ProviderEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<(), AgentError> {
+        let payload = build_wire_request(request)?;
         let body_bytes = serde_json::to_vec(&payload).map_err(|err| AgentError::Provider {
             message: format!("failed to serialize request payload: {err}"),
         })?;
@@ -103,8 +120,8 @@ impl OpenAiResponsesProvider {
                 api_key: self.api_key.as_ref(),
                 eof_message: "unexpected EOF before response completion",
             },
-            &tx,
-            &cancel,
+            tx,
+            cancel,
             decoder,
         )
         .await

@@ -81,6 +81,8 @@ fn parses_headless_run_with_global_flags_and_session() {
         "oops",
         "-p",
         "summarize",
+        "--effort",
+        "high",
         "--output-format",
         "json",
         "--max-turns",
@@ -89,6 +91,7 @@ fn parses_headless_run_with_global_flags_and_session() {
     .expect("print json flags");
     assert!(print_json.print);
     assert_eq!(print_json.initial_prompt.as_deref(), Some("summarize"));
+    assert_eq!(print_json.effort.as_deref(), Some("high"));
     assert_eq!(print_json.output_format, OutputFormat::Json);
     assert_eq!(print_json.max_turns, Some(5));
 

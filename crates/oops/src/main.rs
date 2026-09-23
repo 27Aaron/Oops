@@ -15,7 +15,7 @@ use oops_agent::{
     delete_session, inspect_session, latest_session_for_workspace, list_sessions,
     load_config_with_cli_layer,
 };
-use oops_proto::{ConfigLayer, PermissionMode, ProviderKind, SessionId};
+use oops_proto::{ConfigLayer, PermissionMode, ProviderKind, ReasoningEffort, SessionId};
 
 pub(crate) use headless::sanitize_command_line;
 use headless::{OutputFormat, run_headless};
@@ -40,6 +40,10 @@ struct Cli {
     /// Override the model identifier.
     #[arg(long, global = true)]
     model: Option<String>,
+
+    /// Override reasoning/thinking effort (`off`, `low`, `medium`, or `high`).
+    #[arg(long, global = true)]
+    effort: Option<String>,
 
     /// Maximum model/tool steps allowed per turn (1..=256).
     #[arg(long, global = true)]
@@ -167,15 +171,27 @@ async fn run_cli() -> Result<ExitCode> {
         PermissionMode::Default
     };
 
-    let (config, cli_overrides) = load_config_with_cli_layer(
+    let cli_effort = match cli.effort.as_deref() {
+        None => None,
+        Some(raw) if matches!(raw.trim().to_ascii_lowercase().as_str(), "off" | "none") => {
+            Some(None)
+        }
+        Some(raw) => Some(Some(ReasoningEffort::parse(raw)?)),
+    };
+
+    let (mut config, cli_overrides) = load_config_with_cli_layer(
         &workspace_root,
         ConfigLayer {
             provider: cli_provider,
             model: cli.model,
             max_tool_steps: cli.max_turns,
+            reasoning_effort: cli_effort.flatten(),
             ..ConfigLayer::default()
         },
     )?;
+    if cli_effort == Some(None) {
+        config.switch_reasoning_effort(None);
+    }
     let session_config = SessionConfig {
         workspace_root,
         additional_dirs: cli.add_dirs,

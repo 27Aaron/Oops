@@ -133,6 +133,7 @@ Apply to `oops` and `oops run` (`--workspace` also applies to `oops sessions`):
 - `--add-dir <PATH>`: allow file/search access to an additional directory outside the workspace root (repeatable)
 - `--provider <KIND>`: override provider protocol (`openai_chat`, `openai_responses`, or `anthropic`)
 - `--model <MODEL>`: override model identifier
+- `--effort <LEVEL>`: override reasoning/thinking effort (`off`, `low`, `medium`, or `high`)
 - `--max-turns <N>`: override maximum model/tool steps per turn (1..=256)
 - `--session <ID>`: resume an existing session (conflicts with `-c`/`--continue`)
 - `-c`, `--continue`: resume the most recently updated session for the current workspace

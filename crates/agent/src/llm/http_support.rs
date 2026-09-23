@@ -432,6 +432,28 @@ where
     }
 }
 
+pub(crate) fn is_unsupported_reasoning_error(err: &AgentError) -> bool {
+    let AgentError::Provider { message } = err else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    if !(lower.contains("http 400") || lower.contains("400 bad request")) {
+        return false;
+    }
+    let mentions_reasoning_param = lower.contains("reasoning_effort")
+        || lower.contains("reasoning")
+        || lower.contains("thinking")
+        || lower.contains("budget_tokens");
+    let mentions_unsupported = lower.contains("unsupported")
+        || lower.contains("not support")
+        || lower.contains("unknown parameter")
+        || lower.contains("unrecognized")
+        || lower.contains("not allowed")
+        || lower.contains("invalid")
+        || lower.contains("extra inputs are not permitted");
+    mentions_reasoning_param && mentions_unsupported
+}
+
 fn is_retryable_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }

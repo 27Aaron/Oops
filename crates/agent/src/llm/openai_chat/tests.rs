@@ -546,3 +546,102 @@ async fn closed_event_channel_mid_stream_returns_cancelled_and_skips_finish() {
     );
     server.await.expect("server join");
 }
+
+#[tokio::test]
+async fn downgrades_gracefully_when_model_rejects_reasoning_effort_with_http_400() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let captured_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured_clone = std::sync::Arc::clone(&captured_bodies);
+
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_length = 0usize;
+            let mut header_end = None;
+            while let Ok(n) = socket.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && req_buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            captured_clone
+                .lock()
+                .expect("lock")
+                .push(String::from_utf8_lossy(&req_buf).into_owned());
+
+            let resp = if attempt == 0 {
+                concat!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                    "{\"error\":{\"message\":\"Unsupported parameter: reasoning_effort is not supported for this model\"}}"
+                )
+            } else {
+                concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"downgraded ok\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.flush().await;
+        }
+    });
+
+    let provider = OpenAiChatProvider::with_timeout(
+        format!("http://{addr}/v1/chat/completions"),
+        None,
+        Duration::from_secs(5),
+        64 * 1024,
+    )
+    .expect("build provider");
+
+    let mut req = sample_request();
+    req.reasoning_effort = Some(oops_proto::ReasoningEffort::High);
+
+    let (tx, mut rx) = mpsc::channel(8);
+    provider
+        .stream_completion(req, tx, CancellationToken::new())
+        .await
+        .expect("should downgrade and succeed on second attempt");
+
+    let mut text = String::new();
+    while let Some(ev) = rx.recv().await {
+        if let ProviderEvent::TextDelta(delta) = ev {
+            text.push_str(&delta);
+        }
+    }
+    server.await.expect("server join");
+
+    assert_eq!(text, "downgraded ok");
+    let bodies = captured_bodies.lock().expect("lock");
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains("\"reasoning_effort\":\"high\""));
+    assert!(!bodies[1].contains("reasoning_effort"));
+}
