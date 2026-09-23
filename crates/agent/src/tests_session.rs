@@ -651,6 +651,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
             global_instructions_path: None,
         },
         system_prompt: Config::default().system_prompt,
+        loaded_instruction_dirs: std::collections::HashSet::new(),
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
         permissions: PermissionGate::new(
             oops_proto::PermissionMode::Bypass,

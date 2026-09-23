@@ -311,6 +311,7 @@ async fn local_shell_journal_failure_rejects_without_emitting_completed() {
         session_id: session_id.clone(),
         config: base_session_config(ws.path(), sessions.path()),
         system_prompt: Config::default().system_prompt,
+        loaded_instruction_dirs: std::collections::HashSet::new(),
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
         permissions: PermissionGate::new(
             oops_proto::PermissionMode::Default,

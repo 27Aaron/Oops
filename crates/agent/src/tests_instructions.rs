@@ -398,3 +398,157 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
         ));
     }
 }
+
+#[tokio::test]
+async fn loads_subdir_agents_once_in_dynamic_tail_and_strictly_ignores_claude_md() {
+    struct RequestCaptureProvider {
+        steps: Mutex<Vec<Vec<ProviderEvent>>>,
+        requests: Mutex<Vec<CompletionRequest>>,
+    }
+
+    impl Provider for RequestCaptureProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            self.requests.lock().expect("lock requests").push(request);
+            let next_step = {
+                let mut guard = self.steps.lock().expect("lock steps");
+                if guard.is_empty() {
+                    vec![ProviderEvent::TextDelta("ok".to_string())]
+                } else {
+                    guard.remove(0)
+                }
+            };
+            Box::pin(async move {
+                for ev in next_step {
+                    if tx.send(ev).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("workspace");
+    let sessions = TempDir::new().expect("sessions");
+    let missing_global = ws.path().join("nonexistent-global.md");
+
+    std::fs::write(ws.path().join("AGENTS.md"), "ROOT_AGENTS_RULE\n").expect("root agents");
+    std::fs::write(ws.path().join("CLAUDE.md"), "FORBIDDEN_ROOT_CLAUDE_RULE\n")
+        .expect("root claude");
+
+    std::fs::create_dir_all(ws.path().join("pkg/sub")).expect("mkdir pkg/sub");
+    std::fs::create_dir_all(ws.path().join("pkg/other")).expect("mkdir pkg/other");
+    std::fs::write(ws.path().join("pkg/AGENTS.md"), "PKG_AGENTS_RULE\n").expect("pkg agents");
+    std::fs::write(ws.path().join("pkg/CLAUDE.md"), "FORBIDDEN_PKG_CLAUDE\n").expect("pkg claude");
+    std::fs::write(ws.path().join("pkg/sub/AGENTS.md"), "SUB_AGENTS_RULE\n").expect("sub agents");
+    std::fs::write(
+        ws.path().join("pkg/sub/CLAUDE.md"),
+        "FORBIDDEN_SUB_CLAUDE\n",
+    )
+    .expect("sub claude");
+    std::fs::write(ws.path().join("pkg/other/AGENTS.md"), "OTHER_AGENTS_RULE\n")
+        .expect("other agents");
+    std::fs::write(ws.path().join("pkg/sub/a.txt"), "file a\n").expect("a.txt");
+    std::fs::write(ws.path().join("pkg/sub/b.txt"), "file b\n").expect("b.txt");
+    std::fs::write(ws.path().join("pkg/other/c.txt"), "file c\n").expect("c.txt");
+
+    let provider = Arc::new(RequestCaptureProvider {
+        steps: Mutex::new(vec![
+            vec![ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call-1").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"pkg/sub/a.txt"}"#.to_string(),
+            })],
+            vec![ProviderEvent::TextDelta("read a".to_string())],
+            vec![ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call-2").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"pkg/sub/b.txt"}"#.to_string(),
+            })],
+            vec![ProviderEvent::TextDelta("read b".to_string())],
+            vec![ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call-3").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"pkg/other/c.txt"}"#.to_string(),
+            })],
+            vec![ProviderEvent::TextDelta("read c".to_string())],
+        ]),
+        requests: Mutex::new(Vec::new()),
+    });
+
+    let mut session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: Some(missing_global),
+        },
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start session");
+    let _ = session.next_event().await;
+
+    run_prompt_to_completion(&mut session, "read a").await;
+    run_prompt_to_completion(&mut session, "read b").await;
+    run_prompt_to_completion(&mut session, "read c").await;
+    session.shutdown().await.expect("shutdown");
+
+    let reqs = provider.requests.lock().expect("lock requests");
+    assert_eq!(reqs.len(), 6);
+
+    // Static system prompt stays byte-identical across all requests, includes root AGENTS.md,
+    // and never contains subdirectory AGENTS.md or any CLAUDE.md.
+    let base_prompt = &reqs[0].system_prompt;
+    assert!(base_prompt.contains("ROOT_AGENTS_RULE"));
+    assert!(!base_prompt.contains("FORBIDDEN_"));
+    assert!(!base_prompt.contains("PKG_AGENTS_RULE"));
+    assert!(!base_prompt.contains("SUB_AGENTS_RULE"));
+    for req in reqs.iter() {
+        assert_eq!(&req.system_prompt, base_prompt);
+    }
+
+    let tool_outputs: Vec<(&str, &str)> = reqs
+        .last()
+        .expect("last req")
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            crate::llm::Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => Some((tool_call_id.as_str(), content.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_outputs.len(), 3);
+
+    // First read in pkg/sub/ injects pkg/AGENTS.md then pkg/sub/AGENTS.md (no CLAUDE.md).
+    let call1 = tool_outputs[0].1;
+    let pkg_idx = call1.find("PKG_AGENTS_RULE").expect("pkg agents injected");
+    let sub_idx = call1.find("SUB_AGENTS_RULE").expect("sub agents injected");
+    assert!(pkg_idx < sub_idx);
+    assert!(!call1.contains("FORBIDDEN_"));
+
+    // Second read in pkg/sub/ must NOT re-inject either ancestor.
+    let call2 = tool_outputs[1].1;
+    assert!(!call2.contains("PKG_AGENTS_RULE"));
+    assert!(!call2.contains("SUB_AGENTS_RULE"));
+    assert!(!call2.contains("FORBIDDEN_"));
+
+    // Read in pkg/other/ injects only pkg/other/AGENTS.md (pkg/AGENTS.md already loaded).
+    let call3 = tool_outputs[2].1;
+    assert!(call3.contains("OTHER_AGENTS_RULE"));
+    assert!(!call3.contains("PKG_AGENTS_RULE"));
+    assert!(!call3.contains("FORBIDDEN_"));
+}

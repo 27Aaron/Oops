@@ -241,6 +241,7 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
             global_instructions_path: None,
         },
         system_prompt: cfg.system_prompt.clone(),
+        loaded_instruction_dirs: std::collections::HashSet::new(),
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
         permissions: PermissionGate::new(
             oops_proto::PermissionMode::Bypass,

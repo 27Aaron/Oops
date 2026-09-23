@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -8,10 +9,34 @@ use tokio::io::AsyncReadExt;
 use crate::AgentError;
 use crate::workspace::Workspace;
 
-/// Returns `$XDG_CONFIG_HOME/oops/AGENTS.md` or `$HOME/.config/oops/AGENTS.md`.
+/// Returns user-level global `AGENTS.md` path: prefers `$HOME/.oops/AGENTS.md`, then
+/// `$XDG_CONFIG_HOME/oops/AGENTS.md` or `$HOME/.config/oops/AGENTS.md`.
 #[must_use]
 pub fn default_global_instructions_path() -> Option<PathBuf> {
-    resolve_xdg_instructions_path(|key| std::env::var(key).ok())
+    resolve_global_instructions_path(|key| std::env::var(key).ok(), |p| p.exists())
+}
+
+fn resolve_global_instructions_path(
+    env_get: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let dot_oops = env_get("HOME")
+        .filter(|v| !v.trim().is_empty())
+        .map(|home| PathBuf::from(home).join(".oops").join("AGENTS.md"));
+    if let Some(ref p) = dot_oops
+        && exists(p)
+    {
+        return Some(p.clone());
+    }
+
+    let xdg_path = resolve_xdg_instructions_path(&env_get);
+    if let Some(ref p) = xdg_path
+        && (env_get("XDG_CONFIG_HOME").is_some_and(|v| !v.trim().is_empty()) || exists(p))
+    {
+        return Some(p.clone());
+    }
+
+    dot_oops.or(xdg_path)
 }
 
 fn resolve_xdg_instructions_path(env_get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -26,6 +51,72 @@ fn resolve_xdg_instructions_path(env_get: impl Fn(&str) -> Option<String>) -> Op
                 .join("oops")
                 .join("AGENTS.md")
         })
+}
+
+/// Discovers any not-yet-loaded subdirectory `AGENTS.md` files along the ancestor chain from
+/// `workspace.root()` (exclusive) down to `accessed_target`'s directory (inclusive).
+///
+/// Strictly ignores `CLAUDE.md`. Each subdirectory is marked in `loaded_dirs` so it is injected at
+/// most once per session.
+pub(crate) async fn discover_subdir_instructions(
+    workspace: &Workspace,
+    accessed_rel_path: &str,
+    loaded_dirs: &mut HashSet<PathBuf>,
+) -> Vec<(String, String)> {
+    let trimmed = accessed_rel_path.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Vec::new();
+    }
+    let candidate = workspace.root().join(trimmed);
+    let Ok(canonical) = fs::canonicalize(&candidate).await else {
+        return Vec::new();
+    };
+    if !canonical.starts_with(workspace.root()) {
+        return Vec::new();
+    }
+
+    let leaf_dir = match fs::metadata(&canonical).await {
+        Ok(meta) if meta.is_dir() => canonical.as_path(),
+        Ok(_) => canonical.parent().unwrap_or(workspace.root()),
+        Err(_) => return Vec::new(),
+    };
+    let Ok(rel_dir) = leaf_dir.strip_prefix(workspace.root()) else {
+        return Vec::new();
+    };
+
+    let mut chain = Vec::new();
+    let mut cur = workspace.root().to_path_buf();
+    for comp in rel_dir.components() {
+        cur.push(comp.as_os_str());
+        chain.push(cur.clone());
+    }
+
+    let mut discovered = Vec::new();
+    for dir in chain {
+        if !loaded_dirs.insert(dir.clone()) {
+            continue;
+        }
+        let rel_agents = workspace.display_relative(&dir.join("AGENTS.md"));
+        if let Ok(Some(content)) =
+            read_optional_workspace_file(workspace, &rel_agents, "subdir AGENTS.md").await
+        {
+            discovered.push((rel_agents, content));
+        }
+    }
+    discovered
+}
+
+/// Appends discovered subdirectory `AGENTS.md` blocks to a tool's model-facing message text so
+/// they land strictly in the dynamic message tail without mutating the static system prefix.
+#[must_use]
+pub(crate) fn format_scoped_instructions_suffix(discovered: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (rel_path, content) in discovered {
+        out.push_str(&format!(
+            "\n\n<scoped_instructions path=\"{rel_path}\">\n{content}\n</scoped_instructions>"
+        ));
+    }
+    out
 }
 
 pub(crate) async fn compose_system_prompt(
@@ -208,5 +299,17 @@ mod tests {
 
         let neither = resolve_xdg_instructions_path(|_| None);
         assert_eq!(neither, None);
+
+        let prefers_dot_oops = resolve_global_instructions_path(
+            |k| match k {
+                "HOME" => Some("/home/user".to_string()),
+                _ => None,
+            },
+            |p| p == Path::new("/home/user/.oops/AGENTS.md"),
+        );
+        assert_eq!(
+            prefers_dot_oops,
+            Some(PathBuf::from("/home/user/.oops/AGENTS.md"))
+        );
     }
 }

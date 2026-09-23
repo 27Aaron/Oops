@@ -235,6 +235,7 @@ impl AgentRuntime {
             session_id: session_id.clone(),
             config,
             system_prompt,
+            loaded_instruction_dirs: std::collections::HashSet::new(),
             workspace,
             permissions,
             provider,

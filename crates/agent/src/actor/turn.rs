@@ -48,6 +48,17 @@ fn is_read_only_tool(name: &str) -> bool {
     matches!(name, "read" | "ls" | "glob" | "grep")
 }
 
+fn extract_tool_path_arg(arguments_json: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct PathArg {
+        path: Option<String>,
+    }
+    serde_json::from_str::<PathArg>(arguments_json)
+        .ok()
+        .and_then(|arg| arg.path)
+        .filter(|p| !p.trim().is_empty())
+}
+
 impl SessionActor {
     pub(super) async fn finish_streaming_step(
         &mut self,
@@ -671,9 +682,36 @@ impl SessionActor {
         turn_id: &TurnId,
         call: &ToolCallRequest,
         tool: oops_proto::ToolKind,
-        outcome: ToolOutcome,
+        mut outcome: ToolOutcome,
         turn_messages: &mut Vec<Message>,
     ) -> ToolRecordOutcome {
+        if outcome.ok
+            && matches!(
+                tool,
+                ToolKind::Read
+                    | ToolKind::Ls
+                    | ToolKind::Glob
+                    | ToolKind::Grep
+                    | ToolKind::Write
+                    | ToolKind::Edit
+            )
+            && let Some(raw_path) = extract_tool_path_arg(&call.arguments_json)
+        {
+            let discovered = crate::instructions::discover_subdir_instructions(
+                &self.workspace,
+                &raw_path,
+                &mut self.loaded_instruction_dirs,
+            )
+            .await;
+            if !discovered.is_empty() {
+                outcome
+                    .output
+                    .push_str(&crate::instructions::format_scoped_instructions_suffix(
+                        &discovered,
+                    ));
+            }
+        }
+
         // Persist before mutating turn_messages or emitting ToolCallCompleted.
         if let Err(err) = self
             .journal

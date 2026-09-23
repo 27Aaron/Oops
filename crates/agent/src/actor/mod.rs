@@ -3,7 +3,8 @@ mod compact;
 mod local_shell;
 mod turn;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use oops_proto::{
@@ -102,6 +103,7 @@ pub(crate) struct SessionActor {
     pub(crate) session_id: SessionId,
     pub(crate) config: SessionConfig,
     pub(crate) system_prompt: String,
+    pub(crate) loaded_instruction_dirs: HashSet<PathBuf>,
     pub(crate) workspace: Workspace,
     pub(crate) permissions: PermissionGate,
     pub(crate) provider: Arc<dyn Provider>,
