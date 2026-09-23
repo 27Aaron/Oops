@@ -54,8 +54,9 @@ oops
 oops "Inspect Cargo.toml"
 
 # Single-turn headless run or piped stdin (session ID on stderr, reply on stdout)
-oops run "Summarize the workspace layout"
-git diff | oops run "Review this diff"
+oops -p "Summarize the workspace layout"
+git diff | oops -p "Review this diff" --output-format json
+oops run "Summarize the workspace layout" --output-format stream-json
 
 # Resume the latest workspace session or a specific session ID
 oops -c
@@ -135,6 +136,8 @@ Apply to `oops` and `oops run` (`--workspace` also applies to `oops sessions`):
 - `--max-turns <N>`: override maximum model/tool steps per turn (1..=256)
 - `--session <ID>`: resume an existing session (conflicts with `-c`/`--continue`)
 - `-c`, `--continue`: resume the most recently updated session for the current workspace
+- `-p`, `--print`: run a single non-interactive turn and print the result (reads piped stdin when present)
+- `--output-format <FORMAT>`: headless output format (`text`, `json`, or `stream-json`; exit codes: `0` success, `1` failure, `2` max turns, `130` cancelled)
 - `--permission-mode <MODE>`: permission admission mode (`default` or `bypass`; conflicts with `--yolo`)
 - `--yolo`: skip interactive approval prompts for gated tools (alias for `--permission-mode bypass`)
 

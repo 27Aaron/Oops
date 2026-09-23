@@ -1116,6 +1116,8 @@ dependencies = [
  "oops-agent",
  "oops-proto",
  "ratatui",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
  "unicode-width",

@@ -2,11 +2,19 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use oops_agent::AgentRuntime;
 use oops_agent::llm::{
     CompletionRequest, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
 };
-use oops_proto::{Config, ToolCallId, ToolKind};
+use oops_proto::{ApprovalDecision, ApprovalRequest, Config, ToolCallId, ToolKind};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::headless::{
+    CtrlCListener, EXIT_CANCELLED, HeadlessStdin, OutputFormat, StdinLineReader,
+    parse_approval_input, read_approval_choice, run_headless_with_io, run_headless_with_session,
+    write_approval_preview,
+};
 
 use super::*;
 
@@ -68,6 +76,27 @@ fn parses_headless_run_with_global_flags_and_session() {
         ])
         .is_err()
     );
+
+    let print_json = Cli::try_parse_from([
+        "oops",
+        "-p",
+        "summarize",
+        "--output-format",
+        "json",
+        "--max-turns",
+        "5",
+    ])
+    .expect("print json flags");
+    assert!(print_json.print);
+    assert_eq!(print_json.initial_prompt.as_deref(), Some("summarize"));
+    assert_eq!(print_json.output_format, OutputFormat::Json);
+    assert_eq!(print_json.max_turns, Some(5));
+
+    let print_stream =
+        Cli::try_parse_from(["oops", "--output-format", "stream-json", "-p"]).expect("stream json");
+    assert!(print_stream.print);
+    assert_eq!(print_stream.initial_prompt, None);
+    assert_eq!(print_stream.output_format, OutputFormat::StreamJson);
 
     let tui_initial =
         Cli::try_parse_from(["oops", "-c", "Summarize this repo"]).expect("tui initial prompt");
@@ -275,6 +304,7 @@ async fn run_headless_shuts_down_session_when_stdout_write_fails() {
     let err = run_headless_with_session(
         session,
         "hello".to_string(),
+        OutputFormat::Text,
         &mut stdout,
         &mut stderr,
         &mut ctrl_c,
@@ -351,6 +381,7 @@ async fn persistent_ctrl_c_delivers_buffered_signal_and_disables_on_close() {
     let code = run_headless_with_session(
         session,
         "work".to_string(),
+        OutputFormat::Text,
         &mut stdout,
         &mut stderr,
         &mut ctrl_c,
@@ -359,7 +390,7 @@ async fn persistent_ctrl_c_delivers_buffered_signal_and_disables_on_close() {
     .expect("cancelled turn exits cleanly");
     let _ = std::fs::remove_dir_all(&base);
 
-    assert_eq!(code, ExitCode::FAILURE);
+    assert_eq!(code, ExitCode::from(EXIT_CANCELLED));
     assert!(cancelled.load(Ordering::SeqCst));
     assert!(String::from_utf8_lossy(&stderr).contains("turn cancelled"));
 
@@ -468,6 +499,7 @@ async fn headless_approval_prints_full_untruncated_multiline_bash_command() {
     let code = run_headless_with_io(
         session,
         "run script".to_string(),
+        OutputFormat::Text,
         &mut stdout,
         &mut stderr,
         &mut ctrl_c,
@@ -622,6 +654,7 @@ async fn run_headless_awaits_auto_compaction_completion_and_failure_with_pure_st
     let code = run_headless_with_session(
         session,
         "summarize repo".to_string(),
+        OutputFormat::Text,
         &mut stdout,
         &mut stderr,
         &mut ctrl_c,
@@ -665,6 +698,7 @@ async fn run_headless_awaits_auto_compaction_completion_and_failure_with_pure_st
     let fail_code = run_headless_with_session(
         fail_session,
         "summarize repo".to_string(),
+        OutputFormat::Text,
         &mut fail_out,
         &mut fail_err,
         &mut ctrl_c,
@@ -791,6 +825,7 @@ async fn headless_non_interactive_denies_write_without_hanging_and_leaves_worksp
     let code = run_headless_with_io(
         session,
         "create blocked file".to_string(),
+        OutputFormat::Text,
         &mut stdout,
         &mut stderr,
         &mut ctrl_c,

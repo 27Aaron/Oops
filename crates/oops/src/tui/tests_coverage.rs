@@ -14,10 +14,11 @@ use oops_proto::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::headless::{CtrlCListener, OutputFormat, run_headless_with_session};
 use crate::tui::app::{AppState, TranscriptItem};
 use crate::tui::slash::{SlashAction, parse_slash_command};
 use crate::tui::{run_with_cleanup, switch_session, sync_runtime_config};
-use crate::{CtrlCListener, SessionsCommand, run_headless_with_session, run_sessions_command_in};
+use crate::{SessionsCommand, run_sessions_command_in};
 
 static COVERAGE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -300,6 +301,7 @@ async fn run_headless_keeps_stdout_pure_and_returns_expected_exit_codes() {
     let code = run_headless_with_session(
         session,
         "inspect files".to_string(),
+        OutputFormat::Text,
         &mut stdout,
         &mut stderr,
         &mut ctrl_c,
@@ -330,6 +332,7 @@ async fn run_headless_keeps_stdout_pure_and_returns_expected_exit_codes() {
     let fail_code = run_headless_with_session(
         fail_session,
         "trigger fail".to_string(),
+        OutputFormat::Text,
         &mut fail_out,
         &mut fail_err,
         &mut ctrl_c,
@@ -350,6 +353,7 @@ async fn run_headless_keeps_stdout_pure_and_returns_expected_exit_codes() {
     let empty_code = run_headless_with_session(
         empty_session,
         "   ".to_string(),
+        OutputFormat::Text,
         &mut empty_out,
         &mut empty_err,
         &mut ctrl_c,

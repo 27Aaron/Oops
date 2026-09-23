@@ -21,6 +21,8 @@ futures-util.workspace = true
 oops-agent.workspace = true
 oops-proto.workspace = true
 ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 tokio-util.workspace = true
 unicode-width.workspace = true
