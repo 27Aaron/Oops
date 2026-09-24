@@ -48,7 +48,9 @@ pub use config::{
     load_config_with_override_provenance, load_config_with_overrides,
 };
 pub use error::AgentError;
-pub use instructions::default_global_instructions_path;
+pub use instructions::{
+    active_config_paths, active_instruction_paths, default_global_instructions_path,
+};
 use journal::SessionJournal;
 pub use journal::{
     SessionSummary, default_sessions_dir, delete_session, fork_session, inspect_session,
@@ -57,6 +59,7 @@ pub use journal::{
 use llm::Provider;
 pub use mentions::MAX_MENTION_INLINE_BYTES;
 use permission::PermissionGate;
+pub use permission::persist_project_permission_rule;
 pub use tools::{list_workspace_files, list_workspace_paths};
 use workspace::Workspace;
 

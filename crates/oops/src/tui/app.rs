@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use oops_agent::SessionSummary;
 use oops_proto::{
-    ApprovalRequest, Command, Event, HistoryItem, ModelPricing, PermissionMode, ProviderKind,
-    ReasoningEffort, ResolvedModelProfile, SessionId, TokenUsage, ToolCallId, TurnId,
+    ApprovalRequest, Command, Event, HistoryItem, ModelPricing, PermissionMode, PermissionRules,
+    ProviderKind, ReasoningEffort, ResolvedModelProfile, SessionId, TokenUsage, ToolCallId, TurnId,
 };
 
 use crate::tui::completion::{
@@ -27,6 +27,7 @@ pub(super) enum AppEffect {
     OpenSessionsPicker,
     SwitchSession(SessionId),
     CopyToClipboard { label: String, content: String },
+    PersistPermissionRule { bucket: String, rule: String },
     OpenExternalEditor,
     Redraw,
     Quit,
@@ -105,7 +106,10 @@ pub(super) struct AppState {
     pub(super) model: String,
     pub(super) reasoning_effort: Option<ReasoningEffort>,
     pub(super) workspace_label: String,
+    pub(super) config_sources: Vec<String>,
+    pub(super) loaded_instructions: Vec<String>,
     pub(super) permission_mode: PermissionMode,
+    pub(super) permission_rules: PermissionRules,
     pub(super) auto_compact_tokens: Option<u64>,
     pub(super) yolo: bool,
     pub(super) session_id: Option<SessionId>,
@@ -169,11 +173,14 @@ impl AppState {
             model,
             reasoning_effort: None,
             workspace_label,
+            config_sources: Vec::new(),
+            loaded_instructions: Vec::new(),
             permission_mode: if yolo {
                 PermissionMode::Bypass
             } else {
                 PermissionMode::Default
             },
+            permission_rules: PermissionRules::default(),
             auto_compact_tokens: None,
             yolo,
             session_id: None,
@@ -804,6 +811,7 @@ impl AppState {
             active_provider: self.provider,
             active_model: &self.model,
             active_effort: self.reasoning_effort,
+            active_mode: self.permission_mode,
             provider_profiles: &self.provider_profiles,
             recent_models: &self.recent_models,
             workspace_files: &self.workspace_files,

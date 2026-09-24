@@ -1,4 +1,4 @@
-use oops_proto::{ProviderKind, ReasoningEffort};
+use oops_proto::{PermissionMode, ProviderKind, ReasoningEffort};
 
 use crate::tui::composer::Composer;
 use crate::tui::slash::{SLASH_COMMANDS, SlashArgMode, SlashCommandSpec, find_command_spec};
@@ -73,6 +73,7 @@ pub(super) struct CompletionContext<'a> {
     pub(super) active_provider: ProviderKind,
     pub(super) active_model: &'a str,
     pub(super) active_effort: Option<ReasoningEffort>,
+    pub(super) active_mode: PermissionMode,
     pub(super) provider_profiles: &'a [ProviderProfileSummary],
     pub(super) recent_models: &'a [String],
     pub(super) workspace_files: &'a [String],
@@ -369,6 +370,60 @@ fn build_slash_arg_completion(
                 query: arg_region.to_string(),
                 title: " /effort <off|low|medium|high> (Tab/Enter: apply) ".to_string(),
                 empty_hint: "  Expected: off, low, medium, or high",
+                items,
+                selected: 0,
+                navigated: false,
+            })
+        }
+        "/mode" => {
+            if arg_region.contains(char::is_whitespace) {
+                return None;
+            }
+            let modes: &[(&str, PermissionMode, &str)] = &[
+                ("plan", PermissionMode::Plan, "Read-only planning mode"),
+                (
+                    "default",
+                    PermissionMode::Default,
+                    "Auto-allow reads, prompt on mutations & shell",
+                ),
+                (
+                    "accept-edits",
+                    PermissionMode::AcceptEdits,
+                    "Auto-allow workspace writes/edits, prompt on shell",
+                ),
+                (
+                    "bypass",
+                    PermissionMode::Bypass,
+                    "Bypass interactive approvals",
+                ),
+            ];
+            let q = arg_region.trim().to_ascii_lowercase();
+            let q_chars: Vec<char> = q.chars().collect();
+            let mut items = Vec::new();
+            for &(name, mode, desc) in modes {
+                if !q.is_empty() && !name.starts_with(&q) && fuzzy_score(name, &q_chars).is_none() {
+                    continue;
+                }
+                let active_tag = if ctx.active_mode == mode {
+                    " [active]"
+                } else {
+                    ""
+                };
+                items.push(CompletionItem {
+                    insert_text: name.to_string(),
+                    label: name.to_string(),
+                    detail: Some(format!("{desc}{active_tag}")),
+                    submit_on_enter: true,
+                    reopen_after_insert: false,
+                });
+            }
+            Some(CompletionPopup {
+                kind: CompletionKind::SlashArg { command: "/mode" },
+                replace_start: arg_region_start,
+                replace_end: cursor,
+                query: arg_region.to_string(),
+                title: " /mode <plan|default|accept-edits|bypass> (Tab/Enter: apply) ".to_string(),
+                empty_hint: "  Expected: plan, default, accept-edits, or bypass",
                 items,
                 selected: 0,
                 navigated: false,

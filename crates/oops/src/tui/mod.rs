@@ -52,8 +52,9 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use oops_agent::{
-    AgentError, AgentRuntime, CliOverrides, SessionConfig, SessionHandle, default_sessions_dir,
-    list_sessions, list_workspace_paths,
+    AgentError, AgentRuntime, CliOverrides, SessionConfig, SessionHandle, active_config_paths,
+    active_instruction_paths, default_sessions_dir, list_sessions, list_workspace_paths,
+    persist_project_permission_rule,
 };
 use oops_proto::{Event, SessionId, ToolKind};
 use ratatui::Terminal;
@@ -260,7 +261,19 @@ pub(crate) async fn run(
     );
     app.reasoning_effort = config.config.reasoning_effort;
     app.permission_mode = config.config.permission_mode;
+    app.permission_rules = config.config.permissions.clone();
     app.auto_compact_tokens = config.config.auto_compact_tokens;
+    app.config_sources = active_config_paths(&config.workspace_root)
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    app.loaded_instructions = active_instruction_paths(
+        &config.workspace_root,
+        config.global_instructions_path.as_deref(),
+    )
+    .into_iter()
+    .map(|p| p.display().to_string())
+    .collect();
     app.set_model_profiles(config.config.model_profiles.clone());
     app.set_model_pricing(config.config.model_pricing.clone());
     if let Some(history_path) = history::default_history_path() {
@@ -549,6 +562,26 @@ async fn execute_app_effects(
                         }
                     }
                     Err(reason) => app.push_error(reason),
+                }
+            }
+            AppEffect::PersistPermissionRule { bucket, rule } => {
+                match persist_project_permission_rule(&config.workspace_root, &bucket, &rule).await
+                {
+                    Ok(()) => {
+                        let target_list = match bucket.as_str() {
+                            "allow" => &mut app.permission_rules.allow,
+                            "ask" => &mut app.permission_rules.ask,
+                            _ => &mut app.permission_rules.deny,
+                        };
+                        if !target_list.iter().any(|r| r == &rule) {
+                            target_list.push(rule.clone());
+                        }
+                        config.config.permissions = app.permission_rules.clone();
+                        app.push_notice(format!(
+                            "Saved `[permissions].{bucket}` rule `{rule}` to `.oops/config.toml` (takes full effect on new sessions)."
+                        ));
+                    }
+                    Err(err) => app.push_error(err),
                 }
             }
             AppEffect::OpenExternalEditor => match editor::resolve_editor_command() {

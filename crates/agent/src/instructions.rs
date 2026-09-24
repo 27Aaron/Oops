@@ -16,6 +16,53 @@ pub fn default_global_instructions_path() -> Option<PathBuf> {
     resolve_global_instructions_path(|key| std::env::var(key).ok(), |p| p.exists())
 }
 
+/// Lists existing configuration files that contribute to layered config resolution, in precedence order.
+#[must_use]
+pub fn active_config_paths(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(xdg) = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        candidates.push(PathBuf::from(xdg).join("oops").join("config.toml"));
+    } else if let Some(home) = std::env::var("HOME").ok().filter(|v| !v.trim().is_empty()) {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".config")
+                .join("oops")
+                .join("config.toml"),
+        );
+    }
+    if let Some(home) = std::env::var("HOME").ok().filter(|v| !v.trim().is_empty()) {
+        let dot_oops = PathBuf::from(home).join(".oops").join("config.toml");
+        if !candidates.contains(&dot_oops) {
+            candidates.push(dot_oops);
+        }
+    }
+    candidates.push(workspace_root.join(".oops").join("config.toml"));
+    candidates.into_iter().filter(|p| p.is_file()).collect()
+}
+
+/// Lists existing startup `AGENTS.md` files loaded into the static system prompt, in load order.
+#[must_use]
+pub fn active_instruction_paths(workspace_root: &Path, global_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(3);
+    if let Some(global) = global_path
+        && global.is_file()
+    {
+        paths.push(global.to_path_buf());
+    }
+    let root_agents = workspace_root.join("AGENTS.md");
+    if root_agents.is_file() {
+        paths.push(root_agents);
+    }
+    let local_agents = workspace_root.join(".oops").join("AGENTS.md");
+    if local_agents.is_file() {
+        paths.push(local_agents);
+    }
+    paths
+}
+
 fn resolve_global_instructions_path(
     env_get: impl Fn(&str) -> Option<String>,
     exists: impl Fn(&Path) -> bool,

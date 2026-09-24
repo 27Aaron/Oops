@@ -1,8 +1,8 @@
-use oops_proto::{Command, ProviderKind, ReasoningEffort};
+use oops_proto::{Command, PermissionMode, ProviderKind, ReasoningEffort};
 
 use crate::tui::app::{AppEffect, AppState, CopyModal, TranscriptItem};
 use crate::tui::markdown::{ExtractedCodeBlock, extract_code_blocks};
-use crate::tui::status::{format_cost_summary, format_status_summary};
+use crate::tui::status::{format_cost_summary, format_permissions_summary, format_status_summary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlashArgMode {
@@ -50,6 +50,20 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_mode: SlashArgMode::Required,
     },
     SlashCommandSpec {
+        name: "/mode",
+        aliases: &[],
+        arg_hint: Some("[plan|default|accept-edits|bypass]"),
+        description: "Show or switch active permission mode",
+        arg_mode: SlashArgMode::Optional,
+    },
+    SlashCommandSpec {
+        name: "/permissions",
+        aliases: &[],
+        arg_hint: Some("[allow|ask|deny <rule>]"),
+        description: "View active permission rules or persist a project rule",
+        arg_mode: SlashArgMode::Optional,
+    },
+    SlashCommandSpec {
         name: "/sessions",
         aliases: &["/resume"],
         arg_hint: None,
@@ -89,6 +103,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         aliases: &[],
         arg_hint: None,
         description: "Start a fresh session (preserves prior session)",
+        arg_mode: SlashArgMode::None,
+    },
+    SlashCommandSpec {
+        name: "/exit",
+        aliases: &["/quit"],
+        arg_hint: None,
+        description: "Exit the interactive TUI cleanly",
         arg_mode: SlashArgMode::None,
     },
 ];
@@ -168,7 +189,10 @@ pub(super) enum SlashAction {
         model: Option<String>,
     },
     SwitchEffort(Option<ReasoningEffort>),
+    SwitchMode(Option<PermissionMode>),
+    Permissions(Option<(String, String)>),
     Compact(Option<String>),
+    Exit,
     Invalid(String),
 }
 
@@ -189,7 +213,41 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
         "/cost" => SlashAction::Cost,
         "/copy" => SlashAction::Copy,
         "/clear" => SlashAction::Clear,
+        "/exit" | "/quit" => SlashAction::Exit,
         "/sessions" | "/resume" => SlashAction::Sessions,
+        "/mode" => match rest.as_slice() {
+            [] => SlashAction::SwitchMode(None),
+            [raw_mode] => match PermissionMode::parse(raw_mode) {
+                Ok(mode) => SlashAction::SwitchMode(Some(mode)),
+                Err(_) => SlashAction::Invalid(
+                    "Unknown permission mode. Expected `plan`, `default`, `accept-edits`, or `bypass`."
+                        .to_string(),
+                ),
+            },
+            _ => SlashAction::Invalid(
+                "Usage: /mode [plan|default|accept-edits|bypass]".to_string(),
+            ),
+        },
+        "/permissions" => {
+            let tail = trimmed["/permissions".len()..].trim();
+            if tail.is_empty() {
+                SlashAction::Permissions(None)
+            } else if let Some((bucket, rule)) = tail.split_once(char::is_whitespace) {
+                let bucket_lower = bucket.trim().to_ascii_lowercase();
+                let rule_trimmed = rule.trim();
+                if matches!(bucket_lower.as_str(), "allow" | "ask" | "deny")
+                    && !rule_trimmed.is_empty()
+                {
+                    SlashAction::Permissions(Some((bucket_lower, rule_trimmed.to_string())))
+                } else {
+                    SlashAction::Invalid(
+                        "Usage: /permissions [allow|ask|deny <rule>]".to_string(),
+                    )
+                }
+            } else {
+                SlashAction::Invalid("Usage: /permissions [allow|ask|deny <rule>]".to_string())
+            }
+        }
         "/compact" => {
             let focus = trimmed["/compact".len()..].trim();
             SlashAction::Compact((!focus.is_empty()).then(|| focus.to_string()))
@@ -252,10 +310,55 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
             },
             _ => SlashAction::Invalid("Usage: /effort <off|low|medium|high>".to_string()),
         },
-        other => SlashAction::Invalid(format!(
-            "Unknown command `{other}`. Run `/help` to list available commands."
-        )),
+        other => {
+            if let Some(suggestion) = suggest_closest_command(other) {
+                SlashAction::Invalid(format!(
+                    "Unknown command `{other}`. Did you mean `{suggestion}`? Run `/help` to list available commands."
+                ))
+            } else {
+                SlashAction::Invalid(format!(
+                    "Unknown command `{other}`. Run `/help` to list available commands."
+                ))
+            }
+        }
     })
+}
+
+fn suggest_closest_command(input: &str) -> Option<&'static str> {
+    let query = input.trim().to_ascii_lowercase();
+    let query_bare = query.strip_prefix('/').unwrap_or(&query);
+    if query_bare.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(&'static str, usize)> = None;
+    for spec in SLASH_COMMANDS {
+        for &candidate in std::iter::once(&spec.name).chain(spec.aliases.iter()) {
+            let cand_bare = candidate.strip_prefix('/').unwrap_or(candidate);
+            let dist = levenshtein(query_bare, cand_bare);
+            let max_dist = if cand_bare.len() <= 4 { 2 } else { 3 };
+            if dist <= max_dist && best.is_none_or(|(_, best_d)| dist < best_d) {
+                best = Some((candidate, dist));
+            }
+        }
+    }
+    best.map(|(name, _)| name)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
 }
 
 fn parse_effort_arg(raw: &str) -> Result<Option<ReasoningEffort>, ()> {
@@ -323,11 +426,31 @@ impl AppState {
                     effort,
                 })]
             }
+            SlashAction::SwitchMode(Some(mode)) => {
+                vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+                    mode,
+                })]
+            }
+            SlashAction::SwitchMode(None) => {
+                self.push_notice(format!(
+                    "Current permission mode: {} (options: plan | default | accept-edits | bypass)",
+                    self.permission_mode.as_str()
+                ));
+                Vec::new()
+            }
+            SlashAction::Permissions(None) => {
+                self.push_notice(format_permissions_summary(self));
+                Vec::new()
+            }
+            SlashAction::Permissions(Some((bucket, rule))) => {
+                vec![AppEffect::PersistPermissionRule { bucket, rule }]
+            }
             SlashAction::Compact(focus) => {
                 self.busy = true;
                 self.follow_tail = true;
                 vec![AppEffect::SendCommand(Command::Compact { focus })]
             }
+            SlashAction::Exit => vec![AppEffect::Quit],
             SlashAction::Invalid(msg) => {
                 self.push_error(msg);
                 Vec::new()

@@ -559,10 +559,34 @@ pub(crate) async fn persist_project_allow_rule(
     workspace_root: &Path,
     rule: &str,
 ) -> Result<(), String> {
+    persist_project_permission_rule(workspace_root, "allow", rule).await
+}
+
+/// Persists `rule` into `<workspace_root>/.oops/config.toml` under `[permissions].<bucket>`
+/// (`allow`, `ask`, or `deny`) using atomic sibling temp file + rename.
+pub async fn persist_project_permission_rule(
+    workspace_root: &Path,
+    bucket: &str,
+    rule: &str,
+) -> Result<(), String> {
+    if !matches!(bucket, "allow" | "ask" | "deny") {
+        return Err(format!(
+            "invalid permission bucket `{bucket}` (expected `allow`, `ask`, or `deny`)"
+        ));
+    }
     let trimmed = rule.trim();
     if trimmed.is_empty() {
         return Err("cannot persist an empty permission rule".to_string());
     }
+    let mut check = PermissionRules::default();
+    match bucket {
+        "allow" => check.allow.push(trimmed.to_string()),
+        "ask" => check.ask.push(trimmed.to_string()),
+        _ => check.deny.push(trimmed.to_string()),
+    }
+    check
+        .validate()
+        .map_err(|err| format!("invalid permission rule `{trimmed}`: {err}"))?;
 
     let oops_dir = workspace_root.join(".oops");
     fs::create_dir_all(&oops_dir)
@@ -584,18 +608,18 @@ pub(crate) async fn persist_project_allow_rule(
         .as_table_mut()
         .ok_or_else(|| "`.oops/config.toml` field `permissions` is not a table".to_string())?;
 
-    let allow_entry = perms_table
-        .entry("allow")
+    let bucket_entry = perms_table
+        .entry(bucket)
         .or_insert_with(|| toml::Value::Array(Vec::new()));
-    let allow_array = allow_entry.as_array_mut().ok_or_else(|| {
-        "`.oops/config.toml` field `permissions.allow` is not an array".to_string()
+    let bucket_array = bucket_entry.as_array_mut().ok_or_else(|| {
+        format!("`.oops/config.toml` field `permissions.{bucket}` is not an array")
     })?;
 
-    if !allow_array
+    if !bucket_array
         .iter()
         .any(|v| v.as_str().is_some_and(|s| s.trim() == trimmed))
     {
-        allow_array.push(toml::Value::String(trimmed.to_string()));
+        bucket_array.push(toml::Value::String(trimmed.to_string()));
     }
 
     let rendered = toml::to_string_pretty(&table)

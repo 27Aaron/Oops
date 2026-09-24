@@ -58,6 +58,20 @@ pub(super) fn format_status_summary(app: &AppState) -> String {
         format!("Approval Bypass  : {yolo_str}"),
     ];
 
+    let cfg_list = if app.config_sources.is_empty() {
+        "none (using defaults/env)".to_string()
+    } else {
+        app.config_sources.join(", ")
+    };
+    lines.push(format!("Config Files     : {cfg_list}"));
+
+    let inst_list = if app.loaded_instructions.is_empty() {
+        "none".to_string()
+    } else {
+        app.loaded_instructions.join(", ")
+    };
+    lines.push(format!("Instructions     : {inst_list}"));
+
     if let Some(step) = app.latest_step_usage
         && !step.is_empty()
     {
@@ -166,6 +180,40 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
         u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens
     ));
     lines.join("\n")
+}
+
+#[must_use]
+pub(super) fn format_permissions_summary(app: &AppState) -> String {
+    let mut lines = vec![
+        format!("Permission Mode  : {}", app.permission_mode.as_str()),
+        format!(
+            "Allow Rules      : {}",
+            format_rule_list(&app.permission_rules.allow)
+        ),
+        format!(
+            "Ask Rules        : {}",
+            format_rule_list(&app.permission_rules.ask)
+        ),
+        format!(
+            "Deny Rules       : {}",
+            format_rule_list(&app.permission_rules.deny)
+        ),
+        "Precedence       : deny > ask > allow > mode default".to_string(),
+        "Manage           : /permissions <allow|ask|deny> <rule>  (persists to .oops/config.toml)"
+            .to_string(),
+    ];
+    if app.yolo {
+        lines.push("Note             : --yolo / bypass mode is active".to_string());
+    }
+    lines.join("\n")
+}
+
+fn format_rule_list(rules: &[String]) -> String {
+    if rules.is_empty() {
+        "none".to_string()
+    } else {
+        rules.join(", ")
+    }
 }
 
 fn cache_hit_pct(cache_read: u64, input_tokens: u64) -> u64 {

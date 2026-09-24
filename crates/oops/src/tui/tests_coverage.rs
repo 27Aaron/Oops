@@ -639,3 +639,75 @@ fn tui_initial_prompt_submits_raw_text_and_seeds_history() {
     ));
     assert_eq!(app.submit_initial_prompt("second".to_string()), None);
 }
+
+#[test]
+fn m1_slash_commands_cover_mode_permissions_exit_status_sources_and_typo_suggestions() {
+    use crate::tui::app::AppEffect;
+    use oops_proto::{Command, PermissionMode};
+
+    let mut app = AppState::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4".to_string(),
+        Path::new("/tmp/oops-m1-slash"),
+        false,
+    );
+    app.config_sources = vec![
+        "/home/user/.oops/config.toml".to_string(),
+        "/tmp/oops-m1-slash/.oops/config.toml".to_string(),
+    ];
+    app.loaded_instructions = vec!["/tmp/oops-m1-slash/AGENTS.md".to_string()];
+    app.permission_rules
+        .allow
+        .push("bash(git status)".to_string());
+    app.permission_rules.deny.push("bash(rm -rf *)".to_string());
+
+    // `/status` includes active config files and loaded AGENTS.md paths.
+    let effects = app.dispatch_prompt("/status".to_string());
+    assert!(effects.is_empty());
+    let Some(TranscriptItem::Notice(status)) = app.transcript.last() else {
+        panic!("expected status notice");
+    };
+    assert!(status.contains("Config Files     :"));
+    assert!(status.contains("/home/user/.oops/config.toml"));
+    assert!(status.contains("Instructions     :"));
+    assert!(status.contains("AGENTS.md"));
+
+    // `/mode plan` dispatches SwitchPermissionMode.
+    assert_eq!(
+        app.dispatch_prompt("/mode plan".to_string()),
+        vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+            mode: PermissionMode::Plan,
+        })]
+    );
+
+    // `/permissions` displays active rules; `/permissions deny ...` emits persist effect.
+    assert!(app.dispatch_prompt("/permissions".to_string()).is_empty());
+    let Some(TranscriptItem::Notice(perms)) = app.transcript.last() else {
+        panic!("expected permissions notice");
+    };
+    assert!(perms.contains("bash(git status)"));
+    assert!(perms.contains("bash(rm -rf *)"));
+
+    assert_eq!(
+        app.dispatch_prompt("/permissions deny bash(curl *)".to_string()),
+        vec![AppEffect::PersistPermissionRule {
+            bucket: "deny".to_string(),
+            rule: "bash(curl *)".to_string(),
+        }]
+    );
+
+    // `/exit` quits cleanly.
+    assert_eq!(
+        app.dispatch_prompt("/exit".to_string()),
+        vec![AppEffect::Quit]
+    );
+
+    // Unknown `/statu` suggests `/status` and does NOT dispatch a prompt to the LLM.
+    let bad_effects = app.dispatch_prompt("/statu".to_string());
+    assert!(bad_effects.is_empty());
+    assert!(!app.busy);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Error(msg)) if msg.contains("Did you mean `/status`")
+    ));
+}
