@@ -109,7 +109,7 @@ async fn enforces_store_false_stable_tools_and_streams_multibyte_text() {
     let body = raw_req.split_once("\r\n\r\n").expect("http body").1;
     let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
     let tools_arr = parsed["tools"].as_array().expect("tools array");
-    assert_eq!(tools_arr.len(), 7);
+    assert_eq!(tools_arr.len(), 8);
     for tool in tools_arr {
         assert_eq!(tool["strict"], serde_json::Value::Bool(false));
     }
@@ -121,6 +121,7 @@ async fn enforces_store_false_stable_tools_and_streams_multibyte_text() {
     let write_pos = raw_req.find("\"name\":\"write\"").expect("write");
     let edit_pos = raw_req.find("\"name\":\"edit\"").expect("edit");
     let bash_pos = raw_req.find("\"name\":\"bash\"").expect("bash");
+    let todo_pos = raw_req.find("\"name\":\"todo_write\"").expect("todo_write");
     assert!(
         read_pos < ls_pos
             && ls_pos < glob_pos
@@ -128,6 +129,7 @@ async fn enforces_store_false_stable_tools_and_streams_multibyte_text() {
             && grep_pos < write_pos
             && write_pos < edit_pos
             && edit_pos < bash_pos
+            && bash_pos < todo_pos
     );
 }
 

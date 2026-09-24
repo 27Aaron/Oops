@@ -682,6 +682,6 @@ fn cached_tool_schemas_returns_error_on_malformed_catalog_schema() {
     assert!(msg.contains("invalid static schema for tool `broken_tool`"));
 
     let ok = cached_tool_schemas(tools::catalog()).expect("built-in catalog schemas must parse");
-    assert_eq!(ok.len(), 7);
+    assert_eq!(ok.len(), tools::catalog().len());
     assert!(ok.iter().all(|(_, schema)| schema.is_object()));
 }

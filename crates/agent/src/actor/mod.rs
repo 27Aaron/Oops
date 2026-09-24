@@ -115,6 +115,7 @@ pub(crate) struct SessionActor {
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) replayed_items: Vec<HistoryItem>,
+    pub(crate) todo_items: Vec<oops_proto::TodoItem>,
     pub(crate) resumed_config_notice: Option<(ProviderKind, String, Option<ReasoningEffort>)>,
     pub(crate) session_usage: TokenUsage,
     pub(crate) latest_context_tokens: u64,
@@ -140,6 +141,15 @@ impl SessionActor {
             if !self.emit(Event::SessionHistory { items }).await {
                 return;
             }
+        }
+        if !self.todo_items.is_empty()
+            && !self
+                .emit(Event::TodoListUpdated {
+                    items: self.todo_items.clone(),
+                })
+                .await
+        {
+            return;
         }
 
         if let Some((provider, model, reasoning_effort)) = self.resumed_config_notice.take()

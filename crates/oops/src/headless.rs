@@ -351,7 +351,8 @@ async fn run_headless_loop(
                     | Event::ToolOutputDelta { .. }
                     | Event::ConfigUpdated { .. }
                     | Event::PermissionModeUpdated { .. }
-                    | Event::SessionRewound { .. } => {}
+                    | Event::SessionRewound { .. }
+                    | Event::TodoListUpdated { .. } => {}
                 }
             }
         }

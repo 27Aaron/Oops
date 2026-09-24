@@ -37,6 +37,8 @@ mod tests_search;
 #[cfg(test)]
 mod tests_session;
 #[cfg(test)]
+mod tests_todo;
+#[cfg(test)]
 mod tests_tools;
 
 use std::path::PathBuf;
@@ -133,6 +135,7 @@ impl AgentRuntime {
             compaction_summary,
             active_turns,
             replayed_items,
+            todo_items,
             resumed_config_notice,
             session_usage,
         ) = match config.resume_session.clone() {
@@ -199,6 +202,7 @@ impl AgentRuntime {
                     replay.compaction_summary,
                     replay.active_turns,
                     replay.transcript,
+                    replay.todo_items,
                     config_notice,
                     replay.session_usage,
                 )
@@ -217,6 +221,7 @@ impl AgentRuntime {
                     new_id,
                     journal,
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     None,
@@ -256,6 +261,7 @@ impl AgentRuntime {
             compaction_summary,
             active_turns,
             replayed_items,
+            todo_items,
             resumed_config_notice,
             session_usage,
             latest_context_tokens: 0,

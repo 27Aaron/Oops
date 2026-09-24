@@ -305,7 +305,16 @@ async fn edit_replace_all_and_grep_context_and_output_modes_work_end_to_end() {
     let names: Vec<&str> = tools::catalog().iter().map(|t| t.name).collect();
     assert_eq!(
         names,
-        vec!["read", "ls", "glob", "grep", "write", "edit", "bash"]
+        vec![
+            "read",
+            "ls",
+            "glob",
+            "grep",
+            "write",
+            "edit",
+            "bash",
+            "todo_write"
+        ]
     );
 }
 

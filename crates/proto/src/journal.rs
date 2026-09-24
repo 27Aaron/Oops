@@ -1,7 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    EntryId, ProviderKind, ReasoningEffort, RewindScope, SessionId, TokenUsage, ToolCallId, TurnId,
+    EntryId, ProviderKind, ReasoningEffort, RewindScope, SessionId, TodoItem, TokenUsage,
+    ToolCallId, TurnId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +120,10 @@ pub enum JournalPayload {
         target_turn_id: TurnId,
         scope: RewindScope,
     },
+    /// Appended when the structured task list is updated via `todo_write`.
+    TodoListUpdated {
+        items: Vec<TodoItem>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -191,6 +196,9 @@ enum RawJournalPayload {
     SessionRewound {
         target_turn_id: TurnId,
         scope: RewindScope,
+    },
+    TodoListUpdated {
+        items: Vec<TodoItem>,
     },
 }
 
@@ -302,6 +310,7 @@ impl From<RawJournalPayload> for JournalPayload {
                 target_turn_id,
                 scope,
             },
+            RawJournalPayload::TodoListUpdated { items } => Self::TodoListUpdated { items },
         }
     }
 }

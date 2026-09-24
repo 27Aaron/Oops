@@ -122,6 +122,7 @@ async fn compaction_error_empty_summary_and_journal_failure_roll_back_cleanly() 
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),
+        todo_items: Vec::new(),
         resumed_config_notice: None,
         session_usage: TokenUsage::default(),
         latest_context_tokens: 0,

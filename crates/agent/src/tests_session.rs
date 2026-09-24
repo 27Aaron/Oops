@@ -664,6 +664,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),
+        todo_items: Vec::new(),
         resumed_config_notice: None,
         session_usage: oops_proto::TokenUsage::default(),
         latest_context_tokens: 0,

@@ -2,16 +2,18 @@ mod bash;
 mod edit;
 mod read;
 mod search;
+mod todo;
 mod write;
 
 pub(crate) use read::PreparedRead;
 pub(crate) use search::PreparedSearch;
 pub use search::{list_workspace_files, list_workspace_paths};
+pub(crate) use todo::format_todo_outcome;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use oops_proto::{Config, ToolKind};
+use oops_proto::{Config, TodoItem, ToolKind};
 use similar::TextDiff;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
@@ -114,6 +116,11 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
         name: "bash",
         description: "Run a local shell command in the workspace root with timeout and output limits.",
         parameters_schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute via bash -c."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional execution timeout in milliseconds."}},"required":["command"],"additionalProperties":false}"#,
+    },
+    ToolDefinition {
+        name: "todo_write",
+        description: "Create or replace the structured session task checklist to track multi-step progress.",
+        parameters_schema: r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","description":"Stable task identifier."},"content":{"type":"string","description":"Short imperative task description."},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]}},"required":["id","content","status"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}"#,
     },
 ];
 
@@ -225,6 +232,7 @@ pub(crate) enum PreparedTool {
     Search(PreparedSearch),
     Mutation(PreparedMutation),
     Command(PreparedCommand),
+    TodoUpdate(Vec<TodoItem>),
 }
 
 pub(crate) async fn prepare_tool_call(
@@ -245,6 +253,7 @@ pub(crate) async fn prepare_tool_call(
             Duration::from_secs(config.bash_timeout_secs),
             config.bash_max_output_bytes,
         ),
+        "todo_write" => todo::prepare(arguments_json),
         other => PreparedTool::Immediate {
             tool: ToolKind::Unknown,
             summary: format!("unknown tool `{other}`"),

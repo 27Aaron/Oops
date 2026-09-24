@@ -254,6 +254,7 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),
+        todo_items: Vec::new(),
         resumed_config_notice: None,
         session_usage: TokenUsage::default(),
         latest_context_tokens: 0,

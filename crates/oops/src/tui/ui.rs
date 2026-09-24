@@ -35,14 +35,23 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
         .clamp(1, MAX_COMPOSER_VISIBLE_LINES) as u16;
     let show_queue = !app.queued_prompts.is_empty() && area.height >= 8;
     let queue_height = u16::from(show_queue);
-    let composer_height =
-        (composer_lines + 2).min(area.height.saturating_sub(4 + queue_height).max(3));
+    let todo_visible_rows = if !app.todo_items.is_empty() && area.height >= 10 {
+        app.todo_items.len().min(4) as u16 + 1
+    } else {
+        0
+    };
+    let composer_height = (composer_lines + 2).min(
+        area.height
+            .saturating_sub(4 + queue_height + todo_visible_rows)
+            .max(3),
+    );
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(3),
+            Constraint::Length(todo_visible_rows),
             Constraint::Length(queue_height),
             Constraint::Length(composer_height),
             Constraint::Length(1),
@@ -50,11 +59,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
         .split(area);
 
     render_status_bar(frame, chunks[0], app);
-    if show_queue {
-        render_queue_banner(frame, chunks[2], app);
+    if todo_visible_rows > 0 {
+        render_todo_panel(frame, chunks[2], app);
     }
-    render_composer(frame, chunks[3], app, &composer_layout);
-    render_footer(frame, chunks[4], app);
+    if show_queue {
+        render_queue_banner(frame, chunks[3], app);
+    }
+    render_composer(frame, chunks[4], app, &composer_layout);
+    render_footer(frame, chunks[5], app);
     render_transcript(frame, chunks[1], app);
 
     if let Some(modal) = app.help_modal.as_mut() {
@@ -70,8 +82,54 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
     } else if let Some(modal) = app.sessions_modal.as_ref() {
         modals::render_sessions_modal(frame, area, modal, app.session_id.as_ref());
     } else if let Some(popup) = app.completion_popup.as_ref() {
-        modals::render_completion_popup(frame, chunks[3], popup);
+        modals::render_completion_popup(frame, chunks[4], popup);
     }
+}
+
+fn render_todo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+    let total = app.todo_items.len();
+    let done = app
+        .todo_items
+        .iter()
+        .filter(|t| t.status == oops_proto::TodoStatus::Completed)
+        .count();
+    let mut lines = Vec::with_capacity(area.height as usize);
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" Tasks ({done}/{total}) "),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if total > 4 {
+                format!("(showing 4 of {total})")
+            } else {
+                String::new()
+            },
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+    let max_items = area.height.saturating_sub(1) as usize;
+    for item in app.todo_items.iter().take(max_items) {
+        let (icon, style) = match item.status {
+            oops_proto::TodoStatus::Pending => ("○ ", Style::default().fg(Color::Gray)),
+            oops_proto::TodoStatus::InProgress => (
+                "◐ ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            oops_proto::TodoStatus::Completed => ("✓ ", Style::default().fg(Color::Green)),
+            oops_proto::TodoStatus::Blocked => ("✕ ", Style::default().fg(Color::Red)),
+        };
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(icon, style),
+            Span::styled(strip_ansi_escapes(&item.content), style),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {

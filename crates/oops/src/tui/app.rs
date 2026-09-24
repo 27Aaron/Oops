@@ -100,6 +100,7 @@ pub(super) struct AppState {
     pub(super) model_profiles: BTreeMap<String, ResolvedModelProfile>,
     pub(super) model_pricing: BTreeMap<String, ModelPricing>,
     pub(super) transcript: Vec<TranscriptItem>,
+    pub(super) todo_items: Vec<oops_proto::TodoItem>,
     pub(super) composer: Composer,
     pub(super) approval_modal: Option<ApprovalModal>,
     pub(super) plan_modal: Option<PlanApprovalModal>,
@@ -173,6 +174,7 @@ impl AppState {
             model_profiles: BTreeMap::new(),
             model_pricing: BTreeMap::new(),
             transcript: Vec::new(),
+            todo_items: Vec::new(),
             composer: Composer::default(),
             approval_modal: None,
             plan_modal: None,
@@ -237,6 +239,7 @@ impl AppState {
         self.session_usage = TokenUsage::default();
         self.per_model_usage.clear();
         self.transcript.clear();
+        self.todo_items.clear();
         self.approval_modal = None;
         self.plan_modal = None;
         self.rewind_modal = None;
@@ -817,6 +820,7 @@ impl AppState {
             } => {
                 if scope != RewindScope::FilesOnly {
                     self.transcript.clear();
+                    self.todo_items.clear();
                     self.apply_agent_event(Event::SessionHistory {
                         items: history_items,
                     });
@@ -829,6 +833,9 @@ impl AppState {
                     bash_side_effect_warning,
                 );
                 self.push_notice(notice);
+            }
+            Event::TodoListUpdated { items } => {
+                self.todo_items = items;
             }
         }
     }

@@ -49,6 +49,23 @@ impl TokenUsage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TodoItem {
+    pub id: String,
+    pub content: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolKind {
     Read,
     Ls,
@@ -57,6 +74,7 @@ pub enum ToolKind {
     Write,
     Edit,
     Bash,
+    TodoWrite,
     Unknown,
 }
 
@@ -248,6 +266,10 @@ pub enum Event {
         bash_side_effect_warning: bool,
         #[serde(default)]
         history_items: Vec<HistoryItem>,
+    },
+    /// Emitted after the structured session task list is durably persisted to the journal.
+    TodoListUpdated {
+        items: Vec<TodoItem>,
     },
 }
 

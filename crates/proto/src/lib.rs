@@ -17,7 +17,10 @@ pub use config::{
     ResolvedProviderProfile, SecretString,
 };
 pub use error::ProtoError;
-pub use event::{ApprovalRequest, CheckpointSummary, Event, HistoryItem, TokenUsage, ToolKind};
+pub use event::{
+    ApprovalRequest, CheckpointSummary, Event, HistoryItem, TodoItem, TodoStatus, TokenUsage,
+    ToolKind,
+};
 pub use id::{EntryId, SessionId, ToolCallId, TurnId};
 pub use journal::{
     JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, RecordedToolCall, ThinkingBlock,

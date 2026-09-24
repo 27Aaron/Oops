@@ -152,7 +152,7 @@ async fn local_shell_runs_without_approval_streams_persists_injects_context_and_
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].system_prompt, reqs[1].system_prompt);
     assert_eq!(reqs[0].tools, reqs[1].tools);
-    assert_eq!(reqs[1].tools.len(), 7);
+    assert_eq!(reqs[1].tools.len(), 8);
     assert!(reqs[1].messages.iter().any(|m| match m {
         Message::User { content } => {
             content.contains("[Local shell command executed by user]")
@@ -324,6 +324,7 @@ async fn local_shell_journal_failure_rejects_without_emitting_completed() {
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),
+        todo_items: Vec::new(),
         resumed_config_notice: None,
         session_usage: TokenUsage::default(),
         latest_context_tokens: 0,

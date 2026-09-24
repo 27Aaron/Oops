@@ -800,3 +800,52 @@ fn plan_command_and_plan_approval_modal_approve_and_revise_flows() {
         })]
     );
 }
+
+#[test]
+fn tui_renders_live_todo_task_panel_with_status_icons() {
+    use oops_proto::{TodoItem, TodoStatus};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut app = AppState::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4".to_string(),
+        Path::new("/tmp/oops-todos"),
+        false,
+    );
+    app.apply_agent_event(Event::TodoListUpdated {
+        items: vec![
+            TodoItem {
+                id: "1".to_string(),
+                content: "Design schema".to_string(),
+                status: TodoStatus::Completed,
+            },
+            TodoItem {
+                id: "2".to_string(),
+                content: "Write tests".to_string(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                id: "3".to_string(),
+                content: "Deploy".to_string(),
+                status: TodoStatus::Blocked,
+            },
+        ],
+    });
+
+    let mut term = Terminal::new(TestBackend::new(90, 16)).expect("term");
+    term.draw(|f| crate::tui::ui::render(f, &mut app))
+        .expect("draw");
+    let buf = term.backend().buffer();
+    let mut rendered = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(rendered.contains("Tasks (1/3)"), "rendered:\n{rendered}");
+    assert!(rendered.contains("✓ Design schema"));
+    assert!(rendered.contains("◐ Write tests"));
+    assert!(rendered.contains("✕ Deploy"));
+}

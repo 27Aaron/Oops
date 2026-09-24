@@ -533,8 +533,12 @@ impl SessionActor {
                                 }
                             }
                         }
-                        PreparedTool::Mutation(_) | PreparedTool::Command(_) => {
-                            unreachable!("read-only tools never prepare mutations or commands")
+                        PreparedTool::Mutation(_)
+                        | PreparedTool::Command(_)
+                        | PreparedTool::TodoUpdate(_) => {
+                            unreachable!(
+                                "read-only tools never prepare mutations, commands, or todo updates"
+                            )
                         }
                     }
                 }
@@ -666,6 +670,62 @@ impl SessionActor {
                             queue = remaining;
                         }
                         AdmitOutcome::Return(outcome) => return outcome,
+                    }
+                }
+                PreparedTool::TodoUpdate(items) => {
+                    if !self
+                        .emit(Event::ToolCallStarted {
+                            turn_id: ctx.turn_id.clone(),
+                            tool_call_id: call.id.clone(),
+                            tool: ToolKind::TodoWrite,
+                            summary: format!("todo_write ({} items)", items.len()),
+                        })
+                        .await
+                    {
+                        return TurnStepOutcome::StopActor;
+                    }
+                    // Durability first: append + flush TodoListUpdated to journal BEFORE emitting UI event.
+                    if let Err(err) = self
+                        .journal
+                        .append(JournalPayload::TodoListUpdated {
+                            items: items.clone(),
+                        })
+                        .await
+                    {
+                        return self
+                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await;
+                    }
+                    self.todo_items = items.clone();
+                    if !self
+                        .emit(Event::TodoListUpdated {
+                            items: items.clone(),
+                        })
+                        .await
+                    {
+                        return TurnStepOutcome::StopActor;
+                    }
+                    let outcome = ToolOutcome {
+                        ok: true,
+                        output: tools::format_todo_outcome(&items),
+                    };
+                    match self
+                        .record_and_emit_tool_result(
+                            &ctx.turn_id,
+                            &call,
+                            ToolKind::TodoWrite,
+                            outcome,
+                            &mut ctx.turn_messages,
+                        )
+                        .await
+                    {
+                        ToolRecordOutcome::Recorded => {}
+                        ToolRecordOutcome::JournalFailed(err) => {
+                            return self
+                                .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                .await;
+                        }
+                        ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
                 }
             }

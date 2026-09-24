@@ -114,6 +114,7 @@ pub(crate) struct JournalReplay {
     pub(crate) last_config_change: Option<(ProviderKind, String)>,
     pub(crate) last_reasoning_effort: Option<Option<ReasoningEffort>>,
     pub(crate) session_usage: TokenUsage,
+    pub(crate) todo_items: Vec<oops_proto::TodoItem>,
 }
 
 impl SessionJournal {
@@ -462,6 +463,7 @@ fn parse_and_replay(
     let mut last_config_change: Option<(ProviderKind, String)> = None;
     let mut last_reasoning_effort: Option<Option<ReasoningEffort>> = None;
     let mut session_usage = TokenUsage::default();
+    let mut todo_items: Vec<oops_proto::TodoItem> = Vec::new();
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
@@ -550,6 +552,7 @@ fn parse_and_replay(
                     "write" => ToolKind::Write,
                     "edit" => ToolKind::Edit,
                     "bash" => ToolKind::Bash,
+                    "todo_write" => ToolKind::TodoWrite,
                     _ => ToolKind::Unknown,
                 };
                 entry.items.push(HistoryItem::Tool {
@@ -637,6 +640,9 @@ fn parse_and_replay(
                         crate::actor::rewind::rebuild_history_items(&compaction_summary, &retained);
                 }
             }
+            JournalPayload::TodoListUpdated { items } => {
+                todo_items = items;
+            }
         }
 
         head_id = Some(entry.id);
@@ -669,6 +675,7 @@ fn parse_and_replay(
             last_config_change,
             last_reasoning_effort,
             session_usage,
+            todo_items,
         },
     ))
 }
@@ -871,7 +878,8 @@ fn summarize_journal_content(
             | JournalPayload::ReasoningEffortChanged { .. }
             | JournalPayload::ContextCompacted { .. }
             | JournalPayload::LocalShell { .. }
-            | JournalPayload::SessionRewound { .. } => {}
+            | JournalPayload::SessionRewound { .. }
+            | JournalPayload::TodoListUpdated { .. } => {}
         }
     }
 
