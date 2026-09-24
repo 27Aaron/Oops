@@ -427,6 +427,19 @@ impl AppState {
                 self.dismissed_completion = None;
                 return vec![AppEffect::OpenExternalEditor];
             }
+            ComposerAction::CyclePermissionMode => {
+                if self.busy {
+                    self.footer_notice = Some(
+                        "Wait for the active turn to finish before switching permission mode."
+                            .to_string(),
+                    );
+                    return Vec::new();
+                }
+                let next_mode = self.permission_mode.cycle_next();
+                return vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+                    mode: next_mode,
+                })];
+            }
             ComposerAction::PopQueuedPrompt => {
                 if self.composer.is_shell_mode() && self.composer.is_empty() {
                     self.composer.exit_shell_mode();

@@ -131,6 +131,10 @@ pub(super) const SHORTCUT_HELP_ROWS: &[(&str, &str)] = &[
         "Alt+↑/↓ / Alt+Home/End / PgUp/PgDn",
         "Scroll conversation transcript",
     ),
+    (
+        "Shift+Tab",
+        "Cycle permission mode (default / accept-edits / plan)",
+    ),
     ("Ctrl+T", "Toggle tool, thinking, and compaction blocks"),
     ("Ctrl+L", "Force full terminal redraw"),
     (

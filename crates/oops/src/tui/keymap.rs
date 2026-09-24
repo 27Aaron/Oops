@@ -73,6 +73,7 @@ pub(super) enum ComposerAction {
     ToggleCollapsible,
     ToggleDraftStash,
     OpenExternalEditor,
+    CyclePermissionMode,
     PopQueuedPrompt,
     Submit,
     InsertNewline,
@@ -306,6 +307,12 @@ pub(super) fn resolve_composer_key(key: KeyEvent) -> Option<ComposerAction> {
     }
 
     match key.code {
+        KeyCode::BackTab if !ctrl && !alt && !super_key => {
+            Some(ComposerAction::CyclePermissionMode)
+        }
+        KeyCode::Tab if shift && !ctrl && !alt && !super_key => {
+            Some(ComposerAction::CyclePermissionMode)
+        }
         KeyCode::Esc if is_plain(key.modifiers) => Some(ComposerAction::PopQueuedPrompt),
         KeyCode::Enter if shift => Some(ComposerAction::InsertNewline),
         KeyCode::Enter if !ctrl && !alt && !super_key => Some(ComposerAction::Submit),

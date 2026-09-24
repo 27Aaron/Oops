@@ -9,6 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::app::AppState;
 use crate::tui::modals;
+use crate::tui::status::{estimate_session_cost, format_usd};
 use crate::tui::transcript::build_transcript_lines;
 pub(super) use crate::tui::transcript::style_diff_line;
 
@@ -61,7 +62,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
     } else if let Some(modal) = app.copy_modal.as_ref() {
         modals::render_copy_modal(frame, area, modal);
     } else if let Some(modal) = app.approval_modal.as_mut() {
-        modals::render_approval_modal(frame, area, modal);
+        modals::render_approval_modal(frame, area, modal, &app.workspace_label);
     } else if let Some(modal) = app.sessions_modal.as_ref() {
         modals::render_sessions_modal(frame, area, modal, app.session_id.as_ref());
     } else if let Some(popup) = app.completion_popup.as_ref() {
@@ -117,14 +118,43 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         ));
     }
 
+    let mode_color = match app.permission_mode {
+        oops_proto::PermissionMode::Plan => Color::Cyan,
+        oops_proto::PermissionMode::Default => Color::Gray,
+        oops_proto::PermissionMode::AcceptEdits => Color::Green,
+        oops_proto::PermissionMode::Bypass => Color::Magenta,
+    };
+    spans.push(Span::styled(
+        format!(" [{}]", app.permission_mode.as_str()),
+        Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+    ));
+
     if let Some(step) = app.latest_step_usage
         && !step.is_empty()
     {
         spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
-            format!("ctx {}", format_compact_tokens(step.context_tokens())),
-            Style::default().fg(Color::Yellow),
-        ));
+        let ctx = step.context_tokens();
+        if let Some(limit) = app.auto_compact_tokens
+            && limit > 0
+        {
+            let pct = ctx.saturating_mul(100) / limit;
+            let ctx_style = if pct >= 80 {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else if pct >= 60 {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            spans.push(Span::styled(
+                format!("ctx {} ({pct}%)", format_compact_tokens(ctx)),
+                ctx_style,
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("ctx {}", format_compact_tokens(ctx)),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
         if step.cache_read_tokens > 0 && step.input_tokens > 0 {
             let pct = step
                 .cache_read_tokens
@@ -139,6 +169,23 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     }
 
+    if !app.session_usage.is_empty() {
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        let total_tokens = app.session_usage.context_tokens();
+        let (usd, has_unpriced) = estimate_session_cost(&app.per_model_usage, &app.model_pricing);
+        let summary = if usd > 0.0 || (!app.per_model_usage.is_empty() && !has_unpriced) {
+            let suffix = if has_unpriced { "+" } else { "" };
+            format!(
+                "{} tok {}{suffix}",
+                format_compact_tokens(total_tokens),
+                format_usd(usd)
+            )
+        } else {
+            format!("{} tok", format_compact_tokens(total_tokens))
+        };
+        spans.push(Span::styled(summary, Style::default().fg(Color::Gray)));
+    }
+
     spans.extend([
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
         Span::styled(
@@ -148,15 +195,6 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
         Span::styled(session_short, Style::default().fg(Color::DarkGray)),
     ]);
-
-    if app.yolo {
-        spans.push(Span::styled(
-            " [YOLO]",
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
 
     let bar = Paragraph::new(Line::from(spans));
     frame.render_widget(bar, area);

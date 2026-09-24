@@ -893,3 +893,80 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
         vec![AppEffect::Quit]
     );
 }
+
+#[test]
+fn status_bar_shows_mode_context_pct_cost_and_shift_tab_cycles_permission_mode() {
+    let mut app = AppState::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4".to_string(),
+        Path::new("/tmp/my-repo"),
+        false,
+    );
+    app.auto_compact_tokens = Some(100_000);
+
+    // Shift+Tab cycles default -> accept-edits -> plan -> default.
+    let eff1 = app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(
+        eff1,
+        vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+            mode: oops_proto::PermissionMode::AcceptEdits,
+        })]
+    );
+    app.apply_agent_event(Event::PermissionModeUpdated {
+        mode: oops_proto::PermissionMode::AcceptEdits,
+    });
+
+    let eff2 = app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(
+        eff2,
+        vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+            mode: oops_proto::PermissionMode::Plan,
+        })]
+    );
+    app.apply_agent_event(Event::PermissionModeUpdated {
+        mode: oops_proto::PermissionMode::Plan,
+    });
+
+    // Near compaction threshold (>= 80%): renders percentage + cumulative cost.
+    app.apply_agent_event(Event::UsageUpdated {
+        turn_id: TurnId::parse("turn-ctx-warn").unwrap(),
+        step_usage: oops_proto::TokenUsage {
+            input_tokens: 80_000,
+            output_tokens: 5_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        session_usage: oops_proto::TokenUsage {
+            input_tokens: 80_000,
+            output_tokens: 5_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+    });
+
+    let screen = render_to_string(&mut app, 140, 12);
+    assert!(screen.contains("[plan]"), "missing mode badge: {screen}");
+    assert!(screen.contains("(85%)"), "missing ctx pct: {screen}");
+    assert!(screen.contains('$'), "missing cost in status bar: {screen}");
+
+    // Bash approval modal renders workspace cwd and [p] Project shortcut.
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id: TurnId::parse("turn-ctx-warn").unwrap(),
+        request: ApprovalRequest {
+            tool_call_id: ToolCallId::parse("call-bash-cwd").unwrap(),
+            tool: ToolKind::Bash,
+            summary: "bash cargo test".to_string(),
+            diff_preview: None,
+            command: Some("cargo test --locked".to_string()),
+        },
+    });
+    let modal_screen = render_to_string(&mut app, 100, 14);
+    assert!(
+        modal_screen.contains("cwd: my-repo"),
+        "missing cwd: {modal_screen}"
+    );
+    assert!(
+        modal_screen.contains("[p] Project"),
+        "missing [p] Project: {modal_screen}"
+    );
+}

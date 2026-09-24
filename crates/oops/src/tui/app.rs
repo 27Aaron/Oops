@@ -106,6 +106,7 @@ pub(super) struct AppState {
     pub(super) reasoning_effort: Option<ReasoningEffort>,
     pub(super) workspace_label: String,
     pub(super) permission_mode: PermissionMode,
+    pub(super) auto_compact_tokens: Option<u64>,
     pub(super) yolo: bool,
     pub(super) session_id: Option<SessionId>,
     pub(super) active_turn_id: Option<TurnId>,
@@ -173,6 +174,7 @@ impl AppState {
             } else {
                 PermissionMode::Default
             },
+            auto_compact_tokens: None,
             yolo,
             session_id: None,
             active_turn_id: None,

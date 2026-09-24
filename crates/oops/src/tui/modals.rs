@@ -12,7 +12,12 @@ use crate::tui::ui::{strip_ansi_escapes, style_diff_line, wrap_styled_lines};
 
 const MAX_COMPLETION_POPUP_ROWS: u16 = 8;
 
-pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut ApprovalModal) {
+pub(super) fn render_approval_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &mut ApprovalModal,
+    workspace_label: &str,
+) {
     let popup_w = (area.width.saturating_mul(85) / 100)
         .max(24)
         .min(area.width.saturating_sub(2).max(1));
@@ -68,7 +73,15 @@ pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut A
     let body_lines: Vec<Line<'_>> = if let Some(diff) = &modal.request.diff_preview {
         diff.lines().map(style_diff_line).collect()
     } else if let Some(command) = &modal.request.command {
-        style_command_preview(command)
+        let mut lines = vec![Line::from(vec![
+            Span::styled("cwd: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                workspace_label.to_string(),
+                Style::default().fg(Color::Cyan),
+            ),
+        ])];
+        lines.extend(style_command_preview(command));
+        lines
     } else {
         vec![Line::from(Span::styled(
             "Approve execution of this action in the current workspace?",
