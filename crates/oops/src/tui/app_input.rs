@@ -441,6 +441,9 @@ impl AppState {
                     self.sync_completion_popup();
                     self.footer_notice =
                         Some("Popped queued prompt back into composer.".to_string());
+                } else if self.busy {
+                    self.pause_queue_on_interruption();
+                    return vec![AppEffect::SendCommand(Command::CancelTurn)];
                 }
             }
             ComposerAction::InsertNewline => {

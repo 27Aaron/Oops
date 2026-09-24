@@ -4,6 +4,7 @@ mod clipboard;
 mod completion;
 mod composer;
 mod editor;
+mod history;
 mod keymap;
 mod markdown;
 mod modals;
@@ -261,6 +262,16 @@ pub(crate) async fn run(
     app.permission_mode = config.config.permission_mode;
     app.set_model_profiles(config.config.model_profiles.clone());
     app.set_model_pricing(config.config.model_pricing.clone());
+    if let Some(history_path) = history::default_history_path() {
+        let entries = tokio::task::spawn_blocking(move || {
+            history::load_history(&history_path, history::MAX_PERSISTED_HISTORY)
+        })
+        .await
+        .unwrap_or_default();
+        for entry in entries {
+            app.composer.seed_history(&entry);
+        }
+    }
     app.set_provider_profiles(
         config
             .config
@@ -490,6 +501,15 @@ async fn execute_app_effects(
     for effect in effects {
         match effect {
             AppEffect::SendCommand(cmd) => {
+                if let oops_proto::Command::SubmitPrompt { ref prompt } = cmd
+                    && let Some(history_path) = history::default_history_path()
+                {
+                    let entry = prompt.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        history::append_history_entry(&history_path, &entry);
+                    })
+                    .await;
+                }
                 if session.send(cmd).await.is_err() {
                     return Ok(true);
                 }

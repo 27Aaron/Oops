@@ -270,3 +270,32 @@ fn large_paste_badges_behave_atomically_on_cursor_motion_and_deletion_and_expand
         })]
     );
 }
+
+#[test]
+fn esc_cancels_active_busy_turn_when_no_modal_or_queued_prompt_pops() {
+    let mut app = new_app();
+    let turn_id = TurnId::parse("turn-esc-cancel").unwrap();
+    app.apply_agent_event(Event::TurnStarted {
+        turn_id: turn_id.clone(),
+    });
+    assert!(app.busy);
+
+    // Pressing Esc while busy with no queued prompts dispatches CancelTurn immediately.
+    let effects = app.handle_key(key(KeyCode::Esc));
+    assert_eq!(effects, vec![AppEffect::SendCommand(Command::CancelTurn)]);
+
+    // After TurnFailed returns to idle, user can immediately submit another prompt.
+    app.apply_agent_event(Event::TurnFailed {
+        turn_id,
+        reason: "turn cancelled".to_string(),
+    });
+    assert!(!app.busy);
+    app.handle_paste("next prompt");
+    let next_effects = app.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        next_effects,
+        vec![AppEffect::SendCommand(Command::SubmitPrompt {
+            prompt: "next prompt".to_string(),
+        })]
+    );
+}
