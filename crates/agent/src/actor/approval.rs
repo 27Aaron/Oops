@@ -176,6 +176,43 @@ impl SessionActor {
             }
             PendingAction::Command(command) => {
                 self.record_bash_checkpoint(&ctx).await;
+                if command.run_in_background {
+                    let outcome = match self
+                        .bg_tasks
+                        .spawn(self.workspace.root().to_path_buf(), command.command.clone())
+                    {
+                        Ok(task_id) => ToolOutcome {
+                            ok: true,
+                            output: format!(
+                                "started background task `{task_id}` for command: {}",
+                                command.command
+                            ),
+                        },
+                        Err(err) => ToolOutcome {
+                            ok: false,
+                            output: err,
+                        },
+                    };
+                    match self
+                        .record_and_emit_tool_result(
+                            &ctx.turn_id,
+                            &call,
+                            tool,
+                            outcome,
+                            &mut ctx.turn_messages,
+                        )
+                        .await
+                    {
+                        ToolRecordOutcome::Recorded => {}
+                        ToolRecordOutcome::JournalFailed(err) => {
+                            return self
+                                .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                .await;
+                        }
+                        ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+                    }
+                    return self.process_tool_queue(ctx, remaining_calls).await;
+                }
                 let running = self.spawn_command_step(call, command, remaining_calls);
                 TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx,
@@ -291,6 +328,46 @@ impl SessionActor {
                     }
                     PendingAction::Command(command) => {
                         self.record_bash_checkpoint(&ctx).await;
+                        if command.run_in_background {
+                            let outcome = match self
+                                .bg_tasks
+                                .spawn(self.workspace.root().to_path_buf(), command.command.clone())
+                            {
+                                Ok(task_id) => ToolOutcome {
+                                    ok: true,
+                                    output: format!(
+                                        "started background task `{task_id}` for command: {}",
+                                        command.command
+                                    ),
+                                },
+                                Err(err) => ToolOutcome {
+                                    ok: false,
+                                    output: err,
+                                },
+                            };
+                            match self
+                                .record_and_emit_tool_result(
+                                    &ctx.turn_id,
+                                    &call,
+                                    tool,
+                                    outcome,
+                                    &mut ctx.turn_messages,
+                                )
+                                .await
+                            {
+                                ToolRecordOutcome::Recorded => {}
+                                ToolRecordOutcome::JournalFailed(err) => {
+                                    return AdmitOutcome::Return(
+                                        self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                            .await,
+                                    );
+                                }
+                                ToolRecordOutcome::ChannelClosed => {
+                                    return AdmitOutcome::Return(TurnStepOutcome::StopActor);
+                                }
+                            }
+                            return AdmitOutcome::ContinueLoop { ctx, remaining };
+                        }
                         let running = self.spawn_command_step(call, command, remaining);
                         AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
                             ctx,

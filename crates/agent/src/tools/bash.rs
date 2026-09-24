@@ -9,6 +9,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::bg_tasks::BgTaskOp;
 use crate::tools::{PreparedCommand, PreparedTool, ToolOutcome};
 
 const MAX_BASH_TIMEOUT_MS: u64 = 300_000;
@@ -20,8 +21,12 @@ const SCRUBBED_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OOP
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BashInput {
-    command: String,
+    command: Option<String>,
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    run_in_background: bool,
+    task_action: Option<String>,
+    task_id: Option<String>,
 }
 
 pub(crate) fn prepare(
@@ -43,7 +48,48 @@ pub(crate) fn prepare(
         }
     };
 
-    let trimmed = input.command.trim();
+    if let Some(raw_action) = input.task_action.as_deref() {
+        let action = raw_action.trim().to_ascii_lowercase();
+        let op = match action.as_str() {
+            "list" => Ok(BgTaskOp::List),
+            "status" => input
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| BgTaskOp::Status(id.to_string()))
+                .ok_or("`task_id` is required for `task_action = \"status\"`"),
+            "output" => input
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| BgTaskOp::Output(id.to_string()))
+                .ok_or("`task_id` is required for `task_action = \"output\"`"),
+            "kill" => input
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| BgTaskOp::Kill(id.to_string()))
+                .ok_or("`task_id` is required for `task_action = \"kill\"`"),
+            _ => Err("`task_action` must be one of `list`, `status`, `output`, or `kill`"),
+        };
+        return match op {
+            Ok(op) => PreparedTool::BackgroundTaskOp(op),
+            Err(msg) => PreparedTool::Immediate {
+                tool: ToolKind::Bash,
+                summary: "bash (invalid task_action)".to_string(),
+                outcome: ToolOutcome {
+                    ok: false,
+                    output: msg.to_string(),
+                },
+            },
+        };
+    }
+
+    let command = input.command.unwrap_or_default();
+    let trimmed = command.trim();
     if trimmed.is_empty() {
         return PreparedTool::Immediate {
             tool: ToolKind::Bash,
@@ -70,11 +116,18 @@ pub(crate) fn prepare(
         None => default_timeout.min(MAX_BASH_TIMEOUT),
     };
 
+    let prefix = if input.run_in_background {
+        "bash [bg]: "
+    } else {
+        "bash: "
+    };
+
     PreparedTool::Command(PreparedCommand {
-        summary: format!("bash: {}", preview_command(trimmed)),
-        command: input.command,
+        summary: format!("{prefix}{}", preview_command(trimmed)),
+        command,
         timeout,
         max_output_bytes,
+        run_in_background: input.run_in_background,
     })
 }
 
@@ -88,6 +141,7 @@ pub(crate) fn prepare_local_shell(
         command: command.to_string(),
         timeout: default_timeout.min(MAX_BASH_TIMEOUT),
         max_output_bytes,
+        run_in_background: false,
     }
 }
 
@@ -459,6 +513,14 @@ mod platform {
     pub(super) fn kill_process_tree(_pid: Option<u32>) {}
 }
 
+pub(crate) fn kill_process_tree(pid: Option<u32>) {
+    platform::kill_process_tree(pid);
+}
+
+pub(crate) fn build_bash_command(workspace_root: &Path, command: &str) -> Command {
+    build_command(workspace_root, command)
+}
+
 fn build_command(workspace_root: &Path, command: &str) -> Command {
     let mut cmd = Command::new("bash");
     cmd.args(["-c", command])
@@ -566,6 +628,7 @@ mod tests {
             command: "printf 'out\\n'; printf 'err\\n' >&2".to_string(),
             timeout: Duration::from_secs(5),
             max_output_bytes: 1024,
+            run_in_background: false,
         };
         let (tx, _rx) = mpsc::channel(8);
         let outcome = execute(

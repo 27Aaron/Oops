@@ -837,6 +837,30 @@ impl AppState {
             Event::TodoListUpdated { items } => {
                 self.todo_items = items;
             }
+            Event::BackgroundTaskCompleted {
+                task_id,
+                command,
+                ok,
+                exit_code,
+                output_tail,
+            } => {
+                let status = if ok {
+                    "ok".to_string()
+                } else if let Some(code) = exit_code {
+                    format!("exit {code}")
+                } else {
+                    "stopped".to_string()
+                };
+                let mut msg = format!("Background task `{task_id}` finished ({status}): {command}");
+                if !output_tail.trim().is_empty() {
+                    msg.push('\n');
+                    msg.push_str(output_tail.trim_end());
+                }
+                self.push_notice(msg);
+            }
+            Event::BackgroundTaskReport { message } => {
+                self.push_notice(message);
+            }
         }
     }
 
@@ -929,48 +953,6 @@ impl AppState {
             self.follow_tail = true;
         } else {
             self.scroll_offset = next;
-        }
-    }
-
-    pub(super) fn handle_mouse_scroll(&mut self, up: bool) {
-        const MOUSE_SCROLL_LINES: usize = 3;
-        if let Some(modal) = self.help_modal.as_mut() {
-            if up {
-                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
-            } else {
-                modal.scroll = modal
-                    .scroll
-                    .saturating_add(MOUSE_SCROLL_LINES)
-                    .min(modal.max_scroll);
-            }
-            return;
-        }
-        if let Some(modal) = self.plan_modal.as_mut() {
-            if up {
-                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
-            } else {
-                modal.scroll = modal
-                    .scroll
-                    .saturating_add(MOUSE_SCROLL_LINES)
-                    .min(modal.max_scroll);
-            }
-            return;
-        }
-        if let Some(modal) = self.approval_modal.as_mut() {
-            if up {
-                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
-            } else {
-                modal.scroll = modal
-                    .scroll
-                    .saturating_add(MOUSE_SCROLL_LINES)
-                    .min(modal.max_scroll);
-            }
-            return;
-        }
-        if up {
-            self.scroll_up(MOUSE_SCROLL_LINES);
-        } else {
-            self.scroll_down(MOUSE_SCROLL_LINES);
         }
     }
 

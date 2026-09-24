@@ -1,4 +1,4 @@
-mod bash;
+pub(crate) mod bash;
 mod edit;
 mod read;
 mod search;
@@ -114,8 +114,8 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
     },
     ToolDefinition {
         name: "bash",
-        description: "Run a local shell command in the workspace root with timeout and output limits.",
-        parameters_schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute via bash -c."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional execution timeout in milliseconds."}},"required":["command"],"additionalProperties":false}"#,
+        description: "Run a local shell command in the workspace root (foreground or background) or inspect/kill background bash tasks.",
+        parameters_schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute via bash -c (required unless task_action is set)."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional execution timeout in milliseconds."},"run_in_background":{"type":"boolean","description":"When true, starts the command asynchronously and returns a task_id immediately."},"task_action":{"type":"string","enum":["list","status","output","kill"],"description":"Inspect or manage session-owned background bash tasks."},"task_id":{"type":"string","description":"Background task identifier returned when run_in_background=true."}},"additionalProperties":false}"#,
     },
     ToolDefinition {
         name: "todo_write",
@@ -164,6 +164,7 @@ pub(crate) struct PreparedCommand {
     pub(crate) command: String,
     pub(crate) timeout: Duration,
     pub(crate) max_output_bytes: usize,
+    pub(crate) run_in_background: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +234,7 @@ pub(crate) enum PreparedTool {
     Mutation(PreparedMutation),
     Command(PreparedCommand),
     TodoUpdate(Vec<TodoItem>),
+    BackgroundTaskOp(crate::bg_tasks::BgTaskOp),
 }
 
 pub(crate) async fn prepare_tool_call(

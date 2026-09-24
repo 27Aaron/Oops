@@ -79,6 +79,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_mode: SlashArgMode::None,
     },
     SlashCommandSpec {
+        name: "/tasks",
+        aliases: &[],
+        arg_hint: Some("[status|output|kill <id>]"),
+        description: "List, inspect, or kill background bash tasks",
+        arg_mode: SlashArgMode::Optional,
+    },
+    SlashCommandSpec {
         name: "/sessions",
         aliases: &["/resume"],
         arg_hint: None,
@@ -195,6 +202,10 @@ pub(super) enum SlashAction {
     Copy,
     Clear,
     Rewind,
+    Tasks {
+        action: String,
+        task_id: Option<String>,
+    },
     Sessions,
     SwitchModel {
         target: String,
@@ -232,6 +243,24 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
         "/clear" => SlashAction::Clear,
         "/exit" | "/quit" => SlashAction::Exit,
         "/rewind" => SlashAction::Rewind,
+        "/tasks" => match rest.as_slice() {
+            [] => SlashAction::Tasks {
+                action: "list".to_string(),
+                task_id: None,
+            },
+            [action, id]
+                if matches!(
+                    action.to_ascii_lowercase().as_str(),
+                    "status" | "output" | "kill"
+                ) =>
+            {
+                SlashAction::Tasks {
+                    action: action.to_ascii_lowercase(),
+                    task_id: Some((*id).to_string()),
+                }
+            }
+            _ => SlashAction::Invalid("Usage: /tasks [status|output|kill <task_id>]".to_string()),
+        },
         "/sessions" | "/resume" => SlashAction::Sessions,
         "/plan" => {
             let task = trimmed["/plan".len()..].trim();
@@ -434,6 +463,12 @@ impl AppState {
             SlashAction::Copy => self.handle_copy_slash(),
             SlashAction::Clear => vec![AppEffect::ClearSession],
             SlashAction::Rewind => vec![AppEffect::OpenRewindPicker],
+            SlashAction::Tasks { action, task_id } => {
+                vec![AppEffect::SendCommand(Command::BackgroundTaskAction {
+                    action,
+                    task_id,
+                })]
+            }
             SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
             SlashAction::SwitchModel { target, effort } => {
                 self.resolve_switch_model_effects(&target, effort)

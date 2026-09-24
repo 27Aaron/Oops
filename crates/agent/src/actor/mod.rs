@@ -1,5 +1,6 @@
 mod approval;
 mod compact;
+mod helpers;
 mod local_shell;
 pub(crate) mod rewind;
 mod turn;
@@ -16,8 +17,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::bg_tasks::{BackgroundTaskManager, BgTaskDone, BgTaskOp};
 use crate::checkpoint::CheckpointStore;
-use crate::journal::{CompletedTurn, SessionJournal, strip_provider_specific_signatures};
+use crate::journal::{CompletedTurn, SessionJournal};
 use crate::llm::{Message, Provider, ProviderEvent, ToolCallRequest};
 use crate::permission::PermissionGate;
 use crate::tools::{PendingAction, ToolOutcome};
@@ -112,6 +114,8 @@ pub(crate) struct SessionActor {
     pub(crate) provider_factory: Option<ProviderFactory>,
     pub(crate) journal: SessionJournal,
     pub(crate) checkpoints: CheckpointStore,
+    pub(crate) bg_tasks: BackgroundTaskManager,
+    pub(crate) bg_done_rx: mpsc::Receiver<BgTaskDone>,
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) replayed_items: Vec<HistoryItem>,
@@ -127,6 +131,11 @@ pub(crate) struct SessionActor {
 
 impl SessionActor {
     pub(crate) async fn run(mut self) {
+        self.run_inner().await;
+        self.bg_tasks.shutdown_all().await;
+    }
+
+    async fn run_inner(&mut self) {
         if !self
             .emit(Event::SessionStarted {
                 session_id: self.session_id.clone(),
@@ -194,7 +203,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::Streaming(step);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -327,7 +336,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::AwaitingApproval(pending);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -415,7 +424,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningTool(running);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -546,7 +555,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningToolBatch(batch);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -615,7 +624,7 @@ impl SessionActor {
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
                                     | Command::SwitchPermissionMode { .. }
-                                    | Command::Compact { .. } | Command::Rewind { .. }),
+                                    | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
                                 ) => {
                                     if !self.reject_compacting_command(&cmd).await {
                                         Self::abort_compaction(step).await;
@@ -676,7 +685,7 @@ impl SessionActor {
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
                                     | Command::SwitchPermissionMode { .. }
-                                    | Command::Compact { .. } | Command::Rewind { .. },
+                                    | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. },
                                 ) => {
                                     if !self
                                         .emit(Event::CommandRejected {
@@ -736,6 +745,20 @@ impl SessionActor {
                 None => {
                     tokio::select! {
                         () = self.cancel.cancelled() => break,
+                        Some(done) = self.bg_done_rx.recv() => {
+                            if !self
+                                .emit(Event::BackgroundTaskCompleted {
+                                    task_id: done.task_id,
+                                    command: done.command,
+                                    ok: done.ok,
+                                    exit_code: done.exit_code,
+                                    output_tail: done.output_tail,
+                                })
+                                .await
+                            {
+                                break;
+                            }
+                        }
                         maybe_cmd = self.cmd_rx.recv() => {
                             let Some(cmd) = maybe_cmd else {
                                 break;
@@ -864,126 +887,38 @@ impl SessionActor {
                 target_turn_id,
                 scope,
             } => self.handle_rewind(target_turn_id, scope).await,
+            Command::BackgroundTaskAction { action, task_id } => {
+                let op = match action.trim().to_ascii_lowercase().as_str() {
+                    "list" => Ok(BgTaskOp::List),
+                    "status" => task_id
+                        .filter(|s| !s.trim().is_empty())
+                        .map(BgTaskOp::Status)
+                        .ok_or_else(|| "task_id required for status".to_string()),
+                    "output" => task_id
+                        .filter(|s| !s.trim().is_empty())
+                        .map(BgTaskOp::Output)
+                        .ok_or_else(|| "task_id required for output".to_string()),
+                    "kill" => task_id
+                        .filter(|s| !s.trim().is_empty())
+                        .map(BgTaskOp::Kill)
+                        .ok_or_else(|| "task_id required for kill".to_string()),
+                    other => Err(format!("unknown background task action `{other}`")),
+                };
+                match op {
+                    Ok(op) => match self.bg_tasks.execute_op(op).await {
+                        Ok(message) => {
+                            if self.emit(Event::BackgroundTaskReport { message }).await {
+                                TurnStepOutcome::Finished
+                            } else {
+                                TurnStepOutcome::StopActor
+                            }
+                        }
+                        Err(reason) => self.reject_command(reason).await,
+                    },
+                    Err(reason) => self.reject_command(reason).await,
+                }
+            }
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
-        }
-    }
-
-    async fn apply_config_switch(&mut self, next_cfg: Config) -> TurnStepOutcome {
-        let next_provider_client = match self.provider_factory {
-            Some(factory) => match factory(&next_cfg) {
-                Ok(built) => Some(built),
-                Err(err) => return self.reject_command(err.to_string()).await,
-            },
-            None => None,
-        };
-        let previous_provider = self.config.config.provider;
-        let next_provider = next_cfg.provider;
-        let next_model = next_cfg.model.clone();
-        if let Err(err) = self
-            .journal
-            .append(JournalPayload::ConfigChanged {
-                provider: next_provider,
-                model: next_model.clone(),
-            })
-            .await
-        {
-            return self.reject_command(err.to_string()).await;
-        }
-        if let Some(built) = next_provider_client {
-            self.provider = built;
-        }
-        if next_provider != previous_provider {
-            strip_provider_specific_signatures(&mut self.active_turns);
-        }
-        let next_effort = next_cfg.reasoning_effort;
-        self.config.config = next_cfg;
-        if self
-            .emit(Event::ConfigUpdated {
-                provider: next_provider,
-                model: next_model,
-                reasoning_effort: next_effort,
-            })
-            .await
-        {
-            TurnStepOutcome::Finished
-        } else {
-            TurnStepOutcome::StopActor
-        }
-    }
-
-    async fn apply_reasoning_effort_switch(
-        &mut self,
-        effort: Option<ReasoningEffort>,
-    ) -> TurnStepOutcome {
-        if let Err(err) = self
-            .journal
-            .append(JournalPayload::ReasoningEffortChanged { effort })
-            .await
-        {
-            return self.reject_command(err.to_string()).await;
-        }
-        self.config.config.switch_reasoning_effort(effort);
-        if self
-            .emit(Event::ConfigUpdated {
-                provider: self.config.config.provider,
-                model: self.config.config.model.clone(),
-                reasoning_effort: effort,
-            })
-            .await
-        {
-            TurnStepOutcome::Finished
-        } else {
-            TurnStepOutcome::StopActor
-        }
-    }
-
-    async fn reject_command(&self, reason: String) -> TurnStepOutcome {
-        if self.emit(Event::CommandRejected { reason }).await {
-            TurnStepOutcome::Finished
-        } else {
-            TurnStepOutcome::StopActor
-        }
-    }
-
-    fn restore_pre_turn_context_tokens(&mut self) {
-        if let Some(baseline) = self.turn_baseline_context_tokens.take() {
-            self.latest_context_tokens = baseline;
-        }
-    }
-
-    async fn fail_turn(&mut self, turn_id: TurnId, reason: String) -> bool {
-        self.restore_pre_turn_context_tokens();
-        let emit_reason = match self
-            .journal
-            .append(JournalPayload::TurnFailed {
-                turn_id: turn_id.clone(),
-                reason: reason.clone(),
-            })
-            .await
-        {
-            Ok(_) => reason,
-            Err(err) => format!("{reason} (failed to persist turn failure: {err})"),
-        };
-        self.emit(Event::TurnFailed {
-            turn_id,
-            reason: emit_reason,
-        })
-        .await
-    }
-
-    async fn emit_turn_failed_only(&mut self, turn_id: TurnId, reason: String) -> TurnStepOutcome {
-        self.restore_pre_turn_context_tokens();
-        if self.emit(Event::TurnFailed { turn_id, reason }).await {
-            TurnStepOutcome::Finished
-        } else {
-            TurnStepOutcome::StopActor
-        }
-    }
-
-    async fn emit(&self, event: Event) -> bool {
-        tokio::select! {
-            () = self.cancel.cancelled() => false,
-            res = self.event_tx.send(event) => res.is_ok(),
         }
     }
 }

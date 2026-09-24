@@ -352,7 +352,9 @@ async fn run_headless_loop(
                     | Event::ConfigUpdated { .. }
                     | Event::PermissionModeUpdated { .. }
                     | Event::SessionRewound { .. }
-                    | Event::TodoListUpdated { .. } => {}
+                    | Event::TodoListUpdated { .. }
+                    | Event::BackgroundTaskCompleted { .. }
+                    | Event::BackgroundTaskReport { .. } => {}
                 }
             }
         }

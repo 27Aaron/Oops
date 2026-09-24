@@ -119,6 +119,8 @@ async fn compaction_error_empty_summary_and_journal_failure_roll_back_cleanly() 
         provider_factory: None,
         journal,
         checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
+        bg_tasks: crate::bg_tasks::BackgroundTaskManager::new(cancel.clone(), mpsc::channel(4).0),
+        bg_done_rx: mpsc::channel(4).1,
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),

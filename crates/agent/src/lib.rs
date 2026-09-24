@@ -1,4 +1,5 @@
 mod actor;
+mod bg_tasks;
 mod checkpoint;
 mod config;
 mod error;
@@ -14,6 +15,8 @@ mod workspace;
 mod tests_actor_contracts;
 #[cfg(test)]
 mod tests_bash;
+#[cfg(test)]
+mod tests_bg_tasks;
 #[cfg(test)]
 mod tests_checkpoint;
 #[cfg(test)]
@@ -247,6 +250,8 @@ impl AgentRuntime {
         let permissions = PermissionGate::new(effective_mode, &config.config.permissions);
 
         let checkpoints = CheckpointStore::open_sync(&sessions_dir, &session_id);
+        let (bg_done_tx, bg_done_rx) = mpsc::channel(16);
+        let bg_tasks = bg_tasks::BackgroundTaskManager::new(cancel.clone(), bg_done_tx);
         let actor = SessionActor {
             session_id: session_id.clone(),
             config,
@@ -258,6 +263,8 @@ impl AgentRuntime {
             provider_factory,
             journal,
             checkpoints,
+            bg_tasks,
+            bg_done_rx,
             compaction_summary,
             active_turns,
             replayed_items,

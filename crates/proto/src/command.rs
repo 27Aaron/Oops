@@ -74,6 +74,12 @@ pub enum Command {
         target_turn_id: TurnId,
         scope: RewindScope,
     },
+    /// Inspects or terminates session-owned background bash tasks (`list`, `status`, `output`, `kill`).
+    BackgroundTaskAction {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
 }
 
 #[cfg(test)]

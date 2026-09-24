@@ -535,9 +535,10 @@ impl SessionActor {
                         }
                         PreparedTool::Mutation(_)
                         | PreparedTool::Command(_)
-                        | PreparedTool::TodoUpdate(_) => {
+                        | PreparedTool::TodoUpdate(_)
+                        | PreparedTool::BackgroundTaskOp(_) => {
                             unreachable!(
-                                "read-only tools never prepare mutations, commands, or todo updates"
+                                "read-only tools never prepare mutations, commands, todo updates, or bg ops"
                             )
                         }
                     }
@@ -728,6 +729,41 @@ impl SessionActor {
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
                 }
+                PreparedTool::BackgroundTaskOp(op) => {
+                    if !self
+                        .emit(Event::ToolCallStarted {
+                            turn_id: ctx.turn_id.clone(),
+                            tool_call_id: call.id.clone(),
+                            tool: ToolKind::Bash,
+                            summary: format!("bash task op: {op:?}"),
+                        })
+                        .await
+                    {
+                        return TurnStepOutcome::StopActor;
+                    }
+                    let outcome = match self.bg_tasks.execute_op(op).await {
+                        Ok(output) => ToolOutcome { ok: true, output },
+                        Err(output) => ToolOutcome { ok: false, output },
+                    };
+                    match self
+                        .record_and_emit_tool_result(
+                            &ctx.turn_id,
+                            &call,
+                            ToolKind::Bash,
+                            outcome,
+                            &mut ctx.turn_messages,
+                        )
+                        .await
+                    {
+                        ToolRecordOutcome::Recorded => {}
+                        ToolRecordOutcome::JournalFailed(err) => {
+                            return self
+                                .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                .await;
+                        }
+                        ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+                    }
+                }
             }
         }
 
@@ -866,6 +902,9 @@ impl SessionActor {
             }
             Command::Compact { .. } => "cannot compact context while a turn is in progress",
             Command::Rewind { .. } => "cannot rewind session while a turn is in progress",
+            Command::BackgroundTaskAction { .. } => {
+                "cannot run background task action while a turn is in progress"
+            }
             Command::RunLocalShell { .. } => {
                 "cannot run local shell command while a turn is in progress"
             }
@@ -904,6 +943,9 @@ impl SessionActor {
             }
             Command::Rewind { .. } => {
                 "cannot rewind session while context compaction is in progress"
+            }
+            Command::BackgroundTaskAction { .. } => {
+                "cannot run background task action while context compaction is in progress"
             }
         };
         self.emit(Event::CommandRejected {

@@ -271,6 +271,19 @@ pub enum Event {
     TodoListUpdated {
         items: Vec<TodoItem>,
     },
+    /// Emitted when a background `bash` task finishes or is terminated.
+    BackgroundTaskCompleted {
+        task_id: String,
+        command: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        output_tail: String,
+    },
+    /// Emitted in response to a user-initiated `Command::BackgroundTaskAction`.
+    BackgroundTaskReport {
+        message: String,
+    },
 }
 
 #[cfg(test)]

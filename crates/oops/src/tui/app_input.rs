@@ -84,6 +84,48 @@ impl AppState {
         self.sync_completion_popup();
     }
 
+    pub(super) fn handle_mouse_scroll(&mut self, up: bool) {
+        const MOUSE_SCROLL_LINES: usize = 3;
+        if let Some(modal) = self.help_modal.as_mut() {
+            if up {
+                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+            } else {
+                modal.scroll = modal
+                    .scroll
+                    .saturating_add(MOUSE_SCROLL_LINES)
+                    .min(modal.max_scroll);
+            }
+            return;
+        }
+        if let Some(modal) = self.plan_modal.as_mut() {
+            if up {
+                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+            } else {
+                modal.scroll = modal
+                    .scroll
+                    .saturating_add(MOUSE_SCROLL_LINES)
+                    .min(modal.max_scroll);
+            }
+            return;
+        }
+        if let Some(modal) = self.approval_modal.as_mut() {
+            if up {
+                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+            } else {
+                modal.scroll = modal
+                    .scroll
+                    .saturating_add(MOUSE_SCROLL_LINES)
+                    .min(modal.max_scroll);
+            }
+            return;
+        }
+        if up {
+            self.scroll_up(MOUSE_SCROLL_LINES);
+        } else {
+            self.scroll_down(MOUSE_SCROLL_LINES);
+        }
+    }
+
     fn handle_ctrl_c(&mut self) -> Vec<AppEffect> {
         if self.help_modal.is_some() {
             self.help_modal = None;

@@ -321,6 +321,8 @@ async fn local_shell_journal_failure_rejects_without_emitting_completed() {
         provider_factory: None,
         journal,
         checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
+        bg_tasks: crate::bg_tasks::BackgroundTaskManager::new(cancel.clone(), mpsc::channel(4).0),
+        bg_done_rx: mpsc::channel(4).1,
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),
