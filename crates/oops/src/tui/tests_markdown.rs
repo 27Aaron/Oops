@@ -183,13 +183,80 @@ fn status_and_cost_commands_report_config_and_cumulative_usage() {
     assert!(status_text.contains("4000 in / 900 out"));
     assert!(status_text.contains("75% hit"));
 
-    // `/cost` alias emits the same status report
+    // Switch model mid-session and record usage on a second model, then check `/cost` breakdown.
+    app.apply_agent_event(Event::ConfigUpdated {
+        provider: ProviderKind::OpenaiResponses,
+        model: "gpt-5-mini".to_string(),
+        reasoning_effort: None,
+    });
+    app.apply_agent_event(Event::UsageUpdated {
+        turn_id: TurnId::parse("turn-2").unwrap(),
+        step_usage: TokenUsage {
+            input_tokens: 2_000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        session_usage: TokenUsage {
+            input_tokens: 6_000,
+            output_tokens: 1_400,
+            cache_read_tokens: 3_000,
+            cache_write_tokens: 400,
+        },
+    });
+
     type_str(&mut app, "/cost");
     let _ = app.handle_key(key(KeyCode::Enter));
     let Some(TranscriptItem::Notice(cost_text)) = app.transcript.last() else {
         panic!("expected /cost notice");
     };
-    assert_eq!(cost_text, &status_text);
+    assert!(cost_text.contains("Session Cost Breakdown:"));
+    assert!(cost_text.contains("anthropic:claude-sonnet-4"));
+    assert!(cost_text.contains("openai_responses:gpt-5-mini"));
+    assert!(cost_text.contains("Total"));
+    assert!(cost_text.contains('$'));
+
+    // `/model` supports `<provider>:<model> [effort]` and named profiles.
+    let mut profiles = std::collections::BTreeMap::new();
+    profiles.insert(
+        "fast".to_string(),
+        oops_proto::ResolvedModelProfile {
+            provider: Some(ProviderKind::OpenaiResponses),
+            model: "gpt-5-mini".to_string(),
+            reasoning_effort: Some(ReasoningEffort::Low),
+        },
+    );
+    app.set_model_profiles(profiles);
+
+    type_str(&mut app, "/model fast");
+    let fast_effects = app.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        fast_effects,
+        vec![
+            AppEffect::SendCommand(oops_proto::Command::SwitchProvider {
+                provider: ProviderKind::OpenaiResponses,
+                model: Some("gpt-5-mini".to_string()),
+            }),
+            AppEffect::SendCommand(oops_proto::Command::SwitchReasoningEffort {
+                effort: Some(ReasoningEffort::Low),
+            }),
+        ]
+    );
+
+    type_str(&mut app, "/model anthropic:claude-sonnet-4 high");
+    let cross_effects = app.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        cross_effects,
+        vec![
+            AppEffect::SendCommand(oops_proto::Command::SwitchProvider {
+                provider: ProviderKind::Anthropic,
+                model: Some("claude-sonnet-4".to_string()),
+            }),
+            AppEffect::SendCommand(oops_proto::Command::SwitchReasoningEffort {
+                effort: Some(ReasoningEffort::High),
+            }),
+        ]
+    );
 }
 
 #[test]

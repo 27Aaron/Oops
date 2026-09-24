@@ -5,6 +5,7 @@ mod event;
 mod id;
 mod journal;
 mod permission;
+mod pricing;
 
 pub use command::{ApprovalDecision, Command};
 pub use config::{
@@ -22,3 +23,4 @@ pub use journal::{
     JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, RecordedToolCall, ThinkingBlock,
 };
 pub use permission::{PermissionMode, PermissionRules};
+pub use pricing::{ModelPricing, ModelProfileLayer, ResolvedModelProfile, lookup_model_pricing};

@@ -2,8 +2,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use oops_proto::{
-    Config, ConfigLayer, PermissionMode, PermissionRules, ProtoError, ProviderKind,
-    ReasoningEffort, SecretString,
+    Config, ConfigLayer, PermissionMode, ProtoError, ProviderKind, ReasoningEffort, SecretString,
 };
 
 use crate::AgentError;
@@ -512,22 +511,18 @@ fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLaye
 
     Ok(ConfigLayer {
         provider,
-        base_url: None,
         model,
         fast_model,
-        api_key: None,
         timeout_secs,
         max_retries,
         max_tool_steps,
         max_response_bytes,
         bash_timeout_secs,
         bash_max_output_bytes,
-        system_prompt: None,
         reasoning_effort,
         auto_compact_tokens,
-        permission_mode: None,
-        permissions: PermissionRules::default(),
         providers,
+        ..ConfigLayer::default()
     })
 }
 

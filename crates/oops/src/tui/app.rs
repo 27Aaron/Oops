@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use oops_agent::SessionSummary;
 use oops_proto::{
-    ApprovalRequest, Command, Event, HistoryItem, PermissionMode, ProviderKind, ReasoningEffort,
-    SessionId, TokenUsage, ToolCallId, TurnId,
+    ApprovalRequest, Command, Event, HistoryItem, ModelPricing, PermissionMode, ProviderKind,
+    ReasoningEffort, ResolvedModelProfile, SessionId, TokenUsage, ToolCallId, TurnId,
 };
 
 use crate::tui::completion::{
@@ -13,8 +13,7 @@ use crate::tui::completion::{
     build_completion_popup,
 };
 use crate::tui::composer::{Composer, LineInput};
-use crate::tui::markdown::{ExtractedCodeBlock, extract_code_blocks};
-use crate::tui::slash::{SlashAction, help_text};
+use crate::tui::markdown::ExtractedCodeBlock;
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_APPROVAL_FEEDBACK_BYTES: usize = 1024;
@@ -113,6 +112,9 @@ pub(super) struct AppState {
     pub(super) retry_status: Option<String>,
     pub(super) latest_step_usage: Option<TokenUsage>,
     pub(super) session_usage: TokenUsage,
+    pub(super) per_model_usage: BTreeMap<(ProviderKind, String), TokenUsage>,
+    pub(super) model_profiles: BTreeMap<String, ResolvedModelProfile>,
+    pub(super) model_pricing: BTreeMap<String, ModelPricing>,
     pub(super) transcript: Vec<TranscriptItem>,
     pub(super) composer: Composer,
     pub(super) approval_modal: Option<ApprovalModal>,
@@ -177,6 +179,9 @@ impl AppState {
             retry_status: None,
             latest_step_usage: None,
             session_usage: TokenUsage::default(),
+            per_model_usage: BTreeMap::new(),
+            model_profiles: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
             transcript: Vec::new(),
             composer: Composer::default(),
             approval_modal: None,
@@ -207,6 +212,14 @@ impl AppState {
         self.sync_completion_popup();
     }
 
+    pub(super) fn set_model_profiles(&mut self, profiles: BTreeMap<String, ResolvedModelProfile>) {
+        self.model_profiles = profiles;
+    }
+
+    pub(super) fn set_model_pricing(&mut self, pricing: BTreeMap<String, ModelPricing>) {
+        self.model_pricing = pricing;
+    }
+
     pub(super) fn record_recent_model(&mut self, model: &str) {
         let trimmed = model.trim();
         if trimmed.is_empty() {
@@ -230,6 +243,7 @@ impl AppState {
         self.retry_status = None;
         self.latest_step_usage = None;
         self.session_usage = TokenUsage::default();
+        self.per_model_usage.clear();
         self.transcript.clear();
         self.approval_modal = None;
         self.sessions_modal = None;
@@ -556,6 +570,10 @@ impl AppState {
             } => {
                 self.latest_step_usage = Some(step_usage);
                 self.session_usage = session_usage;
+                self.per_model_usage
+                    .entry((self.provider, self.model.clone()))
+                    .or_default()
+                    .accumulate(step_usage);
             }
             Event::TurnCompleted {
                 turn_id,
@@ -860,131 +878,6 @@ impl AppState {
         let (_, summary, diff) = self.pending_approvals.remove(pos);
         Some((summary, diff))
     }
-
-    pub(super) fn handle_slash_action(&mut self, action: SlashAction) -> Vec<AppEffect> {
-        match action {
-            SlashAction::Help => {
-                self.push_notice(help_text());
-                Vec::new()
-            }
-            SlashAction::Status => {
-                self.push_notice(self.format_status_summary());
-                Vec::new()
-            }
-            SlashAction::Copy => self.handle_copy_slash(),
-            SlashAction::Clear => vec![AppEffect::ClearSession],
-            SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
-            SlashAction::SwitchModel(model) => {
-                vec![AppEffect::SendCommand(Command::SwitchModel { model })]
-            }
-            SlashAction::SwitchProvider { provider, model } => {
-                vec![AppEffect::SendCommand(Command::SwitchProvider {
-                    provider,
-                    model,
-                })]
-            }
-            SlashAction::SwitchEffort(effort) => {
-                vec![AppEffect::SendCommand(Command::SwitchReasoningEffort {
-                    effort,
-                })]
-            }
-            SlashAction::Compact(focus) => {
-                self.busy = true;
-                self.follow_tail = true;
-                vec![AppEffect::SendCommand(Command::Compact { focus })]
-            }
-            SlashAction::Invalid(msg) => {
-                self.push_error(msg);
-                Vec::new()
-            }
-        }
-    }
-    fn handle_copy_slash(&mut self) -> Vec<AppEffect> {
-        let Some(latest_reply) = self.transcript.iter().rev().find_map(|item| match item {
-            TranscriptItem::Assistant(text) if !text.trim().is_empty() => Some(text.clone()),
-            _ => None,
-        }) else {
-            self.push_notice(
-                "Nothing to copy yet (no assistant reply in this session).".to_string(),
-            );
-            return Vec::new();
-        };
-
-        let blocks = extract_code_blocks(&latest_reply);
-        if blocks.is_empty() {
-            return vec![AppEffect::CopyToClipboard {
-                label: "latest assistant reply".to_string(),
-                content: latest_reply,
-            }];
-        }
-
-        let mut entries = Vec::with_capacity(blocks.len() + 1);
-        let line_count = latest_reply.lines().count();
-        entries.push(ExtractedCodeBlock {
-            label: format!("Full assistant reply ({line_count} lines)"),
-            content: latest_reply,
-        });
-        entries.extend(blocks);
-        self.copy_modal = Some(CopyModal {
-            entries,
-            selected: 0,
-        });
-        Vec::new()
-    }
-
-    fn format_status_summary(&self) -> String {
-        let effort = self.reasoning_effort.map_or("off", ReasoningEffort::as_str);
-        let session_str = self
-            .session_id
-            .as_ref()
-            .map_or("starting", SessionId::as_str);
-        let yolo_str = if self.yolo { "enabled" } else { "disabled" };
-
-        let mut lines = vec![
-            format!("Provider / Model : {}:{}", self.provider_label, self.model),
-            format!("Reasoning Effort : {effort}"),
-            format!("Workspace        : {}", self.workspace_label),
-            format!("Session          : {session_str}"),
-            format!("Approval Bypass  : {yolo_str}"),
-        ];
-
-        if let Some(step) = self.latest_step_usage
-            && !step.is_empty()
-        {
-            let step_hit = cache_hit_pct(step.cache_read_tokens, step.input_tokens);
-            lines.push(format!(
-                "Latest Step      : {} ctx ({} in, {} out, {}% cache hit)",
-                step.context_tokens(),
-                step.input_tokens,
-                step.output_tokens,
-                step_hit
-            ));
-        }
-
-        if self.session_usage.is_empty() {
-            lines.push("Session Usage    : no model usage recorded yet".to_string());
-        } else {
-            let u = self.session_usage;
-            let hit = cache_hit_pct(u.cache_read_tokens, u.input_tokens);
-            lines.push(format!(
-                "Session Usage    : {} in / {} out (cache read: {}, cache write: {}, {}% hit)",
-                u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, hit
-            ));
-        }
-
-        lines.join("\n")
-    }
-}
-
-fn cache_hit_pct(cache_read: u64, input_tokens: u64) -> u64 {
-    if input_tokens == 0 {
-        return 0;
-    }
-    cache_read
-        .saturating_mul(100)
-        .checked_div(input_tokens)
-        .unwrap_or(0)
-        .min(100)
 }
 
 fn provider_display_name(provider: ProviderKind) -> &'static str {

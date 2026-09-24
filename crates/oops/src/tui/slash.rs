@@ -1,4 +1,8 @@
-use oops_proto::{ProviderKind, ReasoningEffort};
+use oops_proto::{Command, ProviderKind, ReasoningEffort};
+
+use crate::tui::app::{AppEffect, AppState, CopyModal, TranscriptItem};
+use crate::tui::markdown::{ExtractedCodeBlock, extract_code_blocks};
+use crate::tui::status::{format_cost_summary, format_status_summary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlashArgMode {
@@ -27,8 +31,8 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/model",
         aliases: &[],
-        arg_hint: Some("<name>"),
-        description: "Switch active model in place",
+        arg_hint: Some("<name|provider:model> [effort]"),
+        description: "Switch model, named profile, or provider:model in place",
         arg_mode: SlashArgMode::Required,
     },
     SlashCommandSpec {
@@ -54,9 +58,16 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/status",
-        aliases: &["/cost"],
+        aliases: &[],
         arg_hint: None,
         description: "Show active runtime settings and cumulative token/cache usage",
+        arg_mode: SlashArgMode::None,
+    },
+    SlashCommandSpec {
+        name: "/cost",
+        aliases: &[],
+        arg_hint: None,
+        description: "Show per-model token usage and estimated USD cost",
         arg_mode: SlashArgMode::None,
     },
     SlashCommandSpec {
@@ -140,10 +151,14 @@ pub(super) fn find_command_spec(cmd: &str) -> Option<&'static SlashCommandSpec> 
 pub(super) enum SlashAction {
     Help,
     Status,
+    Cost,
     Copy,
     Clear,
     Sessions,
-    SwitchModel(String),
+    SwitchModel {
+        target: String,
+        effort: Option<Option<ReasoningEffort>>,
+    },
     SwitchProvider {
         provider: ProviderKind,
         model: Option<String>,
@@ -166,7 +181,8 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
 
     Some(match cmd.as_str() {
         "/help" => SlashAction::Help,
-        "/status" | "/cost" => SlashAction::Status,
+        "/status" => SlashAction::Status,
+        "/cost" => SlashAction::Cost,
         "/copy" => SlashAction::Copy,
         "/clear" => SlashAction::Clear,
         "/sessions" | "/resume" => SlashAction::Sessions,
@@ -175,8 +191,25 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
             SlashAction::Compact((!focus.is_empty()).then(|| focus.to_string()))
         }
         "/model" => match rest.as_slice() {
-            [model] if !model.trim().is_empty() => SlashAction::SwitchModel((*model).to_string()),
-            _ => SlashAction::Invalid("Usage: /model <model-name>".to_string()),
+            [target] if !target.trim().is_empty() => SlashAction::SwitchModel {
+                target: (*target).to_string(),
+                effort: None,
+            },
+            [target, raw_effort] if !target.trim().is_empty() => {
+                match parse_effort_arg(raw_effort) {
+                    Ok(effort) => SlashAction::SwitchModel {
+                        target: (*target).to_string(),
+                        effort: Some(effort),
+                    },
+                    Err(_) => SlashAction::Invalid(
+                        "Usage: /model <model|profile|provider:model> [off|low|medium|high]"
+                            .to_string(),
+                    ),
+                }
+            }
+            _ => SlashAction::Invalid(
+                "Usage: /model <model|profile|provider:model> [off|low|medium|high]".to_string(),
+            ),
         },
         "/provider" => match rest.as_slice() {
             [raw_provider] => match ProviderKind::parse(raw_provider) {
@@ -206,15 +239,12 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
             ),
         },
         "/effort" => match rest.as_slice() {
-            [raw] => match raw.trim().to_ascii_lowercase().as_str() {
-                "off" | "none" => SlashAction::SwitchEffort(None),
-                other => match ReasoningEffort::parse(other) {
-                    Ok(effort) => SlashAction::SwitchEffort(Some(effort)),
-                    Err(_) => SlashAction::Invalid(
-                        "Unknown reasoning effort. Expected `off`, `low`, `medium`, or `high`."
-                            .to_string(),
-                    ),
-                },
+            [raw] => match parse_effort_arg(raw) {
+                Ok(effort) => SlashAction::SwitchEffort(effort),
+                Err(_) => SlashAction::Invalid(
+                    "Unknown reasoning effort. Expected `off`, `low`, `medium`, or `high`."
+                        .to_string(),
+                ),
             },
             _ => SlashAction::Invalid("Usage: /effort <off|low|medium|high>".to_string()),
         },
@@ -222,6 +252,13 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
             "Unknown command `{other}`. Run `/help` to list available commands."
         )),
     })
+}
+
+fn parse_effort_arg(raw: &str) -> Result<Option<ReasoningEffort>, ()> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok(None),
+        other => ReasoningEffort::parse(other).map(Some).map_err(|_| ()),
+    }
 }
 
 #[must_use]
@@ -248,4 +285,134 @@ pub(super) fn help_text() -> String {
         out.pop();
     }
     out
+}
+
+impl AppState {
+    pub(super) fn handle_slash_action(&mut self, action: SlashAction) -> Vec<AppEffect> {
+        match action {
+            SlashAction::Help => {
+                self.push_notice(help_text());
+                Vec::new()
+            }
+            SlashAction::Status => {
+                self.push_notice(format_status_summary(self));
+                Vec::new()
+            }
+            SlashAction::Cost => {
+                self.push_notice(format_cost_summary(self));
+                Vec::new()
+            }
+            SlashAction::Copy => self.handle_copy_slash(),
+            SlashAction::Clear => vec![AppEffect::ClearSession],
+            SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
+            SlashAction::SwitchModel { target, effort } => {
+                self.resolve_switch_model_effects(&target, effort)
+            }
+            SlashAction::SwitchProvider { provider, model } => {
+                vec![AppEffect::SendCommand(Command::SwitchProvider {
+                    provider,
+                    model,
+                })]
+            }
+            SlashAction::SwitchEffort(effort) => {
+                vec![AppEffect::SendCommand(Command::SwitchReasoningEffort {
+                    effort,
+                })]
+            }
+            SlashAction::Compact(focus) => {
+                self.busy = true;
+                self.follow_tail = true;
+                vec![AppEffect::SendCommand(Command::Compact { focus })]
+            }
+            SlashAction::Invalid(msg) => {
+                self.push_error(msg);
+                Vec::new()
+            }
+        }
+    }
+
+    fn handle_copy_slash(&mut self) -> Vec<AppEffect> {
+        let Some(latest_reply) = self.transcript.iter().rev().find_map(|item| match item {
+            TranscriptItem::Assistant(text) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        }) else {
+            self.push_notice(
+                "Nothing to copy yet (no assistant reply in this session).".to_string(),
+            );
+            return Vec::new();
+        };
+
+        let blocks = extract_code_blocks(&latest_reply);
+        if blocks.is_empty() {
+            return vec![AppEffect::CopyToClipboard {
+                label: "latest assistant reply".to_string(),
+                content: latest_reply,
+            }];
+        }
+
+        let mut entries = Vec::with_capacity(blocks.len() + 1);
+        let line_count = latest_reply.lines().count();
+        entries.push(ExtractedCodeBlock {
+            label: format!("Full assistant reply ({line_count} lines)"),
+            content: latest_reply,
+        });
+        entries.extend(blocks);
+        self.copy_modal = Some(CopyModal {
+            entries,
+            selected: 0,
+        });
+        Vec::new()
+    }
+
+    fn resolve_switch_model_effects(
+        &mut self,
+        target: &str,
+        explicit_effort: Option<Option<ReasoningEffort>>,
+    ) -> Vec<AppEffect> {
+        let mut effects = Vec::new();
+        let mut profile_effort: Option<Option<ReasoningEffort>> = None;
+
+        if let Some(profile) = self.model_profiles.get(target).cloned() {
+            if let Some(provider) = profile.provider {
+                effects.push(AppEffect::SendCommand(Command::SwitchProvider {
+                    provider,
+                    model: Some(profile.model),
+                }));
+            } else {
+                effects.push(AppEffect::SendCommand(Command::SwitchModel {
+                    model: profile.model,
+                }));
+            }
+            if profile.reasoning_effort.is_some() {
+                profile_effort = Some(profile.reasoning_effort);
+            }
+        } else if let Some((raw_provider, raw_model)) = target.split_once(':')
+            && let Ok(provider) = ProviderKind::parse(raw_provider)
+        {
+            let model = raw_model.trim();
+            if model.is_empty() {
+                self.push_error(
+                    "Usage: /model <model|profile|provider:model> [off|low|medium|high]"
+                        .to_string(),
+                );
+                return Vec::new();
+            }
+            effects.push(AppEffect::SendCommand(Command::SwitchProvider {
+                provider,
+                model: Some(model.to_string()),
+            }));
+        } else {
+            effects.push(AppEffect::SendCommand(Command::SwitchModel {
+                model: target.to_string(),
+            }));
+        }
+
+        if let Some(effort) = explicit_effort.or(profile_effort) {
+            effects.push(AppEffect::SendCommand(Command::SwitchReasoningEffort {
+                effort,
+            }));
+        }
+
+        effects
+    }
 }

@@ -3,7 +3,10 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{PermissionMode, PermissionRules, ProtoError};
+use crate::{
+    ModelPricing, ModelProfileLayer, PermissionMode, PermissionRules, ProtoError,
+    ResolvedModelProfile,
+};
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -168,6 +171,12 @@ pub struct ConfigLayer {
     pub permissions: PermissionRules,
     #[serde(default)]
     pub providers: BTreeMap<ProviderKind, ProviderProfileLayer>,
+    /// Named model profiles under `[model_profiles.<name>]` (e.g. `main`, `fast`).
+    #[serde(default)]
+    pub model_profiles: BTreeMap<String, ModelProfileLayer>,
+    /// Optional per-model USD-per-1M-token pricing overrides under `[model_pricing.<model>]`.
+    #[serde(default)]
+    pub model_pricing: BTreeMap<String, ModelPricing>,
 }
 
 /// Resolved per-provider profile retained for runtime switching.
@@ -211,6 +220,10 @@ pub struct Config {
     pub permissions: PermissionRules,
     /// Retained profiles keyed by provider for in-place switching.
     pub provider_profiles: BTreeMap<ProviderKind, ResolvedProviderProfile>,
+    /// Validated named model profiles (e.g. `main`, `fast`).
+    pub model_profiles: BTreeMap<String, ResolvedModelProfile>,
+    /// Custom per-model pricing overrides for `/cost` estimation.
+    pub model_pricing: BTreeMap<String, ModelPricing>,
 }
 
 impl Default for Config {
@@ -233,6 +246,8 @@ impl Default for Config {
             permission_mode: PermissionMode::default(),
             permissions: PermissionRules::default(),
             provider_profiles: default_provider_profiles(),
+            model_profiles: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
         }
     }
 }
@@ -366,6 +381,36 @@ impl Config {
                     entry.reasoning_effort = Some(reasoning_effort);
                 }
             }
+
+            for (name, profile) in &layer.model_profiles {
+                let key = name.trim();
+                let model = profile.model.trim();
+                if key.is_empty() || model.is_empty() {
+                    return Err(ProtoError::InvalidConfig {
+                        field: "model_profiles",
+                        reason: "profile name and model must not be empty",
+                    });
+                }
+                resolved.model_profiles.insert(
+                    key.to_string(),
+                    ResolvedModelProfile {
+                        provider: profile.provider,
+                        model: model.to_string(),
+                        reasoning_effort: profile.reasoning_effort,
+                    },
+                );
+            }
+
+            for (model_key, pricing) in &layer.model_pricing {
+                let key = model_key.trim();
+                if key.is_empty() {
+                    return Err(ProtoError::InvalidConfig {
+                        field: "model_pricing",
+                        reason: "model name key must not be empty",
+                    });
+                }
+                resolved.model_pricing.insert(key.to_string(), *pricing);
+            }
         }
 
         for profile in resolved.provider_profiles.values_mut() {
@@ -389,7 +434,13 @@ impl Config {
             .unwrap_or_else(|| default_provider_profile(active_provider));
         resolved.base_url = active_profile.base_url;
         resolved.model = active_profile.model;
-        resolved.fast_model = active_profile.fast_model;
+        resolved.fast_model = active_profile.fast_model.or_else(|| {
+            resolved
+                .model_profiles
+                .get("fast")
+                .filter(|p| p.provider.is_none() || p.provider == Some(active_provider))
+                .map(|p| p.model.clone())
+        });
         resolved.api_key = active_profile.api_key;
         resolved.reasoning_effort = active_profile.reasoning_effort;
 

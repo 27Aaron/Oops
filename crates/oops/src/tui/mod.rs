@@ -8,6 +8,7 @@ mod keymap;
 mod markdown;
 mod modals;
 mod slash;
+mod status;
 mod transcript;
 mod ui;
 
@@ -244,6 +245,8 @@ pub(crate) async fn run(
     );
     app.reasoning_effort = config.config.reasoning_effort;
     app.permission_mode = config.config.permission_mode;
+    app.set_model_profiles(config.config.model_profiles.clone());
+    app.set_model_pricing(config.config.model_pricing.clone());
     app.set_provider_profiles(
         config
             .config

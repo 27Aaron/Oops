@@ -406,3 +406,183 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
         std::fs::read_to_string(journal_path(sessions.path(), &busy_id)).expect("busy journal");
     assert!(!busy_raw.contains("\"type\":\"config_changed\""));
 }
+
+#[tokio::test]
+async fn cross_provider_switch_reencodes_history_without_incompatible_thinking_signatures() {
+    let ant_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"private chain\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-ant-only-xyz\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer from ant\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let oai_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"seamless followup\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+    let server = tokio::spawn(async move {
+        for resp in [ant_sse, oai_sse] {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_len = 0usize;
+            let mut hdr_end = None;
+            while let Ok(n) = socket.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if hdr_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    hdr_end = Some(pos + 4);
+                    for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = hdr_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            captured_clone
+                .lock()
+                .expect("lock")
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            let _ = socket.write_all(&resp).await;
+            let _ = socket.flush().await;
+        }
+    });
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        ProviderKind::Anthropic,
+        ProviderProfileLayer {
+            base_url: Some(format!("http://{addr}/anthropic/v1")),
+            model: Some("claude-sonnet-4".to_string()),
+            fast_model: None,
+            api_key: Some(SecretString::new("sk-ant-test").expect("secret")),
+            reasoning_effort: None,
+        },
+    );
+    providers.insert(
+        ProviderKind::OpenaiResponses,
+        ProviderProfileLayer {
+            base_url: Some(format!("http://{addr}/openai/v1")),
+            model: Some("gpt-5".to_string()),
+            fast_model: None,
+            api_key: Some(SecretString::new("sk-oai-test").expect("secret")),
+            reasoning_effort: None,
+        },
+    );
+    let cfg = Config::resolve([ConfigLayer {
+        provider: Some(ProviderKind::Anthropic),
+        max_retries: Some(0),
+        providers,
+        ..ConfigLayer::default()
+    }])
+    .expect("resolve");
+
+    let mut handle = AgentRuntime::start_session(SessionConfig {
+        workspace_root: ws.path().to_path_buf(),
+        additional_dirs: Vec::new(),
+        yolo: true,
+        config: cfg,
+        cli_overrides: CliOverrides::default(),
+        sessions_dir: Some(sessions.path().to_path_buf()),
+        resume_session: None,
+        global_instructions_path: None,
+    })
+    .await
+    .expect("start session");
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn one".to_string(),
+        })
+        .await
+        .expect("send turn 1");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    handle
+        .send(Command::SwitchProvider {
+            provider: ProviderKind::OpenaiResponses,
+            model: Some("gpt-5".to_string()),
+        })
+        .await
+        .expect("switch provider");
+    assert!(matches!(
+        handle.next_event().await,
+        Some(Event::ConfigUpdated {
+            provider: ProviderKind::OpenaiResponses,
+            ..
+        })
+    ));
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn two".to_string(),
+        })
+        .await
+        .expect("send turn 2");
+    let mut second_text = String::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::TextDelta { delta, .. } => second_text.push_str(&delta),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("turn 2 failed: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+    server.await.expect("server");
+
+    assert_eq!(second_text, "seamless followup");
+    let reqs = captured.lock().expect("lock");
+    assert_eq!(reqs.len(), 2);
+    // OpenAI Responses payload preserves prior assistant text while omitting Anthropic thinking signature.
+    assert!(reqs[1].contains("answer from ant"));
+    assert!(!reqs[1].contains("sig-ant-only-xyz"));
+    assert!(!reqs[1].contains("private chain"));
+}
