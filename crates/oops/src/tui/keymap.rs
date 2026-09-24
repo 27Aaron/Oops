@@ -15,6 +15,20 @@ pub(super) enum SessionsModalAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanApprovalAction {
+    ApproveDefault,
+    ApproveAcceptEdits,
+    EnterRevise,
+    Close,
+    ScrollUp,
+    ScrollDown,
+    PageUp,
+    PageDown,
+    ScrollTop,
+    ScrollBottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ApprovalAction {
     AllowOnce,
     AllowSession,
@@ -195,6 +209,26 @@ pub(super) fn resolve_approval_feedback_key(key: KeyEvent) -> Option<ApprovalFee
         KeyCode::Char(ch) if !ctrl && !alt && !super_key && !ch.is_control() => {
             Some(ApprovalFeedbackAction::InsertChar(ch))
         }
+        _ => None,
+    }
+}
+
+#[must_use]
+pub(super) fn resolve_plan_approval_key(key: KeyEvent) -> Option<PlanApprovalAction> {
+    let plain = is_plain(key.modifiers);
+    match key.code {
+        KeyCode::Char('a' | 'A' | 'y' | 'Y') if plain => Some(PlanApprovalAction::ApproveDefault),
+        KeyCode::Char('e' | 'E') if plain => Some(PlanApprovalAction::ApproveAcceptEdits),
+        KeyCode::Char('r' | 'R') if plain => Some(PlanApprovalAction::EnterRevise),
+        KeyCode::Char('q' | 'Q' | 'c' | 'C') | KeyCode::Esc if plain => {
+            Some(PlanApprovalAction::Close)
+        }
+        KeyCode::Up => Some(PlanApprovalAction::ScrollUp),
+        KeyCode::Down => Some(PlanApprovalAction::ScrollDown),
+        KeyCode::PageUp => Some(PlanApprovalAction::PageUp),
+        KeyCode::PageDown => Some(PlanApprovalAction::PageDown),
+        KeyCode::Home => Some(PlanApprovalAction::ScrollTop),
+        KeyCode::End => Some(PlanApprovalAction::ScrollBottom),
         _ => None,
     }
 }

@@ -5,8 +5,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::app::{ApprovalModal, CopyModal, HelpModal, SessionsModal};
+use crate::tui::app::{ApprovalModal, CopyModal, HelpModal, PlanApprovalModal, SessionsModal};
 use crate::tui::completion::CompletionPopup;
+use crate::tui::markdown::render_markdown_lines;
 use crate::tui::slash::{SHORTCUT_HELP_ROWS, SLASH_COMMANDS};
 use crate::tui::ui::{strip_ansi_escapes, style_diff_line, wrap_styled_lines};
 
@@ -187,6 +188,130 @@ pub(super) fn render_approval_modal(
         ]))
     };
     frame.render_widget(actions, sections[2]);
+}
+
+pub(super) fn render_plan_approval_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &mut PlanApprovalModal,
+) {
+    let popup_w = (area.width.saturating_mul(85) / 100)
+        .max(30)
+        .min(area.width.saturating_sub(2).max(1));
+    let popup_h = (area.height.saturating_mul(75) / 100)
+        .max(8)
+        .min(area.height.saturating_sub(2).max(1));
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let popup_area = Rect::new(x, y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_area);
+
+    let border_style = Style::default().fg(Color::Cyan);
+    let inner = Block::default().borders(Borders::ALL).inner(popup_area);
+    if inner.width == 0 || inner.height < 2 {
+        let block = Block::default()
+            .title(" Plan Ready ")
+            .borders(Borders::ALL)
+            .border_style(border_style);
+        frame.render_widget(block, popup_area);
+        return;
+    }
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
+    let body_lines = render_markdown_lines(&modal.plan_text);
+    let wrapped_body = wrap_styled_lines(body_lines, sections[0].width as usize);
+    let total_rows = wrapped_body.len();
+    let visible_rows = sections[0].height as usize;
+    modal.max_scroll = total_rows.saturating_sub(visible_rows);
+    if modal.scroll > modal.max_scroll {
+        modal.scroll = modal.max_scroll;
+    }
+
+    let title = if modal.max_scroll > 0 && visible_rows > 0 {
+        let start = modal.scroll.saturating_add(1).min(total_rows);
+        let end = modal.scroll.saturating_add(visible_rows).min(total_rows);
+        format!(" Plan Ready ({start}-{end}/{total_rows} ↑/↓) ")
+    } else {
+        " Plan Ready — Review & Approve ".to_string()
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    frame.render_widget(block, popup_area);
+
+    let visible_body: Vec<Line<'_>> = wrapped_body
+        .into_iter()
+        .skip(modal.scroll)
+        .take(visible_rows)
+        .collect();
+    frame.render_widget(Paragraph::new(visible_body), sections[0]);
+
+    let actions = if modal.feedback_mode {
+        let prefix = "Revise plan: ";
+        let hint = " (Enter send / Esc back)";
+        let total_w = sections[1].width as usize;
+        let show_hint = total_w >= prefix.len() + hint.len() + 6;
+        let reserved = prefix.len() + if show_hint { hint.len() } else { 0 };
+        let avail = total_w.saturating_sub(reserved);
+        let raw_text = modal.feedback_input.text();
+        let cursor_byte = modal.feedback_input.cursor_byte().min(raw_text.len());
+        let (before_cursor, after_cursor) =
+            slice_line_input_window(raw_text, cursor_byte, avail.saturating_sub(1));
+
+        let mut spans = vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(before_cursor, Style::default().fg(Color::White)),
+            Span::styled(
+                "▏",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(after_cursor, Style::default().fg(Color::White)),
+        ];
+        if show_hint {
+            spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+        }
+        Paragraph::new(Line::from(spans))
+    } else {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "[a]",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Approve (default)  "),
+            Span::styled(
+                "[e]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Approve (accept-edits)  "),
+            Span::styled(
+                "[r]",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Revise  "),
+            Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
+            Span::raw(" Stay in plan"),
+        ]))
+    };
+    frame.render_widget(actions, sections[1]);
 }
 
 pub(super) fn render_sessions_modal(

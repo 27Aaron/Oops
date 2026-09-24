@@ -26,6 +26,8 @@ mod tests_local_shell;
 #[cfg(test)]
 mod tests_mentions;
 #[cfg(test)]
+mod tests_plan_mode;
+#[cfg(test)]
 mod tests_resume;
 #[cfg(test)]
 mod tests_search;

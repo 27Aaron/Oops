@@ -711,3 +711,92 @@ fn m1_slash_commands_cover_mode_permissions_exit_status_sources_and_typo_suggest
         Some(TranscriptItem::Error(msg)) if msg.contains("Did you mean `/status`")
     ));
 }
+
+#[test]
+fn plan_command_and_plan_approval_modal_approve_and_revise_flows() {
+    use crate::tui::app::AppEffect;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use oops_proto::{Command, PermissionMode, TurnId};
+
+    let mut app = AppState::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4".to_string(),
+        Path::new("/tmp/oops-plan-modal"),
+        false,
+    );
+
+    // `/plan <task>` switches to Plan mode and dispatches prompt.
+    let effects = app.dispatch_prompt("/plan design caching layer".to_string());
+    assert_eq!(
+        effects,
+        vec![
+            AppEffect::SendCommand(Command::SwitchPermissionMode {
+                mode: PermissionMode::Plan,
+            }),
+            AppEffect::SendCommand(Command::SubmitPrompt {
+                prompt: "design caching layer".to_string(),
+            }),
+        ]
+    );
+    app.apply_agent_event(Event::PermissionModeUpdated {
+        mode: PermissionMode::Plan,
+    });
+    let turn1 = TurnId::parse("turn-plan-1").unwrap();
+    app.apply_agent_event(Event::TurnStarted {
+        turn_id: turn1.clone(),
+    });
+    app.apply_agent_event(Event::TextDelta {
+        turn_id: turn1.clone(),
+        delta: "## Implementation Plan\n1. Add cache module".to_string(),
+    });
+    app.apply_agent_event(Event::TurnCompleted {
+        turn_id: turn1,
+        auto_compacting: false,
+    });
+    assert!(app.plan_modal.is_some());
+
+    // `[e]` approves and switches to accept-edits, dispatching execution prompt.
+    let exec_effects = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(app.plan_modal.is_none());
+    assert_eq!(exec_effects.len(), 2);
+    assert_eq!(
+        exec_effects[0],
+        AppEffect::SendCommand(Command::SwitchPermissionMode {
+            mode: PermissionMode::AcceptEdits,
+        })
+    );
+    assert!(matches!(
+        &exec_effects[1],
+        AppEffect::SendCommand(Command::SubmitPrompt { prompt }) if prompt.contains("Plan approved")
+    ));
+
+    // Revise flow: pressing `r`, typing feedback, and pressing Enter stays in plan mode.
+    app.permission_mode = PermissionMode::Plan;
+    app.busy = false;
+    let turn2 = TurnId::parse("turn-plan-2").unwrap();
+    app.apply_agent_event(Event::TurnStarted {
+        turn_id: turn2.clone(),
+    });
+    app.apply_agent_event(Event::TextDelta {
+        turn_id: turn2.clone(),
+        delta: "## Plan v2".to_string(),
+    });
+    app.apply_agent_event(Event::TurnCompleted {
+        turn_id: turn2,
+        auto_compacting: false,
+    });
+    assert!(app.plan_modal.is_some());
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            .is_empty()
+    );
+    app.handle_paste("add unit tests");
+    let revise_effects = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.plan_modal.is_none());
+    assert_eq!(
+        revise_effects,
+        vec![AppEffect::SendCommand(Command::SubmitPrompt {
+            prompt: "Please revise the plan: add unit tests".to_string(),
+        })]
+    );
+}

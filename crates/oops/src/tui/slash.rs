@@ -50,6 +50,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_mode: SlashArgMode::Required,
     },
     SlashCommandSpec {
+        name: "/plan",
+        aliases: &[],
+        arg_hint: Some("[task]"),
+        description: "Enter read-only Plan Mode and optionally plan a task",
+        arg_mode: SlashArgMode::Optional,
+    },
+    SlashCommandSpec {
         name: "/mode",
         aliases: &[],
         arg_hint: Some("[plan|default|accept-edits|bypass]"),
@@ -189,6 +196,7 @@ pub(super) enum SlashAction {
         model: Option<String>,
     },
     SwitchEffort(Option<ReasoningEffort>),
+    Plan(Option<String>),
     SwitchMode(Option<PermissionMode>),
     Permissions(Option<(String, String)>),
     Compact(Option<String>),
@@ -215,6 +223,10 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
         "/clear" => SlashAction::Clear,
         "/exit" | "/quit" => SlashAction::Exit,
         "/sessions" | "/resume" => SlashAction::Sessions,
+        "/plan" => {
+            let task = trimmed["/plan".len()..].trim();
+            SlashAction::Plan((!task.is_empty()).then(|| task.to_string()))
+        }
         "/mode" => match rest.as_slice() {
             [] => SlashAction::SwitchMode(None),
             [raw_mode] => match PermissionMode::parse(raw_mode) {
@@ -425,6 +437,15 @@ impl AppState {
                 vec![AppEffect::SendCommand(Command::SwitchReasoningEffort {
                     effort,
                 })]
+            }
+            SlashAction::Plan(task) => {
+                let mut effects = vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+                    mode: PermissionMode::Plan,
+                })];
+                if let Some(prompt) = task {
+                    effects.extend(self.dispatch_prompt(prompt));
+                }
+                effects
             }
             SlashAction::SwitchMode(Some(mode)) => {
                 vec![AppEffect::SendCommand(Command::SwitchPermissionMode {

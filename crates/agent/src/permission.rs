@@ -387,6 +387,10 @@ impl PermissionGate {
         }
     }
 
+    pub(crate) fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
     pub(crate) fn set_mode(&mut self, mode: PermissionMode) {
         self.mode = mode;
     }

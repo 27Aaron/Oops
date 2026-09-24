@@ -1,13 +1,13 @@
 use crossterm::event::KeyEvent;
-use oops_proto::{ApprovalDecision, Command};
+use oops_proto::{ApprovalDecision, Command, PermissionMode};
 
 use crate::tui::app::{AppEffect, AppState, HelpModal, MAX_QUEUED_PROMPTS};
 use crate::tui::composer::ManualStashOutcome;
 use crate::tui::keymap::{
     ApprovalAction, ApprovalFeedbackAction, CompletionPopupAction, ComposerAction, GlobalAction,
-    HelpModalAction, SessionsModalAction, resolve_approval_feedback_key, resolve_approval_key,
-    resolve_completion_popup_key, resolve_composer_key, resolve_global_key, resolve_help_modal_key,
-    resolve_sessions_modal_key,
+    HelpModalAction, PlanApprovalAction, SessionsModalAction, resolve_approval_feedback_key,
+    resolve_approval_key, resolve_completion_popup_key, resolve_composer_key, resolve_global_key,
+    resolve_help_modal_key, resolve_plan_approval_key, resolve_sessions_modal_key,
 };
 
 impl AppState {
@@ -38,6 +38,10 @@ impl AppState {
             return self.handle_approval_modal_key(key);
         }
 
+        if self.plan_modal.is_some() {
+            return self.handle_plan_modal_key(key);
+        }
+
         if self.completion_popup.is_some()
             && let Some(effects) = self.try_handle_completion_popup_key(key)
         {
@@ -53,6 +57,12 @@ impl AppState {
             return;
         }
         if let Some(modal) = &mut self.approval_modal {
+            if modal.feedback_mode {
+                modal.feedback_input.insert_sanitized_paste(text);
+            }
+            return;
+        }
+        if let Some(modal) = &mut self.plan_modal {
             if modal.feedback_mode {
                 modal.feedback_input.insert_sanitized_paste(text);
             }
@@ -76,6 +86,10 @@ impl AppState {
         }
         if self.sessions_modal.is_some() {
             self.sessions_modal = None;
+            return Vec::new();
+        }
+        if self.plan_modal.is_some() {
+            self.plan_modal = None;
             return Vec::new();
         }
         if self.busy || self.approval_modal.is_some() {
@@ -183,6 +197,83 @@ impl AppState {
                 }
                 self.sessions_modal = None;
             }
+        }
+        Vec::new()
+    }
+
+    fn handle_plan_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
+        let Some(modal) = &mut self.plan_modal else {
+            return Vec::new();
+        };
+        if modal.feedback_mode {
+            let Some(action) = resolve_approval_feedback_key(key) else {
+                return Vec::new();
+            };
+            match action {
+                ApprovalFeedbackAction::Cancel => modal.feedback_mode = false,
+                ApprovalFeedbackAction::Submit => {
+                    let trimmed = modal.feedback_input.text().trim().to_string();
+                    self.plan_modal = None;
+                    if trimmed.is_empty() {
+                        return Vec::new();
+                    }
+                    return self.dispatch_prompt(format!("Please revise the plan: {trimmed}"));
+                }
+                ApprovalFeedbackAction::MoveLeft => modal.feedback_input.move_left(),
+                ApprovalFeedbackAction::MoveRight => modal.feedback_input.move_right(),
+                ApprovalFeedbackAction::MoveWordLeft => modal.feedback_input.move_word_left(),
+                ApprovalFeedbackAction::MoveWordRight => modal.feedback_input.move_word_right(),
+                ApprovalFeedbackAction::MoveLineStart => modal.feedback_input.move_start(),
+                ApprovalFeedbackAction::MoveLineEnd => modal.feedback_input.move_end(),
+                ApprovalFeedbackAction::Backspace => modal.feedback_input.backspace(),
+                ApprovalFeedbackAction::Delete => modal.feedback_input.delete(),
+                ApprovalFeedbackAction::DeleteWordBack => modal.feedback_input.delete_word_back(),
+                ApprovalFeedbackAction::DeleteWordForward => {
+                    modal.feedback_input.delete_word_forward();
+                }
+                ApprovalFeedbackAction::DeleteToLineStart => modal.feedback_input.delete_to_start(),
+                ApprovalFeedbackAction::DeleteToLineEnd => modal.feedback_input.delete_to_end(),
+                ApprovalFeedbackAction::InsertChar(ch) => modal.feedback_input.insert_char(ch),
+            }
+            return Vec::new();
+        }
+
+        let Some(action) = resolve_plan_approval_key(key) else {
+            return Vec::new();
+        };
+        match action {
+            PlanApprovalAction::ApproveDefault => {
+                self.plan_modal = None;
+                let mut effects = vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+                    mode: PermissionMode::Default,
+                })];
+                effects.extend(self.dispatch_prompt(
+                    "Plan approved. Proceed with implementing the confirmed plan.".to_string(),
+                ));
+                return effects;
+            }
+            PlanApprovalAction::ApproveAcceptEdits => {
+                self.plan_modal = None;
+                let mut effects = vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+                    mode: PermissionMode::AcceptEdits,
+                })];
+                effects.extend(self.dispatch_prompt(
+                    "Plan approved. Proceed with implementing the confirmed plan.".to_string(),
+                ));
+                return effects;
+            }
+            PlanApprovalAction::EnterRevise => modal.feedback_mode = true,
+            PlanApprovalAction::Close => self.plan_modal = None,
+            PlanApprovalAction::ScrollUp => modal.scroll = modal.scroll.saturating_sub(1),
+            PlanApprovalAction::ScrollDown => {
+                modal.scroll = modal.scroll.saturating_add(1).min(modal.max_scroll);
+            }
+            PlanApprovalAction::PageUp => modal.scroll = modal.scroll.saturating_sub(8),
+            PlanApprovalAction::PageDown => {
+                modal.scroll = modal.scroll.saturating_add(8).min(modal.max_scroll);
+            }
+            PlanApprovalAction::ScrollTop => modal.scroll = 0,
+            PlanApprovalAction::ScrollBottom => modal.scroll = modal.max_scroll,
         }
         Vec::new()
     }

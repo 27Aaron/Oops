@@ -751,7 +751,16 @@ impl SessionActor {
 
     pub(super) fn spawn_model_step(&self, turn_messages: &[Message]) -> StreamingStep {
         let mut messages = self.outbound_history_messages();
+        let turn_start = messages.len();
         messages.extend_from_slice(turn_messages);
+
+        if self.permissions.mode() == oops_proto::PermissionMode::Plan
+            && let Some(Message::User { content }) = messages.get_mut(turn_start)
+        {
+            content.push_str(
+                "\n\n<runtime_mode mode=\"plan\">\nPlan mode is active (read-only). Research the codebase thoroughly using read-only tools and present a structured implementation plan covering:\n1. Goal\n2. Scope & affected files\n3. Key design decisions\n4. Verification steps\nDo not attempt file edits or mutating shell commands until the user approves the plan.\n</runtime_mode>",
+            );
+        }
 
         let request = CompletionRequest {
             model: self.config.config.model.clone(),

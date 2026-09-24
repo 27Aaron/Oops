@@ -99,6 +99,15 @@ pub(super) struct ApprovalModal {
     pub(super) feedback_input: LineInput,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlanApprovalModal {
+    pub(super) plan_text: String,
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
+    pub(super) feedback_mode: bool,
+    pub(super) feedback_input: LineInput,
+}
+
 #[derive(Debug)]
 pub(super) struct AppState {
     pub(super) provider: ProviderKind,
@@ -125,6 +134,7 @@ pub(super) struct AppState {
     pub(super) transcript: Vec<TranscriptItem>,
     pub(super) composer: Composer,
     pub(super) approval_modal: Option<ApprovalModal>,
+    pub(super) plan_modal: Option<PlanApprovalModal>,
     pub(super) sessions_modal: Option<SessionsModal>,
     pub(super) help_modal: Option<HelpModal>,
     pub(super) copy_modal: Option<CopyModal>,
@@ -196,6 +206,7 @@ impl AppState {
             transcript: Vec::new(),
             composer: Composer::default(),
             approval_modal: None,
+            plan_modal: None,
             sessions_modal: None,
             help_modal: None,
             copy_modal: None,
@@ -257,6 +268,7 @@ impl AppState {
         self.per_model_usage.clear();
         self.transcript.clear();
         self.approval_modal = None;
+        self.plan_modal = None;
         self.sessions_modal = None;
         self.help_modal = None;
         self.copy_modal = None;
@@ -615,6 +627,19 @@ impl AppState {
                     self.retry_status = None;
                     self.approval_modal = None;
                     self.pending_approvals.clear();
+                    if !auto_compacting
+                        && self.permission_mode == PermissionMode::Plan
+                        && let Some(TranscriptItem::Assistant(plan_text)) = self.transcript.last()
+                        && !plan_text.trim().is_empty()
+                    {
+                        self.plan_modal = Some(PlanApprovalModal {
+                            plan_text: plan_text.clone(),
+                            scroll: 0,
+                            max_scroll: 0,
+                            feedback_mode: false,
+                            feedback_input: LineInput::new(MAX_APPROVAL_FEEDBACK_BYTES),
+                        });
+                    }
                     if !auto_compacting && !self.queue_paused && !self.queued_prompts.is_empty() {
                         self.pending_queue_dispatch = true;
                     }
@@ -893,6 +918,17 @@ impl AppState {
     pub(super) fn handle_mouse_scroll(&mut self, up: bool) {
         const MOUSE_SCROLL_LINES: usize = 3;
         if let Some(modal) = self.help_modal.as_mut() {
+            if up {
+                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+            } else {
+                modal.scroll = modal
+                    .scroll
+                    .saturating_add(MOUSE_SCROLL_LINES)
+                    .min(modal.max_scroll);
+            }
+            return;
+        }
+        if let Some(modal) = self.plan_modal.as_mut() {
             if up {
                 modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
             } else {
