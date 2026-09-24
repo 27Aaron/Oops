@@ -412,6 +412,10 @@ fn panic_terminal_restore_emits_disable_paste_leave_alt_screen_and_show_cursor()
     write_terminal_restore(&mut buf).expect("write restore sequence");
     let seq = String::from_utf8(buf).expect("valid utf8 escape sequences");
     assert!(
+        seq.contains("\x1b[?1000l"),
+        "expected DisableMouseCapture in {seq:?}"
+    );
+    assert!(
         seq.contains("\x1b[?2004l"),
         "expected DisableBracketedPaste in {seq:?}"
     );

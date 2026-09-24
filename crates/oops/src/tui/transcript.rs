@@ -76,6 +76,7 @@ pub(super) fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> 
                 diff_preview,
                 output,
                 status,
+                duration_ms,
                 expanded,
                 ..
             } => {
@@ -85,7 +86,7 @@ pub(super) fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> 
                     ToolStatus::Succeeded => ("[ok] ", Color::Green),
                     ToolStatus::Failed => ("[err] ", Color::Red),
                 };
-                lines.push(Line::from(vec![
+                let mut header = vec![
                     Span::styled(arrow, Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         badge,
@@ -97,7 +98,14 @@ pub(super) fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> 
                         strip_ansi_escapes(summary),
                         Style::default().fg(Color::White),
                     ),
-                ]));
+                ];
+                if let Some(ms) = duration_ms {
+                    header.push(Span::styled(
+                        format!(" ({})", format_elapsed_ms(*ms)),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                lines.push(Line::from(header));
 
                 if *expanded {
                     if let Some(diff) = diff_preview {
@@ -277,6 +285,17 @@ fn push_running_tail<'a>(lines: &mut Vec<Line<'a>>, output: &'a str) {
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
+    }
+}
+
+pub(super) fn format_elapsed_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m{}s", secs / 60, secs % 60)
     }
 }
 

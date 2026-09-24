@@ -377,3 +377,98 @@ fn bell_triggers_on_approval_and_long_turns_only() {
     });
     assert!(app.take_pending_bell());
 }
+
+#[test]
+fn markdown_renders_tables_and_syntax_highlighted_code_blocks() {
+    let md = concat!(
+        "| Tool | Status |\n",
+        "| --- | --- |\n",
+        "| `read` | ok |\n\n",
+        "```rust\n",
+        "pub fn add(a: u32) -> u32 { // sum\n",
+        "    let msg = \"hi\";\n",
+        "    42\n",
+        "}\n",
+        "```"
+    );
+    let lines = render_markdown_lines(md);
+    let plain: Vec<String> = lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    assert!(plain.iter().any(|l| l.contains("Tool") && l.contains("│")));
+    assert!(plain.iter().any(|l| l.contains("─┼─")));
+    assert!(plain.iter().any(|l| l.contains("read") && l.contains("ok")));
+
+    // Fenced code line highlights keyword `pub`/`fn` in magenta and `// sum` comment in dark gray.
+    let fn_line = lines
+        .iter()
+        .find(|l| l.spans.iter().any(|s| s.content == "pub"))
+        .expect("highlighted rust line");
+    assert!(
+        fn_line
+            .spans
+            .iter()
+            .any(|s| s.content == "pub" && s.style.fg == Some(Color::Magenta))
+    );
+    assert!(
+        fn_line
+            .spans
+            .iter()
+            .any(|s| s.content.contains("// sum") && s.style.fg == Some(Color::DarkGray))
+    );
+
+    let str_line = lines
+        .iter()
+        .find(|l| l.spans.iter().any(|s| s.content == "\"hi\""))
+        .expect("highlighted string line");
+    assert!(
+        str_line
+            .spans
+            .iter()
+            .any(|s| s.content == "\"hi\"" && s.style.fg == Some(Color::Green))
+    );
+}
+
+#[test]
+fn tool_completion_records_elapsed_duration_and_mouse_scroll_toggles_follow_tail() {
+    let mut app = new_app();
+    let turn_id = TurnId::parse("turn-tool-dur").unwrap();
+    let call_id = ToolCallId::parse("call-dur-1").unwrap();
+
+    app.apply_agent_event(Event::ToolCallStarted {
+        turn_id: turn_id.clone(),
+        tool_call_id: call_id.clone(),
+        tool: ToolKind::Read,
+        summary: "read src/main.rs".to_string(),
+    });
+    app.apply_agent_event(Event::ToolCallCompleted {
+        turn_id,
+        tool_call_id: call_id,
+        tool: ToolKind::Read,
+        ok: true,
+        output: "fn main() {}".to_string(),
+    });
+
+    let rendered = crate::tui::transcript::build_transcript_lines(&app.transcript);
+    let header_text: String = rendered
+        .first()
+        .expect("tool header")
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(header_text.contains("[ok] read src/main.rs"));
+    assert!(header_text.contains("ms)"));
+
+    app.max_scroll = 20;
+    app.scroll_offset = 20;
+    app.follow_tail = true;
+    app.handle_mouse_scroll(true);
+    assert!(!app.follow_tail);
+    assert_eq!(app.scroll_offset, 17);
+
+    app.handle_mouse_scroll(false);
+    assert!(app.follow_tail);
+    assert_eq!(app.scroll_offset, 20);
+}

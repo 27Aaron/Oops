@@ -42,7 +42,8 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::cursor::Show;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event as CrosstermEvent, EventStream, KeyEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as CrosstermEvent, EventStream, KeyEventKind, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -70,7 +71,13 @@ static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 fn write_terminal_restore(out: &mut impl io::Write) -> io::Result<()> {
-    execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show)
+    execute!(
+        out,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    )
 }
 
 fn restore_terminal_best_effort() {
@@ -100,7 +107,12 @@ impl TerminalGuard {
         install_panic_hook();
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(err) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
             let _ = disable_raw_mode();
             return Err(err.into());
         }
@@ -145,7 +157,8 @@ impl TerminalGuard {
         if let Err(err) = execute!(
             self.terminal.backend_mut(),
             EnterAlternateScreen,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            EnableMouseCapture
         ) {
             let _ = disable_raw_mode();
             return Err(err.into());
@@ -162,6 +175,7 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen
         );
@@ -433,6 +447,17 @@ async fn run_tui_loop(
                         app.handle_paste(&text);
                         guard.draw(app)?;
                     }
+                    CrosstermEvent::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            app.handle_mouse_scroll(true);
+                            guard.draw(app)?;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            app.handle_mouse_scroll(false);
+                            guard.draw(app)?;
+                        }
+                        _ => {}
+                    },
                     CrosstermEvent::Resize(_, _) => {
                         guard.draw(app)?;
                     }

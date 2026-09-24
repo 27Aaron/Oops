@@ -53,6 +53,8 @@ pub(super) enum TranscriptItem {
         diff_preview: Option<String>,
         output: String,
         status: ToolStatus,
+        started_at: Option<Instant>,
+        duration_ms: Option<u64>,
         expanded: bool,
     },
     LocalShell {
@@ -395,6 +397,8 @@ impl AppState {
                                 } else {
                                     ToolStatus::Failed
                                 },
+                                started_at: None,
+                                duration_ms: None,
                                 expanded: false,
                             });
                         }
@@ -478,6 +482,8 @@ impl AppState {
                     diff_preview,
                     output: String::new(),
                     status: ToolStatus::Running,
+                    started_at: Some(Instant::now()),
+                    duration_ms: None,
                     expanded,
                 });
             }
@@ -521,6 +527,8 @@ impl AppState {
                     diff_preview,
                     output: item_out,
                     status: item_status,
+                    started_at,
+                    duration_ms,
                     expanded,
                     ..
                 }) = self.transcript.iter_mut().rev().find(|item| {
@@ -531,6 +539,9 @@ impl AppState {
                 }) {
                     *item_out = output;
                     *item_status = status;
+                    *duration_ms = started_at
+                        .take()
+                        .map(|started| started.elapsed().as_millis() as u64);
                     *expanded = !ok || diff_preview.is_some();
                 } else {
                     // Tool was denied before `ToolCallStarted` was emitted.
@@ -544,6 +555,8 @@ impl AppState {
                         diff_preview,
                         output,
                         status,
+                        started_at: None,
+                        duration_ms: None,
                         expanded: !ok,
                     });
                 }
@@ -864,6 +877,37 @@ impl AppState {
             self.follow_tail = true;
         } else {
             self.scroll_offset = next;
+        }
+    }
+
+    pub(super) fn handle_mouse_scroll(&mut self, up: bool) {
+        const MOUSE_SCROLL_LINES: usize = 3;
+        if let Some(modal) = self.help_modal.as_mut() {
+            if up {
+                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+            } else {
+                modal.scroll = modal
+                    .scroll
+                    .saturating_add(MOUSE_SCROLL_LINES)
+                    .min(modal.max_scroll);
+            }
+            return;
+        }
+        if let Some(modal) = self.approval_modal.as_mut() {
+            if up {
+                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+            } else {
+                modal.scroll = modal
+                    .scroll
+                    .saturating_add(MOUSE_SCROLL_LINES)
+                    .min(modal.max_scroll);
+            }
+            return;
+        }
+        if up {
+            self.scroll_up(MOUSE_SCROLL_LINES);
+        } else {
+            self.scroll_down(MOUSE_SCROLL_LINES);
         }
     }
 
