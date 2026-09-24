@@ -7,7 +7,7 @@ mod journal;
 mod permission;
 mod pricing;
 
-pub use command::{ApprovalDecision, Command};
+pub use command::{ApprovalDecision, Command, RewindScope};
 pub use config::{
     Config, ConfigLayer, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_BASH_MAX_OUTPUT_BYTES, DEFAULT_BASH_TIMEOUT_SECS, DEFAULT_MAX_RESPONSE_BYTES,
@@ -17,7 +17,7 @@ pub use config::{
     ResolvedProviderProfile, SecretString,
 };
 pub use error::ProtoError;
-pub use event::{ApprovalRequest, Event, HistoryItem, TokenUsage, ToolKind};
+pub use event::{ApprovalRequest, CheckpointSummary, Event, HistoryItem, TokenUsage, ToolKind};
 pub use id::{EntryId, SessionId, ToolCallId, TurnId};
 pub use journal::{
     JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, RecordedToolCall, ThinkingBlock,

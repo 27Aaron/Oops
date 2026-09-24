@@ -1,7 +1,7 @@
-use crossterm::event::KeyEvent;
-use oops_proto::{ApprovalDecision, Command, PermissionMode};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use oops_proto::{ApprovalDecision, Command, PermissionMode, RewindScope};
 
-use crate::tui::app::{AppEffect, AppState, HelpModal, MAX_QUEUED_PROMPTS};
+use crate::tui::app::{AppEffect, AppState, MAX_QUEUED_PROMPTS};
 use crate::tui::composer::ManualStashOutcome;
 use crate::tui::keymap::{
     ApprovalAction, ApprovalFeedbackAction, CompletionPopupAction, ComposerAction, GlobalAction,
@@ -9,6 +9,7 @@ use crate::tui::keymap::{
     resolve_approval_key, resolve_completion_popup_key, resolve_composer_key, resolve_global_key,
     resolve_help_modal_key, resolve_plan_approval_key, resolve_sessions_modal_key,
 };
+use crate::tui::modals::HelpModal;
 
 impl AppState {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
@@ -34,6 +35,10 @@ impl AppState {
             return self.handle_sessions_modal_key(key);
         }
 
+        if self.rewind_modal.is_some() {
+            return self.handle_rewind_modal_key(key);
+        }
+
         if self.approval_modal.is_some() {
             return self.handle_approval_modal_key(key);
         }
@@ -53,7 +58,11 @@ impl AppState {
 
     pub(super) fn handle_paste(&mut self, text: &str) {
         self.footer_notice = None;
-        if self.help_modal.is_some() || self.copy_modal.is_some() || self.sessions_modal.is_some() {
+        if self.help_modal.is_some()
+            || self.copy_modal.is_some()
+            || self.sessions_modal.is_some()
+            || self.rewind_modal.is_some()
+        {
             return;
         }
         if let Some(modal) = &mut self.approval_modal {
@@ -86,6 +95,10 @@ impl AppState {
         }
         if self.sessions_modal.is_some() {
             self.sessions_modal = None;
+            return Vec::new();
+        }
+        if self.rewind_modal.is_some() {
+            self.rewind_modal = None;
             return Vec::new();
         }
         if self.plan_modal.is_some() {
@@ -166,6 +179,60 @@ impl AppState {
                 }
                 self.copy_modal = None;
             }
+        }
+        Vec::new()
+    }
+
+    fn handle_rewind_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
+        let Some(modal) = &mut self.rewind_modal else {
+            return Vec::new();
+        };
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'Q') if plain => {
+                self.rewind_modal = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') if plain => {
+                modal.selected = modal.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') if plain => {
+                if modal.selected + 1 < modal.checkpoints.len() {
+                    modal.selected += 1;
+                }
+            }
+            KeyCode::Char('b' | 'B') | KeyCode::Enter if plain => {
+                if let Some(cp) = modal.checkpoints.get(modal.selected) {
+                    let target_turn_id = cp.turn_id.clone();
+                    self.rewind_modal = None;
+                    return vec![AppEffect::SendCommand(Command::Rewind {
+                        target_turn_id,
+                        scope: RewindScope::Both,
+                    })];
+                }
+            }
+            KeyCode::Char('f' | 'F') if plain => {
+                if let Some(cp) = modal.checkpoints.get(modal.selected) {
+                    let target_turn_id = cp.turn_id.clone();
+                    self.rewind_modal = None;
+                    return vec![AppEffect::SendCommand(Command::Rewind {
+                        target_turn_id,
+                        scope: RewindScope::FilesOnly,
+                    })];
+                }
+            }
+            KeyCode::Char('c' | 'C') if plain => {
+                if let Some(cp) = modal.checkpoints.get(modal.selected) {
+                    let target_turn_id = cp.turn_id.clone();
+                    self.rewind_modal = None;
+                    return vec![AppEffect::SendCommand(Command::Rewind {
+                        target_turn_id,
+                        scope: RewindScope::ConversationOnly,
+                    })];
+                }
+            }
+            _ => {}
         }
         Vec::new()
     }

@@ -1,6 +1,7 @@
 mod approval;
 mod compact;
 mod local_shell;
+pub(crate) mod rewind;
 mod turn;
 
 use std::collections::{HashSet, VecDeque};
@@ -15,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::checkpoint::CheckpointStore;
 use crate::journal::{CompletedTurn, SessionJournal, strip_provider_specific_signatures};
 use crate::llm::{Message, Provider, ProviderEvent, ToolCallRequest};
 use crate::permission::PermissionGate;
@@ -109,6 +111,7 @@ pub(crate) struct SessionActor {
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) provider_factory: Option<ProviderFactory>,
     pub(crate) journal: SessionJournal,
+    pub(crate) checkpoints: CheckpointStore,
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) replayed_items: Vec<HistoryItem>,
@@ -181,7 +184,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::Streaming(step);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -314,7 +317,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::AwaitingApproval(pending);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -402,7 +405,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningTool(running);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -533,7 +536,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningToolBatch(batch);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -602,7 +605,7 @@ impl SessionActor {
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
                                     | Command::SwitchPermissionMode { .. }
-                                    | Command::Compact { .. }),
+                                    | Command::Compact { .. } | Command::Rewind { .. }),
                                 ) => {
                                     if !self.reject_compacting_command(&cmd).await {
                                         Self::abort_compaction(step).await;
@@ -663,7 +666,7 @@ impl SessionActor {
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
                                     | Command::SwitchPermissionMode { .. }
-                                    | Command::Compact { .. },
+                                    | Command::Compact { .. } | Command::Rewind { .. },
                                 ) => {
                                     if !self
                                         .emit(Event::CommandRejected {
@@ -847,6 +850,10 @@ impl SessionActor {
                 Err(reason) => self.reject_command(reason).await,
             },
             Command::RunLocalShell { command } => self.start_local_shell(command).await,
+            Command::Rewind {
+                target_turn_id,
+                scope,
+            } => self.handle_rewind(target_turn_id, scope).await,
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
         }
     }

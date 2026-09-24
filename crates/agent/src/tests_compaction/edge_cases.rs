@@ -118,6 +118,7 @@ async fn compaction_error_empty_summary_and_journal_failure_roll_back_cleanly() 
         provider: Arc::clone(&provider) as Arc<dyn Provider>,
         provider_factory: None,
         journal,
+        checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),

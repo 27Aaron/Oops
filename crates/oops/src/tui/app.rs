@@ -4,16 +4,19 @@ use std::time::{Duration, Instant};
 
 use oops_agent::SessionSummary;
 use oops_proto::{
-    ApprovalRequest, Command, Event, HistoryItem, ModelPricing, PermissionMode, PermissionRules,
-    ProviderKind, ReasoningEffort, ResolvedModelProfile, SessionId, TokenUsage, ToolCallId, TurnId,
+    CheckpointSummary, Command, Event, HistoryItem, ModelPricing, PermissionMode, PermissionRules,
+    ProviderKind, ReasoningEffort, ResolvedModelProfile, RewindScope, SessionId, TokenUsage,
+    ToolCallId, TurnId,
 };
 
 use crate::tui::completion::{
     CompletionContext, CompletionKind, CompletionPopup, ProviderProfileSummary,
     build_completion_popup,
 };
-use crate::tui::composer::{Composer, LineInput};
-use crate::tui::markdown::ExtractedCodeBlock;
+use crate::tui::composer::Composer;
+use crate::tui::modals::{
+    ApprovalModal, CopyModal, HelpModal, PlanApprovalModal, RewindModal, SessionsModal,
+};
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_APPROVAL_FEEDBACK_BYTES: usize = 1024;
@@ -25,6 +28,7 @@ pub(super) enum AppEffect {
     SendCommand(Command),
     ClearSession,
     OpenSessionsPicker,
+    OpenRewindPicker,
     SwitchSession(SessionId),
     CopyToClipboard { label: String, content: String },
     PersistPermissionRule { bucket: String, rule: String },
@@ -72,42 +76,6 @@ pub(super) enum TranscriptItem {
     Error(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SessionsModal {
-    pub(super) sessions: Vec<SessionSummary>,
-    pub(super) selected: usize,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct HelpModal {
-    pub(super) scroll: usize,
-    pub(super) max_scroll: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CopyModal {
-    pub(super) entries: Vec<ExtractedCodeBlock>,
-    pub(super) selected: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ApprovalModal {
-    pub(super) request: ApprovalRequest,
-    pub(super) scroll: usize,
-    pub(super) max_scroll: usize,
-    pub(super) feedback_mode: bool,
-    pub(super) feedback_input: LineInput,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PlanApprovalModal {
-    pub(super) plan_text: String,
-    pub(super) scroll: usize,
-    pub(super) max_scroll: usize,
-    pub(super) feedback_mode: bool,
-    pub(super) feedback_input: LineInput,
-}
-
 #[derive(Debug)]
 pub(super) struct AppState {
     pub(super) provider: ProviderKind,
@@ -135,6 +103,7 @@ pub(super) struct AppState {
     pub(super) composer: Composer,
     pub(super) approval_modal: Option<ApprovalModal>,
     pub(super) plan_modal: Option<PlanApprovalModal>,
+    pub(super) rewind_modal: Option<RewindModal>,
     pub(super) sessions_modal: Option<SessionsModal>,
     pub(super) help_modal: Option<HelpModal>,
     pub(super) copy_modal: Option<CopyModal>,
@@ -207,6 +176,7 @@ impl AppState {
             composer: Composer::default(),
             approval_modal: None,
             plan_modal: None,
+            rewind_modal: None,
             sessions_modal: None,
             help_modal: None,
             copy_modal: None,
@@ -269,6 +239,7 @@ impl AppState {
         self.transcript.clear();
         self.approval_modal = None;
         self.plan_modal = None;
+        self.rewind_modal = None;
         self.sessions_modal = None;
         self.help_modal = None;
         self.copy_modal = None;
@@ -287,6 +258,18 @@ impl AppState {
         if let Some(notice) = initial_notice {
             self.transcript.push(TranscriptItem::Notice(notice));
         }
+    }
+
+    pub(super) fn open_rewind_modal(&mut self, checkpoints: Vec<CheckpointSummary>) {
+        if checkpoints.is_empty() {
+            self.push_notice("No checkpoints recorded in this session yet.".to_string());
+            return;
+        }
+        let last = checkpoints.len().saturating_sub(1);
+        self.rewind_modal = Some(RewindModal {
+            checkpoints,
+            selected: last,
+        });
     }
 
     pub(super) fn open_sessions_modal(&mut self, sessions: Vec<SessionSummary>) {
@@ -593,7 +576,9 @@ impl AppState {
                     scroll: 0,
                     max_scroll: 0,
                     feedback_mode: false,
-                    feedback_input: LineInput::new(MAX_APPROVAL_FEEDBACK_BYTES),
+                    feedback_input: crate::tui::composer::LineInput::new(
+                        MAX_APPROVAL_FEEDBACK_BYTES,
+                    ),
                 });
                 self.pending_bell = true;
             }
@@ -637,7 +622,9 @@ impl AppState {
                             scroll: 0,
                             max_scroll: 0,
                             feedback_mode: false,
-                            feedback_input: LineInput::new(MAX_APPROVAL_FEEDBACK_BYTES),
+                            feedback_input: crate::tui::composer::LineInput::new(
+                                MAX_APPROVAL_FEEDBACK_BYTES,
+                            ),
                         });
                     }
                     if !auto_compacting && !self.queue_paused && !self.queued_prompts.is_empty() {
@@ -819,6 +806,29 @@ impl AppState {
                     }
                 }
                 self.follow_tail = true;
+            }
+            Event::SessionRewound {
+                target_turn_id,
+                scope,
+                restored_files,
+                removed_files,
+                bash_side_effect_warning,
+                history_items,
+            } => {
+                if scope != RewindScope::FilesOnly {
+                    self.transcript.clear();
+                    self.apply_agent_event(Event::SessionHistory {
+                        items: history_items,
+                    });
+                }
+                let notice = crate::tui::status::format_rewind_notice(
+                    &target_turn_id,
+                    scope,
+                    &restored_files,
+                    &removed_files,
+                    bash_side_effect_warning,
+                );
+                self.push_notice(notice);
             }
         }
     }

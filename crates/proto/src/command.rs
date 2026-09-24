@@ -1,6 +1,17 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{PermissionMode, ProviderKind, ReasoningEffort, ToolCallId};
+use crate::{PermissionMode, ProviderKind, ReasoningEffort, ToolCallId, TurnId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindScope {
+    /// Rewinds conversation history only, leaving workspace files untouched.
+    ConversationOnly,
+    /// Restores workspace files from local checkpoints only, leaving conversation intact.
+    FilesOnly,
+    /// Rewinds both conversation history and workspace files back to the target checkpoint.
+    Both,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +68,11 @@ pub enum Command {
     /// Executes a user-authored local shell command inside the workspace root while idle.
     RunLocalShell {
         command: String,
+    },
+    /// Rewinds conversation history and/or workspace files back to a prior turn checkpoint while idle.
+    Rewind {
+        target_turn_id: TurnId,
+        scope: RewindScope,
     },
 }
 

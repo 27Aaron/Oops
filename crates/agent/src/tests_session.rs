@@ -660,6 +660,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         provider: Arc::new(SingleToolProvider),
         provider_factory: None,
         journal,
+        checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),

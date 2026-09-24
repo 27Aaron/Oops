@@ -1,7 +1,8 @@
 use oops_proto::{Command, PermissionMode, ProviderKind, ReasoningEffort};
 
-use crate::tui::app::{AppEffect, AppState, CopyModal, TranscriptItem};
+use crate::tui::app::{AppEffect, AppState, TranscriptItem};
 use crate::tui::markdown::{ExtractedCodeBlock, extract_code_blocks};
+use crate::tui::modals::CopyModal;
 use crate::tui::status::{format_cost_summary, format_permissions_summary, format_status_summary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_hint: Some("[allow|ask|deny <rule>]"),
         description: "View active permission rules or persist a project rule",
         arg_mode: SlashArgMode::Optional,
+    },
+    SlashCommandSpec {
+        name: "/rewind",
+        aliases: &[],
+        arg_hint: None,
+        description: "Rewind conversation and/or files to a prior checkpoint",
+        arg_mode: SlashArgMode::None,
     },
     SlashCommandSpec {
         name: "/sessions",
@@ -186,6 +194,7 @@ pub(super) enum SlashAction {
     Cost,
     Copy,
     Clear,
+    Rewind,
     Sessions,
     SwitchModel {
         target: String,
@@ -222,6 +231,7 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
         "/copy" => SlashAction::Copy,
         "/clear" => SlashAction::Clear,
         "/exit" | "/quit" => SlashAction::Exit,
+        "/rewind" => SlashAction::Rewind,
         "/sessions" | "/resume" => SlashAction::Sessions,
         "/plan" => {
             let task = trimmed["/plan".len()..].trim();
@@ -423,6 +433,7 @@ impl AppState {
             }
             SlashAction::Copy => self.handle_copy_slash(),
             SlashAction::Clear => vec![AppEffect::ClearSession],
+            SlashAction::Rewind => vec![AppEffect::OpenRewindPicker],
             SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
             SlashAction::SwitchModel { target, effort } => {
                 self.resolve_switch_model_effects(&target, effort)

@@ -3,11 +3,12 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{Event, ProviderKind, TurnId};
 
-use crate::tui::app::{AppEffect, AppState, HelpModal};
+use crate::tui::app::{AppEffect, AppState};
 use crate::tui::editor::{
     EditorCommand, TempDraftFile, edit_draft_with_editor, parse_editor_command,
     resolve_editor_command_from,
 };
+use crate::tui::modals::HelpModal;
 
 fn ctrl(ch: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)

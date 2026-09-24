@@ -1,3 +1,5 @@
+use oops_agent::SessionSummary;
+use oops_proto::{ApprovalRequest, CheckpointSummary};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -5,11 +7,53 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::app::{ApprovalModal, CopyModal, HelpModal, PlanApprovalModal, SessionsModal};
 use crate::tui::completion::CompletionPopup;
-use crate::tui::markdown::render_markdown_lines;
+use crate::tui::composer::LineInput;
+use crate::tui::markdown::{ExtractedCodeBlock, render_markdown_lines};
 use crate::tui::slash::{SHORTCUT_HELP_ROWS, SLASH_COMMANDS};
 use crate::tui::ui::{strip_ansi_escapes, style_diff_line, wrap_styled_lines};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RewindModal {
+    pub(super) checkpoints: Vec<CheckpointSummary>,
+    pub(super) selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SessionsModal {
+    pub(super) sessions: Vec<SessionSummary>,
+    pub(super) selected: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct HelpModal {
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CopyModal {
+    pub(super) entries: Vec<ExtractedCodeBlock>,
+    pub(super) selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ApprovalModal {
+    pub(super) request: ApprovalRequest,
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
+    pub(super) feedback_mode: bool,
+    pub(super) feedback_input: LineInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlanApprovalModal {
+    pub(super) plan_text: String,
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
+    pub(super) feedback_mode: bool,
+    pub(super) feedback_input: LineInput,
+}
 
 const MAX_COMPLETION_POPUP_ROWS: u16 = 8;
 
@@ -312,6 +356,69 @@ pub(super) fn render_plan_approval_modal(
         ]))
     };
     frame.render_widget(actions, sections[1]);
+}
+
+pub(super) fn render_rewind_modal(frame: &mut Frame, area: Rect, modal: &RewindModal) {
+    let popup_w = (area.width.saturating_mul(85) / 100)
+        .max(32)
+        .min(area.width.saturating_sub(2).max(1));
+    let popup_h = (area.height.saturating_mul(70) / 100)
+        .max(8)
+        .min(area.height.saturating_sub(2).max(1));
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let popup_area = Rect::new(x, y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .title(" Rewind Checkpoint (↑/↓ select | [b] Both | [f] Files | [c] Chat | Esc) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(modal.checkpoints.len() + 2);
+    for (idx, cp) in modal.checkpoints.iter().enumerate() {
+        let is_selected = idx == modal.selected;
+        let marker = if is_selected { "▶ " } else { "  " };
+        let style = if is_selected {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let mut suffix = String::new();
+        if !cp.modified_files_after.is_empty() {
+            suffix.push_str(&format!(" [{} files after]", cp.modified_files_after.len()));
+        }
+        if cp.had_bash_after {
+            suffix.push_str(" [bash ran after!]");
+        }
+        lines.push(Line::from(vec![
+            Span::styled(marker, style),
+            Span::styled(
+                format!("#{} {} — {}", cp.turn_index, cp.turn_id, cp.prompt_preview),
+                style,
+            ),
+            Span::styled(suffix, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+    if let Some(sel) = modal.checkpoints.get(modal.selected)
+        && sel.had_bash_after
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Warning: bash commands executed after this checkpoint cannot be auto-reverted.",
+            Style::default().fg(Color::Red),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 pub(super) fn render_sessions_modal(

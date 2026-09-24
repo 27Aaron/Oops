@@ -1,6 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{EntryId, ProviderKind, ReasoningEffort, SessionId, TokenUsage, ToolCallId, TurnId};
+use crate::{
+    EntryId, ProviderKind, ReasoningEffort, RewindScope, SessionId, TokenUsage, ToolCallId, TurnId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +114,11 @@ pub enum JournalPayload {
         ok: bool,
         output: String,
     },
+    /// Appended when a session rewinds conversation and/or files to a prior checkpoint turn.
+    SessionRewound {
+        target_turn_id: TurnId,
+        scope: RewindScope,
+    },
 }
 
 #[derive(Deserialize)]
@@ -180,6 +187,10 @@ enum RawJournalPayload {
         command: String,
         ok: bool,
         output: String,
+    },
+    SessionRewound {
+        target_turn_id: TurnId,
+        scope: RewindScope,
     },
 }
 
@@ -283,6 +294,13 @@ impl From<RawJournalPayload> for JournalPayload {
                 command,
                 ok,
                 output,
+            },
+            RawJournalPayload::SessionRewound {
+                target_turn_id,
+                scope,
+            } => Self::SessionRewound {
+                target_turn_id,
+                scope,
             },
         }
     }

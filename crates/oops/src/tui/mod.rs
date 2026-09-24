@@ -53,8 +53,8 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use oops_agent::{
     AgentError, AgentRuntime, CliOverrides, SessionConfig, SessionHandle, active_config_paths,
-    active_instruction_paths, default_sessions_dir, list_sessions, list_workspace_paths,
-    persist_project_permission_rule,
+    active_instruction_paths, default_sessions_dir, list_session_checkpoints, list_sessions,
+    list_workspace_paths, persist_project_permission_rule,
 };
 use oops_proto::{Event, SessionId, ToolKind};
 use ratatui::Terminal;
@@ -530,6 +530,23 @@ async fn execute_app_effects(
             }
             AppEffect::ClearSession => {
                 clear_session(session, config, app).await?;
+            }
+            AppEffect::OpenRewindPicker => {
+                let Some(session_id) = app.session_id.clone() else {
+                    app.push_notice("Session is still starting.".to_string());
+                    continue;
+                };
+                let sessions_dir = match config.sessions_dir.clone() {
+                    Some(dir) => Ok(dir),
+                    None => default_sessions_dir(),
+                };
+                match sessions_dir {
+                    Ok(dir) => {
+                        let checkpoints = list_session_checkpoints(&dir, &session_id);
+                        app.open_rewind_modal(checkpoints);
+                    }
+                    Err(err) => app.push_error(err.to_string()),
+                }
             }
             AppEffect::OpenSessionsPicker => {
                 let sessions_dir = match config.sessions_dir.clone() {

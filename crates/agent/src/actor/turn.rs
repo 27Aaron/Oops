@@ -122,6 +122,8 @@ impl SessionActor {
                             .emit_turn_failed_only(ctx.turn_id, err.to_string())
                             .await;
                     }
+                    self.register_completed_turn_checkpoint(&ctx.turn_id, &ctx.turn_messages)
+                        .await;
                     self.active_turns.push(CompletedTurn {
                         turn_id: ctx.turn_id.clone(),
                         messages: ctx.turn_messages,
@@ -803,6 +805,7 @@ impl SessionActor {
                 "cannot change permission mode while a turn is in progress"
             }
             Command::Compact { .. } => "cannot compact context while a turn is in progress",
+            Command::Rewind { .. } => "cannot rewind session while a turn is in progress",
             Command::RunLocalShell { .. } => {
                 "cannot run local shell command while a turn is in progress"
             }
@@ -838,6 +841,9 @@ impl SessionActor {
             }
             Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
                 "context compaction is already in progress"
+            }
+            Command::Rewind { .. } => {
+                "cannot rewind session while context compaction is in progress"
             }
         };
         self.emit(Event::CommandRejected {

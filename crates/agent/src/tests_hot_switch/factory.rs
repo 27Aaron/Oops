@@ -250,6 +250,7 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
         provider: Arc::clone(&provider) as Arc<dyn Provider>,
         provider_factory: Some(failing_factory),
         journal,
+        checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),

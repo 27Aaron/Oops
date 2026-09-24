@@ -207,13 +207,24 @@ impl Workspace {
         Ok(current)
     }
 
-    /// Writes `content` to a previously resolved workspace target, re-validating
-    /// every path component against symlinks and non-regular files.
+    /// Writes UTF-8 `content` to a previously resolved workspace target.
     pub(crate) async fn write_verified_target(
         &self,
         expected_target: &Path,
         create_parents: bool,
         content: &str,
+    ) -> Result<(), String> {
+        self.write_verified_bytes(expected_target, create_parents, content.as_bytes())
+            .await
+    }
+
+    /// Writes raw `bytes` to a previously resolved workspace target, re-validating
+    /// every path component against symlinks and non-regular files.
+    pub(crate) async fn write_verified_bytes(
+        &self,
+        expected_target: &Path,
+        create_parents: bool,
+        bytes: &[u8],
     ) -> Result<(), String> {
         let base_root = self
             .containing_root(expected_target)
@@ -242,7 +253,7 @@ impl Workspace {
                 .await
                 .map_err(|err| format!("failed to create parent directory: {err}"))?;
         }
-        atomic_write_file(&verified, content.as_bytes()).await
+        atomic_write_file(&verified, bytes).await
     }
 
     pub(crate) async fn resolve_existing_dir(

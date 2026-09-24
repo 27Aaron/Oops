@@ -320,6 +320,7 @@ async fn local_shell_journal_failure_rejects_without_emitting_completed() {
         provider: Arc::new(RecordingProvider::default()),
         provider_factory: None,
         journal,
+        checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),

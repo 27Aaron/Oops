@@ -216,6 +216,37 @@ fn format_rule_list(rules: &[String]) -> String {
     }
 }
 
+#[must_use]
+pub(super) fn format_rewind_notice(
+    target_turn_id: &oops_proto::TurnId,
+    scope: oops_proto::RewindScope,
+    restored_files: &[String],
+    removed_files: &[String],
+    bash_side_effect_warning: bool,
+) -> String {
+    let scope_label = match scope {
+        oops_proto::RewindScope::ConversationOnly => "conversation only",
+        oops_proto::RewindScope::FilesOnly => "files only",
+        oops_proto::RewindScope::Both => "conversation + files",
+    };
+    let mut lines = vec![format!(
+        "Rewound session to checkpoint `{target_turn_id}` ({scope_label})."
+    )];
+    if !restored_files.is_empty() {
+        lines.push(format!("Restored files   : {}", restored_files.join(", ")));
+    }
+    if !removed_files.is_empty() {
+        lines.push(format!("Removed created  : {}", removed_files.join(", ")));
+    }
+    if bash_side_effect_warning {
+        lines.push(
+            "Warning          : `bash` commands executed after this checkpoint are NOT automatically reverted."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
 fn cache_hit_pct(cache_read: u64, input_tokens: u64) -> u64 {
     if input_tokens == 0 {
         return 0;

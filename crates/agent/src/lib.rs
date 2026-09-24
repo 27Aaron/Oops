@@ -1,4 +1,5 @@
 mod actor;
+mod checkpoint;
 mod config;
 mod error;
 mod instructions;
@@ -13,6 +14,8 @@ mod workspace;
 mod tests_actor_contracts;
 #[cfg(test)]
 mod tests_bash;
+#[cfg(test)]
+mod tests_checkpoint;
 #[cfg(test)]
 mod tests_compaction;
 #[cfg(test)]
@@ -45,6 +48,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use actor::SessionActor;
+use checkpoint::CheckpointStore;
+pub use checkpoint::list_session_checkpoints;
 pub use config::{
     CliOverrides, load_config, load_config_with, load_config_with_cli, load_config_with_cli_layer,
     load_config_with_override_provenance, load_config_with_overrides,
@@ -236,6 +241,7 @@ impl AgentRuntime {
         config.config.permission_mode = effective_mode;
         let permissions = PermissionGate::new(effective_mode, &config.config.permissions);
 
+        let checkpoints = CheckpointStore::open_sync(&sessions_dir, &session_id);
         let actor = SessionActor {
             session_id: session_id.clone(),
             config,
@@ -246,6 +252,7 @@ impl AgentRuntime {
             provider,
             provider_factory,
             journal,
+            checkpoints,
             compaction_summary,
             active_turns,
             replayed_items,

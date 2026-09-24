@@ -350,7 +350,8 @@ async fn run_headless_loop(
                     | Event::ThinkingDelta { .. }
                     | Event::ToolOutputDelta { .. }
                     | Event::ConfigUpdated { .. }
-                    | Event::PermissionModeUpdated { .. } => {}
+                    | Event::PermissionModeUpdated { .. }
+                    | Event::SessionRewound { .. } => {}
                 }
             }
         }

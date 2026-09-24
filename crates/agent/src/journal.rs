@@ -621,6 +621,22 @@ fn parse_and_replay(
                     output,
                 });
             }
+            JournalPayload::SessionRewound {
+                target_turn_id,
+                scope,
+            } => {
+                if scope != oops_proto::RewindScope::FilesOnly
+                    && let Some(pos) = active_turns
+                        .iter()
+                        .position(|(turn, _)| turn.turn_id == target_turn_id)
+                {
+                    active_turns.truncate(pos + 1);
+                    let retained: Vec<CompletedTurn> =
+                        active_turns.iter().map(|(t, _)| t.clone()).collect();
+                    transcript =
+                        crate::actor::rewind::rebuild_history_items(&compaction_summary, &retained);
+                }
+            }
         }
 
         head_id = Some(entry.id);
@@ -854,7 +870,8 @@ fn summarize_journal_content(
             | JournalPayload::TurnFailed { .. }
             | JournalPayload::ReasoningEffortChanged { .. }
             | JournalPayload::ContextCompacted { .. }
-            | JournalPayload::LocalShell { .. } => {}
+            | JournalPayload::LocalShell { .. }
+            | JournalPayload::SessionRewound { .. } => {}
         }
     }
 

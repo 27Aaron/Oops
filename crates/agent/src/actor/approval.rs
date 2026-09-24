@@ -153,7 +153,7 @@ impl SessionActor {
                 self.process_tool_queue(ctx, remaining_calls).await
             }
             PendingAction::Mutation(mutation) => {
-                let outcome = tools::apply_mutation(&self.workspace, &mutation).await;
+                let outcome = self.apply_mutation_with_checkpoint(&ctx, &mutation).await;
                 match self
                     .record_and_emit_tool_result(
                         &ctx.turn_id,
@@ -175,6 +175,7 @@ impl SessionActor {
                 self.process_tool_queue(ctx, remaining_calls).await
             }
             PendingAction::Command(command) => {
+                self.record_bash_checkpoint(&ctx).await;
                 let running = self.spawn_command_step(call, command, remaining_calls);
                 TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx,
@@ -264,7 +265,7 @@ impl SessionActor {
                         AdmitOutcome::ContinueLoop { ctx, remaining }
                     }
                     PendingAction::Mutation(mutation) => {
-                        let outcome = tools::apply_mutation(&self.workspace, &mutation).await;
+                        let outcome = self.apply_mutation_with_checkpoint(&ctx, &mutation).await;
                         match self
                             .record_and_emit_tool_result(
                                 &ctx.turn_id,
@@ -289,6 +290,7 @@ impl SessionActor {
                         AdmitOutcome::ContinueLoop { ctx, remaining }
                     }
                     PendingAction::Command(command) => {
+                        self.record_bash_checkpoint(&ctx).await;
                         let running = self.spawn_command_step(call, command, remaining);
                         AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
                             ctx,

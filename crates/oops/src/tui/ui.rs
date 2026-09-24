@@ -65,6 +65,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
         modals::render_approval_modal(frame, area, modal, &app.workspace_label);
     } else if let Some(modal) = app.plan_modal.as_mut() {
         modals::render_plan_approval_modal(frame, area, modal);
+    } else if let Some(modal) = app.rewind_modal.as_ref() {
+        modals::render_rewind_modal(frame, area, modal);
     } else if let Some(modal) = app.sessions_modal.as_ref() {
         modals::render_sessions_modal(frame, area, modal, app.session_id.as_ref());
     } else if let Some(popup) = app.completion_popup.as_ref() {

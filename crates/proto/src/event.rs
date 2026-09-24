@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{PermissionMode, ProviderKind, ReasoningEffort, SessionId, ToolCallId, TurnId};
+use crate::{
+    PermissionMode, ProviderKind, ReasoningEffort, RewindScope, SessionId, ToolCallId, TurnId,
+};
 
 /// Normalized token and prompt-cache counts for a model step or session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +58,22 @@ pub enum ToolKind {
     Edit,
     Bash,
     Unknown,
+}
+
+/// Summary of a single turn checkpoint available for `/rewind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointSummary {
+    pub turn_id: TurnId,
+    /// 1-based completed turn index within the session.
+    pub turn_index: usize,
+    pub prompt_preview: String,
+    /// Workspace-relative files modified during or after this turn that would be affected.
+    #[serde(default)]
+    pub modified_files_after: Vec<String>,
+    /// True if any `bash` tool executed after this checkpoint (whose side effects cannot be auto-reverted).
+    #[serde(default)]
+    pub had_bash_after: bool,
 }
 
 /// Interactive permission prompt emitted before a gated tool runs.
@@ -217,6 +235,19 @@ pub enum Event {
         command: String,
         ok: bool,
         output: String,
+    },
+    /// Emitted after a `/rewind` operation completes (and journal entry is flushed when conversation changed).
+    SessionRewound {
+        target_turn_id: TurnId,
+        scope: RewindScope,
+        #[serde(default)]
+        restored_files: Vec<String>,
+        #[serde(default)]
+        removed_files: Vec<String>,
+        #[serde(default)]
+        bash_side_effect_warning: bool,
+        #[serde(default)]
+        history_items: Vec<HistoryItem>,
     },
 }
 
