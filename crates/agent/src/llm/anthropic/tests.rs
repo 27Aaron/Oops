@@ -14,6 +14,7 @@ fn sample_request() -> CompletionRequest {
         model: "anthropic-sonnet".to_string(),
         system_prompt: "stable system prefix".to_string(),
         tools: tools::catalog(),
+        extra_tools: Vec::new(),
         reasoning_effort: None,
         messages: vec![
             Message::User {
@@ -165,6 +166,7 @@ async fn coerces_non_object_tool_input_avoids_empty_text_and_errors_on_max_token
         model: "anthropic-sonnet".to_string(),
         system_prompt: String::new(),
         tools: tools::catalog(),
+        extra_tools: Vec::new(),
         reasoning_effort: None,
         messages: vec![
             Message::User {
@@ -397,6 +399,7 @@ async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_t
         model: "claude-sonnet-4".to_string(),
         system_prompt: "stable".to_string(),
         tools: tools::catalog(),
+        extra_tools: Vec::new(),
         reasoning_effort: Some(ReasoningEffort::Medium),
         messages: vec![
             Message::User {
@@ -558,6 +561,7 @@ async fn preserves_redacted_before_thinking_and_multiple_thinking_blocks_without
         model: "claude-sonnet-4".to_string(),
         system_prompt: "stable".to_string(),
         tools: tools::catalog(),
+        extra_tools: Vec::new(),
         reasoning_effort: Some(ReasoningEffort::Medium),
         messages: vec![
             Message::User {
@@ -656,6 +660,7 @@ async fn preserves_redacted_before_thinking_and_multiple_thinking_blocks_without
         model: "claude-sonnet-4".to_string(),
         system_prompt: "stable".to_string(),
         tools: tools::catalog(),
+        extra_tools: Vec::new(),
         reasoning_effort: Some(ReasoningEffort::Medium),
         messages: vec![
             Message::User {
@@ -741,6 +746,7 @@ async fn preserves_signed_empty_thinking_block_for_tool_replay_and_skips_unsigne
         model: "claude-sonnet-4".to_string(),
         system_prompt: "stable".to_string(),
         tools: tools::catalog(),
+        extra_tools: Vec::new(),
         reasoning_effort: Some(ReasoningEffort::Medium),
         messages: vec![
             Message::User {

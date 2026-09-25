@@ -7,6 +7,7 @@ pub mod hooks;
 mod instructions;
 mod journal;
 pub mod llm;
+pub mod mcp;
 pub mod media;
 pub mod memory;
 mod mentions;
@@ -38,6 +39,8 @@ mod tests_hot_switch;
 mod tests_instructions;
 #[cfg(test)]
 mod tests_local_shell;
+#[cfg(test)]
+mod tests_mcp;
 #[cfg(test)]
 mod tests_media;
 #[cfg(test)]
@@ -288,6 +291,10 @@ impl AgentRuntime {
         let checkpoints = CheckpointStore::open_sync(&sessions_dir, &session_id);
         let (bg_done_tx, bg_done_rx) = mpsc::channel(16);
         let bg_tasks = bg_tasks::BackgroundTaskManager::new(cancel.clone(), bg_done_tx);
+        let mcp = mcp::McpManager::new(
+            workspace.root().to_path_buf(),
+            config.config.mcp_servers.clone(),
+        );
         let actor = SessionActor {
             session_id: session_id.clone(),
             nesting_depth,
@@ -302,6 +309,8 @@ impl AgentRuntime {
             checkpoints,
             bg_tasks,
             bg_done_rx,
+            mcp,
+            mcp_tool_defs: Vec::new(),
             compaction_summary,
             active_turns,
             replayed_items,

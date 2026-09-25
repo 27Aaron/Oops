@@ -22,8 +22,9 @@ use crate::bg_tasks::{BackgroundTaskManager, BgTaskDone, BgTaskOp};
 use crate::checkpoint::CheckpointStore;
 use crate::journal::{CompletedTurn, SessionJournal};
 use crate::llm::{Message, Provider, ProviderEvent, ToolCallRequest};
+use crate::mcp::McpManager;
 use crate::permission::PermissionGate;
-use crate::tools::{PendingAction, ToolOutcome};
+use crate::tools::{DynamicToolDefinition, PendingAction, ToolOutcome};
 use crate::workspace::Workspace;
 use crate::{AgentError, SessionConfig};
 
@@ -118,6 +119,8 @@ pub(crate) struct SessionActor {
     pub(crate) checkpoints: CheckpointStore,
     pub(crate) bg_tasks: BackgroundTaskManager,
     pub(crate) bg_done_rx: mpsc::Receiver<BgTaskDone>,
+    pub(crate) mcp: McpManager,
+    pub(crate) mcp_tool_defs: Vec<DynamicToolDefinition>,
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) replayed_items: Vec<HistoryItem>,
@@ -135,6 +138,7 @@ impl SessionActor {
     pub(crate) async fn run(mut self) {
         self.run_inner().await;
         self.run_session_end_hooks().await;
+        self.mcp.shutdown_all().await;
         self.bg_tasks.shutdown_all().await;
     }
 
@@ -149,6 +153,15 @@ impl SessionActor {
         }
         if !self.run_session_start_hooks().await {
             return;
+        }
+        if self.mcp.has_servers() {
+            let errors = self.mcp.connect_all(self.cancel.child_token()).await;
+            self.mcp_tool_defs = self.mcp.dynamic_tool_definitions();
+            for err in errors {
+                if !self.emit(Event::Notice { message: err }).await {
+                    return;
+                }
+            }
         }
 
         if !self.replayed_items.is_empty() {
@@ -209,7 +222,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::Streaming(step);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -342,7 +355,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::AwaitingApproval(pending);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -430,7 +443,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningTool(running);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -561,7 +574,7 @@ impl SessionActor {
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
                                         | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
+                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
                                     ) => {
                                         turn.phase = TurnPhase::RunningToolBatch(batch);
                                         if !self.reject_busy_turn_command(&cmd).await {
@@ -630,7 +643,7 @@ impl SessionActor {
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
                                     | Command::SwitchPermissionMode { .. }
-                                    | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. }),
+                                    | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
                                 ) => {
                                     if !self.reject_compacting_command(&cmd).await {
                                         Self::abort_compaction(step).await;
@@ -691,7 +704,7 @@ impl SessionActor {
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
                                     | Command::SwitchPermissionMode { .. }
-                                    | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. },
+                                    | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. },
                                 ) => {
                                     if !self
                                         .emit(Event::CommandRejected {
@@ -922,6 +935,29 @@ impl SessionActor {
                         Err(reason) => self.reject_command(reason).await,
                     },
                     Err(reason) => self.reject_command(reason).await,
+                }
+            }
+            Command::McpAction { action } => {
+                let trimmed = action.trim().to_ascii_lowercase();
+                let message = match trimmed.as_str() {
+                    "" | "status" | "list" => self.mcp.format_status(),
+                    "reload" | "reconnect" => {
+                        let report = self.mcp.reload(self.cancel.child_token()).await;
+                        self.mcp_tool_defs = self.mcp.dynamic_tool_definitions();
+                        report
+                    }
+                    other => {
+                        return self
+                            .reject_command(format!(
+                                "unknown MCP action `{other}` (expected `status` or `reload`)"
+                            ))
+                            .await;
+                    }
+                };
+                if self.emit(Event::Notice { message }).await {
+                    TurnStepOutcome::Finished
+                } else {
+                    TurnStepOutcome::StopActor
                 }
             }
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,

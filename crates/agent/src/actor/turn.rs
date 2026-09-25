@@ -562,6 +562,24 @@ impl SessionActor {
             let Some(call) = queue.pop_front() else {
                 break;
             };
+            if let Some(mcp_info) = self.mcp.lookup_tool(&call.name).cloned() {
+                let action = PendingAction::Mcp {
+                    full_name: mcp_info.full_name.clone(),
+                    arguments_json: call.arguments_json.clone(),
+                    summary: format!("mcp: {}", mcp_info.full_name),
+                };
+                match self.admit_action(ctx, call, action, queue).await {
+                    AdmitOutcome::ContinueLoop {
+                        ctx: next_ctx,
+                        remaining,
+                    } => {
+                        ctx = next_ctx;
+                        queue = remaining;
+                        continue;
+                    }
+                    AdmitOutcome::Return(outcome) => return outcome,
+                }
+            }
             match tools::prepare_tool_call(
                 &self.workspace,
                 &self.config.config,
@@ -863,6 +881,7 @@ impl SessionActor {
             model: self.config.config.model.clone(),
             system_prompt: self.system_prompt.clone(),
             tools: tools::catalog(),
+            extra_tools: self.mcp_tool_defs.clone(),
             reasoning_effort: self.config.config.reasoning_effort,
             messages,
         };

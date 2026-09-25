@@ -171,6 +171,7 @@ async fn all_three_providers_encode_multimodal_images_and_reject_non_vision_mode
             model: cfg.model.clone(),
             system_prompt: "sys".to_string(),
             tools: crate::tools::catalog(),
+            extra_tools: Vec::new(),
             reasoning_effort: None,
             messages: vec![Message::User {
                 content: img_content.clone(),
@@ -282,6 +283,7 @@ async fn all_three_providers_encode_multimodal_images_and_reject_non_vision_mode
             model: cfg.model.clone(),
             system_prompt: "sys".to_string(),
             tools: crate::tools::catalog(),
+            extra_tools: Vec::new(),
             reasoning_effort: None,
             messages: vec![Message::User {
                 content: img_content.clone(),

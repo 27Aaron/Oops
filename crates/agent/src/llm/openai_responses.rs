@@ -425,7 +425,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
         }
     }
 
-    let tools = cached_tool_schemas(request.tools)?
+    let mut tools: Vec<WireTool<'_>> = cached_tool_schemas(request.tools)?
         .into_iter()
         .map(|(def, parameters)| WireTool {
             kind: "function",
@@ -437,6 +437,17 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
             strict: false,
         })
         .collect();
+    for extra in &request.extra_tools {
+        let parameters: serde_json::Value = serde_json::from_str(&extra.parameters_schema)
+            .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
+        tools.push(WireTool {
+            kind: "function",
+            name: extra.name.as_str(),
+            description: extra.description.as_str(),
+            parameters: Cow::Owned(parameters),
+            strict: false,
+        });
+    }
 
     let instructions = if request.system_prompt.is_empty() {
         None

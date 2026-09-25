@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
-use crate::tools::ToolDefinition;
+use crate::tools::{DynamicToolDefinition, ToolDefinition};
 
 pub use anthropic::AnthropicProvider;
 pub use openai_chat::OpenAiChatProvider;
@@ -49,6 +49,8 @@ pub struct CompletionRequest {
     pub system_prompt: String,
     /// Static, deterministically ordered tool catalog for prompt-cache stability.
     pub tools: &'static [ToolDefinition],
+    /// Session-mounted MCP tools appended deterministically at the tail (updated only on startup or `/mcp reload`).
+    pub extra_tools: Vec<DynamicToolDefinition>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub messages: Vec<Message>,
 }

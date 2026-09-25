@@ -146,6 +146,7 @@ impl SessionActor {
             Command::BackgroundTaskAction { .. } => {
                 "cannot run background task action while a turn is in progress"
             }
+            Command::McpAction { .. } => "cannot run MCP action while a turn is in progress",
             Command::RunLocalShell { .. } => {
                 "cannot run local shell command while a turn is in progress"
             }
@@ -187,6 +188,9 @@ impl SessionActor {
             }
             Command::BackgroundTaskAction { .. } => {
                 "cannot run background task action while context compaction is in progress"
+            }
+            Command::McpAction { .. } => {
+                "cannot run MCP action while context compaction is in progress"
             }
         };
         self.emit(Event::CommandRejected {

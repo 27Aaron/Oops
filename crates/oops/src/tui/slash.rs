@@ -100,6 +100,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_mode: SlashArgMode::Optional,
     },
     SlashCommandSpec {
+        name: "/mcp",
+        aliases: &[],
+        arg_hint: Some("[status|reload]"),
+        description: "Inspect connected MCP servers/tools or reload connections",
+        arg_mode: SlashArgMode::Optional,
+    },
+    SlashCommandSpec {
         name: "/sessions",
         aliases: &["/resume"],
         arg_hint: None,
@@ -230,6 +237,7 @@ pub(super) enum SlashAction {
     },
     Memory(String),
     Skills(String),
+    Mcp(String),
     Sessions,
     SwitchModel {
         target: String,
@@ -288,6 +296,14 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
         },
         "/memory" => SlashAction::Memory(trimmed["/memory".len()..].trim().to_string()),
         "/skills" => SlashAction::Skills(trimmed["/skills".len()..].trim().to_string()),
+        "/mcp" => {
+            let sub = trimmed["/mcp".len()..].trim().to_ascii_lowercase();
+            match sub.as_str() {
+                "" | "status" | "list" => SlashAction::Mcp("status".to_string()),
+                "reload" | "reconnect" => SlashAction::Mcp("reload".to_string()),
+                _ => SlashAction::Invalid("Usage: /mcp [status|reload]".to_string()),
+            }
+        }
         "/sessions" | "/resume" => SlashAction::Sessions,
         "/plan" => {
             let task = trimmed["/plan".len()..].trim();
@@ -537,6 +553,7 @@ impl AppState {
             }
             SlashAction::Memory(args) => vec![AppEffect::MemoryCommand(args)],
             SlashAction::Skills(args) => vec![AppEffect::SkillsCommand(args)],
+            SlashAction::Mcp(action) => vec![AppEffect::SendCommand(Command::McpAction { action })],
             SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
             SlashAction::SwitchModel { target, effort } => {
                 self.resolve_switch_model_effects(&target, effort)

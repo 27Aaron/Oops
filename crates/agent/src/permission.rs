@@ -17,6 +17,7 @@ pub(crate) enum PermissionCheck {
 enum ToolMatcher {
     Any,
     Specific(ToolKind),
+    McpGlob(GlobMatcher),
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +57,8 @@ impl CompiledRule {
             None => (trimmed, None),
         };
 
-        let tool = match tool_str.to_ascii_lowercase().as_str() {
+        let tool_lower = tool_str.to_ascii_lowercase();
+        let tool = match tool_lower.as_str() {
             "*" => ToolMatcher::Any,
             "read" => ToolMatcher::Specific(ToolKind::Read),
             "ls" => ToolMatcher::Specific(ToolKind::Ls),
@@ -69,6 +71,15 @@ impl CompiledRule {
             "web_fetch" => ToolMatcher::Specific(ToolKind::WebFetch),
             "web_search" => ToolMatcher::Specific(ToolKind::WebSearch),
             "subagent" => ToolMatcher::Specific(ToolKind::Subagent),
+            "mcp" => ToolMatcher::Specific(ToolKind::Mcp),
+            other if other.starts_with("mcp__") => {
+                let matcher = GlobBuilder::new(other)
+                    .literal_separator(false)
+                    .build()
+                    .ok()?
+                    .compile_matcher();
+                ToolMatcher::McpGlob(matcher)
+            }
             _ => return None,
         };
 
@@ -113,12 +124,21 @@ impl CompiledRule {
         match self.tool {
             ToolMatcher::Any => true,
             ToolMatcher::Specific(expected) => expected == tool,
+            ToolMatcher::McpGlob(_) => tool == ToolKind::Mcp,
         }
     }
 
     fn matches_non_bash(&self, tool: ToolKind, target: Option<&str>) -> bool {
         if !self.matches_tool(tool) {
             return false;
+        }
+        if let ToolMatcher::McpGlob(glob) = &self.tool {
+            let Some(name) = target else {
+                return false;
+            };
+            if !glob.is_match(name.to_ascii_lowercase()) {
+                return false;
+            }
         }
         match &self.pattern {
             PatternMatcher::Any => true,
@@ -411,7 +431,10 @@ impl PermissionGate {
         }
 
         if self.mode == PermissionMode::Plan
-            && matches!(tool, ToolKind::Write | ToolKind::Edit | ToolKind::Bash)
+            && matches!(
+                tool,
+                ToolKind::Write | ToolKind::Edit | ToolKind::Bash | ToolKind::Mcp
+            )
         {
             return PermissionCheck::Denied(
                 "blocked in plan (read-only) mode; switch mode to edit files or run commands"
@@ -450,7 +473,7 @@ impl PermissionGate {
                     "blocked in plan (read-only) mode; switch mode to edit files".to_string(),
                 ),
             },
-            ToolKind::Bash => PermissionCheck::NeedsApproval,
+            ToolKind::Bash | ToolKind::Mcp => PermissionCheck::NeedsApproval,
             ToolKind::Unknown => PermissionCheck::Denied("unknown tool".to_string()),
         }
     }
@@ -549,6 +572,12 @@ impl PermissionGate {
 
 #[must_use]
 pub(crate) fn build_project_allow_rule(tool: ToolKind, target: Option<&str>) -> Option<String> {
+    if tool == ToolKind::Mcp {
+        return target
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
     let tool_name = match tool {
         ToolKind::Read => "read",
         ToolKind::Ls => "ls",
@@ -561,7 +590,7 @@ pub(crate) fn build_project_allow_rule(tool: ToolKind, target: Option<&str>) -> 
         ToolKind::WebFetch => "web_fetch",
         ToolKind::WebSearch => "web_search",
         ToolKind::Subagent => "subagent",
-        ToolKind::Unknown => return None,
+        ToolKind::Mcp | ToolKind::Unknown => return None,
     };
     let pat = target.map(str::trim).filter(|s| !s.is_empty());
     match pat {

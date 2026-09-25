@@ -140,6 +140,7 @@ fn validate_permission_rule_syntax(raw: &str) -> Result<(), ProtoError> {
             | "web_fetch"
             | "web_search"
             | "subagent"
+            | "mcp"
     ) || tool_part.starts_with("mcp__");
     if !valid_tool {
         return Err(ProtoError::InvalidConfig {

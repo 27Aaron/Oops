@@ -517,6 +517,14 @@ pub(crate) fn kill_process_tree(pid: Option<u32>) {
     platform::kill_process_tree(pid);
 }
 
+pub(crate) fn configure_process_group(cmd: &mut Command) {
+    platform::configure_command(cmd);
+}
+
+pub(crate) fn scrub_provider_env_vars(cmd: &mut Command) {
+    scrub_provider_env(cmd);
+}
+
 pub(crate) fn build_bash_command(workspace_root: &Path, command: &str) -> Command {
     build_command(workspace_root, command)
 }

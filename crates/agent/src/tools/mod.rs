@@ -83,6 +83,14 @@ pub struct ToolDefinition {
     pub parameters_schema: &'static str,
 }
 
+/// Owned tool definition for session-mounted MCP tools appended deterministically at the tail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters_schema: String,
+}
+
 static TOOL_CATALOG: &[ToolDefinition] = &[
     ToolDefinition {
         name: "read",
@@ -191,6 +199,11 @@ pub(crate) enum PendingAction {
     Mutation(PreparedMutation),
     Command(PreparedCommand),
     Web(PreparedWeb),
+    Mcp {
+        full_name: String,
+        arguments_json: String,
+        summary: String,
+    },
 }
 
 impl PendingAction {
@@ -202,6 +215,7 @@ impl PendingAction {
             Self::Mutation(m) => m.tool,
             Self::Command(_) => ToolKind::Bash,
             Self::Web(w) => w.tool(),
+            Self::Mcp { .. } => ToolKind::Mcp,
         }
     }
 
@@ -213,6 +227,7 @@ impl PendingAction {
             Self::Mutation(m) => &m.summary,
             Self::Command(c) => &c.summary,
             Self::Web(w) => w.summary(),
+            Self::Mcp { summary, .. } => summary,
         }
     }
 
@@ -224,6 +239,7 @@ impl PendingAction {
             Self::Mutation(m) => &m.relative_display,
             Self::Command(c) => &c.command,
             Self::Web(w) => w.target(),
+            Self::Mcp { full_name, .. } => full_name,
         }
     }
 
@@ -231,7 +247,11 @@ impl PendingAction {
     pub(crate) fn diff_preview(&self) -> Option<String> {
         match self {
             Self::Mutation(m) => Some(m.diff_preview.clone()),
-            Self::Read(_) | Self::Search(_) | Self::Command(_) | Self::Web(_) => None,
+            Self::Read(_)
+            | Self::Search(_)
+            | Self::Command(_)
+            | Self::Web(_)
+            | Self::Mcp { .. } => None,
         }
     }
 
@@ -239,7 +259,11 @@ impl PendingAction {
     pub(crate) fn command(&self) -> Option<String> {
         match self {
             Self::Command(c) => Some(c.command.clone()),
-            Self::Read(_) | Self::Search(_) | Self::Mutation(_) | Self::Web(_) => None,
+            Self::Read(_)
+            | Self::Search(_)
+            | Self::Mutation(_)
+            | Self::Web(_)
+            | Self::Mcp { .. } => None,
         }
     }
 }

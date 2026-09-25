@@ -80,6 +80,10 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
     },
+    /// Inspects connected MCP servers/tools (`status`) or reconnects/reloads them (`reload`).
+    McpAction {
+        action: String,
+    },
 }
 
 #[cfg(test)]

@@ -454,7 +454,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
         }
     }
 
-    let tools = cached_tool_schemas(request.tools)?
+    let mut tools: Vec<WireTool<'_>> = cached_tool_schemas(request.tools)?
         .into_iter()
         .map(|(def, parameters)| WireTool {
             kind: "function",
@@ -465,6 +465,18 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
             },
         })
         .collect();
+    for extra in &request.extra_tools {
+        let parameters: serde_json::Value = serde_json::from_str(&extra.parameters_schema)
+            .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
+        tools.push(WireTool {
+            kind: "function",
+            function: WireToolFunction {
+                name: extra.name.as_str(),
+                description: extra.description.as_str(),
+                parameters: Cow::Owned(parameters),
+            },
+        });
+    }
 
     Ok(WireChatRequest {
         model: &request.model,

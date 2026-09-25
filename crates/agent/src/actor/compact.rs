@@ -117,6 +117,7 @@ impl SessionActor {
             model: compaction_model,
             system_prompt: self.system_prompt.clone(),
             tools: tools::catalog(),
+            extra_tools: Vec::new(),
             reasoning_effort: self.config.config.reasoning_effort,
             messages,
         };

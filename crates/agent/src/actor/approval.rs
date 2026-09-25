@@ -241,6 +241,35 @@ impl SessionActor {
                 }
                 self.process_tool_queue(ctx, remaining_calls).await
             }
+            PendingAction::Mcp {
+                full_name,
+                arguments_json,
+                ..
+            } => {
+                let outcome = self
+                    .mcp
+                    .call_tool(&full_name, &arguments_json, self.cancel.child_token())
+                    .await;
+                match self
+                    .record_and_emit_tool_result(
+                        &ctx.turn_id,
+                        &call,
+                        tool,
+                        outcome,
+                        &mut ctx.turn_messages,
+                    )
+                    .await
+                {
+                    ToolRecordOutcome::Recorded => {}
+                    ToolRecordOutcome::JournalFailed(err) => {
+                        return self
+                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await;
+                    }
+                    ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+                }
+                self.process_tool_queue(ctx, remaining_calls).await
+            }
         }
     }
 
@@ -432,6 +461,38 @@ impl SessionActor {
                     PendingAction::Web(web_task) => {
                         let outcome =
                             tools::web::execute(web_task, self.cancel.child_token()).await;
+                        match self
+                            .record_and_emit_tool_result(
+                                &ctx.turn_id,
+                                &call,
+                                tool,
+                                outcome,
+                                &mut ctx.turn_messages,
+                            )
+                            .await
+                        {
+                            ToolRecordOutcome::Recorded => {}
+                            ToolRecordOutcome::JournalFailed(err) => {
+                                return AdmitOutcome::Return(
+                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                        .await,
+                                );
+                            }
+                            ToolRecordOutcome::ChannelClosed => {
+                                return AdmitOutcome::Return(TurnStepOutcome::StopActor);
+                            }
+                        }
+                        AdmitOutcome::ContinueLoop { ctx, remaining }
+                    }
+                    PendingAction::Mcp {
+                        full_name,
+                        arguments_json,
+                        ..
+                    } => {
+                        let outcome = self
+                            .mcp
+                            .call_tool(&full_name, &arguments_json, self.cancel.child_token())
+                            .await;
                         match self
                             .record_and_emit_tool_result(
                                 &ctx.turn_id,

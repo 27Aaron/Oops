@@ -11,6 +11,7 @@ fn sample_request() -> CompletionRequest {
         model: "gpt-4.1".to_string(),
         system_prompt: "stable instructions".to_string(),
         tools: tools::catalog(),
+        extra_tools: Vec::new(),
         reasoning_effort: None,
         messages: vec![
             Message::User {

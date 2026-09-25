@@ -11,6 +11,7 @@ fn sample_request() -> CompletionRequest {
         model: "test-model".to_string(),
         system_prompt: "system prefix".to_string(),
         tools: tools::catalog(),
+        extra_tools: Vec::new(),
         reasoning_effort: None,
         messages: vec![Message::User {
             content: "hello".to_string(),

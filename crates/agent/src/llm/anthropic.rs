@@ -619,6 +619,16 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
             cache_control: None,
         })
         .collect();
+    for extra in &request.extra_tools {
+        let input_schema: serde_json::Value = serde_json::from_str(&extra.parameters_schema)
+            .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
+        tools.push(WireTool {
+            name: extra.name.as_str(),
+            description: extra.description.as_str(),
+            input_schema: Cow::Owned(input_schema),
+            cache_control: None,
+        });
+    }
     if let Some(last_tool) = tools.last_mut() {
         last_tool.cache_control = Some(CacheControl::ephemeral());
     }

@@ -577,6 +577,7 @@ fn parse_and_replay(
                     "web_fetch" => ToolKind::WebFetch,
                     "web_search" => ToolKind::WebSearch,
                     "subagent" => ToolKind::Subagent,
+                    other if other.starts_with("mcp__") => ToolKind::Mcp,
                     _ => ToolKind::Unknown,
                 };
                 entry.items.push(HistoryItem::Tool {

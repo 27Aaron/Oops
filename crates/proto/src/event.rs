@@ -78,6 +78,7 @@ pub enum ToolKind {
     WebFetch,
     WebSearch,
     Subagent,
+    Mcp,
     Unknown,
 }
 

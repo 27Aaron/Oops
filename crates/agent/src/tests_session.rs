@@ -664,6 +664,8 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
         bg_tasks: crate::bg_tasks::BackgroundTaskManager::new(cancel.clone(), mpsc::channel(4).0),
         bg_done_rx: mpsc::channel(4).1,
+        mcp: crate::mcp::McpManager::new(ws.path().to_path_buf(), Default::default()),
+        mcp_tool_defs: Vec::new(),
         compaction_summary: None,
         active_turns: Vec::new(),
         replayed_items: Vec::new(),
