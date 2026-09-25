@@ -3,6 +3,7 @@ mod app_input;
 mod clipboard;
 mod completion;
 mod composer;
+mod custom_commands;
 mod editor;
 mod history;
 mod keymap;
@@ -285,6 +286,16 @@ pub(crate) async fn run(
         for entry in entries {
             app.composer.seed_history(&entry);
         }
+    }
+    {
+        let root = config.workspace_root.clone();
+        let user_dir = custom_commands::default_user_commands_dir();
+        let loaded = tokio::task::spawn_blocking(move || {
+            custom_commands::load_custom_commands(&root, user_dir.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        app.set_custom_commands(loaded);
     }
     app.set_provider_profiles(
         config

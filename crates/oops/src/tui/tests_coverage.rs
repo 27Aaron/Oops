@@ -849,3 +849,48 @@ fn tui_renders_live_todo_task_panel_with_status_icons() {
     assert!(rendered.contains("◐ Write tests"));
     assert!(rendered.contains("✕ Deploy"));
 }
+
+#[test]
+fn custom_slash_command_expands_arguments_completes_and_shows_source_in_help() {
+    use crate::tui::app::AppEffect;
+    use crate::tui::custom_commands::{CustomCommandSource, CustomSlashCommand};
+    use oops_proto::Command;
+
+    let mut app = AppState::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4".to_string(),
+        Path::new("/tmp/oops-custom-cmd"),
+        false,
+    );
+    app.set_custom_commands(vec![CustomSlashCommand {
+        slash_name: "/review".to_string(),
+        source: CustomCommandSource::Project,
+        description: "Review git diff".to_string(),
+        template: "Review the diff for $ARGUMENTS and list bugs.".to_string(),
+    }]);
+
+    // Typing `/rev` surfaces `/review` in slash completion with `[project]` badge.
+    app.handle_paste("/rev");
+    let popup = app.completion_popup.as_ref().expect("completion popup");
+    assert!(popup.items.iter().any(|i| i.label.starts_with("/review")
+        && i.detail.as_deref().is_some_and(|d| d.contains("[project]"))));
+    app.composer.clear();
+
+    // `/help` lists custom command with source badge.
+    assert!(app.dispatch_prompt("/help".to_string()).is_empty());
+    let Some(TranscriptItem::Notice(help)) = app.transcript.last() else {
+        panic!("expected help notice");
+    };
+    assert!(help.contains("Custom commands:"));
+    assert!(help.contains("/review"));
+    assert!(help.contains("[project]"));
+
+    // `/review HEAD~1` expands `$ARGUMENTS` and submits to the LLM!
+    let effects = app.dispatch_prompt("/review HEAD~1".to_string());
+    assert_eq!(
+        effects,
+        vec![AppEffect::SendCommand(Command::SubmitPrompt {
+            prompt: "Review the diff for HEAD~1 and list bugs.".to_string(),
+        })]
+    );
+}

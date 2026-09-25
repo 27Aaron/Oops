@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{ApprovalDecision, Command, PermissionMode, RewindScope};
 
-use crate::tui::app::{AppEffect, AppState, MAX_QUEUED_PROMPTS};
+use crate::tui::app::{AppEffect, AppState, MAX_QUEUED_PROMPTS, TranscriptItem};
 use crate::tui::composer::ManualStashOutcome;
 use crate::tui::keymap::{
     ApprovalAction, ApprovalFeedbackAction, CompletionPopupAction, ComposerAction, GlobalAction,
@@ -123,6 +123,53 @@ impl AppState {
             self.scroll_up(MOUSE_SCROLL_LINES);
         } else {
             self.scroll_down(MOUSE_SCROLL_LINES);
+        }
+    }
+
+    pub(super) fn toggle_collapsible_items(&mut self) {
+        let any_collapsed = self.transcript.iter().any(|item| {
+            matches!(
+                item,
+                TranscriptItem::Tool {
+                    expanded: false,
+                    ..
+                } | TranscriptItem::LocalShell {
+                    expanded: false,
+                    ..
+                } | TranscriptItem::Thinking {
+                    expanded: false,
+                    ..
+                } | TranscriptItem::Compacted {
+                    expanded: false,
+                    ..
+                }
+            )
+        });
+        for item in &mut self.transcript {
+            match item {
+                TranscriptItem::Tool { expanded, .. }
+                | TranscriptItem::LocalShell { expanded, .. }
+                | TranscriptItem::Thinking { expanded, .. }
+                | TranscriptItem::Compacted { expanded, .. } => {
+                    *expanded = any_collapsed;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn scroll_up(&mut self, lines: usize) {
+        self.follow_tail = false;
+        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+    }
+
+    pub(super) fn scroll_down(&mut self, lines: usize) {
+        let next = self.scroll_offset.saturating_add(lines);
+        if next >= self.max_scroll {
+            self.scroll_offset = self.max_scroll;
+            self.follow_tail = true;
+        } else {
+            self.scroll_offset = next;
         }
     }
 

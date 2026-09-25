@@ -464,10 +464,48 @@ pub(super) fn help_text() -> String {
 }
 
 impl AppState {
+    pub(super) fn try_expand_custom_command(&self, input: &str) -> Option<String> {
+        let trimmed = input.trim();
+        if !trimmed.starts_with('/') {
+            return None;
+        }
+        let cmd_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let cmd_lower = trimmed[..cmd_end].to_ascii_lowercase();
+        if find_command_spec(&cmd_lower).is_some() {
+            return None;
+        }
+        let custom = self
+            .custom_commands
+            .iter()
+            .find(|c| c.slash_name == cmd_lower)?;
+        let args = trimmed[cmd_end..].trim();
+        Some(custom.expand(args))
+    }
+
     pub(super) fn handle_slash_action(&mut self, action: SlashAction) -> Vec<AppEffect> {
         match action {
             SlashAction::Help => {
-                self.push_notice(help_text());
+                let mut text = help_text();
+                let custom_rows: Vec<&crate::tui::custom_commands::CustomSlashCommand> = self
+                    .custom_commands
+                    .iter()
+                    .filter(|c| find_command_spec(&c.slash_name).is_none())
+                    .collect();
+                if !custom_rows.is_empty() {
+                    text.push_str("\nCustom commands:\n");
+                    for c in custom_rows {
+                        text.push_str(&format!(
+                            "  {:<28} [{}] {}\n",
+                            c.slash_name,
+                            c.source.label(),
+                            c.description
+                        ));
+                    }
+                    if text.ends_with('\n') {
+                        text.pop();
+                    }
+                }
+                self.push_notice(text);
                 Vec::new()
             }
             SlashAction::Status => {

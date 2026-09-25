@@ -75,6 +75,7 @@ pub(super) struct CompletionContext<'a> {
     pub(super) active_effort: Option<ReasoningEffort>,
     pub(super) active_mode: PermissionMode,
     pub(super) provider_profiles: &'a [ProviderProfileSummary],
+    pub(super) custom_commands: &'a [crate::tui::custom_commands::CustomSlashCommand],
     pub(super) recent_models: &'a [String],
     pub(super) workspace_files: &'a [String],
 }
@@ -191,7 +192,7 @@ fn build_slash_completion(
     }
 
     let query = &trimmed[1..];
-    let items = match_slash_commands(query);
+    let items = match_slash_commands(query, ctx.custom_commands);
     let title = if query.is_empty() {
         " / commands (Tab: complete, Enter: run, Esc: close) ".to_string()
     } else {
@@ -211,18 +212,27 @@ fn build_slash_completion(
     })
 }
 
-fn match_slash_commands(query: &str) -> Vec<CompletionItem> {
+fn match_slash_commands(
+    query: &str,
+    custom_commands: &[crate::tui::custom_commands::CustomSlashCommand],
+) -> Vec<CompletionItem> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return SLASH_COMMANDS
+        let mut items: Vec<CompletionItem> = SLASH_COMMANDS
             .iter()
             .map(|spec| slash_spec_to_item(spec, false))
             .collect();
+        for custom in custom_commands {
+            if find_command_spec(&custom.slash_name).is_none() {
+                items.push(custom_cmd_to_item(custom, false));
+            }
+        }
+        return items;
     }
 
     let query_lower = trimmed.to_ascii_lowercase();
     let query_chars: Vec<char> = query_lower.chars().collect();
-    let mut scored: Vec<(i32, usize, &SlashCommandSpec, bool)> = Vec::new();
+    let mut scored: Vec<(i32, usize, CompletionItem)> = Vec::new();
 
     for (idx, spec) in SLASH_COMMANDS.iter().enumerate() {
         let mut best: Option<i32> = None;
@@ -251,15 +261,57 @@ fn match_slash_commands(query: &str) -> Vec<CompletionItem> {
         }
 
         if let Some(score) = best {
-            scored.push((score, idx, spec, exact));
+            scored.push((score, idx, slash_spec_to_item(spec, exact)));
+        }
+    }
+
+    let base_idx = SLASH_COMMANDS.len();
+    for (offset, custom) in custom_commands.iter().enumerate() {
+        if find_command_spec(&custom.slash_name).is_some() {
+            continue;
+        }
+        let primary = custom.slash_name.trim_start_matches('/');
+        let (best, exact) = if primary == query_lower {
+            (Some(9_800), true)
+        } else if primary.starts_with(&query_lower) {
+            (Some(4_800 - primary.len() as i32), false)
+        } else {
+            (fuzzy_score(primary, &query_chars), false)
+        };
+        if let Some(score) = best {
+            scored.push((score, base_idx + offset, custom_cmd_to_item(custom, exact)));
         }
     }
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored
-        .into_iter()
-        .map(|(_, _, spec, exact)| slash_spec_to_item(spec, exact))
-        .collect()
+    scored.into_iter().map(|(_, _, item)| item).collect()
+}
+
+fn custom_cmd_to_item(
+    custom: &crate::tui::custom_commands::CustomSlashCommand,
+    exact: bool,
+) -> CompletionItem {
+    let has_args = custom.template.contains("$ARGUMENTS");
+    let (insert_text, submit_on_enter) = if has_args && !exact {
+        (format!("{} ", custom.slash_name), false)
+    } else {
+        (custom.slash_name.clone(), true)
+    };
+    CompletionItem {
+        insert_text,
+        label: if has_args {
+            format!("{} [args]", custom.slash_name)
+        } else {
+            custom.slash_name.clone()
+        },
+        detail: Some(format!(
+            "[{}] {}",
+            custom.source.label(),
+            custom.description
+        )),
+        submit_on_enter,
+        reopen_after_insert: false,
+    }
 }
 
 fn slash_spec_to_item(spec: &SlashCommandSpec, exact_query: bool) -> CompletionItem {

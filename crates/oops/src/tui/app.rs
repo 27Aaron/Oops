@@ -123,6 +123,7 @@ pub(super) struct AppState {
     pending_bell: bool,
     workspace_files: Vec<String>,
     provider_profiles: Vec<ProviderProfileSummary>,
+    pub(super) custom_commands: Vec<crate::tui::custom_commands::CustomSlashCommand>,
     recent_models: Vec<String>,
     pub(super) dismissed_completion: Option<(CompletionKind, usize)>,
     pending_approvals: Vec<(ToolCallId, String, Option<String>)>,
@@ -197,6 +198,7 @@ impl AppState {
             pending_bell: false,
             workspace_files: Vec::new(),
             provider_profiles: Vec::new(),
+            custom_commands: Vec::new(),
             recent_models: initial_recent,
             dismissed_completion: None,
             pending_approvals: Vec::new(),
@@ -214,6 +216,13 @@ impl AppState {
 
     pub(super) fn set_model_pricing(&mut self, pricing: BTreeMap<String, ModelPricing>) {
         self.model_pricing = pricing;
+    }
+
+    pub(super) fn set_custom_commands(
+        &mut self,
+        commands: Vec<crate::tui::custom_commands::CustomSlashCommand>,
+    ) {
+        self.custom_commands = commands;
     }
 
     pub(super) fn record_recent_model(&mut self, model: &str) {
@@ -309,6 +318,14 @@ impl AppState {
     }
 
     pub(super) fn dispatch_prompt(&mut self, prompt: String) -> Vec<AppEffect> {
+        if let Some(expanded) = self.try_expand_custom_command(&prompt) {
+            self.transcript.push(TranscriptItem::User(expanded.clone()));
+            self.follow_tail = true;
+            self.busy = true;
+            return vec![AppEffect::SendCommand(Command::SubmitPrompt {
+                prompt: expanded,
+            })];
+        }
         if let Some(slash) = crate::tui::slash::parse_slash_command(&prompt) {
             return self.handle_slash_action(slash);
         }
@@ -892,6 +909,7 @@ impl AppState {
             active_effort: self.reasoning_effort,
             active_mode: self.permission_mode,
             provider_profiles: &self.provider_profiles,
+            custom_commands: &self.custom_commands,
             recent_models: &self.recent_models,
             workspace_files: &self.workspace_files,
         };
@@ -920,53 +938,6 @@ impl AppState {
             prev_selected.min(next.items.len() - 1)
         };
         self.completion_popup = Some(next);
-    }
-
-    pub(super) fn toggle_collapsible_items(&mut self) {
-        let any_collapsed = self.transcript.iter().any(|item| {
-            matches!(
-                item,
-                TranscriptItem::Tool {
-                    expanded: false,
-                    ..
-                } | TranscriptItem::LocalShell {
-                    expanded: false,
-                    ..
-                } | TranscriptItem::Thinking {
-                    expanded: false,
-                    ..
-                } | TranscriptItem::Compacted {
-                    expanded: false,
-                    ..
-                }
-            )
-        });
-        for item in &mut self.transcript {
-            match item {
-                TranscriptItem::Tool { expanded, .. }
-                | TranscriptItem::LocalShell { expanded, .. }
-                | TranscriptItem::Thinking { expanded, .. }
-                | TranscriptItem::Compacted { expanded, .. } => {
-                    *expanded = any_collapsed;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    pub(super) fn scroll_up(&mut self, lines: usize) {
-        self.follow_tail = false;
-        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
-    }
-
-    pub(super) fn scroll_down(&mut self, lines: usize) {
-        let next = self.scroll_offset.saturating_add(lines);
-        if next >= self.max_scroll {
-            self.scroll_offset = self.max_scroll;
-            self.follow_tail = true;
-        } else {
-            self.scroll_offset = next;
-        }
     }
 
     fn take_pending_approval(
