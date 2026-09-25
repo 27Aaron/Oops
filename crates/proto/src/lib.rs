@@ -23,7 +23,9 @@ pub use event::{
     ApprovalRequest, CheckpointSummary, Event, HistoryItem, TodoItem, TodoStatus, TokenUsage,
     ToolKind,
 };
-pub use extensions::{HookDefinition, HookEvent, McpServerConfig};
+pub use extensions::{
+    HookDefinition, HookEvent, McpServerConfig, SandboxConfig, SandboxConfigLayer,
+};
 pub use id::{EntryId, SessionId, ToolCallId, TurnId};
 pub use journal::{
     JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, RecordedToolCall, ThinkingBlock,

@@ -5,7 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     HookDefinition, McpServerConfig, ModelPricing, ModelProfileLayer, PermissionMode,
-    PermissionRules, ProtoError, ResolvedModelProfile, WebSearchConfig, WebSearchConfigLayer,
+    PermissionRules, ProtoError, ResolvedModelProfile, SandboxConfig, SandboxConfigLayer,
+    WebSearchConfig, WebSearchConfigLayer,
 };
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -186,6 +187,9 @@ pub struct ConfigLayer {
     /// MCP server declarations under `[mcp_servers.<name>]`.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// OS-level bash sandbox policy under `[sandbox]`.
+    #[serde(default)]
+    pub sandbox: Option<SandboxConfigLayer>,
 }
 
 /// Resolved per-provider profile retained for runtime switching.
@@ -239,6 +243,8 @@ pub struct Config {
     pub hooks: Vec<HookDefinition>,
     /// Merged MCP server declarations.
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// Resolved OS-level bash sandbox settings.
+    pub sandbox: SandboxConfig,
 }
 
 impl Default for Config {
@@ -266,6 +272,7 @@ impl Default for Config {
             web_search: None,
             hooks: Vec::new(),
             mcp_servers: BTreeMap::new(),
+            sandbox: SandboxConfig::default(),
         }
     }
 }
@@ -445,6 +452,10 @@ impl Config {
                 resolved
                     .mcp_servers
                     .insert(name.trim().to_string(), server.clone());
+            }
+
+            if let Some(sandbox_layer) = &layer.sandbox {
+                resolved.sandbox.apply_layer(sandbox_layer);
             }
         }
 

@@ -177,10 +177,13 @@ impl SessionActor {
             PendingAction::Command(command) => {
                 self.record_bash_checkpoint(&ctx).await;
                 if command.run_in_background {
-                    let outcome = match self
-                        .bg_tasks
-                        .spawn(self.workspace.root().to_path_buf(), command.command.clone())
-                    {
+                    let outcome = match self.bg_tasks.spawn_with_sandbox(
+                        self.workspace.root().to_path_buf(),
+                        &command.writable_dirs,
+                        &command.sandbox,
+                        command.unsandboxed,
+                        command.command.clone(),
+                    ) {
                         Ok(task_id) => ToolOutcome {
                             ok: true,
                             output: format!(
@@ -315,7 +318,20 @@ impl SessionActor {
             Ok(None) => {}
             Err(()) => return AdmitOutcome::Return(TurnStepOutcome::StopActor),
         }
-        match self.permissions.check(tool, Some(target)) {
+        let unsandboxed_escape = matches!(
+            &action,
+            PendingAction::Command(cmd) if cmd.unsandboxed && cmd.sandbox.enabled
+        );
+        let check = match self.permissions.check(tool, Some(target)) {
+            PermissionCheck::Allowed
+                if unsandboxed_escape
+                    && self.permissions.mode() != oops_proto::PermissionMode::Bypass =>
+            {
+                PermissionCheck::NeedsApproval
+            }
+            other => other,
+        };
+        match check {
             PermissionCheck::Allowed => {
                 if !self
                     .emit(Event::ToolCallStarted {
@@ -413,10 +429,13 @@ impl SessionActor {
                     PendingAction::Command(command) => {
                         self.record_bash_checkpoint(&ctx).await;
                         if command.run_in_background {
-                            let outcome = match self
-                                .bg_tasks
-                                .spawn(self.workspace.root().to_path_buf(), command.command.clone())
-                            {
+                            let outcome = match self.bg_tasks.spawn_with_sandbox(
+                                self.workspace.root().to_path_buf(),
+                                &command.writable_dirs,
+                                &command.sandbox,
+                                command.unsandboxed,
+                                command.command.clone(),
+                            ) {
                                 Ok(task_id) => ToolOutcome {
                                     ok: true,
                                     output: format!(

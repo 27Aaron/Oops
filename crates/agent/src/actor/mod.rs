@@ -154,6 +154,20 @@ impl SessionActor {
         if !self.run_session_start_hooks().await {
             return;
         }
+        if self.config.config.sandbox.enabled {
+            let availability = crate::sandbox::detect_sandbox();
+            match crate::sandbox::evaluate_startup_check(&self.config.config.sandbox, &availability)
+            {
+                crate::sandbox::SandboxStartupCheck::FallbackWarning(message)
+                | crate::sandbox::SandboxStartupCheck::Error(message) => {
+                    if !self.emit(Event::Notice { message }).await {
+                        return;
+                    }
+                }
+                crate::sandbox::SandboxStartupCheck::Disabled
+                | crate::sandbox::SandboxStartupCheck::Active { .. } => {}
+            }
+        }
         if self.mcp.has_servers() {
             let errors = self.mcp.connect_all(self.cancel.child_token()).await;
             self.mcp_tool_defs = self.mcp.dynamic_tool_definitions();

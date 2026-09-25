@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::bash::{build_bash_command, kill_process_tree};
+use crate::tools::bash::kill_process_tree;
 
 const MAX_CONCURRENT_BG_TASKS: usize = 8;
 const MAX_BG_RING_BYTES: usize = 64 * 1024;
@@ -134,9 +134,12 @@ impl BackgroundTaskManager {
         }
     }
 
-    pub(crate) fn spawn(
+    pub(crate) fn spawn_with_sandbox(
         &mut self,
         workspace_root: PathBuf,
+        writable_dirs: &[PathBuf],
+        sandbox: &oops_proto::SandboxConfig,
+        unsandboxed: bool,
         command: String,
     ) -> Result<String, String> {
         let running_count = self
@@ -150,7 +153,13 @@ impl BackgroundTaskManager {
             ));
         }
 
-        let mut cmd = build_bash_command(&workspace_root, &command);
+        let mut cmd = crate::sandbox::build_bash_with_sandbox(
+            &workspace_root,
+            writable_dirs,
+            sandbox,
+            unsandboxed,
+            &command,
+        )?;
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn background bash command: {err}"))?;

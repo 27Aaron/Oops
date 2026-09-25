@@ -125,7 +125,7 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
     ToolDefinition {
         name: "bash",
         description: "Run a local shell command in the workspace root (foreground or background) or inspect/kill background bash tasks.",
-        parameters_schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute via bash -c (required unless task_action is set)."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional execution timeout in milliseconds."},"run_in_background":{"type":"boolean","description":"When true, starts the command asynchronously and returns a task_id immediately."},"task_action":{"type":"string","enum":["list","status","output","kill"],"description":"Inspect or manage session-owned background bash tasks."},"task_id":{"type":"string","description":"Background task identifier returned when run_in_background=true."}},"additionalProperties":false}"#,
+        parameters_schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute via bash -c (required unless task_action is set)."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional execution timeout in milliseconds."},"run_in_background":{"type":"boolean","description":"When true, starts the command asynchronously and returns a task_id immediately."},"unsandboxed":{"type":"boolean","description":"Escape hatch when OS sandbox is enabled: requests explicit user approval to run outside the sandbox."},"task_action":{"type":"string","enum":["list","status","output","kill"],"description":"Inspect or manage session-owned background bash tasks."},"task_id":{"type":"string","description":"Background task identifier returned when run_in_background=true."}},"additionalProperties":false}"#,
     },
     ToolDefinition {
         name: "todo_write",
@@ -190,6 +190,9 @@ pub(crate) struct PreparedCommand {
     pub(crate) timeout: Duration,
     pub(crate) max_output_bytes: usize,
     pub(crate) run_in_background: bool,
+    pub(crate) unsandboxed: bool,
+    pub(crate) sandbox: oops_proto::SandboxConfig,
+    pub(crate) writable_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +304,8 @@ pub(crate) async fn prepare_tool_call(
             arguments_json,
             Duration::from_secs(config.bash_timeout_secs),
             config.bash_max_output_bytes,
+            config.sandbox.clone(),
+            workspace.allowed_roots(),
         ),
         "todo_write" => todo::prepare(arguments_json),
         "web_fetch" => web::prepare_fetch(arguments_json),

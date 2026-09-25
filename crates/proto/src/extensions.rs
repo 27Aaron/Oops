@@ -131,3 +131,52 @@ impl McpServerConfig {
         Ok(())
     }
 }
+
+/// Optional TOML layer for `[sandbox]` settings in `config.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfigLayer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_on_missing: Option<bool>,
+}
+
+/// Resolved OS-level `bash` sandbox configuration (`bwrap` on Linux, `sandbox-exec` on macOS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfig {
+    /// Whether OS-level `bash` sandboxing is enabled (defaults to `false`).
+    pub enabled: bool,
+    /// Whether outbound network access is permitted inside sandboxed `bash` (defaults to `true`).
+    pub allow_network: bool,
+    /// Whether missing sandbox binaries fall back with a warning instead of failing closed (defaults to `false`).
+    pub fallback_on_missing: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_network: true,
+            fallback_on_missing: false,
+        }
+    }
+}
+
+impl SandboxConfig {
+    /// Applies non-`None` fields from a config layer onto this resolved sandbox config.
+    pub fn apply_layer(&mut self, layer: &SandboxConfigLayer) {
+        if let Some(enabled) = layer.enabled {
+            self.enabled = enabled;
+        }
+        if let Some(allow_network) = layer.allow_network {
+            self.allow_network = allow_network;
+        }
+        if let Some(fallback_on_missing) = layer.fallback_on_missing {
+            self.fallback_on_missing = fallback_on_missing;
+        }
+    }
+}

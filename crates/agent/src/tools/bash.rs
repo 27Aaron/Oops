@@ -25,6 +25,8 @@ struct BashInput {
     timeout_ms: Option<u64>,
     #[serde(default)]
     run_in_background: bool,
+    #[serde(default)]
+    unsandboxed: bool,
     task_action: Option<String>,
     task_id: Option<String>,
 }
@@ -33,6 +35,8 @@ pub(crate) fn prepare(
     arguments_json: &str,
     default_timeout: Duration,
     max_output_bytes: usize,
+    sandbox: oops_proto::SandboxConfig,
+    writable_dirs: Vec<PathBuf>,
 ) -> PreparedTool {
     let input = match serde_json::from_str::<BashInput>(arguments_json) {
         Ok(parsed) => parsed,
@@ -116,10 +120,14 @@ pub(crate) fn prepare(
         None => default_timeout.min(MAX_BASH_TIMEOUT),
     };
 
-    let prefix = if input.run_in_background {
-        "bash [bg]: "
-    } else {
-        "bash: "
+    let prefix = match (
+        input.run_in_background,
+        input.unsandboxed && sandbox.enabled,
+    ) {
+        (true, true) => "bash [bg][UNSANDBOXED]: ",
+        (true, false) => "bash [bg]: ",
+        (false, true) => "bash [UNSANDBOXED]: ",
+        (false, false) => "bash: ",
     };
 
     PreparedTool::Command(PreparedCommand {
@@ -128,6 +136,9 @@ pub(crate) fn prepare(
         timeout,
         max_output_bytes,
         run_in_background: input.run_in_background,
+        unsandboxed: input.unsandboxed,
+        sandbox,
+        writable_dirs,
     })
 }
 
@@ -142,6 +153,9 @@ pub(crate) fn prepare_local_shell(
         timeout: default_timeout.min(MAX_BASH_TIMEOUT),
         max_output_bytes,
         run_in_background: false,
+        unsandboxed: true,
+        sandbox: oops_proto::SandboxConfig::default(),
+        writable_dirs: Vec::new(),
     }
 }
 
@@ -152,7 +166,21 @@ pub(crate) async fn execute(
     cancel: CancellationToken,
 ) -> ToolOutcome {
     let started = tokio::time::Instant::now();
-    let mut cmd = build_command(&workspace_root, &prepared.command);
+    let mut cmd = match crate::sandbox::build_bash_with_sandbox(
+        &workspace_root,
+        &prepared.writable_dirs,
+        &prepared.sandbox,
+        prepared.unsandboxed,
+        &prepared.command,
+    ) {
+        Ok(cmd) => cmd,
+        Err(reason) => {
+            return ToolOutcome {
+                ok: false,
+                output: reason,
+            };
+        }
+    };
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -601,6 +629,8 @@ mod tests {
             r#"{"command":"echo ok"}"#,
             Duration::from_secs(u64::MAX),
             1024,
+            oops_proto::SandboxConfig::default(),
+            Vec::new(),
         );
         match prepared {
             PreparedTool::Command(cmd) => assert_eq!(cmd.timeout, MAX_BASH_TIMEOUT),
@@ -616,7 +646,13 @@ mod tests {
     fn prepare_preserves_full_multiline_command_while_truncating_summary() {
         let full_command = "set -euo pipefail\nprintf 'prefix-padding-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789\\n'\n\techo 'TAIL_PAST_77_CHARS'";
         let args = serde_json::json!({ "command": full_command }).to_string();
-        let prepared = prepare(&args, Duration::from_secs(30), 4096);
+        let prepared = prepare(
+            &args,
+            Duration::from_secs(30),
+            4096,
+            oops_proto::SandboxConfig::default(),
+            Vec::new(),
+        );
         match prepared {
             PreparedTool::Command(cmd) => {
                 assert_eq!(cmd.command, full_command);
@@ -637,6 +673,9 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_output_bytes: 1024,
             run_in_background: false,
+            unsandboxed: false,
+            sandbox: oops_proto::SandboxConfig::default(),
+            writable_dirs: Vec::new(),
         };
         let (tx, _rx) = mpsc::channel(8);
         let outcome = execute(

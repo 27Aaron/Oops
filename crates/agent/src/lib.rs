@@ -12,6 +12,7 @@ pub mod media;
 pub mod memory;
 mod mentions;
 mod permission;
+pub mod sandbox;
 pub mod skills;
 mod subagent;
 pub mod tools;
@@ -51,6 +52,8 @@ mod tests_mentions;
 mod tests_plan_mode;
 #[cfg(test)]
 mod tests_resume;
+#[cfg(test)]
+mod tests_sandbox;
 #[cfg(test)]
 mod tests_search;
 #[cfg(test)]
