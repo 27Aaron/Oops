@@ -12,6 +12,7 @@ mod mentions;
 mod permission;
 mod subagent;
 pub mod tools;
+pub mod trust;
 mod workspace;
 mod worktree;
 

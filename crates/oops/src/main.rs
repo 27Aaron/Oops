@@ -57,6 +57,10 @@ struct Cli {
     #[arg(long, global = true)]
     yolo: bool,
 
+    /// Explicitly trust project-level hooks and MCP servers declared in `.oops/config.toml`.
+    #[arg(long, global = true)]
+    trust_project: bool,
+
     /// Run a single non-interactive turn and print the result (reads piped stdin when present).
     #[arg(short = 'p', long = "print", global = true)]
     print: bool,
@@ -227,6 +231,17 @@ async fn run_cli() -> Result<ExitCode> {
     if cli_effort == Some(None) {
         config.switch_reasoning_effort(None);
     }
+
+    let headless_prompt = match cli.command {
+        Some(CliCommand::Run { prompt }) => Some(prompt),
+        Some(CliCommand::Sessions { .. }) => unreachable!("handled above"),
+        None if cli.print => Some(cli.initial_prompt.take()),
+        None => None,
+    };
+
+    let is_headless = headless_prompt.is_some();
+    apply_project_trust_gate(&workspace_root, &mut config, cli.trust_project, is_headless)?;
+
     let session_config = SessionConfig {
         workspace_root,
         additional_dirs: cli.add_dirs,
@@ -236,13 +251,6 @@ async fn run_cli() -> Result<ExitCode> {
         sessions_dir: None,
         resume_session,
         global_instructions_path: default_global_instructions_path(),
-    };
-
-    let headless_prompt = match cli.command {
-        Some(CliCommand::Run { prompt }) => Some(prompt),
-        Some(CliCommand::Sessions { .. }) => unreachable!("handled above"),
-        None if cli.print => Some(cli.initial_prompt.take()),
-        None => None,
     };
 
     if let Some(prompt) = headless_prompt {
@@ -270,6 +278,72 @@ async fn run_cli() -> Result<ExitCode> {
     }
     tui::run(session_config, cli.initial_prompt, open_sessions_picker).await?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn apply_project_trust_gate(
+    workspace_root: &std::path::Path,
+    config: &mut oops_proto::Config,
+    trust_flag: bool,
+    is_headless: bool,
+) -> Result<()> {
+    use oops_agent::trust::{
+        TrustStatus, UntrustedReason, default_trust_store_path, evaluate_workspace_trust,
+        format_declaration_preview, record_workspace_trust, strip_untrusted_project_extensions,
+    };
+
+    let Some(trust_file) = default_trust_store_path() else {
+        if let Some(decl) = oops_agent::trust::inspect_project_extensions(workspace_root)?
+            && !trust_flag
+        {
+            strip_untrusted_project_extensions(config, &decl);
+        }
+        return Ok(());
+    };
+
+    let status = evaluate_workspace_trust(&trust_file, workspace_root)?;
+    let TrustStatus::Untrusted {
+        declaration,
+        reason,
+    } = status
+    else {
+        return Ok(());
+    };
+
+    if trust_flag {
+        record_workspace_trust(&trust_file, workspace_root, &declaration.fingerprint)?;
+        return Ok(());
+    }
+
+    if is_headless || !io::stdin().is_terminal() {
+        eprintln!(
+            "oops: project `.oops/config.toml` declares untrusted hooks/MCP servers; disabling them in non-interactive mode (pass `--trust-project` to allow)."
+        );
+        strip_untrusted_project_extensions(config, &declaration);
+        return Ok(());
+    }
+
+    let reason_msg = match reason {
+        UntrustedReason::FirstSeen => "First time seeing project-level executable extensions:",
+        UntrustedReason::FingerprintChanged { .. } => {
+            "Project-level executable extensions changed since last approval:"
+        }
+    };
+    eprintln!(
+        "\n{reason_msg}\n{}\n",
+        format_declaration_preview(&declaration)
+    );
+    eprint!("Trust these project extensions and save to ~/.oops/trust.toml? [y/N]: ");
+    let _ = io::stderr().flush();
+
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        record_workspace_trust(&trust_file, workspace_root, &declaration.fingerprint)?;
+    } else {
+        eprintln!("oops: project extensions disabled for this session.");
+        strip_untrusted_project_extensions(config, &declaration);
+    }
+    Ok(())
 }
 
 fn read_bounded_stdin<R: Read>(reader: R, max_bytes: usize) -> Result<Option<String>> {

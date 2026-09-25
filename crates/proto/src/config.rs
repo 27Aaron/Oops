@@ -4,8 +4,8 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    ModelPricing, ModelProfileLayer, PermissionMode, PermissionRules, ProtoError,
-    ResolvedModelProfile, WebSearchConfig, WebSearchConfigLayer,
+    HookDefinition, McpServerConfig, ModelPricing, ModelProfileLayer, PermissionMode,
+    PermissionRules, ProtoError, ResolvedModelProfile, WebSearchConfig, WebSearchConfigLayer,
 };
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -180,6 +180,12 @@ pub struct ConfigLayer {
     /// Optional pluggable web search backend under `[web_search]`.
     #[serde(default)]
     pub web_search: Option<WebSearchConfigLayer>,
+    /// Lifecycle hooks under `[[hooks]]`.
+    #[serde(default)]
+    pub hooks: Vec<HookDefinition>,
+    /// MCP server declarations under `[mcp_servers.<name>]`.
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
 /// Resolved per-provider profile retained for runtime switching.
@@ -229,6 +235,10 @@ pub struct Config {
     pub model_pricing: BTreeMap<String, ModelPricing>,
     /// Optional configured web search backend.
     pub web_search: Option<WebSearchConfig>,
+    /// Merged lifecycle hooks.
+    pub hooks: Vec<HookDefinition>,
+    /// Merged MCP server declarations.
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
 impl Default for Config {
@@ -254,6 +264,8 @@ impl Default for Config {
             model_profiles: BTreeMap::new(),
             model_pricing: BTreeMap::new(),
             web_search: None,
+            hooks: Vec::new(),
+            mcp_servers: BTreeMap::new(),
         }
     }
 }
@@ -421,6 +433,18 @@ impl Config {
 
             if let Some(ws) = &layer.web_search {
                 ws.clone().merge_into(&mut merged_web_search);
+            }
+
+            for hook in &layer.hooks {
+                hook.validate()?;
+                resolved.hooks.push(hook.clone());
+            }
+
+            for (name, server) in &layer.mcp_servers {
+                server.validate(name)?;
+                resolved
+                    .mcp_servers
+                    .insert(name.trim().to_string(), server.clone());
             }
         }
 
