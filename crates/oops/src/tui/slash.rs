@@ -93,6 +93,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_mode: SlashArgMode::Optional,
     },
     SlashCommandSpec {
+        name: "/skills",
+        aliases: &[],
+        arg_hint: Some("[show <name>|<name> [prompt]]"),
+        description: "List or load on-demand SKILL.md instructions",
+        arg_mode: SlashArgMode::Optional,
+    },
+    SlashCommandSpec {
         name: "/sessions",
         aliases: &["/resume"],
         arg_hint: None,
@@ -222,6 +229,7 @@ pub(super) enum SlashAction {
         task_id: Option<String>,
     },
     Memory(String),
+    Skills(String),
     Sessions,
     SwitchModel {
         target: String,
@@ -279,6 +287,7 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
             _ => SlashAction::Invalid("Usage: /tasks [status|output|kill <task_id>]".to_string()),
         },
         "/memory" => SlashAction::Memory(trimmed["/memory".len()..].trim().to_string()),
+        "/skills" => SlashAction::Skills(trimmed["/skills".len()..].trim().to_string()),
         "/sessions" | "/resume" => SlashAction::Sessions,
         "/plan" => {
             let task = trimmed["/plan".len()..].trim();
@@ -527,6 +536,7 @@ impl AppState {
                 })]
             }
             SlashAction::Memory(args) => vec![AppEffect::MemoryCommand(args)],
+            SlashAction::Skills(args) => vec![AppEffect::SkillsCommand(args)],
             SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
             SlashAction::SwitchModel { target, effort } => {
                 self.resolve_switch_model_effects(&target, effort)

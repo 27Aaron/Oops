@@ -1,4 +1,5 @@
 mod approval;
+mod batch;
 mod compact;
 mod helpers;
 mod local_shell;
@@ -58,7 +59,7 @@ enum TurnPhase {
     Streaming(StreamingStep),
     AwaitingApproval(PendingApproval),
     RunningTool(RunningToolStep),
-    RunningToolBatch(turn::RunningToolBatch),
+    RunningToolBatch(batch::RunningToolBatch),
 }
 
 pub(super) struct TurnContext {

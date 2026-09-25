@@ -385,6 +385,59 @@ fn bell_enabled_from_env() -> bool {
     )
 }
 
+enum SkillsCommandOutcome {
+    Notice(String),
+    DispatchPrompt {
+        skill_name: String,
+        source_label: &'static str,
+        prompt: String,
+    },
+}
+
+fn handle_skills_command(
+    workspace_root: &std::path::Path,
+    args: &str,
+) -> Result<SkillsCommandOutcome, String> {
+    use oops_agent::skills::{
+        default_user_home, discover_skills, format_loaded_skill_prompt, format_skills_listing,
+        load_skill,
+    };
+
+    let home = default_user_home();
+    let trimmed = args.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+        let skills = discover_skills(workspace_root, home.as_deref());
+        return Ok(SkillsCommandOutcome::Notice(format_skills_listing(&skills)));
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("").trim();
+    let rest = parts.next().unwrap_or("").trim();
+
+    if first.eq_ignore_ascii_case("show") || first.eq_ignore_ascii_case("read") {
+        if rest.is_empty() {
+            return Err("Usage: /skills show <name>".to_string());
+        }
+        let loaded = load_skill(workspace_root, home.as_deref(), rest)?;
+        return Ok(SkillsCommandOutcome::Notice(format!(
+            "Skill `{}` [{}] ({}):\n{}",
+            loaded.summary.name,
+            loaded.summary.source.label(),
+            loaded.summary.display_path,
+            loaded.body
+        )));
+    }
+
+    let loaded = load_skill(workspace_root, home.as_deref(), first)?;
+    let task = (!rest.is_empty()).then_some(rest);
+    let prompt = format_loaded_skill_prompt(&loaded, task);
+    Ok(SkillsCommandOutcome::DispatchPrompt {
+        skill_name: loaded.summary.name,
+        source_label: loaded.summary.source.label(),
+        prompt,
+    })
+}
+
 fn handle_memory_command(workspace_root: &std::path::Path, args: &str) -> Result<String, String> {
     use oops_agent::memory::{
         MemoryScope, clear_memories, default_user_memory_dir, delete_memory, list_memories,
@@ -703,6 +756,31 @@ async fn execute_app_effects(
                     .unwrap_or_else(|err| Err(format!("memory task failed: {err}")));
                 match res {
                     Ok(msg) => app.push_notice(msg),
+                    Err(err) => app.push_error(err),
+                }
+            }
+            AppEffect::SkillsCommand(args) => {
+                let root = config.workspace_root.clone();
+                let res = tokio::task::spawn_blocking(move || handle_skills_command(&root, &args))
+                    .await
+                    .unwrap_or_else(|err| Err(format!("skills task failed: {err}")));
+                match res {
+                    Ok(SkillsCommandOutcome::Notice(msg)) => app.push_notice(msg),
+                    Ok(SkillsCommandOutcome::DispatchPrompt {
+                        skill_name,
+                        source_label,
+                        prompt,
+                    }) => {
+                        app.push_notice(format!(
+                            "Loaded skill `{skill_name}` [{source_label}] on demand."
+                        ));
+                        let follow_up = app.dispatch_prompt(prompt);
+                        for next in follow_up {
+                            if let AppEffect::SendCommand(cmd) = next {
+                                session.send(cmd).await?;
+                            }
+                        }
+                    }
                     Err(err) => app.push_error(err),
                 }
             }

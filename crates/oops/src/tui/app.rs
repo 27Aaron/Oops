@@ -33,6 +33,7 @@ pub(super) enum AppEffect {
     CopyToClipboard { label: String, content: String },
     PasteClipboardImage,
     MemoryCommand(String),
+    SkillsCommand(String),
     PersistPermissionRule { bucket: String, rule: String },
     OpenExternalEditor,
     Redraw,
