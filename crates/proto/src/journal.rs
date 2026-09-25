@@ -59,6 +59,8 @@ pub enum JournalPayload {
         workspace_root: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         created_at_epoch_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<SessionId>,
     },
     /// Persisted before the turn begins executing.
     UserMessage {
@@ -138,6 +140,8 @@ enum RawJournalPayload {
         workspace_root: Option<String>,
         #[serde(default)]
         created_at_epoch_secs: Option<u64>,
+        #[serde(default)]
+        parent_session_id: Option<SessionId>,
     },
     UserMessage {
         turn_id: TurnId,
@@ -211,12 +215,14 @@ impl From<RawJournalPayload> for JournalPayload {
                 provider,
                 workspace_root,
                 created_at_epoch_secs,
+                parent_session_id,
             } => Self::SessionCreated {
                 session_id,
                 model,
                 provider,
                 workspace_root,
                 created_at_epoch_secs,
+                parent_session_id,
             },
             RawJournalPayload::UserMessage {
                 turn_id,

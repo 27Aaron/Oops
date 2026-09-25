@@ -68,6 +68,7 @@ impl CompiledRule {
             "todo_write" => ToolMatcher::Specific(ToolKind::TodoWrite),
             "web_fetch" => ToolMatcher::Specific(ToolKind::WebFetch),
             "web_search" => ToolMatcher::Specific(ToolKind::WebSearch),
+            "subagent" => ToolMatcher::Specific(ToolKind::Subagent),
             _ => return None,
         };
 
@@ -440,7 +441,8 @@ impl PermissionGate {
             | ToolKind::Grep
             | ToolKind::TodoWrite
             | ToolKind::WebFetch
-            | ToolKind::WebSearch => PermissionCheck::Allowed,
+            | ToolKind::WebSearch
+            | ToolKind::Subagent => PermissionCheck::Allowed,
             ToolKind::Write | ToolKind::Edit => match self.mode {
                 PermissionMode::AcceptEdits | PermissionMode::Bypass => PermissionCheck::Allowed,
                 PermissionMode::Default => PermissionCheck::NeedsApproval,
@@ -558,6 +560,7 @@ pub(crate) fn build_project_allow_rule(tool: ToolKind, target: Option<&str>) -> 
         ToolKind::TodoWrite => "todo_write",
         ToolKind::WebFetch => "web_fetch",
         ToolKind::WebSearch => "web_search",
+        ToolKind::Subagent => "subagent",
         ToolKind::Unknown => return None,
     };
     let pat = target.map(str::trim).filter(|s| !s.is_empty());

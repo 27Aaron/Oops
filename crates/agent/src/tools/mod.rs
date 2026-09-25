@@ -134,6 +134,11 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
         description: "Search the web via the configured search backend (Brave, Tavily, or SearXNG).",
         parameters_schema: r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query string."},"limit":{"type":"integer","minimum":1,"maximum":10,"description":"Optional maximum number of search results."}},"required":["query"],"additionalProperties":false}"#,
     },
+    ToolDefinition {
+        name: "subagent",
+        description: "Delegate a task to an isolated subagent (`explore` read-only using fast model, or `general`) and return only its concise summary.",
+        parameters_schema: r#"{"type":"object","properties":{"role":{"type":"string","enum":["explore","general"],"description":"Subagent role: `explore` (read-only, prefers fast_model) or `general`."},"prompt":{"type":"string","description":"Self-contained task prompt for the subagent."},"model":{"type":"string","description":"Optional model override for this subagent."},"worktree":{"type":"boolean","description":"For `general` role only: run in an isolated temporary git worktree."}},"required":["role","prompt"],"additionalProperties":false}"#,
+    },
 ];
 
 /// Returns the built-in tool definitions in stable order.
@@ -250,6 +255,7 @@ pub(crate) enum PreparedTool {
     Mutation(PreparedMutation),
     Command(PreparedCommand),
     Web(PreparedWeb),
+    Subagent(crate::subagent::PreparedSubagent),
     TodoUpdate(Vec<TodoItem>),
     BackgroundTaskOp(crate::bg_tasks::BgTaskOp),
 }
@@ -275,6 +281,7 @@ pub(crate) async fn prepare_tool_call(
         "todo_write" => todo::prepare(arguments_json),
         "web_fetch" => web::prepare_fetch(arguments_json),
         "web_search" => web::prepare_search(arguments_json, config.web_search.clone()),
+        "subagent" => crate::subagent::prepare(arguments_json),
         other => PreparedTool::Immediate {
             tool: ToolKind::Unknown,
             summary: format!("unknown tool `{other}`"),

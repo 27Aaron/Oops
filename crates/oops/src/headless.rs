@@ -354,7 +354,8 @@ async fn run_headless_loop(
                     | Event::SessionRewound { .. }
                     | Event::TodoListUpdated { .. }
                     | Event::BackgroundTaskCompleted { .. }
-                    | Event::BackgroundTaskReport { .. } => {}
+                    | Event::BackgroundTaskReport { .. }
+                    | Event::SubagentStatus { .. } => {}
                 }
             }
         }

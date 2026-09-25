@@ -98,6 +98,7 @@ async fn compaction_error_empty_summary_and_journal_failure_roll_back_cleanly() 
 
     let actor = SessionActor {
         session_id: session_id.clone(),
+        nesting_depth: 0,
         config: SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),

@@ -640,6 +640,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
 
     let actor = SessionActor {
         session_id: session_id.clone(),
+        nesting_depth: 0,
         config: SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),

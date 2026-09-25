@@ -77,6 +77,7 @@ pub enum ToolKind {
     TodoWrite,
     WebFetch,
     WebSearch,
+    Subagent,
     Unknown,
 }
 
@@ -285,6 +286,13 @@ pub enum Event {
     /// Emitted in response to a user-initiated `Command::BackgroundTaskAction`.
     BackgroundTaskReport {
         message: String,
+    },
+    /// Emitted when a delegated subagent starts or finishes.
+    SubagentStatus {
+        child_session_id: SessionId,
+        role: String,
+        summary: String,
+        done: bool,
     },
 }
 

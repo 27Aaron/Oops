@@ -118,12 +118,32 @@ pub(crate) struct JournalReplay {
 }
 
 impl SessionJournal {
+    #[cfg(test)]
     pub(crate) async fn create(
         sessions_dir: &Path,
         session_id: &SessionId,
         provider: ProviderKind,
         model: &str,
         workspace_root: &Path,
+    ) -> Result<Self, AgentError> {
+        Self::create_with_parent(
+            sessions_dir,
+            session_id,
+            provider,
+            model,
+            workspace_root,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_with_parent(
+        sessions_dir: &Path,
+        session_id: &SessionId,
+        provider: ProviderKind,
+        model: &str,
+        workspace_root: &Path,
+        parent_session_id: Option<SessionId>,
     ) -> Result<Self, AgentError> {
         fs::create_dir_all(sessions_dir)
             .await
@@ -169,6 +189,7 @@ impl SessionJournal {
                 provider: Some(provider),
                 workspace_root: Some(workspace_root.display().to_string()),
                 created_at_epoch_secs: Some(now_epoch_secs()),
+                parent_session_id,
             })
             .await?;
 
@@ -555,6 +576,7 @@ fn parse_and_replay(
                     "todo_write" => ToolKind::TodoWrite,
                     "web_fetch" => ToolKind::WebFetch,
                     "web_search" => ToolKind::WebSearch,
+                    "subagent" => ToolKind::Subagent,
                     _ => ToolKind::Unknown,
                 };
                 entry.items.push(HistoryItem::Tool {

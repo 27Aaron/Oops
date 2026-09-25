@@ -862,6 +862,17 @@ impl AppState {
             Event::BackgroundTaskReport { message } => {
                 self.push_notice(message);
             }
+            Event::SubagentStatus {
+                child_session_id,
+                role,
+                summary,
+                done,
+            } => {
+                let tag = if done { "done" } else { "started" };
+                self.footer_notice = Some(format!(
+                    "[subagent:{role} {child_session_id} {tag}] {summary}"
+                ));
+            }
         }
     }
 

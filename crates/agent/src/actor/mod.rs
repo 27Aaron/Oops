@@ -105,6 +105,7 @@ pub(crate) type ProviderFactory = fn(&Config) -> Result<Arc<dyn Provider>, Agent
 
 pub(crate) struct SessionActor {
     pub(crate) session_id: SessionId,
+    pub(crate) nesting_depth: u8,
     pub(crate) config: SessionConfig,
     pub(crate) system_prompt: String,
     pub(crate) loaded_instruction_dirs: HashSet<PathBuf>,

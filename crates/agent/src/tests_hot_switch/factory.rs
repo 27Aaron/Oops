@@ -230,6 +230,7 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
 
     let actor = SessionActor {
         session_id: session_id.clone(),
+        nesting_depth: 0,
         config: SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),

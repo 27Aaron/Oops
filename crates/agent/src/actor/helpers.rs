@@ -1,7 +1,8 @@
-use oops_proto::{Config, Event, JournalPayload, ReasoningEffort, TurnId};
+use oops_proto::{Command, Config, Event, JournalPayload, ReasoningEffort, TurnId};
 
-use super::{SessionActor, TurnStepOutcome};
+use super::{RunningToolStep, SessionActor, StreamingStep, TurnStepOutcome};
 use crate::journal::strip_provider_specific_signatures;
+use crate::tools::ToolOutcome;
 
 impl SessionActor {
     pub(super) async fn apply_config_switch(&mut self, next_cfg: Config) -> TurnStepOutcome {
@@ -125,5 +126,83 @@ impl SessionActor {
             () = self.cancel.cancelled() => false,
             res = self.event_tx.send(event) => res.is_ok(),
         }
+    }
+
+    pub(super) async fn reject_busy_turn_command(&self, command: &Command) -> bool {
+        let reason = match command {
+            Command::SwitchModel { .. } => "cannot switch model while a turn is in progress",
+            Command::SwitchProvider { .. } => "cannot switch provider while a turn is in progress",
+            Command::SwitchReasoningEffort { .. } => {
+                "cannot change reasoning effort while a turn is in progress"
+            }
+            Command::SwitchPermissionMode { .. } => {
+                "cannot change permission mode while a turn is in progress"
+            }
+            Command::Compact { .. } => "cannot compact context while a turn is in progress",
+            Command::Rewind { .. } => "cannot rewind session while a turn is in progress",
+            Command::BackgroundTaskAction { .. } => {
+                "cannot run background task action while a turn is in progress"
+            }
+            Command::RunLocalShell { .. } => {
+                "cannot run local shell command while a turn is in progress"
+            }
+            Command::SubmitPrompt { .. }
+            | Command::ResolveApproval { .. }
+            | Command::CancelTurn => "another turn is already in progress",
+        };
+        self.emit(Event::CommandRejected {
+            reason: reason.to_string(),
+        })
+        .await
+    }
+
+    pub(super) async fn reject_compacting_command(&self, command: &Command) -> bool {
+        let reason = match command {
+            Command::SubmitPrompt { .. } => {
+                "cannot submit prompt while context compaction is in progress"
+            }
+            Command::RunLocalShell { .. } => {
+                "cannot run local shell command while context compaction is in progress"
+            }
+            Command::SwitchModel { .. } => {
+                "cannot switch model while context compaction is in progress"
+            }
+            Command::SwitchProvider { .. } => {
+                "cannot switch provider while context compaction is in progress"
+            }
+            Command::SwitchReasoningEffort { .. } => {
+                "cannot change reasoning effort while context compaction is in progress"
+            }
+            Command::SwitchPermissionMode { .. } => {
+                "cannot change permission mode while context compaction is in progress"
+            }
+            Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
+                "context compaction is already in progress"
+            }
+            Command::Rewind { .. } => {
+                "cannot rewind session while context compaction is in progress"
+            }
+            Command::BackgroundTaskAction { .. } => {
+                "cannot run background task action while context compaction is in progress"
+            }
+        };
+        self.emit(Event::CommandRejected {
+            reason: reason.to_string(),
+        })
+        .await
+    }
+
+    pub(super) async fn abort_stream(mut step: StreamingStep) {
+        step.cancel.cancel();
+        step.delta_rx.close();
+        let _ = step.task.await;
+    }
+
+    pub(super) async fn abort_running_tool(running: RunningToolStep) -> ToolOutcome {
+        running.cancel.cancel();
+        running.task.await.unwrap_or_else(|_| ToolOutcome {
+            ok: false,
+            output: "command cancelled".to_string(),
+        })
     }
 }

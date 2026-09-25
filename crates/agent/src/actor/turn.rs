@@ -1,9 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use oops_proto::{
-    Command, Event, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKind, TurnId,
-};
+use oops_proto::{Event, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKind, TurnId};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -42,10 +40,14 @@ enum ReadOnlySlot {
         call: ToolCallRequest,
         task: PreparedSearch,
     },
+    Subagent {
+        call: ToolCallRequest,
+        task: crate::subagent::PreparedSubagent,
+    },
 }
 
 fn is_read_only_tool(name: &str) -> bool {
-    matches!(name, "read" | "ls" | "glob" | "grep")
+    matches!(name, "read" | "ls" | "glob" | "grep" | "subagent")
 }
 
 fn extract_tool_path_arg(arguments_json: &str) -> Option<String> {
@@ -216,12 +218,19 @@ impl SessionActor {
         let task_cancel = batch_cancel.clone();
         let workspace_root = self.workspace.root().to_path_buf();
         let allowed_roots = self.workspace.allowed_roots();
+        let parent_session_id = self.session_id.clone();
+        let parent_depth = self.nesting_depth;
+        let parent_config = self.config.clone();
+        let parent_provider = Arc::clone(&self.provider);
+        let parent_event_tx = self.event_tx.clone();
 
         let task = tokio::spawn(async move {
             let total = slots.len();
             let mut metadata: Vec<(ToolCallRequest, ToolKind)> = Vec::with_capacity(total);
             let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; total];
             let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_READONLY_TOOLS));
+            let subagent_semaphore =
+                Arc::new(Semaphore::new(crate::subagent::MAX_CONCURRENT_SUBAGENTS));
             let mut join_set: JoinSet<(usize, ToolOutcome)> = JoinSet::new();
 
             for (idx, slot) in slots.into_iter().enumerate() {
@@ -288,6 +297,41 @@ impl SessionActor {
                                 }
                             };
                             let outcome = tools::execute_search(root, roots, task, cancel).await;
+                            (idx, outcome)
+                        });
+                    }
+                    ReadOnlySlot::Subagent { call, task } => {
+                        metadata.push((call, ToolKind::Subagent));
+                        let sem = Arc::clone(&subagent_semaphore);
+                        let cancel = task_cancel.clone();
+                        let run_ctx = crate::subagent::SubagentRunContext {
+                            parent_session_id: parent_session_id.clone(),
+                            parent_depth,
+                            parent_config: parent_config.clone(),
+                            provider: Arc::clone(&parent_provider),
+                            event_tx: parent_event_tx.clone(),
+                        };
+                        join_set.spawn(async move {
+                            let _permit = match tokio::select! {
+                                () = cancel.cancelled() => return (idx, ToolOutcome {
+                                    ok: false,
+                                    output: "subagent cancelled".to_string(),
+                                }),
+                                permit = sem.acquire_owned() => permit,
+                            } {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    return (
+                                        idx,
+                                        ToolOutcome {
+                                            ok: false,
+                                            output: "subagent cancelled".to_string(),
+                                        },
+                                    );
+                                }
+                            };
+                            let outcome =
+                                crate::subagent::execute_subagent(run_ctx, task, cancel).await;
                             (idx, outcome)
                         });
                     }
@@ -533,6 +577,47 @@ impl SessionActor {
                                 }
                             }
                         }
+                        PreparedTool::Subagent(sub) => {
+                            match self
+                                .permissions
+                                .check(ToolKind::Subagent, Some(sub.role.as_str()))
+                            {
+                                PermissionCheck::Allowed => {
+                                    if !self
+                                        .emit(Event::ToolCallStarted {
+                                            turn_id: ctx.turn_id.clone(),
+                                            tool_call_id: call.id.clone(),
+                                            tool: ToolKind::Subagent,
+                                            summary: sub.summary.clone(),
+                                        })
+                                        .await
+                                    {
+                                        return TurnStepOutcome::StopActor;
+                                    }
+                                    has_async_work = true;
+                                    slots.push(ReadOnlySlot::Subagent { call, task: sub });
+                                }
+                                PermissionCheck::Denied(reason) => {
+                                    let output = format!("blocked {}: {reason}", sub.summary);
+                                    slots.push(ReadOnlySlot::Immediate {
+                                        call,
+                                        tool: ToolKind::Subagent,
+                                        outcome: ToolOutcome { ok: false, output },
+                                    });
+                                }
+                                PermissionCheck::NeedsApproval => {
+                                    let output = format!(
+                                        "subagent `{}` requires permission approval rule `allow = [\"subagent\"]`",
+                                        sub.role.as_str()
+                                    );
+                                    slots.push(ReadOnlySlot::Immediate {
+                                        call,
+                                        tool: ToolKind::Subagent,
+                                        outcome: ToolOutcome { ok: false, output },
+                                    });
+                                }
+                            }
+                        }
                         PreparedTool::Mutation(_)
                         | PreparedTool::Command(_)
                         | PreparedTool::Web(_)
@@ -645,8 +730,10 @@ impl SessionActor {
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
                 }
-                PreparedTool::Read(_) | PreparedTool::Search(_) => {
-                    unreachable!("non-read-only tools never prepare read or search tasks")
+                PreparedTool::Read(_) | PreparedTool::Search(_) | PreparedTool::Subagent(_) => {
+                    unreachable!(
+                        "non-batchable tools never prepare read, search, or subagent tasks"
+                    )
                 }
                 PreparedTool::Mutation(mutation) => {
                     let action = PendingAction::Mutation(mutation);
@@ -902,83 +989,5 @@ impl SessionActor {
             thinking_blocks: Vec::new(),
             tool_calls: Vec::new(),
         }
-    }
-
-    pub(super) async fn reject_busy_turn_command(&self, command: &Command) -> bool {
-        let reason = match command {
-            Command::SwitchModel { .. } => "cannot switch model while a turn is in progress",
-            Command::SwitchProvider { .. } => "cannot switch provider while a turn is in progress",
-            Command::SwitchReasoningEffort { .. } => {
-                "cannot change reasoning effort while a turn is in progress"
-            }
-            Command::SwitchPermissionMode { .. } => {
-                "cannot change permission mode while a turn is in progress"
-            }
-            Command::Compact { .. } => "cannot compact context while a turn is in progress",
-            Command::Rewind { .. } => "cannot rewind session while a turn is in progress",
-            Command::BackgroundTaskAction { .. } => {
-                "cannot run background task action while a turn is in progress"
-            }
-            Command::RunLocalShell { .. } => {
-                "cannot run local shell command while a turn is in progress"
-            }
-            Command::SubmitPrompt { .. }
-            | Command::ResolveApproval { .. }
-            | Command::CancelTurn => "another turn is already in progress",
-        };
-        self.emit(Event::CommandRejected {
-            reason: reason.to_string(),
-        })
-        .await
-    }
-
-    pub(super) async fn reject_compacting_command(&self, command: &Command) -> bool {
-        let reason = match command {
-            Command::SubmitPrompt { .. } => {
-                "cannot submit prompt while context compaction is in progress"
-            }
-            Command::RunLocalShell { .. } => {
-                "cannot run local shell command while context compaction is in progress"
-            }
-            Command::SwitchModel { .. } => {
-                "cannot switch model while context compaction is in progress"
-            }
-            Command::SwitchProvider { .. } => {
-                "cannot switch provider while context compaction is in progress"
-            }
-            Command::SwitchReasoningEffort { .. } => {
-                "cannot change reasoning effort while context compaction is in progress"
-            }
-            Command::SwitchPermissionMode { .. } => {
-                "cannot change permission mode while context compaction is in progress"
-            }
-            Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
-                "context compaction is already in progress"
-            }
-            Command::Rewind { .. } => {
-                "cannot rewind session while context compaction is in progress"
-            }
-            Command::BackgroundTaskAction { .. } => {
-                "cannot run background task action while context compaction is in progress"
-            }
-        };
-        self.emit(Event::CommandRejected {
-            reason: reason.to_string(),
-        })
-        .await
-    }
-
-    pub(super) async fn abort_stream(mut step: StreamingStep) {
-        step.cancel.cancel();
-        step.delta_rx.close();
-        let _ = step.task.await;
-    }
-
-    pub(super) async fn abort_running_tool(running: RunningToolStep) -> ToolOutcome {
-        running.cancel.cancel();
-        running.task.await.unwrap_or_else(|_| ToolOutcome {
-            ok: false,
-            output: "command cancelled".to_string(),
-        })
     }
 }

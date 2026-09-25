@@ -9,6 +9,7 @@ pub mod llm;
 pub mod media;
 mod mentions;
 mod permission;
+mod subagent;
 pub mod tools;
 mod workspace;
 
@@ -42,6 +43,8 @@ mod tests_resume;
 mod tests_search;
 #[cfg(test)]
 mod tests_session;
+#[cfg(test)]
+mod tests_subagent;
 #[cfg(test)]
 mod tests_todo;
 #[cfg(test)]
@@ -104,7 +107,7 @@ pub struct AgentRuntime;
 
 impl AgentRuntime {
     pub async fn start_session(config: SessionConfig) -> Result<SessionHandle, AgentError> {
-        Self::start_session_internal(config, None, Some(llm::build_provider)).await
+        Self::start_session_internal(config, None, Some(llm::build_provider), None, 0).await
     }
 
     /// Uses `provider` for all completions, keeping it across runtime config switches.
@@ -112,13 +115,31 @@ impl AgentRuntime {
         config: SessionConfig,
         provider: Arc<dyn Provider>,
     ) -> Result<SessionHandle, AgentError> {
-        Self::start_session_internal(config, Some(provider), None).await
+        Self::start_session_internal(config, Some(provider), None, None, 0).await
+    }
+
+    pub(crate) async fn start_child_session(
+        config: SessionConfig,
+        provider: Arc<dyn Provider>,
+        parent_session_id: SessionId,
+        nesting_depth: u8,
+    ) -> Result<SessionHandle, AgentError> {
+        Self::start_session_internal(
+            config,
+            Some(provider),
+            None,
+            Some(parent_session_id),
+            nesting_depth,
+        )
+        .await
     }
 
     async fn start_session_internal(
         mut config: SessionConfig,
         injected_provider: Option<Arc<dyn Provider>>,
         provider_factory: Option<actor::ProviderFactory>,
+        parent_session_id: Option<SessionId>,
+        nesting_depth: u8,
     ) -> Result<SessionHandle, AgentError> {
         let workspace =
             Workspace::with_additional_dirs(&config.workspace_root, &config.additional_dirs)
@@ -215,12 +236,13 @@ impl AgentRuntime {
             }
             None => {
                 let new_id = SessionId::generate();
-                let journal = SessionJournal::create(
+                let journal = SessionJournal::create_with_parent(
                     &sessions_dir,
                     &new_id,
                     config.config.provider,
                     &config.config.model,
                     workspace.root(),
+                    parent_session_id,
                 )
                 .await?;
                 (
@@ -257,6 +279,7 @@ impl AgentRuntime {
         let bg_tasks = bg_tasks::BackgroundTaskManager::new(cancel.clone(), bg_done_tx);
         let actor = SessionActor {
             session_id: session_id.clone(),
+            nesting_depth,
             config,
             system_prompt,
             loaded_instruction_dirs: std::collections::HashSet::new(),
