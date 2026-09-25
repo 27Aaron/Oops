@@ -3,12 +3,14 @@ mod edit;
 mod read;
 mod search;
 mod todo;
+pub(crate) mod web;
 mod write;
 
 pub(crate) use read::PreparedRead;
 pub(crate) use search::PreparedSearch;
 pub use search::{list_workspace_files, list_workspace_paths};
 pub(crate) use todo::format_todo_outcome;
+pub(crate) use web::PreparedWeb;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -122,6 +124,16 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
         description: "Create or replace the structured session task checklist to track multi-step progress.",
         parameters_schema: r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","description":"Stable task identifier."},"content":{"type":"string","description":"Short imperative task description."},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]}},"required":["id","content","status"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}"#,
     },
+    ToolDefinition {
+        name: "web_fetch",
+        description: "Fetch a public HTTP/HTTPS URL and return cleaned Markdown/text (SSRF-protected, bounded size and timeout).",
+        parameters_schema: r#"{"type":"object","properties":{"url":{"type":"string","description":"Public http:// or https:// URL to fetch."},"max_bytes":{"type":"integer","minimum":256,"maximum":49152,"description":"Optional maximum cleaned output bytes."}},"required":["url"],"additionalProperties":false}"#,
+    },
+    ToolDefinition {
+        name: "web_search",
+        description: "Search the web via the configured search backend (Brave, Tavily, or SearXNG).",
+        parameters_schema: r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query string."},"limit":{"type":"integer","minimum":1,"maximum":10,"description":"Optional maximum number of search results."}},"required":["query"],"additionalProperties":false}"#,
+    },
 ];
 
 /// Returns the built-in tool definitions in stable order.
@@ -173,6 +185,7 @@ pub(crate) enum PendingAction {
     Search(PreparedSearch),
     Mutation(PreparedMutation),
     Command(PreparedCommand),
+    Web(PreparedWeb),
 }
 
 impl PendingAction {
@@ -183,6 +196,7 @@ impl PendingAction {
             Self::Search(s) => s.tool(),
             Self::Mutation(m) => m.tool,
             Self::Command(_) => ToolKind::Bash,
+            Self::Web(w) => w.tool(),
         }
     }
 
@@ -193,6 +207,7 @@ impl PendingAction {
             Self::Search(s) => s.summary(),
             Self::Mutation(m) => &m.summary,
             Self::Command(c) => &c.summary,
+            Self::Web(w) => w.summary(),
         }
     }
 
@@ -203,6 +218,7 @@ impl PendingAction {
             Self::Search(s) => s.target_display(),
             Self::Mutation(m) => &m.relative_display,
             Self::Command(c) => &c.command,
+            Self::Web(w) => w.target(),
         }
     }
 
@@ -210,7 +226,7 @@ impl PendingAction {
     pub(crate) fn diff_preview(&self) -> Option<String> {
         match self {
             Self::Mutation(m) => Some(m.diff_preview.clone()),
-            Self::Read(_) | Self::Search(_) | Self::Command(_) => None,
+            Self::Read(_) | Self::Search(_) | Self::Command(_) | Self::Web(_) => None,
         }
     }
 
@@ -218,7 +234,7 @@ impl PendingAction {
     pub(crate) fn command(&self) -> Option<String> {
         match self {
             Self::Command(c) => Some(c.command.clone()),
-            Self::Read(_) | Self::Search(_) | Self::Mutation(_) => None,
+            Self::Read(_) | Self::Search(_) | Self::Mutation(_) | Self::Web(_) => None,
         }
     }
 }
@@ -233,6 +249,7 @@ pub(crate) enum PreparedTool {
     Search(PreparedSearch),
     Mutation(PreparedMutation),
     Command(PreparedCommand),
+    Web(PreparedWeb),
     TodoUpdate(Vec<TodoItem>),
     BackgroundTaskOp(crate::bg_tasks::BgTaskOp),
 }
@@ -256,6 +273,8 @@ pub(crate) async fn prepare_tool_call(
             config.bash_max_output_bytes,
         ),
         "todo_write" => todo::prepare(arguments_json),
+        "web_fetch" => web::prepare_fetch(arguments_json),
+        "web_search" => web::prepare_search(arguments_json, config.web_search.clone()),
         other => PreparedTool::Immediate {
             tool: ToolKind::Unknown,
             summary: format!("unknown tool `{other}`"),

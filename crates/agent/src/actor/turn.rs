@@ -535,6 +535,7 @@ impl SessionActor {
                         }
                         PreparedTool::Mutation(_)
                         | PreparedTool::Command(_)
+                        | PreparedTool::Web(_)
                         | PreparedTool::TodoUpdate(_)
                         | PreparedTool::BackgroundTaskOp(_) => {
                             unreachable!(
@@ -662,6 +663,19 @@ impl SessionActor {
                 }
                 PreparedTool::Command(command) => {
                     let action = PendingAction::Command(command);
+                    match self.admit_action(ctx, call, action, queue).await {
+                        AdmitOutcome::ContinueLoop {
+                            ctx: next_ctx,
+                            remaining,
+                        } => {
+                            ctx = next_ctx;
+                            queue = remaining;
+                        }
+                        AdmitOutcome::Return(outcome) => return outcome,
+                    }
+                }
+                PreparedTool::Web(web_task) => {
+                    let action = PendingAction::Web(web_task);
                     match self.admit_action(ctx, call, action, queue).await {
                         AdmitOutcome::ContinueLoop {
                             ctx: next_ctx,

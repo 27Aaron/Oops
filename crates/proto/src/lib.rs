@@ -6,6 +6,7 @@ mod id;
 mod journal;
 mod permission;
 mod pricing;
+mod web;
 
 pub use command::{ApprovalDecision, Command, RewindScope};
 pub use config::{
@@ -27,3 +28,4 @@ pub use journal::{
 };
 pub use permission::{PermissionMode, PermissionRules};
 pub use pricing::{ModelPricing, ModelProfileLayer, ResolvedModelProfile, lookup_model_pricing};
+pub use web::{WebSearchConfig, WebSearchConfigLayer, WebSearchProvider};

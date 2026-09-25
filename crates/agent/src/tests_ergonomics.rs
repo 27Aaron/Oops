@@ -313,7 +313,9 @@ async fn edit_replace_all_and_grep_context_and_output_modes_work_end_to_end() {
             "write",
             "edit",
             "bash",
-            "todo_write"
+            "todo_write",
+            "web_fetch",
+            "web_search"
         ]
     );
 }

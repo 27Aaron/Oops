@@ -553,6 +553,8 @@ fn parse_and_replay(
                     "edit" => ToolKind::Edit,
                     "bash" => ToolKind::Bash,
                     "todo_write" => ToolKind::TodoWrite,
+                    "web_fetch" => ToolKind::WebFetch,
+                    "web_search" => ToolKind::WebSearch,
                     _ => ToolKind::Unknown,
                 };
                 entry.items.push(HistoryItem::Tool {

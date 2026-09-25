@@ -75,6 +75,8 @@ pub enum ToolKind {
     Edit,
     Bash,
     TodoWrite,
+    WebFetch,
+    WebSearch,
     Unknown,
 }
 

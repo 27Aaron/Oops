@@ -129,7 +129,16 @@ fn validate_permission_rule_syntax(raw: &str) -> Result<(), ProtoError> {
     };
     let valid_tool = matches!(
         tool_part.to_ascii_lowercase().as_str(),
-        "*" | "read" | "ls" | "glob" | "grep" | "write" | "edit" | "bash" | "todo_write"
+        "*" | "read"
+            | "ls"
+            | "glob"
+            | "grep"
+            | "write"
+            | "edit"
+            | "bash"
+            | "todo_write"
+            | "web_fetch"
+            | "web_search"
     ) || tool_part.starts_with("mcp__");
     if !valid_tool {
         return Err(ProtoError::InvalidConfig {

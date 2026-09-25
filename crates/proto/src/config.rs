@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     ModelPricing, ModelProfileLayer, PermissionMode, PermissionRules, ProtoError,
-    ResolvedModelProfile,
+    ResolvedModelProfile, WebSearchConfig, WebSearchConfigLayer,
 };
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -177,6 +177,9 @@ pub struct ConfigLayer {
     /// Optional per-model USD-per-1M-token pricing overrides under `[model_pricing.<model>]`.
     #[serde(default)]
     pub model_pricing: BTreeMap<String, ModelPricing>,
+    /// Optional pluggable web search backend under `[web_search]`.
+    #[serde(default)]
+    pub web_search: Option<WebSearchConfigLayer>,
 }
 
 /// Resolved per-provider profile retained for runtime switching.
@@ -224,6 +227,8 @@ pub struct Config {
     pub model_profiles: BTreeMap<String, ResolvedModelProfile>,
     /// Custom per-model pricing overrides for `/cost` estimation.
     pub model_pricing: BTreeMap<String, ModelPricing>,
+    /// Optional configured web search backend.
+    pub web_search: Option<WebSearchConfig>,
 }
 
 impl Default for Config {
@@ -248,6 +253,7 @@ impl Default for Config {
             provider_profiles: default_provider_profiles(),
             model_profiles: BTreeMap::new(),
             model_pricing: BTreeMap::new(),
+            web_search: None,
         }
     }
 }
@@ -298,6 +304,7 @@ impl Config {
             ..Self::default()
         };
         let mut current_provider = ProviderKind::default();
+        let mut merged_web_search = WebSearchConfigLayer::default();
 
         for layer in &layers {
             if let Some(provider) = layer.provider {
@@ -411,7 +418,13 @@ impl Config {
                 }
                 resolved.model_pricing.insert(key.to_string(), *pricing);
             }
+
+            if let Some(ws) = &layer.web_search {
+                ws.clone().merge_into(&mut merged_web_search);
+            }
         }
+
+        resolved.web_search = merged_web_search.resolve()?;
 
         for profile in resolved.provider_profiles.values_mut() {
             validate_and_normalize_profile(&mut profile.base_url, &mut profile.model)?;
