@@ -12,6 +12,7 @@ mod permission;
 mod subagent;
 pub mod tools;
 mod workspace;
+mod worktree;
 
 #[cfg(test)]
 mod tests_actor_contracts;

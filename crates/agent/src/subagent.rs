@@ -161,6 +161,28 @@ pub(crate) async fn execute_subagent(
     let mut child_cfg = ctx.parent_config.clone();
     child_cfg.resume_session = None;
 
+    let active_worktree = if task.worktree {
+        match crate::worktree::PreparedWorktree::create(
+            &ctx.parent_config.workspace_root,
+            ctx.parent_config.sessions_dir.as_deref(),
+        )
+        .await
+        {
+            Ok(wt) => {
+                child_cfg.workspace_root = wt.path.clone();
+                Some(wt)
+            }
+            Err(err) => {
+                return ToolOutcome {
+                    ok: false,
+                    output: format!("subagent worktree setup failed: {err}"),
+                };
+            }
+        }
+    } else {
+        None
+    };
+
     match task.role {
         SubagentRole::Explore => {
             // Explore subagents are strictly read-only and prefer fast_model when configured.
@@ -187,6 +209,9 @@ pub(crate) async fn execute_subagent(
     {
         Ok(handle) => handle,
         Err(err) => {
+            if let Some(wt) = &active_worktree {
+                wt.cleanup().await;
+            }
             return ToolOutcome {
                 ok: false,
                 output: format!("failed to start {} subagent: {err}", task.role.as_str()),
@@ -239,6 +264,9 @@ pub(crate) async fn execute_subagent(
             () = cancel.cancelled() => {
                 let _ = child_session.send(Command::CancelTurn).await;
                 let _ = child_session.shutdown().await;
+                if let Some(wt) = &active_worktree {
+                    wt.cleanup().await;
+                }
                 let _ = ctx
                     .event_tx
                     .send(Event::SubagentStatus {
@@ -301,10 +329,25 @@ pub(crate) async fn execute_subagent(
         .await;
 
     if !final_ok {
+        let mut extra = String::new();
+        if let Some(wt) = &active_worktree {
+            match wt.inspect_changes().await {
+                Ok(report) if report.has_changes => {
+                    extra = format!(
+                        "\n(leftover worktree preserved at `{}` on branch `{}` because partial changes exist)",
+                        wt.path.display(),
+                        wt.branch
+                    );
+                }
+                _ => {
+                    wt.cleanup().await;
+                }
+            }
+        }
         return ToolOutcome {
             ok: false,
             output: format!(
-                "subagent {} ({child_id}) failed: {}",
+                "subagent {} ({child_id}) failed: {}{extra}",
                 task.role.as_str(),
                 failure_reason.unwrap_or_else(|| "unknown error".to_string())
             ),
@@ -327,8 +370,24 @@ pub(crate) async fn execute_subagent(
         trimmed.to_string()
     };
 
-    if task.worktree {
-        body.push_str("\n(worktree flag noted)");
+    if let Some(wt) = &active_worktree {
+        match wt.inspect_changes().await {
+            Ok(report) if report.has_changes => {
+                body.push_str(&format!(
+                    "\n\n[worktree preserved]\nbranch: {}\npath: {}\nstatus:\n{}",
+                    wt.branch,
+                    wt.path.display(),
+                    report.status_porcelain
+                ));
+                if !report.diff_preview.is_empty() {
+                    body.push_str(&format!("\ndiff:\n{}", report.diff_preview));
+                }
+            }
+            _ => {
+                wt.cleanup().await;
+                body.push_str("\n\n[worktree cleaned up: no changes]");
+            }
+        }
     }
 
     ToolOutcome {
