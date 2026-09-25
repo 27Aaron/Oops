@@ -114,6 +114,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_mode: SlashArgMode::None,
     },
     SlashCommandSpec {
+        name: "/paste-image",
+        aliases: &[],
+        arg_hint: None,
+        description: "Attach an image from the system clipboard to the prompt",
+        arg_mode: SlashArgMode::None,
+    },
+    SlashCommandSpec {
         name: "/compact",
         aliases: &[],
         arg_hint: Some("[focus]"),
@@ -200,6 +207,7 @@ pub(super) enum SlashAction {
     Status,
     Cost,
     Copy,
+    PasteImage,
     Clear,
     Rewind,
     Tasks {
@@ -240,6 +248,7 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
         "/status" => SlashAction::Status,
         "/cost" => SlashAction::Cost,
         "/copy" => SlashAction::Copy,
+        "/paste-image" => SlashAction::PasteImage,
         "/clear" => SlashAction::Clear,
         "/exit" | "/quit" => SlashAction::Exit,
         "/rewind" => SlashAction::Rewind,
@@ -461,6 +470,7 @@ impl AppState {
                 Vec::new()
             }
             SlashAction::Copy => self.handle_copy_slash(),
+            SlashAction::PasteImage => vec![AppEffect::PasteClipboardImage],
             SlashAction::Clear => vec![AppEffect::ClearSession],
             SlashAction::Rewind => vec![AppEffect::OpenRewindPicker],
             SlashAction::Tasks { action, task_id } => {

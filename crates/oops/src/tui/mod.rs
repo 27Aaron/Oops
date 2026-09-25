@@ -581,6 +581,21 @@ async fn execute_app_effects(
                     Err(reason) => app.push_error(reason),
                 }
             }
+            AppEffect::PasteClipboardImage => {
+                let root = config.workspace_root.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || clipboard::save_clipboard_image(&root))
+                        .await
+                        .unwrap_or_else(|err| Err(format!("clipboard task failed: {err}")));
+                match res {
+                    Ok(rel) => {
+                        app.composer.insert_paste(&format!("@{rel} "));
+                        app.sync_completion_popup();
+                        app.push_notice(format!("Attached clipboard image: @{rel}"));
+                    }
+                    Err(reason) => app.push_error(reason),
+                }
+            }
             AppEffect::PersistPermissionRule { bucket, rule } => {
                 match persist_project_permission_rule(&config.workspace_root, &bucket, &rule).await
                 {

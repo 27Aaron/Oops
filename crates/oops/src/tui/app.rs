@@ -31,6 +31,7 @@ pub(super) enum AppEffect {
     OpenRewindPicker,
     SwitchSession(SessionId),
     CopyToClipboard { label: String, content: String },
+    PasteClipboardImage,
     PersistPermissionRule { bucket: String, rule: String },
     OpenExternalEditor,
     Redraw,

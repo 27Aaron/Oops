@@ -6,6 +6,7 @@ mod error;
 mod instructions;
 mod journal;
 pub mod llm;
+pub mod media;
 mod mentions;
 mod permission;
 pub mod tools;
@@ -29,6 +30,8 @@ mod tests_hot_switch;
 mod tests_instructions;
 #[cfg(test)]
 mod tests_local_shell;
+#[cfg(test)]
+mod tests_media;
 #[cfg(test)]
 mod tests_mentions;
 #[cfg(test)]

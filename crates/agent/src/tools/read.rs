@@ -131,6 +131,58 @@ pub(crate) async fn execute(task: PreparedRead, cancel: CancellationToken) -> To
         }
     };
 
+    let is_image_ext = crate::media::is_supported_image_extension(&resolved);
+    if is_image_ext {
+        if meta.len() > crate::media::MAX_IMAGE_BYTES {
+            return ToolOutcome {
+                ok: false,
+                output: format!(
+                    "image `{rel}` ({} bytes) exceeds maximum image size limit ({} bytes)",
+                    meta.len(),
+                    crate::media::MAX_IMAGE_BYTES
+                ),
+            };
+        }
+        let img_bytes = match tokio::select! {
+            () = cancel.cancelled() => {
+                return ToolOutcome {
+                    ok: false,
+                    output: "read cancelled".to_string(),
+                };
+            }
+            res = read_file_bytes_bounded(&resolved, crate::media::MAX_IMAGE_BYTES) => res,
+        } {
+            Ok(bytes) => bytes,
+            Err(BoundedReadError::TooLarge) => {
+                return ToolOutcome {
+                    ok: false,
+                    output: format!(
+                        "image `{rel}` exceeds maximum image size limit ({} bytes)",
+                        crate::media::MAX_IMAGE_BYTES
+                    ),
+                };
+            }
+            Err(BoundedReadError::Io(err)) => {
+                return ToolOutcome {
+                    ok: false,
+                    output: format!("failed to read image `{rel}`: {err}"),
+                };
+            }
+        };
+        if let Some(media_type) = crate::media::detect_image_media_type(&img_bytes) {
+            return ToolOutcome {
+                ok: true,
+                output: crate::media::format_image_block(&rel, media_type, &img_bytes),
+            };
+        }
+        return ToolOutcome {
+            ok: false,
+            output: format!(
+                "file `{rel}` has an image extension but does not match a valid PNG, JPEG, WebP, or GIF header"
+            ),
+        };
+    }
+
     if meta.len() > MAX_FILE_READ_BYTES {
         return ToolOutcome {
             ok: false,
@@ -166,6 +218,13 @@ pub(crate) async fn execute(task: PreparedRead, cancel: CancellationToken) -> To
             };
         }
     };
+
+    if let Some(media_type) = crate::media::detect_image_media_type(&bytes) {
+        return ToolOutcome {
+            ok: true,
+            output: crate::media::format_image_block(&rel, media_type, &bytes),
+        };
+    }
 
     let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
     if bytes[..sniff_len].contains(&0) {

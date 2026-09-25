@@ -282,6 +282,25 @@ pub(crate) async fn summarize_or_inline_file(
     byte_len: u64,
     remaining_budget: &mut usize,
 ) -> Option<String> {
+    if crate::media::is_supported_image_extension(canonical) {
+        if byte_len > crate::media::MAX_IMAGE_BYTES {
+            return Some(format!(
+                "<file path=\"{rel}\" bytes=\"{byte_len}\" omitted=\"image exceeds {} byte limit\" />",
+                crate::media::MAX_IMAGE_BYTES
+            ));
+        }
+        let Ok(bytes) =
+            crate::tools::read_file_bytes_bounded(canonical, crate::media::MAX_IMAGE_BYTES).await
+        else {
+            return Some(format!(
+                "<file path=\"{rel}\" bytes=\"{byte_len}\" omitted=\"failed to read image\" />"
+            ));
+        };
+        if let Some(media_type) = crate::media::detect_image_media_type(&bytes) {
+            return Some(crate::media::format_image_block(rel, media_type, &bytes));
+        }
+    }
+
     let mut reported_bytes = byte_len;
     if byte_len <= *remaining_budget as u64 {
         let limit = *remaining_budget;

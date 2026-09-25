@@ -114,9 +114,11 @@ pub(super) fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> 
                         }
                     }
                     if !output.is_empty() {
-                        push_bounded_lines(
+                        let display_out =
+                            oops_agent::media::redact_image_blocks_for_display(output);
+                        push_bounded_lines_owned(
                             &mut lines,
-                            output,
+                            display_out,
                             Style::default().fg(Color::DarkGray),
                         );
                     }
@@ -166,9 +168,11 @@ pub(super) fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> 
 
                 if *expanded {
                     if !output.is_empty() {
-                        push_bounded_lines(
+                        let display_out =
+                            oops_agent::media::redact_image_blocks_for_display(output);
+                        push_bounded_lines_owned(
                             &mut lines,
-                            output,
+                            display_out,
                             Style::default().fg(Color::DarkGray),
                         );
                     }
@@ -255,6 +259,28 @@ fn push_bounded_lines<'a>(lines: &mut Vec<Line<'a>>, text: &'a str, style: Style
             lines.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(strip_ansi_escapes(raw_line), style),
+            ]));
+            shown += 1;
+        }
+    }
+    let omitted = total.saturating_sub(shown);
+    if omitted > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  ... [{omitted} more lines omitted]"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+}
+
+fn push_bounded_lines_owned(lines: &mut Vec<Line<'_>>, text: String, style: Style) {
+    let mut shown = 0usize;
+    let mut total = 0usize;
+    for raw_line in text.lines() {
+        total += 1;
+        if shown < MAX_EXPANDED_TOOL_OUTPUT_LINES {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(strip_ansi_escapes(raw_line).into_owned(), style),
             ]));
             shown += 1;
         }

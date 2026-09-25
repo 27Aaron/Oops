@@ -458,24 +458,52 @@ impl SseDecoder for AnthropicSseDecoder {
 }
 
 fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest<'_>, AgentError> {
+    if crate::media::request_contains_images(&request.messages)
+        && !crate::media::model_supports_vision(&request.model)
+    {
+        return Err(AgentError::Provider {
+            message: format!(
+                "model `{}` does not support vision/image inputs; switch to a vision-capable model (e.g. via `/model`) or remove image attachments",
+                request.model
+            ),
+        });
+    }
+
     let mut wire_messages: Vec<WireMessage> = Vec::with_capacity(request.messages.len());
 
     for msg in &request.messages {
         match msg {
             Message::User { content } => {
-                let text = if content.trim().is_empty() {
-                    "(empty message)".to_string()
-                } else {
-                    content.clone()
-                };
-                push_block(
-                    &mut wire_messages,
-                    "user",
-                    WireContentBlock::Text {
-                        text,
-                        cache_control: None,
-                    },
-                );
+                let (text_part, images) = crate::media::split_text_and_images(content);
+                if !text_part.trim().is_empty() || images.is_empty() {
+                    let text = if text_part.trim().is_empty() {
+                        "(empty message)".to_string()
+                    } else {
+                        text_part
+                    };
+                    push_block(
+                        &mut wire_messages,
+                        "user",
+                        WireContentBlock::Text {
+                            text,
+                            cache_control: None,
+                        },
+                    );
+                }
+                for img in images {
+                    push_block(
+                        &mut wire_messages,
+                        "user",
+                        WireContentBlock::Image {
+                            source: WireImageSource {
+                                kind: "base64",
+                                media_type: img.media_type,
+                                data: img.data_base64,
+                            },
+                            cache_control: None,
+                        },
+                    );
+                }
             }
             Message::Assistant {
                 content,
@@ -541,13 +569,32 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
                 ok,
                 content,
             } => {
+                let (text_part, images) = crate::media::split_text_and_images(content);
+                let tool_content = if images.is_empty() {
+                    WireToolResultContent::Text(content.clone())
+                } else {
+                    let mut parts = Vec::with_capacity(images.len() + 1);
+                    if !text_part.trim().is_empty() {
+                        parts.push(WireToolResultBlock::Text { text: text_part });
+                    }
+                    for img in images {
+                        parts.push(WireToolResultBlock::Image {
+                            source: WireImageSource {
+                                kind: "base64",
+                                media_type: img.media_type,
+                                data: img.data_base64,
+                            },
+                        });
+                    }
+                    WireToolResultContent::Blocks(parts)
+                };
                 // Consecutive tool results must be grouped into a single `user` message.
                 push_block(
                     &mut wire_messages,
                     "user",
                     WireContentBlock::ToolResult {
                         tool_use_id: tool_call_id.as_str().to_string(),
-                        content: content.clone(),
+                        content: tool_content,
                         is_error: !ok,
                         cache_control: None,
                     },
@@ -675,6 +722,28 @@ struct WireMessage {
 }
 
 #[derive(Serialize)]
+struct WireImageSource {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: String,
+    data: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireToolResultBlock {
+    Text { text: String },
+    Image { source: WireImageSource },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireToolResultContent {
+    Text(String),
+    Blocks(Vec<WireToolResultBlock>),
+}
+
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireContentBlock {
     Thinking {
@@ -689,6 +758,11 @@ enum WireContentBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    Image {
+        source: WireImageSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -698,7 +772,7 @@ enum WireContentBlock {
     },
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: WireToolResultContent,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -710,6 +784,7 @@ impl WireContentBlock {
     fn set_cache_control(&mut self, control: CacheControl) {
         match self {
             Self::Text { cache_control, .. }
+            | Self::Image { cache_control, .. }
             | Self::ToolUse { cache_control, .. }
             | Self::ToolResult { cache_control, .. } => *cache_control = Some(control),
             Self::Thinking { .. } | Self::RedactedThinking { .. } => {}

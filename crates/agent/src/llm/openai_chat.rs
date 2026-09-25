@@ -332,23 +332,57 @@ impl SseDecoder for ChatSseDecoder {
 }
 
 fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>, AgentError> {
+    if crate::media::request_contains_images(&request.messages)
+        && !crate::media::model_supports_vision(&request.model)
+    {
+        return Err(AgentError::Provider {
+            message: format!(
+                "model `{}` does not support vision/image inputs; switch to a vision-capable model (e.g. via `/model`) or remove image attachments",
+                request.model
+            ),
+        });
+    }
+
     let mut messages = Vec::with_capacity(request.messages.len() + 1);
     if !request.system_prompt.is_empty() {
         messages.push(WireMessage {
             role: "system",
-            content: Some(&request.system_prompt),
+            content: Some(WireMessageContent::Text(&request.system_prompt)),
             tool_calls: Vec::new(),
             tool_call_id: None,
         });
     }
     for msg in &request.messages {
         match msg {
-            Message::User { content } => messages.push(WireMessage {
-                role: "user",
-                content: Some(content),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-            }),
+            Message::User { content } => {
+                let (text_part, images) = crate::media::split_text_and_images(content);
+                if images.is_empty() {
+                    messages.push(WireMessage {
+                        role: "user",
+                        content: Some(WireMessageContent::Text(content)),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    });
+                } else {
+                    let mut parts = Vec::with_capacity(images.len() + 1);
+                    if !text_part.trim().is_empty() {
+                        parts.push(WireContentPart::Text { text: text_part });
+                    }
+                    for img in images {
+                        parts.push(WireContentPart::ImageUrl {
+                            image_url: WireImageUrl {
+                                url: img.data_url(),
+                            },
+                        });
+                    }
+                    messages.push(WireMessage {
+                        role: "user",
+                        content: Some(WireMessageContent::Parts(parts)),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    });
+                }
+            }
             Message::Assistant {
                 content,
                 tool_calls,
@@ -368,7 +402,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
                 let content_opt = if content.is_empty() && !tool_calls.is_empty() {
                     None
                 } else {
-                    Some(content.as_str())
+                    Some(WireMessageContent::Text(content.as_str()))
                 };
                 messages.push(WireMessage {
                     role: "assistant",
@@ -381,12 +415,42 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
                 tool_call_id,
                 content,
                 ..
-            } => messages.push(WireMessage {
-                role: "tool",
-                content: Some(content),
-                tool_calls: Vec::new(),
-                tool_call_id: Some(tool_call_id.as_str()),
-            }),
+            } => {
+                let (text_part, images) = crate::media::split_text_and_images(content);
+                if images.is_empty() {
+                    messages.push(WireMessage {
+                        role: "tool",
+                        content: Some(WireMessageContent::Text(content)),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(tool_call_id.as_str()),
+                    });
+                } else {
+                    messages.push(WireMessage {
+                        role: "tool",
+                        content: Some(WireMessageContent::OwnedText(if text_part.is_empty() {
+                            "image attached".to_string()
+                        } else {
+                            text_part
+                        })),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(tool_call_id.as_str()),
+                    });
+                    let parts = images
+                        .into_iter()
+                        .map(|img| WireContentPart::ImageUrl {
+                            image_url: WireImageUrl {
+                                url: img.data_url(),
+                            },
+                        })
+                        .collect();
+                    messages.push(WireMessage {
+                        role: "user",
+                        content: Some(WireMessageContent::Parts(parts)),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    });
+                }
+            }
         }
     }
 
@@ -432,10 +496,30 @@ struct WireChatRequest<'a> {
 }
 
 #[derive(Serialize)]
+struct WireImageUrl {
+    url: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireContentPart {
+    Text { text: String },
+    ImageUrl { image_url: WireImageUrl },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireMessageContent<'a> {
+    Text(&'a str),
+    OwnedText(String),
+    Parts(Vec<WireContentPart>),
+}
+
+#[derive(Serialize)]
 struct WireMessage<'a> {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<&'a str>,
+    content: Option<WireMessageContent<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<WireOutgoingToolCall<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]

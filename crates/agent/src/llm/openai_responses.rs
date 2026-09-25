@@ -334,14 +334,42 @@ impl SseDecoder for ResponsesSseDecoder {
 }
 
 fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesRequest<'_>, AgentError> {
+    if crate::media::request_contains_images(&request.messages)
+        && !crate::media::model_supports_vision(&request.model)
+    {
+        return Err(AgentError::Provider {
+            message: format!(
+                "model `{}` does not support vision/image inputs; switch to a vision-capable model (e.g. via `/model`) or remove image attachments",
+                request.model
+            ),
+        });
+    }
+
     let mut input = Vec::with_capacity(request.messages.len());
     for msg in &request.messages {
         match msg {
             Message::User { content } => {
-                input.push(WireInputItem::Message {
-                    role: "user",
-                    content: content.as_str(),
-                });
+                let (text_part, images) = crate::media::split_text_and_images(content);
+                if images.is_empty() {
+                    input.push(WireInputItem::Message {
+                        role: "user",
+                        content: WireInputContent::Text(content.as_str()),
+                    });
+                } else {
+                    let mut parts = Vec::with_capacity(images.len() + 1);
+                    if !text_part.trim().is_empty() {
+                        parts.push(WireInputPart::InputText { text: text_part });
+                    }
+                    for img in images {
+                        parts.push(WireInputPart::InputImage {
+                            image_url: img.data_url(),
+                        });
+                    }
+                    input.push(WireInputItem::Message {
+                        role: "user",
+                        content: WireInputContent::Parts(parts),
+                    });
+                }
             }
             Message::Assistant {
                 content,
@@ -351,7 +379,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
                 if !content.is_empty() || tool_calls.is_empty() {
                     input.push(WireInputItem::Message {
                         role: "assistant",
-                        content: content.as_str(),
+                        content: WireInputContent::Text(content.as_str()),
                     });
                 }
                 for tc in tool_calls {
@@ -367,10 +395,32 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
                 content,
                 ..
             } => {
-                input.push(WireInputItem::FunctionCallOutput {
-                    call_id: tool_call_id.as_str(),
-                    output: content.as_str(),
-                });
+                let (text_part, images) = crate::media::split_text_and_images(content);
+                if images.is_empty() {
+                    input.push(WireInputItem::FunctionCallOutput {
+                        call_id: tool_call_id.as_str(),
+                        output: WireToolOutput::Text(content.as_str()),
+                    });
+                } else {
+                    input.push(WireInputItem::FunctionCallOutput {
+                        call_id: tool_call_id.as_str(),
+                        output: WireToolOutput::OwnedText(if text_part.is_empty() {
+                            "image attached".to_string()
+                        } else {
+                            text_part
+                        }),
+                    });
+                    let parts = images
+                        .into_iter()
+                        .map(|img| WireInputPart::InputImage {
+                            image_url: img.data_url(),
+                        })
+                        .collect();
+                    input.push(WireInputItem::Message {
+                        role: "user",
+                        content: WireInputContent::Parts(parts),
+                    });
+                }
             }
         }
     }
@@ -432,10 +482,31 @@ struct WireResponsesRequest<'a> {
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+enum WireInputPart {
+    InputText { text: String },
+    InputImage { image_url: String },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireInputContent<'a> {
+    Text(&'a str),
+    Parts(Vec<WireInputPart>),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireToolOutput<'a> {
+    Text(&'a str),
+    OwnedText(String),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum WireInputItem<'a> {
     Message {
         role: &'static str,
-        content: &'a str,
+        content: WireInputContent<'a>,
     },
     FunctionCall {
         call_id: &'a str,
@@ -444,7 +515,7 @@ enum WireInputItem<'a> {
     },
     FunctionCallOutput {
         call_id: &'a str,
-        output: &'a str,
+        output: WireToolOutput<'a>,
     },
 }
 

@@ -1,0 +1,243 @@
+use std::path::Path;
+
+use crate::llm::Message;
+
+/// Hard maximum image size accepted for multimodal attachments (5 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+const IMAGE_OPEN_PREFIX: &str = "<oops_image ";
+const IMAGE_CLOSE_TAG: &str = "</oops_image>";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub media_type: String,
+    pub display_path: String,
+    pub byte_len: usize,
+    pub data_base64: String,
+}
+
+impl ImageAttachment {
+    #[must_use]
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data_base64)
+    }
+}
+
+/// Returns true if `path` has a supported image file extension (PNG, JPEG, WebP, or GIF).
+#[must_use]
+pub fn is_supported_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+}
+
+/// Detects PNG, JPEG, WebP, or GIF media type from magic bytes (verified against header).
+#[must_use]
+pub fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
+}
+
+/// Encodes an image attachment into the normalized text+image envelope transported inside
+/// `Message::User` / `Message::Tool` and decoded by every provider adapter.
+#[must_use]
+pub fn format_image_block(display_path: &str, media_type: &str, bytes: &[u8]) -> String {
+    let safe_path = display_path.replace(['"', '<', '>', '\n', '\r'], "_");
+    let b64 = encode_base64(bytes);
+    format!(
+        "[image attached: {safe_path} ({media_type}, {} bytes)]\n<oops_image media_type=\"{media_type}\" path=\"{safe_path}\" bytes=\"{}\">{b64}</oops_image>",
+        bytes.len(),
+        bytes.len()
+    )
+}
+
+/// Splits a message body into plain text (with image tags stripped) and decoded [`ImageAttachment`]s.
+#[must_use]
+pub fn split_text_and_images(content: &str) -> (String, Vec<ImageAttachment>) {
+    if !content.contains(IMAGE_OPEN_PREFIX) {
+        return (content.to_string(), Vec::new());
+    }
+
+    let mut text_out = String::with_capacity(content.len());
+    let mut images = Vec::new();
+    let mut rest = content;
+
+    while let Some(open_idx) = rest.find(IMAGE_OPEN_PREFIX) {
+        text_out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + IMAGE_OPEN_PREFIX.len()..];
+        let Some(gt_idx) = after_open.find('>') else {
+            text_out.push_str(&rest[open_idx..]);
+            return (text_out, images);
+        };
+        let attrs = &after_open[..gt_idx];
+        let body_start = &after_open[gt_idx + 1..];
+        let Some(close_idx) = body_start.find(IMAGE_CLOSE_TAG) else {
+            text_out.push_str(&rest[open_idx..]);
+            return (text_out, images);
+        };
+        let b64 = body_start[..close_idx].trim();
+        let media_type = extract_attr(attrs, "media_type").unwrap_or("image/png");
+        let display_path = extract_attr(attrs, "path").unwrap_or("image");
+        let byte_len = extract_attr(attrs, "bytes")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        if !b64.is_empty() {
+            images.push(ImageAttachment {
+                media_type: media_type.to_string(),
+                display_path: display_path.to_string(),
+                byte_len,
+                data_base64: b64.to_string(),
+            });
+        }
+        rest = &body_start[close_idx + IMAGE_CLOSE_TAG.len()..];
+    }
+
+    text_out.push_str(rest);
+    (text_out.trim().to_string(), images)
+}
+
+/// Replaces raw `<oops_image ...>base64</oops_image>` tags with compact human-readable labels for UI display.
+#[must_use]
+pub fn redact_image_blocks_for_display(content: &str) -> String {
+    if !content.contains(IMAGE_OPEN_PREFIX) {
+        return content.to_string();
+    }
+    let (text, _images) = split_text_and_images(content);
+    text
+}
+
+/// Returns true if any message in the request carries an image attachment.
+#[must_use]
+pub(crate) fn request_contains_images(messages: &[Message]) -> bool {
+    messages.iter().any(|msg| match msg {
+        Message::User { content } | Message::Tool { content, .. } => {
+            content.contains(IMAGE_OPEN_PREFIX)
+        }
+        Message::Assistant { .. } => false,
+    })
+}
+
+/// Returns `false` for known text-only models so callers get an immediate, actionable error
+/// instead of an opaque upstream 400 response.
+#[must_use]
+pub fn model_supports_vision(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    let text_only_prefixes = [
+        "o1-mini",
+        "o1-preview",
+        "gpt-3.5",
+        "text-",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "deepseek-r1",
+        "deepseek-v3",
+        "codellama",
+        "qwen2.5-coder",
+        "qwen-coder",
+        "starcoder",
+    ];
+    if text_only_prefixes.iter().any(|p| lower.starts_with(p))
+        || lower.contains("text-only")
+        || lower.contains("no-vision")
+    {
+        return false;
+    }
+    true
+}
+
+/// RFC 4648 standard Base64 encoder.
+#[must_use]
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn extract_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let start = attrs.find(&needle)? + needle.len();
+    let rest = &attrs[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_magic_bytes_round_trips_image_blocks_and_checks_vision_models() {
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+        assert_eq!(detect_image_media_type(&png), Some("image/png"));
+        assert_eq!(
+            detect_image_media_type(&[0xff, 0xd8, 0xff, 0xe0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_image_media_type(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(
+            detect_image_media_type(b"GIF89a\x01\x00"),
+            Some("image/gif")
+        );
+        assert_eq!(detect_image_media_type(b"plain text"), None);
+
+        let block = format_image_block("ui/shot.png", "image/png", &png);
+        let (text, imgs) = split_text_and_images(&block);
+        assert!(text.contains("[image attached: ui/shot.png (image/png, 11 bytes)]"));
+        assert!(!text.contains("<oops_image"));
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].media_type, "image/png");
+        assert_eq!(imgs[0].display_path, "ui/shot.png");
+        assert_eq!(imgs[0].data_base64, encode_base64(&png));
+
+        assert!(model_supports_vision("claude-sonnet-4-20250514"));
+        assert!(model_supports_vision("gpt-4o-mini"));
+        assert!(model_supports_vision("gpt-5"));
+        assert!(!model_supports_vision("deepseek-reasoner"));
+        assert!(!model_supports_vision("o1-mini"));
+        assert!(!model_supports_vision("local-text-only-7b"));
+    }
+}
