@@ -344,6 +344,11 @@ async fn run_headless_loop(
                         error_message = Some(reason);
                         break;
                     }
+                    Event::Notice { message } => {
+                        if format != OutputFormat::Json {
+                            let _ = writeln!(stderr, "[notice] {message}");
+                        }
+                    }
                     Event::SessionStarted { .. }
                     | Event::SessionHistory { .. }
                     | Event::TurnStarted { .. }

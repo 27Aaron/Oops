@@ -253,6 +253,39 @@ impl SessionActor {
     ) -> AdmitOutcome {
         let tool = action.tool();
         let target = action.target();
+        match self.run_pre_tool_hooks(&call, Some(target)).await {
+            Ok(Some(reason)) => {
+                let outcome = ToolOutcome {
+                    ok: false,
+                    output: format!(
+                        "blocked by PreToolUse hook ({}): {reason}",
+                        action.summary()
+                    ),
+                };
+                return match self
+                    .record_and_emit_tool_result_inner(
+                        &ctx.turn_id,
+                        &call,
+                        tool,
+                        outcome,
+                        &mut ctx.turn_messages,
+                        false,
+                    )
+                    .await
+                {
+                    ToolRecordOutcome::Recorded => AdmitOutcome::ContinueLoop { ctx, remaining },
+                    ToolRecordOutcome::JournalFailed(err) => AdmitOutcome::Return(
+                        self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await,
+                    ),
+                    ToolRecordOutcome::ChannelClosed => {
+                        AdmitOutcome::Return(TurnStepOutcome::StopActor)
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(()) => return AdmitOutcome::Return(TurnStepOutcome::StopActor),
+        }
         match self.permissions.check(tool, Some(target)) {
             PermissionCheck::Allowed => {
                 if !self

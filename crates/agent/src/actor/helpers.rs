@@ -1,7 +1,10 @@
-use oops_proto::{Command, Config, Event, JournalPayload, ReasoningEffort, TurnId};
+use oops_proto::{Command, Config, Event, HookEvent, JournalPayload, ReasoningEffort, TurnId};
+use tokio_util::sync::CancellationToken;
 
 use super::{RunningToolStep, SessionActor, StreamingStep, TurnStepOutcome};
+use crate::hooks::{HookPayload, HookRunOutcome};
 use crate::journal::strip_provider_specific_signatures;
+use crate::llm::ToolCallRequest;
 use crate::tools::ToolOutcome;
 
 impl SessionActor {
@@ -204,5 +207,171 @@ impl SessionActor {
             ok: false,
             output: "command cancelled".to_string(),
         })
+    }
+
+    pub(super) async fn run_session_start_hooks(&self) -> bool {
+        if self.config.config.hooks.is_empty() {
+            return true;
+        }
+        let payload = HookPayload {
+            event: HookEvent::SessionStart.as_str(),
+            session_id: self.session_id.to_string(),
+            workspace_root: self.workspace.root().display().to_string(),
+            tool: None,
+            target: None,
+            arguments: None,
+            ok: None,
+            output: None,
+        };
+        let outcome = crate::hooks::run_hooks(
+            &self.config.config.hooks,
+            HookEvent::SessionStart,
+            &payload,
+            self.workspace.root(),
+            self.cancel.child_token(),
+        )
+        .await;
+        self.emit_hook_warnings(&outcome).await
+    }
+
+    pub(super) async fn run_session_end_hooks(&self) {
+        if self.config.config.hooks.is_empty() {
+            return;
+        }
+        let payload = HookPayload {
+            event: HookEvent::SessionEnd.as_str(),
+            session_id: self.session_id.to_string(),
+            workspace_root: self.workspace.root().display().to_string(),
+            tool: None,
+            target: None,
+            arguments: None,
+            ok: None,
+            output: None,
+        };
+        // Use a fresh token so SessionEnd runs cleanly even when the actor was cancelled.
+        let _ = crate::hooks::run_hooks(
+            &self.config.config.hooks,
+            HookEvent::SessionEnd,
+            &payload,
+            self.workspace.root(),
+            CancellationToken::new(),
+        )
+        .await;
+    }
+
+    pub(super) async fn run_stop_hooks(&self) -> bool {
+        if self.config.config.hooks.is_empty() {
+            return true;
+        }
+        let payload = HookPayload {
+            event: HookEvent::Stop.as_str(),
+            session_id: self.session_id.to_string(),
+            workspace_root: self.workspace.root().display().to_string(),
+            tool: None,
+            target: None,
+            arguments: None,
+            ok: None,
+            output: None,
+        };
+        let outcome = crate::hooks::run_hooks(
+            &self.config.config.hooks,
+            HookEvent::Stop,
+            &payload,
+            self.workspace.root(),
+            self.cancel.child_token(),
+        )
+        .await;
+        self.emit_hook_warnings(&outcome).await
+    }
+
+    /// Runs `PreToolUse` hooks. Returns `Ok(None)` to proceed, `Ok(Some(reason))` if blocked,
+    /// or `Err(())` if the event channel closed while emitting warnings.
+    pub(super) async fn run_pre_tool_hooks(
+        &self,
+        call: &ToolCallRequest,
+        target: Option<&str>,
+    ) -> Result<Option<String>, ()> {
+        if self.config.config.hooks.is_empty() {
+            return Ok(None);
+        }
+        let payload = HookPayload {
+            event: HookEvent::PreToolUse.as_str(),
+            session_id: self.session_id.to_string(),
+            workspace_root: self.workspace.root().display().to_string(),
+            tool: Some(call.name.clone()),
+            target: target.map(str::to_string),
+            arguments: serde_json::from_str(&call.arguments_json).ok(),
+            ok: None,
+            output: None,
+        };
+        let outcome = crate::hooks::run_hooks(
+            &self.config.config.hooks,
+            HookEvent::PreToolUse,
+            &payload,
+            self.workspace.root(),
+            self.cancel.child_token(),
+        )
+        .await;
+        if !self.emit_hook_warnings(&outcome).await {
+            return Err(());
+        }
+        Ok(outcome.blocked_reason)
+    }
+
+    /// Runs `PostToolUse` hooks and appends any returned `additional_context` to `outcome.output`.
+    /// Returns `false` if the event channel closed while emitting warnings.
+    pub(super) async fn run_post_tool_hooks(
+        &self,
+        call: &ToolCallRequest,
+        outcome: &mut ToolOutcome,
+    ) -> bool {
+        if self.config.config.hooks.is_empty() {
+            return true;
+        }
+        let payload = HookPayload {
+            event: HookEvent::PostToolUse.as_str(),
+            session_id: self.session_id.to_string(),
+            workspace_root: self.workspace.root().display().to_string(),
+            tool: Some(call.name.clone()),
+            target: None,
+            arguments: serde_json::from_str(&call.arguments_json).ok(),
+            ok: Some(outcome.ok),
+            output: Some(outcome.output.clone()),
+        };
+        let hook_out = crate::hooks::run_hooks(
+            &self.config.config.hooks,
+            HookEvent::PostToolUse,
+            &payload,
+            self.workspace.root(),
+            self.cancel.child_token(),
+        )
+        .await;
+        if !self.emit_hook_warnings(&hook_out).await {
+            return false;
+        }
+        let mut extras = hook_out.additional_context;
+        if let Some(reason) = hook_out.blocked_reason {
+            extras.push(format!("PostToolUse hook flagged issue: {reason}"));
+        }
+        if !extras.is_empty() {
+            outcome.output.push_str("\n\n<hook_context>\n");
+            outcome.output.push_str(&extras.join("\n"));
+            outcome.output.push_str("\n</hook_context>");
+        }
+        true
+    }
+
+    async fn emit_hook_warnings(&self, outcome: &HookRunOutcome) -> bool {
+        for warning in &outcome.warnings {
+            if !self
+                .emit(Event::Notice {
+                    message: warning.clone(),
+                })
+                .await
+            {
+                return false;
+            }
+        }
+        true
     }
 }

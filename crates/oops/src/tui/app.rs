@@ -878,7 +878,7 @@ impl AppState {
                 }
                 self.push_notice(msg);
             }
-            Event::BackgroundTaskReport { message } => {
+            Event::BackgroundTaskReport { message } | Event::Notice { message } => {
                 self.push_notice(message);
             }
             Event::SubagentStatus {

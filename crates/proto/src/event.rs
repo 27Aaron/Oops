@@ -287,6 +287,10 @@ pub enum Event {
     BackgroundTaskReport {
         message: String,
     },
+    /// Ephemeral informational or warning notice from the runtime (hooks, extensions, sandbox).
+    Notice {
+        message: String,
+    },
     /// Emitted when a delegated subagent starts or finishes.
     SubagentStatus {
         child_session_id: SessionId,

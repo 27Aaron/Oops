@@ -106,6 +106,9 @@ impl SessionActor {
                         None
                     };
                     let auto_compacting = compaction_plan.is_some();
+                    if !self.run_stop_hooks().await {
+                        return TurnStepOutcome::StopActor;
+                    }
                     if !self
                         .emit(Event::TurnCompleted {
                             turn_id: ctx.turn_id,
@@ -306,6 +309,27 @@ impl SessionActor {
                         }
                         PreparedTool::Read(read) => {
                             match self
+                                .run_pre_tool_hooks(&call, Some(read.target_display()))
+                                .await
+                            {
+                                Ok(Some(reason)) => {
+                                    slots.push(ReadOnlySlot::Immediate {
+                                        call,
+                                        tool: ToolKind::Read,
+                                        outcome: ToolOutcome {
+                                            ok: false,
+                                            output: format!(
+                                                "blocked by PreToolUse hook ({}): {reason}",
+                                                read.summary()
+                                            ),
+                                        },
+                                    });
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(()) => return TurnStepOutcome::StopActor,
+                            }
+                            match self
                                 .permissions
                                 .check(ToolKind::Read, Some(read.target_display()))
                             {
@@ -348,6 +372,27 @@ impl SessionActor {
                         }
                         PreparedTool::Search(search) => {
                             let tool = search.tool();
+                            match self
+                                .run_pre_tool_hooks(&call, Some(search.target_display()))
+                                .await
+                            {
+                                Ok(Some(reason)) => {
+                                    slots.push(ReadOnlySlot::Immediate {
+                                        call,
+                                        tool,
+                                        outcome: ToolOutcome {
+                                            ok: false,
+                                            output: format!(
+                                                "blocked by PreToolUse hook ({}): {reason}",
+                                                search.summary()
+                                            ),
+                                        },
+                                    });
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(()) => return TurnStepOutcome::StopActor,
+                            }
                             match self.permissions.check(tool, Some(search.target_display())) {
                                 PermissionCheck::Allowed => {
                                     if !self
@@ -387,6 +432,27 @@ impl SessionActor {
                             }
                         }
                         PreparedTool::Subagent(sub) => {
+                            match self
+                                .run_pre_tool_hooks(&call, Some(sub.role.as_str()))
+                                .await
+                            {
+                                Ok(Some(reason)) => {
+                                    slots.push(ReadOnlySlot::Immediate {
+                                        call,
+                                        tool: ToolKind::Subagent,
+                                        outcome: ToolOutcome {
+                                            ok: false,
+                                            output: format!(
+                                                "blocked by PreToolUse hook ({}): {reason}",
+                                                sub.summary
+                                            ),
+                                        },
+                                    });
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(()) => return TurnStepOutcome::StopActor,
+                            }
                             match self
                                 .permissions
                                 .check(ToolKind::Subagent, Some(sub.role.as_str()))
@@ -690,9 +756,25 @@ impl SessionActor {
         turn_id: &TurnId,
         call: &ToolCallRequest,
         tool: oops_proto::ToolKind,
-        mut outcome: ToolOutcome,
+        outcome: ToolOutcome,
         turn_messages: &mut Vec<Message>,
     ) -> ToolRecordOutcome {
+        self.record_and_emit_tool_result_inner(turn_id, call, tool, outcome, turn_messages, true)
+            .await
+    }
+
+    pub(super) async fn record_and_emit_tool_result_inner(
+        &mut self,
+        turn_id: &TurnId,
+        call: &ToolCallRequest,
+        tool: oops_proto::ToolKind,
+        mut outcome: ToolOutcome,
+        turn_messages: &mut Vec<Message>,
+        run_post_hooks: bool,
+    ) -> ToolRecordOutcome {
+        if run_post_hooks && !self.run_post_tool_hooks(call, &mut outcome).await {
+            return ToolRecordOutcome::ChannelClosed;
+        }
         if outcome.ok
             && matches!(
                 tool,

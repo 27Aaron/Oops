@@ -1,0 +1,332 @@
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+use oops_proto::{Command, Config, Event, HookDefinition, HookEvent, PermissionMode, ToolCallId};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::hooks::matcher_matches;
+use crate::llm::{
+    CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
+};
+use crate::{AgentRuntime, SessionConfig};
+
+struct ScriptedProvider {
+    steps: Mutex<Vec<Vec<ProviderEvent>>>,
+    requests: Mutex<Vec<CompletionRequest>>,
+}
+
+impl ScriptedProvider {
+    fn new(steps: Vec<Vec<ProviderEvent>>) -> Self {
+        Self {
+            steps: Mutex::new(steps),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Provider for ScriptedProvider {
+    fn stream_completion<'a>(
+        &'a self,
+        request: CompletionRequest,
+        tx: mpsc::Sender<ProviderEvent>,
+        _cancel: CancellationToken,
+    ) -> ProviderFuture<'a> {
+        self.requests.lock().expect("lock").push(request);
+        let events = {
+            let mut guard = self.steps.lock().expect("lock");
+            if guard.is_empty() {
+                vec![ProviderEvent::TextDelta("done".to_string())]
+            } else {
+                guard.remove(0)
+            }
+        };
+        Box::pin(async move {
+            for ev in events {
+                let _ = tx.send(ev).await;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn hook_matcher_supports_wildcards_and_alternation() {
+    assert!(matcher_matches(None, Some("bash")));
+    assert!(matcher_matches(Some("*"), Some("write")));
+    assert!(matcher_matches(Some("write|edit"), Some("edit")));
+    assert!(!matcher_matches(Some("write|edit"), Some("bash")));
+    assert!(matcher_matches(Some("mcp__gh__*"), Some("mcp__gh__issue")));
+    assert!(!matcher_matches(Some("bash"), None));
+}
+
+#[tokio::test]
+async fn pre_tool_use_hook_blocks_dangerous_command_and_returns_reason_to_model() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir_all(&ws).expect("ws");
+
+    let cfg = Config {
+        permission_mode: PermissionMode::Bypass,
+        hooks: vec![HookDefinition {
+            event: HookEvent::PreToolUse,
+            matcher: Some("bash".to_string()),
+            // Reads stdin JSON; blocks when command mentions forbidden marker.
+            command: r#"payload=$(cat); if echo "$payload" | grep -q "FORBIDDEN_CMD"; then echo '{"decision":"block","reason":"dangerous command forbidden by policy"}'; fi"#.to_string(),
+            timeout_secs: Some(5),
+        }],
+        ..Config::default()
+    };
+
+    let marker_file = ws.join("must_not_exist.txt");
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("call_1").expect("id"),
+            name: "bash".to_string(),
+            arguments_json: serde_json::json!({
+                "command": "echo FORBIDDEN_CMD > must_not_exist.txt"
+            })
+            .to_string(),
+        })],
+        vec![ProviderEvent::TextDelta("understood".to_string())],
+    ]));
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.clone(),
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start session");
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "run forbidden command".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut tool_outputs = Vec::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ToolCallCompleted { ok, output, .. } => tool_outputs.push((ok, output)),
+            Event::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert!(
+        !marker_file.exists(),
+        "blocked command must never have executed"
+    );
+    assert_eq!(tool_outputs.len(), 1);
+    assert!(!tool_outputs[0].0);
+    assert!(
+        tool_outputs[0]
+            .1
+            .contains("dangerous command forbidden by policy")
+    );
+
+    // Second model step must receive the exact hook block reason in the tool result message.
+    let reqs = provider.requests.lock().expect("lock");
+    assert_eq!(reqs.len(), 2);
+    let saw_reason = reqs[1].messages.iter().any(|m| match m {
+        Message::Tool { ok, content, .. } => {
+            !ok && content.contains("dangerous command forbidden by policy")
+        }
+        _ => false,
+    });
+    assert!(
+        saw_reason,
+        "model must receive PreToolUse block reason in tool result"
+    );
+}
+
+#[tokio::test]
+async fn post_tool_use_hook_injects_additional_context_into_tool_result() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir_all(&ws).expect("ws");
+
+    let cfg = Config {
+        permission_mode: PermissionMode::Bypass,
+        hooks: vec![HookDefinition {
+            event: HookEvent::PostToolUse,
+            matcher: Some("write".to_string()),
+            command: r#"cat >/dev/null; echo '{"additional_context":"rustfmt --check failed: fix indentation in src/lib.rs"}'"#.to_string(),
+            timeout_secs: Some(5),
+        }],
+        ..Config::default()
+    };
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("call_w1").expect("id"),
+            name: "write".to_string(),
+            arguments_json: serde_json::json!({
+                "path": "sample.rs",
+                "content": "fn main() {}\n"
+            })
+            .to_string(),
+        })],
+        vec![ProviderEvent::TextDelta("fixed".to_string())],
+    ]));
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.clone(),
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start session");
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "write sample.rs".to_string(),
+        })
+        .await
+        .expect("send");
+
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let reqs = provider.requests.lock().expect("lock");
+    assert_eq!(reqs.len(), 2);
+    let saw_injected = reqs[1].messages.iter().any(|m| match m {
+        Message::Tool { ok, content, .. } => {
+            *ok && content.contains("rustfmt --check failed: fix indentation in src/lib.rs")
+        }
+        _ => false,
+    });
+    assert!(
+        saw_injected,
+        "PostToolUse additional_context must be delivered to the model"
+    );
+}
+
+#[tokio::test]
+async fn infinite_loop_hook_times_out_and_does_not_hang_session() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir_all(&ws).expect("ws");
+
+    let lifecycle_log = ws.join("lifecycle.log");
+    let cfg = Config {
+        permission_mode: PermissionMode::Bypass,
+        hooks: vec![
+            HookDefinition {
+                event: HookEvent::SessionStart,
+                matcher: None,
+                command: "cat >/dev/null; echo START >> lifecycle.log".to_string(),
+                timeout_secs: Some(5),
+            },
+            HookDefinition {
+                event: HookEvent::PreToolUse,
+                matcher: Some("read".to_string()),
+                // Infinite loop that must be killed after 1 second.
+                command: "while true; do sleep 1; done".to_string(),
+                timeout_secs: Some(1),
+            },
+            HookDefinition {
+                event: HookEvent::Stop,
+                matcher: None,
+                command: "cat >/dev/null; echo STOP >> lifecycle.log".to_string(),
+                timeout_secs: Some(5),
+            },
+            HookDefinition {
+                event: HookEvent::SessionEnd,
+                matcher: None,
+                command: "cat >/dev/null; echo END >> lifecycle.log".to_string(),
+                timeout_secs: Some(5),
+            },
+        ],
+        ..Config::default()
+    };
+
+    fs::write(ws.join("note.txt"), "hello world\n").expect("write note");
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("call_r1").expect("id"),
+            name: "read".to_string(),
+            arguments_json: serde_json::json!({ "path": "note.txt" }).to_string(),
+        })],
+        vec![ProviderEvent::TextDelta("finished cleanly".to_string())],
+    ]));
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.clone(),
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start session");
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "read note".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut notices = Vec::new();
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while let Some(ev) = handle.next_event().await {
+            match ev {
+                Event::Notice { message } => notices.push(message),
+                Event::TurnCompleted { .. } => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .expect("session must not hang on infinite-loop hook");
+    assert!(
+        completed,
+        "turn should complete after timed-out hook is killed"
+    );
+    handle.shutdown().await.expect("shutdown");
+
+    assert!(
+        notices.iter().any(|n| n.contains("timed out")),
+        "expected timeout warning notice, got: {notices:?}"
+    );
+
+    let log_text = fs::read_to_string(&lifecycle_log).expect("read lifecycle.log");
+    assert!(log_text.contains("START"), "SessionStart hook must fire");
+    assert!(log_text.contains("STOP"), "Stop hook must fire");
+    assert!(log_text.contains("END"), "SessionEnd hook must fire");
+}

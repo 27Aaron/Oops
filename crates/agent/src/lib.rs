@@ -3,6 +3,7 @@ mod bg_tasks;
 mod checkpoint;
 mod config;
 mod error;
+pub mod hooks;
 mod instructions;
 mod journal;
 pub mod llm;
@@ -29,6 +30,8 @@ mod tests_checkpoint;
 mod tests_compaction;
 #[cfg(test)]
 mod tests_ergonomics;
+#[cfg(test)]
+mod tests_hooks;
 #[cfg(test)]
 mod tests_hot_switch;
 #[cfg(test)]

@@ -134,6 +134,7 @@ pub(crate) struct SessionActor {
 impl SessionActor {
     pub(crate) async fn run(mut self) {
         self.run_inner().await;
+        self.run_session_end_hooks().await;
         self.bg_tasks.shutdown_all().await;
     }
 
@@ -144,6 +145,9 @@ impl SessionActor {
             })
             .await
         {
+            return;
+        }
+        if !self.run_session_start_hooks().await {
             return;
         }
 
