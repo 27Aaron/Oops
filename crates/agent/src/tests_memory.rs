@@ -1,0 +1,199 @@
+use std::sync::{Arc, Mutex};
+
+use oops_proto::{Command, Config, Event};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::llm::{CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture};
+use crate::memory::{
+    MAX_MEMORY_INDEX_BYTES, MemoryScope, build_memory_index_block, clear_memories, delete_memory,
+    list_memories, read_memory, save_memory, validate_memory_name,
+};
+use crate::{AgentRuntime, SessionConfig};
+
+struct MemoryCaptureProvider {
+    requests: Mutex<Vec<CompletionRequest>>,
+}
+
+impl Provider for MemoryCaptureProvider {
+    fn stream_completion<'a>(
+        &'a self,
+        request: CompletionRequest,
+        tx: mpsc::Sender<ProviderEvent>,
+        _cancel: CancellationToken,
+    ) -> ProviderFuture<'a> {
+        self.requests.lock().expect("lock").push(request);
+        Box::pin(async move {
+            let _ = tx.send(ProviderEvent::TextDelta("noted".to_string())).await;
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn memory_crud_slug_validation_and_index_size_cap() {
+    let ws = TempDir::new().expect("ws");
+    let user = TempDir::new().expect("user");
+
+    assert!(validate_memory_name("../escape").is_err());
+    assert!(validate_memory_name("has space").is_err());
+    assert!(validate_memory_name("").is_err());
+
+    save_memory(
+        ws.path(),
+        Some(user.path()),
+        MemoryScope::Project,
+        "build-cmd",
+        "Always run cargo test --locked --workspace.",
+    )
+    .expect("save project memory");
+    save_memory(
+        ws.path(),
+        Some(user.path()),
+        MemoryScope::User,
+        "tone",
+        "Prefer terse explanations.",
+    )
+    .expect("save user memory");
+
+    let listed = list_memories(ws.path(), Some(user.path()));
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].name, "build-cmd");
+    assert_eq!(listed[1].name, "tone");
+
+    let body = read_memory(
+        ws.path(),
+        Some(user.path()),
+        MemoryScope::Project,
+        "build-cmd",
+    )
+    .expect("read");
+    assert!(body.contains("cargo test --locked"));
+
+    let index = build_memory_index_block(ws.path(), Some(user.path())).expect("index");
+    assert!(index.len() <= MAX_MEMORY_INDEX_BYTES);
+    assert!(index.contains("build-cmd"));
+    assert!(index.contains("tone"));
+
+    delete_memory(
+        ws.path(),
+        Some(user.path()),
+        MemoryScope::Project,
+        "build-cmd",
+    )
+    .expect("delete");
+    assert_eq!(list_memories(ws.path(), Some(user.path())).len(), 1);
+
+    let cleared = clear_memories(ws.path(), Some(user.path()), MemoryScope::User).expect("clear");
+    assert_eq!(cleared, 1);
+    assert!(build_memory_index_block(ws.path(), Some(user.path())).is_none());
+}
+
+#[tokio::test]
+async fn new_session_perceives_saved_memory_in_dynamic_tail_without_mutating_static_prefix() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let serialize_tools = |tools: &[crate::tools::ToolDefinition]| {
+        serde_json::to_vec(
+            &tools
+                .iter()
+                .map(|t| (t.name, t.description, t.parameters_schema))
+                .collect::<Vec<_>>(),
+        )
+        .expect("serialize tools")
+    };
+
+    // Session A (before any project memory exists)
+    let prov_a = Arc::new(MemoryCaptureProvider {
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut sess_a = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: Some(sessions.path().join("missing.md")),
+        },
+        Arc::clone(&prov_a) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start session A");
+    let _ = sess_a.next_event().await;
+    sess_a
+        .send(Command::SubmitPrompt {
+            prompt: "hello A".to_string(),
+        })
+        .await
+        .expect("send A");
+    while let Some(ev) = sess_a.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    sess_a.shutdown().await.expect("shutdown A");
+
+    // Save a project memory after Session A
+    save_memory(
+        ws.path(),
+        None,
+        MemoryScope::Project,
+        "prefs",
+        "Use tabs=4 and prefer concise diffs.",
+    )
+    .expect("save memory");
+
+    // Session B starts fresh in the same workspace -> automatically sees memory index in dynamic tail
+    let prov_b = Arc::new(MemoryCaptureProvider {
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut sess_b = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: Some(sessions.path().join("missing.md")),
+        },
+        Arc::clone(&prov_b) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start session B");
+    let _ = sess_b.next_event().await;
+    sess_b
+        .send(Command::SubmitPrompt {
+            prompt: "hello B".to_string(),
+        })
+        .await
+        .expect("send B");
+    while let Some(ev) = sess_b.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    sess_b.shutdown().await.expect("shutdown B");
+
+    let req_a = &prov_a.requests.lock().expect("lock")[0];
+    let req_b = &prov_b.requests.lock().expect("lock")[0];
+
+    // Static system prompt & tool definitions MUST be 100% byte-identical!
+    assert_eq!(req_a.system_prompt, req_b.system_prompt);
+    assert_eq!(serialize_tools(req_a.tools), serialize_tools(req_b.tools));
+    assert!(!req_b.system_prompt.contains("Use tabs=4"));
+
+    // Memory index appears strictly in the dynamic user message of Session B!
+    let Message::User { content: user_b } = &req_b.messages[0] else {
+        panic!("expected user message");
+    };
+    assert!(user_b.contains("<memory_index>"));
+    assert!(user_b.contains("prefs"));
+    assert!(user_b.contains("Use tabs=4 and prefer concise diffs."));
+}

@@ -32,6 +32,7 @@ pub(super) enum AppEffect {
     SwitchSession(SessionId),
     CopyToClipboard { label: String, content: String },
     PasteClipboardImage,
+    MemoryCommand(String),
     PersistPermissionRule { bucket: String, rule: String },
     OpenExternalEditor,
     Redraw,

@@ -374,6 +374,95 @@ fn bell_enabled_from_env() -> bool {
     )
 }
 
+fn handle_memory_command(workspace_root: &std::path::Path, args: &str) -> Result<String, String> {
+    use oops_agent::memory::{
+        MemoryScope, clear_memories, default_user_memory_dir, delete_memory, list_memories,
+        read_memory, save_memory,
+    };
+
+    let user_dir = default_user_memory_dir();
+    let trimmed = args.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+        let items = list_memories(workspace_root, user_dir.as_deref());
+        if items.is_empty() {
+            return Ok(
+                "No memories saved yet. Use `/memory add <name> <text>` to save one.".to_string(),
+            );
+        }
+        let mut lines = vec!["Saved memories:".to_string()];
+        for item in items {
+            lines.push(format!(
+                "  [{}] {} — {}",
+                item.scope.as_str(),
+                item.name,
+                item.summary
+            ));
+        }
+        return Ok(lines.join("\n"));
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+    let rest = parts.next().unwrap_or("").trim();
+
+    match sub.as_str() {
+        "add" | "save" => {
+            let mut add_parts = rest.splitn(2, char::is_whitespace);
+            let name = add_parts.next().unwrap_or("").trim();
+            let content = add_parts.next().unwrap_or("").trim();
+            if name.is_empty() || content.is_empty() {
+                return Err("Usage: /memory add <name> <content>".to_string());
+            }
+            let path = save_memory(
+                workspace_root,
+                user_dir.as_deref(),
+                MemoryScope::Project,
+                name,
+                content,
+            )?;
+            Ok(format!(
+                "Saved project memory `{name}` to {}",
+                path.display()
+            ))
+        }
+        "show" | "read" => {
+            if rest.is_empty() {
+                return Err("Usage: /memory show <name>".to_string());
+            }
+            let text = read_memory(
+                workspace_root,
+                user_dir.as_deref(),
+                MemoryScope::Project,
+                rest,
+            )
+            .or_else(|_| {
+                read_memory(workspace_root, user_dir.as_deref(), MemoryScope::User, rest)
+            })?;
+            Ok(format!("Memory `{rest}`:\n{text}"))
+        }
+        "delete" | "rm" => {
+            if rest.is_empty() {
+                return Err("Usage: /memory delete <name>".to_string());
+            }
+            delete_memory(
+                workspace_root,
+                user_dir.as_deref(),
+                MemoryScope::Project,
+                rest,
+            )?;
+            Ok(format!("Deleted project memory `{rest}`."))
+        }
+        "clear" => {
+            let count = clear_memories(workspace_root, user_dir.as_deref(), MemoryScope::Project)?;
+            Ok(format!("Cleared {count} project memory entries."))
+        }
+        _ => Err(
+            "Usage: /memory [list | add <name> <content> | show <name> | delete <name> | clear]"
+                .to_string(),
+        ),
+    }
+}
+
 async fn run_tui_loop(
     session: &mut SessionHandle,
     config: &mut SessionConfig,
@@ -594,6 +683,16 @@ async fn execute_app_effects(
                         app.push_notice(format!("Attached clipboard image: @{rel}"));
                     }
                     Err(reason) => app.push_error(reason),
+                }
+            }
+            AppEffect::MemoryCommand(args) => {
+                let root = config.workspace_root.clone();
+                let res = tokio::task::spawn_blocking(move || handle_memory_command(&root, &args))
+                    .await
+                    .unwrap_or_else(|err| Err(format!("memory task failed: {err}")));
+                match res {
+                    Ok(msg) => app.push_notice(msg),
+                    Err(err) => app.push_error(err),
                 }
             }
             AppEffect::PersistPermissionRule { bucket, rule } => {

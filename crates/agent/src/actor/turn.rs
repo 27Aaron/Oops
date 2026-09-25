@@ -953,6 +953,12 @@ impl SessionActor {
         let turn_start = messages.len();
         messages.extend_from_slice(turn_messages);
 
+        if turn_start == 0
+            && let Some(Message::User { content }) = messages.get_mut(0)
+        {
+            crate::memory::append_dynamic_memory_index(self.workspace.root(), content);
+        }
+
         if self.permissions.mode() == oops_proto::PermissionMode::Plan
             && let Some(Message::User { content }) = messages.get_mut(turn_start)
         {

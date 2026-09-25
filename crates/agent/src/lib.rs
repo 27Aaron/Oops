@@ -7,6 +7,7 @@ mod instructions;
 mod journal;
 pub mod llm;
 pub mod media;
+pub mod memory;
 mod mentions;
 mod permission;
 mod subagent;
@@ -34,6 +35,8 @@ mod tests_instructions;
 mod tests_local_shell;
 #[cfg(test)]
 mod tests_media;
+#[cfg(test)]
+mod tests_memory;
 #[cfg(test)]
 mod tests_mentions;
 #[cfg(test)]
