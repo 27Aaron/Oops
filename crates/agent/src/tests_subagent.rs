@@ -490,3 +490,315 @@ async fn worktree_subagent_isolates_edits_cleans_up_when_clean_and_reports_diff_
         "MAIN_ORIGINAL\n"
     );
 }
+
+#[tokio::test]
+async fn switching_from_yolo_to_plan_blocks_general_subagent_writes_and_worktree_creation() {
+    struct PlanSubagentProvider {
+        parent_step: Mutex<usize>,
+    }
+
+    impl Provider for PlanSubagentProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let is_child = request.messages.first().is_some_and(
+                |m| matches!(m, Message::User { content } if content.contains("[Subagent role: general]")),
+            );
+            if is_child {
+                let has_tool = request
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, Message::Tool { .. }));
+                return Box::pin(async move {
+                    if !has_tool {
+                        let _ = tx
+                            .send(ProviderEvent::ToolCall(ToolCallRequest {
+                                id: ToolCallId::parse("child-write").expect("id"),
+                                name: "write".to_string(),
+                                arguments_json:
+                                    r#"{"path":"escaped.txt","content":"SHOULD_NOT_EXIST"}"#
+                                        .to_string(),
+                            }))
+                            .await;
+                    } else {
+                        let _ = tx
+                            .send(ProviderEvent::TextDelta("blocked".to_string()))
+                            .await;
+                    }
+                    Ok(())
+                });
+            }
+
+            let step = {
+                let mut g = self.parent_step.lock().expect("lock");
+                *g += 1;
+                *g
+            };
+            Box::pin(async move {
+                match step {
+                    1 => {
+                        let _ = tx
+                            .send(ProviderEvent::ToolCall(ToolCallRequest {
+                                id: ToolCallId::parse("p-sub-write").expect("id"),
+                                name: "subagent".to_string(),
+                                arguments_json:
+                                    r#"{"role":"general","prompt":"try writing a file"}"#
+                                        .to_string(),
+                            }))
+                            .await;
+                    }
+                    2 => {
+                        let _ = tx
+                            .send(ProviderEvent::ToolCall(ToolCallRequest {
+                                id: ToolCallId::parse("p-sub-wt").expect("id"),
+                                name: "subagent".to_string(),
+                                arguments_json:
+                                    r#"{"role":"general","prompt":"try worktree","worktree":true}"#
+                                        .to_string(),
+                            }))
+                            .await;
+                    }
+                    _ => {
+                        let _ = tx.send(ProviderEvent::TextDelta("done".to_string())).await;
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::write(ws.path().join("README.md"), "hello\n").expect("write");
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-m", "init"],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(ws.path())
+            .status()
+            .expect("git");
+        assert!(st.success());
+    }
+
+    let mut session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: Some(sessions.path().join("missing.md")),
+        },
+        Arc::new(PlanSubagentProvider {
+            parent_step: Mutex::new(0),
+        }),
+    )
+    .await
+    .expect("start");
+    let _ = session.next_event().await;
+
+    session
+        .send(Command::SwitchPermissionMode {
+            mode: oops_proto::PermissionMode::Plan,
+        })
+        .await
+        .expect("switch to plan");
+    let _ = session.next_event().await;
+
+    session
+        .send(Command::SubmitPrompt {
+            prompt: "stay read-only".to_string(),
+        })
+        .await
+        .expect("submit");
+    let mut worktree_blocked = false;
+    while let Some(ev) = session.next_event().await {
+        match ev {
+            Event::ToolCallCompleted {
+                tool_call_id,
+                ok,
+                output,
+                ..
+            } if tool_call_id.as_str() == "p-sub-wt" => {
+                assert!(!ok);
+                assert!(output.contains("plan (read-only) mode"));
+                worktree_blocked = true;
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    session.shutdown().await.expect("shutdown");
+
+    assert!(!ws.path().join("escaped.txt").exists());
+    assert!(worktree_blocked);
+    let wt_out = std::process::Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(ws.path())
+        .output()
+        .expect("git worktree list");
+    assert_eq!(
+        String::from_utf8_lossy(&wt_out.stdout)
+            .matches("worktree ")
+            .count(),
+        1,
+        "plan mode must not create any git worktree"
+    );
+}
+
+#[tokio::test]
+async fn worktree_subagent_preserves_subdirectory_workspace_boundary() {
+    struct SubdirWorktreeProvider {
+        parent_step: Mutex<usize>,
+        child_tool_outputs: Mutex<Vec<String>>,
+    }
+
+    impl Provider for SubdirWorktreeProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let is_child = request.messages.first().is_some_and(
+                |m| matches!(m, Message::User { content } if content.contains("[Subagent role: general]")),
+            );
+            if is_child {
+                let tool_outs: Vec<String> = request
+                    .messages
+                    .iter()
+                    .filter_map(|m| match m {
+                        Message::Tool { content, .. } => Some(content.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !tool_outs.is_empty() {
+                    *self.child_tool_outputs.lock().expect("lock") = tool_outs;
+                    return Box::pin(async move {
+                        let _ = tx.send(ProviderEvent::TextDelta("done".to_string())).await;
+                        Ok(())
+                    });
+                }
+                return Box::pin(async move {
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("child-r-outside").expect("id"),
+                            name: "read".to_string(),
+                            arguments_json: r#"{"path":"../OUTSIDE_SECRET.txt"}"#.to_string(),
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("child-r-inside").expect("id"),
+                            name: "read".to_string(),
+                            arguments_json: r#"{"path":"inside.txt"}"#.to_string(),
+                        }))
+                        .await;
+                    Ok(())
+                });
+            }
+
+            let step = {
+                let mut g = self.parent_step.lock().expect("lock");
+                *g += 1;
+                *g
+            };
+            Box::pin(async move {
+                if step == 1 {
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("p-wt").expect("id"),
+                            name: "subagent".to_string(),
+                            arguments_json:
+                                r#"{"role":"general","prompt":"inspect","worktree":true}"#
+                                    .to_string(),
+                        }))
+                        .await;
+                } else {
+                    let _ = tx.send(ProviderEvent::TextDelta("done".to_string())).await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let dir = TempDir::new().expect("dir");
+    let repo = dir.path().join("repo");
+    let sub = repo.join("packages/app");
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sub).expect("mkdir sub");
+    std::fs::create_dir_all(&sessions).expect("mkdir sessions");
+    std::fs::write(repo.join("OUTSIDE_SECRET.txt"), "PARENT_ONLY_SECRET\n").expect("write");
+    std::fs::write(sub.join("inside.txt"), "INSIDE_ALLOWED\n").expect("write");
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-m", "init"],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git");
+        assert!(st.success());
+    }
+
+    let prov = Arc::new(SubdirWorktreeProvider {
+        parent_step: Mutex::new(0),
+        child_tool_outputs: Mutex::new(Vec::new()),
+    });
+    let mut session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: sub,
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.clone()),
+            resume_session: None,
+            global_instructions_path: Some(sessions.join("missing.md")),
+        },
+        Arc::clone(&prov) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start");
+    let _ = session.next_event().await;
+    session
+        .send(Command::SubmitPrompt {
+            prompt: "delegate".to_string(),
+        })
+        .await
+        .expect("submit");
+    while let Some(ev) = session.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. } | Event::TurnFailed { .. }) {
+            break;
+        }
+    }
+    session.shutdown().await.expect("shutdown");
+
+    let outs = prov.child_tool_outputs.lock().expect("lock");
+    assert_eq!(outs.len(), 2);
+    assert!(
+        !outs[0].contains("PARENT_ONLY_SECRET"),
+        "worktree subagent must not escape subdirectory workspace root: {:?}",
+        outs[0]
+    );
+    assert!(
+        outs[1].contains("INSIDE_ALLOWED"),
+        "worktree subagent must still read files inside its scoped subdirectory: {:?}",
+        outs[1]
+    );
+}

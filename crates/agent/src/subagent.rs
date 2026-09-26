@@ -160,6 +160,14 @@ pub(crate) async fn execute_subagent(
 
     let mut child_cfg = ctx.parent_config.clone();
     child_cfg.resume_session = None;
+    child_cfg.yolo = child_cfg.config.permission_mode == PermissionMode::Bypass;
+
+    if task.worktree && child_cfg.config.permission_mode == PermissionMode::Plan {
+        return ToolOutcome {
+            ok: false,
+            output: "blocked subagent worktree creation in plan (read-only) mode; switch mode before modifying git worktrees".to_string(),
+        };
+    }
 
     let active_worktree = if task.worktree {
         match crate::worktree::PreparedWorktree::create(
@@ -169,7 +177,23 @@ pub(crate) async fn execute_subagent(
         .await
         {
             Ok(wt) => {
-                child_cfg.workspace_root = wt.path.clone();
+                let scoped_root = if wt.workspace_subdir.as_os_str().is_empty() {
+                    wt.path.clone()
+                } else {
+                    let candidate = wt.path.join(&wt.workspace_subdir);
+                    if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                        wt.cleanup().await;
+                        return ToolOutcome {
+                            ok: false,
+                            output: format!(
+                                "subagent worktree is missing workspace subdirectory `{}` at HEAD",
+                                wt.workspace_subdir.display()
+                            ),
+                        };
+                    }
+                    candidate
+                };
+                child_cfg.workspace_root = scoped_root;
                 Some(wt)
             }
             Err(err) => {

@@ -16,6 +16,8 @@ pub(crate) struct WorktreeDiffReport {
 pub(crate) struct PreparedWorktree {
     pub(crate) repo_root: PathBuf,
     pub(crate) path: PathBuf,
+    /// Relative path from `repo_root` to the parent session's `workspace_root` (empty if equal).
+    pub(crate) workspace_subdir: PathBuf,
     pub(crate) branch: String,
     base_head: String,
 }
@@ -33,6 +35,16 @@ impl PreparedWorktree {
             .await
             .map_err(|err| format!("worktree isolation requires a git repository ({err})"))?;
         let repo_root = PathBuf::from(top.trim());
+        let canonical_repo = tokio::fs::canonicalize(&repo_root)
+            .await
+            .unwrap_or_else(|_| repo_root.clone());
+        let canonical_ws = tokio::fs::canonicalize(workspace_root)
+            .await
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let workspace_subdir = canonical_ws
+            .strip_prefix(&canonical_repo)
+            .unwrap_or_else(|_| Path::new(""))
+            .to_path_buf();
 
         let base_head = run_git(&repo_root, &["rev-parse", "--verify", "HEAD"])
             .await
@@ -63,6 +75,7 @@ impl PreparedWorktree {
         Ok(Self {
             repo_root,
             path,
+            workspace_subdir,
             branch,
             base_head,
         })
