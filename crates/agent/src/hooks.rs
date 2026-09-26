@@ -150,25 +150,37 @@ async fn run_single_hook(
     };
     let pid = child.id();
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_bytes).await;
-        let _ = stdin.shutdown().await;
-    }
-
     let pipe_cancel = CancellationToken::new();
+    let stdin_cancel = pipe_cancel.child_token();
+    let stdout_cancel = pipe_cancel.child_token();
+    let stderr_cancel = pipe_cancel.child_token();
+
     let stdout_task = child.stdout.take().map(|s| {
         tokio::spawn(read_bounded_stream(
             s,
             MAX_HOOK_OUTPUT_BYTES,
-            pipe_cancel.clone(),
+            stdout_cancel.clone(),
         ))
     });
     let stderr_task = child.stderr.take().map(|s| {
         tokio::spawn(read_bounded_stream(
             s,
             MAX_HOOK_OUTPUT_BYTES,
-            pipe_cancel.clone(),
+            stderr_cancel.clone(),
         ))
+    });
+    let stdin_task = child.stdin.take().map(|mut stdin| {
+        let payload = stdin_bytes.to_vec();
+        let cancel = stdin_cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = async {
+                    let _ = stdin.write_all(&payload).await;
+                    let _ = stdin.shutdown().await;
+                } => {}
+            }
+        })
     });
 
     let deadline = tokio::time::Instant::now() + timeout;
@@ -178,6 +190,9 @@ async fn run_single_hook(
             let _ = child.kill().await;
             let _ = child.wait().await;
             pipe_cancel.cancel();
+            if let Some(t) = stdin_task {
+                let _ = t.await;
+            }
             let _ = collect_pipe(stdout_task).await;
             let _ = collect_pipe(stderr_task).await;
             return outcome;
@@ -187,6 +202,9 @@ async fn run_single_hook(
             let _ = child.kill().await;
             let _ = child.wait().await;
             pipe_cancel.cancel();
+            if let Some(t) = stdin_task {
+                let _ = t.await;
+            }
             let _ = collect_pipe(stdout_task).await;
             let _ = collect_pipe(stderr_task).await;
             outcome.warnings.push(format!(
@@ -199,21 +217,16 @@ async fn run_single_hook(
         res = child.wait() => res,
     };
 
-    // Give stdout/stderr readers a brief grace window to drain buffered bytes, then cancel if a
-    // detached grandchild held a pipe FD open.
-    let (stdout_str, stderr_str) = match tokio::time::timeout(HOOK_PIPE_DRAIN_GRACE, async {
-        let out = collect_pipe(stdout_task).await;
-        let err = collect_pipe(stderr_task).await;
-        (out, err)
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(_) => {
-            pipe_cancel.cancel();
-            (String::new(), String::new())
-        }
-    };
+    // Child exited: stop any remaining stdin write and drain stdout/stderr independently so a
+    // detached grandchild holding stderr open never discards a blocking decision on stdout.
+    stdin_cancel.cancel();
+    if let Some(t) = stdin_task {
+        let _ = t.await;
+    }
+    let (stdout_str, stderr_str) = tokio::join!(
+        collect_pipe_with_grace(stdout_task, &stdout_cancel, HOOK_PIPE_DRAIN_GRACE),
+        collect_pipe_with_grace(stderr_task, &stderr_cancel, HOOK_PIPE_DRAIN_GRACE),
+    );
 
     let status = match wait_outcome {
         Ok(s) => s,
@@ -339,6 +352,30 @@ async fn collect_pipe(handle: Option<tokio::task::JoinHandle<String>>) -> String
     match handle {
         Some(h) => h.await.unwrap_or_default(),
         None => String::new(),
+    }
+}
+
+async fn collect_pipe_with_grace(
+    handle: Option<tokio::task::JoinHandle<String>>,
+    pipe_cancel: &CancellationToken,
+    grace: Duration,
+) -> String {
+    let Some(mut h) = handle else {
+        return String::new();
+    };
+    tokio::select! {
+        res = &mut h => res.unwrap_or_default(),
+        () = tokio::time::sleep(grace) => {
+            pipe_cancel.cancel();
+            match tokio::time::timeout(Duration::from_millis(50), &mut h).await {
+                Ok(Ok(captured)) => captured,
+                _ => {
+                    h.abort();
+                    let _ = h.await;
+                    String::new()
+                }
+            }
+        }
     }
 }
 

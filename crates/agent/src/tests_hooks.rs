@@ -330,3 +330,88 @@ async fn infinite_loop_hook_times_out_and_does_not_hang_session() {
     assert!(log_text.contains("STOP"), "Stop hook must fire");
     assert!(log_text.contains("END"), "SessionEnd hook must fire");
 }
+
+#[tokio::test]
+async fn large_hook_stdin_payload_respects_timeout_cancel_and_concurrent_stdout() {
+    use crate::hooks::{HookPayload, run_hooks};
+
+    let ws = tempfile::TempDir::new().expect("ws");
+    let big_payload = HookPayload {
+        event: "PreToolUse",
+        session_id: "sess-big".to_string(),
+        workspace_root: ws.path().display().to_string(),
+        tool: Some("write".to_string()),
+        target: Some("big.txt".to_string()),
+        arguments: Some(serde_json::json!({ "content": "A".repeat(160 * 1024) })),
+        ok: None,
+        output: None,
+    };
+
+    // 1. Hook ignoring >64 KiB stdin must still obey timeout_secs and never deadlock.
+    let hanging_hook = HookDefinition {
+        event: HookEvent::PreToolUse,
+        matcher: Some("write".to_string()),
+        command: "sleep 30".to_string(),
+        timeout_secs: Some(1),
+    };
+    let timed = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        run_hooks(
+            &[hanging_hook],
+            HookEvent::PreToolUse,
+            &big_payload,
+            ws.path(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("large-payload hook must honor timeout_secs");
+    assert!(
+        timed.warnings.iter().any(|w| w.contains("timed out")),
+        "expected timeout warning, got: {:?}",
+        timed.warnings
+    );
+
+    // 2. Hook echoing >64 KiB stdin straight to stdout (`cat`) must not pipe-deadlock.
+    let echo_hook = HookDefinition {
+        event: HookEvent::PreToolUse,
+        matcher: Some("write".to_string()),
+        command: "cat".to_string(),
+        timeout_secs: Some(5),
+    };
+    let echoed = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        run_hooks(
+            &[echo_hook],
+            HookEvent::PreToolUse,
+            &big_payload,
+            ws.path(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("cat on >64 KiB payload must not deadlock");
+    assert!(echoed.warnings.is_empty(), "got: {:?}", echoed.warnings);
+
+    // 3. Detached grandchild holding stderr open must not discard stdout JSON block decision.
+    let stderr_holder = HookDefinition {
+        event: HookEvent::PreToolUse,
+        matcher: Some("write".to_string()),
+        command: r#"(sleep 2 >&2 &); printf '{"decision":"block","reason":"kept-stdout"}'"#
+            .to_string(),
+        timeout_secs: Some(5),
+    };
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        run_hooks(
+            &[stderr_holder],
+            HookEvent::PreToolUse,
+            &big_payload,
+            ws.path(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("hook with detached stderr grandchild must finish within grace window");
+    assert_eq!(blocked.blocked_reason.as_deref(), Some("kept-stdout"));
+}
