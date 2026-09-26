@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-use oops_proto::{ApprovalDecision, ApprovalRequest, Event, ToolCallId};
+use oops_proto::{ApprovalDecision, ApprovalRequest, Event, JournalPayload, ToolCallId};
+
+use super::batch::ReadOnlySlot;
 
 use super::{
     ActiveTurn, AdmitOutcome, PendingApproval, SessionActor, ToolRecordOutcome, TurnContext,
@@ -268,6 +270,86 @@ impl SessionActor {
                 }
                 self.process_tool_queue(ctx, remaining_calls).await
             }
+            PendingAction::Subagent(sub) => {
+                let running = self.spawn_readonly_batch(
+                    vec![ReadOnlySlot::Subagent { call, task: sub }],
+                    remaining_calls,
+                );
+                TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                    ctx,
+                    phase: TurnPhase::RunningToolBatch(running),
+                }))
+            }
+            PendingAction::TodoUpdate { items, .. } => {
+                if let Err(err) = self
+                    .journal
+                    .append(JournalPayload::TodoListUpdated {
+                        items: items.clone(),
+                    })
+                    .await
+                {
+                    return self
+                        .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                        .await;
+                }
+                self.todo_items = items.clone();
+                if !self
+                    .emit(Event::TodoListUpdated {
+                        items: items.clone(),
+                    })
+                    .await
+                {
+                    return TurnStepOutcome::StopActor;
+                }
+                let outcome = ToolOutcome {
+                    ok: true,
+                    output: tools::format_todo_outcome(&items),
+                };
+                match self
+                    .record_and_emit_tool_result(
+                        &ctx.turn_id,
+                        &call,
+                        tool,
+                        outcome,
+                        &mut ctx.turn_messages,
+                    )
+                    .await
+                {
+                    ToolRecordOutcome::Recorded => {}
+                    ToolRecordOutcome::JournalFailed(err) => {
+                        return self
+                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await;
+                    }
+                    ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+                }
+                self.process_tool_queue(ctx, remaining_calls).await
+            }
+            PendingAction::BackgroundTaskOp { op, .. } => {
+                let outcome = match self.bg_tasks.execute_op(op).await {
+                    Ok(output) => ToolOutcome { ok: true, output },
+                    Err(output) => ToolOutcome { ok: false, output },
+                };
+                match self
+                    .record_and_emit_tool_result(
+                        &ctx.turn_id,
+                        &call,
+                        tool,
+                        outcome,
+                        &mut ctx.turn_messages,
+                    )
+                    .await
+                {
+                    ToolRecordOutcome::Recorded => {}
+                    ToolRecordOutcome::JournalFailed(err) => {
+                        return self
+                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await;
+                    }
+                    ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+                }
+                self.process_tool_queue(ctx, remaining_calls).await
+            }
             PendingAction::Mcp {
                 full_name,
                 arguments_json,
@@ -504,6 +586,93 @@ impl SessionActor {
                     PendingAction::Web(web_task) => {
                         let outcome =
                             tools::web::execute(web_task, self.cancel.child_token()).await;
+                        match self
+                            .record_and_emit_tool_result(
+                                &ctx.turn_id,
+                                &call,
+                                tool,
+                                outcome,
+                                &mut ctx.turn_messages,
+                            )
+                            .await
+                        {
+                            ToolRecordOutcome::Recorded => {}
+                            ToolRecordOutcome::JournalFailed(err) => {
+                                return AdmitOutcome::Return(
+                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                        .await,
+                                );
+                            }
+                            ToolRecordOutcome::ChannelClosed => {
+                                return AdmitOutcome::Return(TurnStepOutcome::StopActor);
+                            }
+                        }
+                        AdmitOutcome::ContinueLoop { ctx, remaining }
+                    }
+                    PendingAction::Subagent(sub) => {
+                        let running = self.spawn_readonly_batch(
+                            vec![ReadOnlySlot::Subagent { call, task: sub }],
+                            remaining,
+                        );
+                        AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                            ctx,
+                            phase: TurnPhase::RunningToolBatch(running),
+                        })))
+                    }
+                    PendingAction::TodoUpdate { items, .. } => {
+                        if let Err(err) = self
+                            .journal
+                            .append(JournalPayload::TodoListUpdated {
+                                items: items.clone(),
+                            })
+                            .await
+                        {
+                            return AdmitOutcome::Return(
+                                self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                    .await,
+                            );
+                        }
+                        self.todo_items = items.clone();
+                        if !self
+                            .emit(Event::TodoListUpdated {
+                                items: items.clone(),
+                            })
+                            .await
+                        {
+                            return AdmitOutcome::Return(TurnStepOutcome::StopActor);
+                        }
+                        let outcome = ToolOutcome {
+                            ok: true,
+                            output: tools::format_todo_outcome(&items),
+                        };
+                        match self
+                            .record_and_emit_tool_result(
+                                &ctx.turn_id,
+                                &call,
+                                tool,
+                                outcome,
+                                &mut ctx.turn_messages,
+                            )
+                            .await
+                        {
+                            ToolRecordOutcome::Recorded => {}
+                            ToolRecordOutcome::JournalFailed(err) => {
+                                return AdmitOutcome::Return(
+                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                        .await,
+                                );
+                            }
+                            ToolRecordOutcome::ChannelClosed => {
+                                return AdmitOutcome::Return(TurnStepOutcome::StopActor);
+                            }
+                        }
+                        AdmitOutcome::ContinueLoop { ctx, remaining }
+                    }
+                    PendingAction::BackgroundTaskOp { op, .. } => {
+                        let outcome = match self.bg_tasks.execute_op(op).await {
+                            Ok(output) => ToolOutcome { ok: true, output },
+                            Err(output) => ToolOutcome { ok: false, output },
+                        };
                         match self
                             .record_and_emit_tool_result(
                                 &ctx.turn_id,

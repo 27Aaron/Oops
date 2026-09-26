@@ -481,15 +481,16 @@ impl SessionActor {
                                     });
                                 }
                                 PermissionCheck::NeedsApproval => {
-                                    let output = format!(
-                                        "subagent `{}` requires permission approval rule `allow = [\"subagent\"]`",
-                                        sub.role.as_str()
-                                    );
-                                    slots.push(ReadOnlySlot::Immediate {
-                                        call,
-                                        tool: ToolKind::Subagent,
-                                        outcome: ToolOutcome { ok: false, output },
-                                    });
+                                    let rest: Vec<ToolCallRequest> = batch_iter.collect();
+                                    for pending_call in rest.into_iter().rev() {
+                                        queue.push_front(pending_call);
+                                    }
+                                    if slots.is_empty() {
+                                        deferred_call = Some((call, PendingAction::Subagent(sub)));
+                                    } else {
+                                        queue.push_front(call);
+                                    }
+                                    break;
                                 }
                             }
                         }
@@ -668,94 +669,41 @@ impl SessionActor {
                     }
                 }
                 PreparedTool::TodoUpdate(items) => {
-                    if !self
-                        .emit(Event::ToolCallStarted {
-                            turn_id: ctx.turn_id.clone(),
-                            tool_call_id: call.id.clone(),
-                            tool: ToolKind::TodoWrite,
-                            summary: format!("todo_write ({} items)", items.len()),
-                        })
-                        .await
-                    {
-                        return TurnStepOutcome::StopActor;
-                    }
-                    // Durability first: append + flush TodoListUpdated to journal BEFORE emitting UI event.
-                    if let Err(err) = self
-                        .journal
-                        .append(JournalPayload::TodoListUpdated {
-                            items: items.clone(),
-                        })
-                        .await
-                    {
-                        return self
-                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                            .await;
-                    }
-                    self.todo_items = items.clone();
-                    if !self
-                        .emit(Event::TodoListUpdated {
-                            items: items.clone(),
-                        })
-                        .await
-                    {
-                        return TurnStepOutcome::StopActor;
-                    }
-                    let outcome = ToolOutcome {
-                        ok: true,
-                        output: tools::format_todo_outcome(&items),
-                    };
-                    match self
-                        .record_and_emit_tool_result(
-                            &ctx.turn_id,
-                            &call,
-                            ToolKind::TodoWrite,
-                            outcome,
-                            &mut ctx.turn_messages,
-                        )
-                        .await
-                    {
-                        ToolRecordOutcome::Recorded => {}
-                        ToolRecordOutcome::JournalFailed(err) => {
-                            return self
-                                .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                .await;
+                    let summary = format!("todo_write ({} items)", items.len());
+                    let action = PendingAction::TodoUpdate { items, summary };
+                    match self.admit_action(ctx, call, action, queue).await {
+                        AdmitOutcome::ContinueLoop {
+                            ctx: next_ctx,
+                            remaining,
+                        } => {
+                            ctx = next_ctx;
+                            queue = remaining;
                         }
-                        ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+                        AdmitOutcome::Return(outcome) => return outcome,
                     }
                 }
                 PreparedTool::BackgroundTaskOp(op) => {
-                    if !self
-                        .emit(Event::ToolCallStarted {
-                            turn_id: ctx.turn_id.clone(),
-                            tool_call_id: call.id.clone(),
-                            tool: ToolKind::Bash,
-                            summary: format!("bash task op: {op:?}"),
-                        })
-                        .await
-                    {
-                        return TurnStepOutcome::StopActor;
-                    }
-                    let outcome = match self.bg_tasks.execute_op(op).await {
-                        Ok(output) => ToolOutcome { ok: true, output },
-                        Err(output) => ToolOutcome { ok: false, output },
+                    let target = match &op {
+                        crate::bg_tasks::BgTaskOp::List => "task:list".to_string(),
+                        crate::bg_tasks::BgTaskOp::Status(id) => format!("task:status {id}"),
+                        crate::bg_tasks::BgTaskOp::Output(id) => format!("task:output {id}"),
+                        crate::bg_tasks::BgTaskOp::Kill(id) => format!("task:kill {id}"),
                     };
-                    match self
-                        .record_and_emit_tool_result(
-                            &ctx.turn_id,
-                            &call,
-                            ToolKind::Bash,
-                            outcome,
-                            &mut ctx.turn_messages,
-                        )
-                        .await
-                    {
-                        ToolRecordOutcome::Recorded => {}
-                        ToolRecordOutcome::JournalFailed(err) => {
-                            return self
-                                .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                .await;
+                    let summary = format!("bash {target}");
+                    let action = PendingAction::BackgroundTaskOp {
+                        op,
+                        summary,
+                        target,
+                    };
+                    match self.admit_action(ctx, call, action, queue).await {
+                        AdmitOutcome::ContinueLoop {
+                            ctx: next_ctx,
+                            remaining,
+                        } => {
+                            ctx = next_ctx;
+                            queue = remaining;
                         }
-                        ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+                        AdmitOutcome::Return(outcome) => return outcome,
                     }
                 }
             }

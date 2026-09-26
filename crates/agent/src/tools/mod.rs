@@ -202,6 +202,16 @@ pub(crate) enum PendingAction {
     Mutation(PreparedMutation),
     Command(PreparedCommand),
     Web(PreparedWeb),
+    Subagent(crate::subagent::PreparedSubagent),
+    TodoUpdate {
+        items: Vec<TodoItem>,
+        summary: String,
+    },
+    BackgroundTaskOp {
+        op: crate::bg_tasks::BgTaskOp,
+        summary: String,
+        target: String,
+    },
     Mcp {
         full_name: String,
         arguments_json: String,
@@ -216,8 +226,10 @@ impl PendingAction {
             Self::Read(_) => ToolKind::Read,
             Self::Search(s) => s.tool(),
             Self::Mutation(m) => m.tool,
-            Self::Command(_) => ToolKind::Bash,
+            Self::Command(_) | Self::BackgroundTaskOp { .. } => ToolKind::Bash,
             Self::Web(w) => w.tool(),
+            Self::Subagent(_) => ToolKind::Subagent,
+            Self::TodoUpdate { .. } => ToolKind::TodoWrite,
             Self::Mcp { .. } => ToolKind::Mcp,
         }
     }
@@ -230,6 +242,8 @@ impl PendingAction {
             Self::Mutation(m) => &m.summary,
             Self::Command(c) => &c.summary,
             Self::Web(w) => w.summary(),
+            Self::Subagent(s) => &s.summary,
+            Self::TodoUpdate { summary, .. } | Self::BackgroundTaskOp { summary, .. } => summary,
             Self::Mcp { summary, .. } => summary,
         }
     }
@@ -242,6 +256,9 @@ impl PendingAction {
             Self::Mutation(m) => &m.relative_display,
             Self::Command(c) => &c.command,
             Self::Web(w) => w.target(),
+            Self::Subagent(s) => s.role.as_str(),
+            Self::TodoUpdate { .. } => "todo_write",
+            Self::BackgroundTaskOp { target, .. } => target,
             Self::Mcp { full_name, .. } => full_name,
         }
     }
@@ -254,6 +271,9 @@ impl PendingAction {
             | Self::Search(_)
             | Self::Command(_)
             | Self::Web(_)
+            | Self::Subagent(_)
+            | Self::TodoUpdate { .. }
+            | Self::BackgroundTaskOp { .. }
             | Self::Mcp { .. } => None,
         }
     }
@@ -262,10 +282,13 @@ impl PendingAction {
     pub(crate) fn command(&self) -> Option<String> {
         match self {
             Self::Command(c) => Some(c.command.clone()),
+            Self::BackgroundTaskOp { summary, .. } => Some(summary.clone()),
             Self::Read(_)
             | Self::Search(_)
             | Self::Mutation(_)
             | Self::Web(_)
+            | Self::Subagent(_)
+            | Self::TodoUpdate { .. }
             | Self::Mcp { .. } => None,
         }
     }
