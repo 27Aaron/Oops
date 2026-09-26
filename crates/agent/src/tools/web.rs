@@ -716,6 +716,22 @@ pub(crate) fn html_to_markdown(html: &str) -> String {
         }
 
         if skip_tag.is_some() {
+            let step = html[i..].chars().next().map_or(1, char::len_utf8);
+            i = html[i + step..]
+                .find('<')
+                .map(|rel| i + step + rel)
+                .unwrap_or(html.len());
+            continue;
+        }
+
+        if bytes[i] == b'<' {
+            // Unclosed `<` with no matching `>` left in the document (e.g. a bare `<` or a
+            // >256 KiB response truncated mid-tag); advance past it to guarantee termination.
+            if active_link_href.is_some() {
+                active_link_text.push('<');
+            } else {
+                out.push('<');
+            }
             i += 1;
             continue;
         }
@@ -886,6 +902,20 @@ mod tests {
         assert!(outcome.output.contains("- Item A"));
         assert!(!outcome.output.contains("alert(1)"));
         assert!(!outcome.output.contains("color:red"));
+    }
+
+    #[test]
+    fn html_to_markdown_terminates_on_unclosed_tags_and_utf8_scripts() {
+        let truncated = "<html><body><h1>Title</h1><p>Hello</p><div class=\"cut";
+        let md = html_to_markdown(truncated);
+        assert!(md.contains("# Title"));
+        assert!(md.contains("Hello"));
+
+        let bare_lt = "a < b < c";
+        assert_eq!(html_to_markdown(bare_lt), "a < b < c");
+
+        let utf8_script = "<script>const s = '你好世界';</script><p>ok</p>";
+        assert_eq!(html_to_markdown(utf8_script), "ok");
     }
 
     #[tokio::test]
