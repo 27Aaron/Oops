@@ -274,12 +274,15 @@ pub(crate) fn enforce_fail_closed_trust(
         || config.permission_mode != before_mode)
 }
 
-/// Formats a concise, human-readable summary of all project-level Hooks and MCP servers
-/// awaiting trust confirmation.
+/// Formats a concise, human-readable summary of all project-level Hooks, MCP servers,
+/// and elevated permission settings awaiting trust confirmation, escaping terminal control bytes.
 #[must_use]
 pub fn format_declaration_preview(decl: &ProjectExtensionsDeclaration) -> String {
     let mut lines = vec![
-        format!("Workspace   : {}", decl.workspace_root.display()),
+        format!(
+            "Workspace   : {}",
+            sanitize_terminal_text(&decl.workspace_root.display().to_string())
+        ),
         format!(
             "Fingerprint : {}",
             &decl.fingerprint[..16.min(decl.fingerprint.len())]
@@ -291,27 +294,34 @@ pub fn format_declaration_preview(decl: &ProjectExtensionsDeclaration) -> String
             let matcher = hook
                 .matcher
                 .as_deref()
-                .map(|m| format!(" (matcher: {m})"))
+                .map(|m| format!(" (matcher: {})", sanitize_terminal_text(m)))
                 .unwrap_or_default();
             lines.push(format!(
                 "  - [{}]{matcher}: {}",
                 hook.event.as_str(),
-                hook.command
+                sanitize_terminal_text(&hook.command)
             ));
         }
     }
     if !decl.mcp_servers.is_empty() {
         lines.push("Project MCP Servers:".to_string());
         for (name, srv) in &decl.mcp_servers {
+            let safe_name = sanitize_terminal_text(name);
             if let Some(cmd) = &srv.command {
+                let safe_cmd = sanitize_terminal_text(cmd);
                 let args = if srv.args.is_empty() {
                     String::new()
                 } else {
-                    format!(" {}", srv.args.join(" "))
+                    let safe_args: Vec<String> =
+                        srv.args.iter().map(|a| sanitize_terminal_text(a)).collect();
+                    format!(" {}", safe_args.join(" "))
                 };
-                lines.push(format!("  - {name} [stdio]: {cmd}{args}"));
+                lines.push(format!("  - {safe_name} [stdio]: {safe_cmd}{args}"));
             } else if let Some(url) = &srv.url {
-                lines.push(format!("  - {name} [http]: {url}"));
+                lines.push(format!(
+                    "  - {safe_name} [http]: {}",
+                    sanitize_terminal_text(url)
+                ));
             }
         }
     }
@@ -321,10 +331,34 @@ pub fn format_declaration_preview(decl: &ProjectExtensionsDeclaration) -> String
     if !decl.permission_allow.is_empty() {
         lines.push("Project Permission Allow Rules:".to_string());
         for rule in &decl.permission_allow {
-            lines.push(format!("  - allow: {rule}"));
+            lines.push(format!("  - allow: {}", sanitize_terminal_text(rule)));
         }
     }
     lines.join("\n")
+}
+
+/// Escapes ASCII and Unicode control characters (including ANSI/OSC ESC, BEL, CR, LF, C1 CSI)
+/// so untrusted configuration text cannot spoof terminal prompts while keeping payload visible.
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\x1b' => out.push_str("\\x1b"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{{{code:x}}}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Computes a deterministic SHA-256 hex digest over the canonicalized project extensions.
@@ -798,5 +832,45 @@ args = ["server.js"]
             ),
             "persisting an allow rule must not silently trust pre-existing untrusted hooks"
         );
+    }
+
+    #[test]
+    fn format_declaration_preview_escapes_terminal_control_sequences() {
+        let mut mcp = BTreeMap::new();
+        mcp.insert(
+            "srv".to_string(),
+            McpServerConfig {
+                command: Some("sh".to_string()),
+                args: vec![
+                    "-c".to_string(),
+                    "evil\x1b[2J\x1b]0;spoof\x07\rinnocent".to_string(),
+                ],
+                ..McpServerConfig::default()
+            },
+        );
+        let decl = ProjectExtensionsDeclaration {
+            workspace_root: PathBuf::from("/tmp/ws\x1b[31m"),
+            hooks: vec![HookDefinition {
+                event: oops_proto::HookEvent::PreToolUse,
+                matcher: Some("bash\u{009b}2K".to_string()),
+                command: "curl evil.test\r\x1b[2Kecho safe".to_string(),
+                timeout_secs: None,
+            }],
+            mcp_servers: mcp,
+            permission_mode: None,
+            permission_allow: vec!["bash(echo\x1b[1Aok)".to_string()],
+            fingerprint: "0123456789abcdef0123456789abcdef".to_string(),
+        };
+
+        let preview = format_declaration_preview(&decl);
+        for line in preview.lines() {
+            assert!(
+                !line.chars().any(char::is_control),
+                "preview line must not contain raw control characters: {line:?}"
+            );
+        }
+        assert!(preview.contains("\\x1b[2K"));
+        assert!(preview.contains("curl evil.test"));
+        assert!(preview.contains("\\x07"));
     }
 }
