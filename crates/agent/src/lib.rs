@@ -97,6 +97,7 @@ use permission::PermissionGate;
 pub use permission::persist_project_permission_rule;
 pub use tools::{list_workspace_files, list_workspace_paths};
 use workspace::Workspace;
+pub use workspace::{ensure_contained_subdir, read_bounded_regular_file};
 
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 const EVENT_CHANNEL_CAPACITY: usize = 128;

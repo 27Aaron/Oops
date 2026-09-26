@@ -197,3 +197,26 @@ async fn new_session_perceives_saved_memory_in_dynamic_tail_without_mutating_sta
     assert!(user_b.contains("prefs"));
     assert!(user_b.contains("Use tabs=4 and prefer concise diffs."));
 }
+
+#[cfg(unix)]
+#[test]
+fn memory_rejects_symlink_escapes_and_oversized_files() {
+    let dir = TempDir::new().expect("dir");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join(".oops/memory")).expect("mkdir");
+    let outside = dir.path().join("secret.md");
+    std::fs::write(&outside, "OUTSIDE_SECRET_MEMORY\n").expect("write");
+    std::os::unix::fs::symlink(&outside, ws.join(".oops/memory/leak.md")).expect("symlink");
+    std::fs::write(
+        ws.join(".oops/memory/huge.md"),
+        "X".repeat(crate::memory::MAX_MEMORY_ENTRY_BYTES + 64),
+    )
+    .expect("write huge");
+
+    assert!(crate::memory::list_memories(&ws, None).is_empty());
+    assert!(crate::memory::read_memory(&ws, None, MemoryScope::Project, "leak").is_err());
+    assert!(crate::memory::read_memory(&ws, None, MemoryScope::Project, "huge").is_err());
+    assert!(
+        crate::memory::save_memory(&ws, None, MemoryScope::Project, "leak", "overwrite").is_err()
+    );
+}

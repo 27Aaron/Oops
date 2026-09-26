@@ -60,15 +60,24 @@ pub(super) fn load_custom_commands(
 ) -> Vec<CustomSlashCommand> {
     let mut by_name: BTreeMap<String, CustomSlashCommand> = BTreeMap::new();
     if let Some(dir) = user_dir {
-        scan_dir(dir, CustomCommandSource::User, &mut by_name);
+        scan_dir(dir, None, CustomCommandSource::User, &mut by_name);
     }
-    let project_dir = workspace_root.join(".oops").join("commands");
-    scan_dir(&project_dir, CustomCommandSource::Project, &mut by_name);
+    if let Ok(project_dir) =
+        oops_agent::ensure_contained_subdir(workspace_root, &[".oops", "commands"], false)
+    {
+        scan_dir(
+            &project_dir,
+            Some(workspace_root),
+            CustomCommandSource::Project,
+            &mut by_name,
+        );
+    }
     by_name.into_values().collect()
 }
 
 fn scan_dir(
     dir: &Path,
+    containment_root: Option<&Path>,
     source: CustomCommandSource,
     out: &mut BTreeMap<String, CustomSlashCommand>,
 ) {
@@ -77,12 +86,6 @@ fn scan_dir(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_COMMAND_TEMPLATE_BYTES {
-            continue;
-        }
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
@@ -97,7 +100,11 @@ fn scan_dir(
         {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = oops_agent::read_bounded_regular_file(
+            &path,
+            containment_root,
+            MAX_COMMAND_TEMPLATE_BYTES as usize,
+        ) else {
             continue;
         };
         let template = raw.trim().to_string();
@@ -169,6 +176,29 @@ mod tests {
             cmds[0].expand("focus on errors"),
             "Summarize recent notes\n\nfocus on errors"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_custom_commands_ignore_escaping_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "oops-custom-cmd-symlink-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = base.join("ws");
+        let outside = base.join("outside.md");
+        fs::create_dir_all(ws.join(".oops/commands")).unwrap();
+        fs::write(&outside, "# Secret\nOUTSIDE_CMD_SECRET").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join(".oops/commands/leak.md")).unwrap();
+
+        let cmds = load_custom_commands(&ws, None);
+        assert!(cmds.is_empty(), "escaping symlink command must be ignored");
 
         let _ = fs::remove_dir_all(&base);
     }

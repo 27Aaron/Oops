@@ -458,12 +458,12 @@ async fn persist_project_permission_rule_with_trust(
     let prior_trust =
         trust_file.and_then(|tf| crate::trust::evaluate_workspace_trust(tf, workspace_root).ok());
 
-    let oops_dir = workspace_root.join(".oops");
-    fs::create_dir_all(&oops_dir)
-        .await
-        .map_err(|err| format!("failed to create `.oops` directory: {err}"))?;
+    let oops_dir = crate::workspace::ensure_contained_subdir(workspace_root, &[".oops"], true)
+        .map_err(|err| format!("failed to resolve `.oops` directory: {err}"))?;
 
     let config_path = oops_dir.join("config.toml");
+    crate::workspace::verify_contained_existing_file(workspace_root, &config_path)
+        .map_err(|err| format!("cannot update `.oops/config.toml`: {err}"))?;
     let mut table: toml::Table = match fs::read_to_string(&config_path).await {
         Ok(raw) => toml::from_str(&raw)
             .map_err(|err| format!("failed to parse existing `.oops/config.toml`: {err}"))?,
@@ -730,5 +730,22 @@ mod tests {
                 "write(src/lib.rs)".to_string()
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persist_project_allow_rule_rejects_escaping_dot_oops_symlink() {
+        let dir = TempDir::new().expect("dir");
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::os::unix::fs::symlink(&outside, ws.join(".oops")).expect("symlink .oops");
+
+        let err = persist_project_allow_rule(&ws, "write(src/lib.rs)", None)
+            .await
+            .expect_err("escaping .oops symlink must be rejected");
+        assert!(err.contains("escapes workspace boundary"));
+        assert!(!outside.join("config.toml").exists());
     }
 }

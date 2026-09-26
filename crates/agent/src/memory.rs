@@ -83,9 +83,11 @@ pub fn save_memory(
             "memory entry exceeds maximum size ({MAX_MEMORY_ENTRY_BYTES} bytes)"
         ));
     }
-    let dir = resolve_scope_dir(workspace_root, user_dir, scope)?;
-    fs::create_dir_all(&dir).map_err(|err| format!("failed to create memory dir: {err}"))?;
+    let dir = resolve_scope_dir(workspace_root, user_dir, scope, true)?;
     let target = dir.join(format!("{slug}.md"));
+    if scope == MemoryScope::Project {
+        crate::workspace::verify_contained_existing_file(workspace_root, &target)?;
+    }
     let tmp = dir.join(format!(".{slug}-{}.tmp", EntryId::generate()));
     fs::write(&tmp, format!("{trimmed_content}\n"))
         .map_err(|err| format!("failed to write memory temp file: {err}"))?;
@@ -104,9 +106,11 @@ pub fn read_memory(
     name: &str,
 ) -> Result<String, String> {
     let slug = validate_memory_name(name)?;
-    let dir = resolve_scope_dir(workspace_root, user_dir, scope)?;
+    let dir = resolve_scope_dir(workspace_root, user_dir, scope, false)?;
     let target = dir.join(format!("{slug}.md"));
-    fs::read_to_string(&target).map_err(|err| format!("failed to read memory `{slug}`: {err}"))
+    let containment = (scope == MemoryScope::Project).then_some(workspace_root);
+    crate::workspace::read_bounded_regular_file(&target, containment, MAX_MEMORY_ENTRY_BYTES)
+        .map_err(|err| format!("failed to read memory `{slug}`: {err}"))
 }
 
 /// Deletes a single memory entry by scope and slug.
@@ -117,8 +121,11 @@ pub fn delete_memory(
     name: &str,
 ) -> Result<(), String> {
     let slug = validate_memory_name(name)?;
-    let dir = resolve_scope_dir(workspace_root, user_dir, scope)?;
+    let dir = resolve_scope_dir(workspace_root, user_dir, scope, false)?;
     let target = dir.join(format!("{slug}.md"));
+    if scope == MemoryScope::Project {
+        crate::workspace::verify_contained_existing_file(workspace_root, &target)?;
+    }
     fs::remove_file(&target).map_err(|err| format!("failed to delete memory `{slug}`: {err}"))
 }
 
@@ -128,17 +135,26 @@ pub fn clear_memories(
     user_dir: Option<&Path>,
     scope: MemoryScope,
 ) -> Result<usize, String> {
-    let dir = resolve_scope_dir(workspace_root, user_dir, scope)?;
+    let dir = match resolve_scope_dir(workspace_root, user_dir, scope, false) {
+        Ok(dir) => dir,
+        Err(_) => return Ok(0),
+    };
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(0);
     };
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file()
-            && path.extension().and_then(|e| e.to_str()) == Some("md")
-            && fs::remove_file(&path).is_ok()
-        {
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -149,13 +165,18 @@ pub fn clear_memories(
 #[must_use]
 pub fn list_memories(workspace_root: &Path, user_dir: Option<&Path>) -> Vec<MemoryEntrySummary> {
     let mut out = Vec::new();
-    collect_scope_memories(
-        &project_memory_dir(workspace_root),
-        MemoryScope::Project,
-        &mut out,
-    );
+    if let Ok(project_dir) =
+        crate::workspace::ensure_contained_subdir(workspace_root, &[".oops", "memory"], false)
+    {
+        collect_scope_memories(
+            &project_dir,
+            Some(workspace_root),
+            MemoryScope::Project,
+            &mut out,
+        );
+    }
     if let Some(dir) = user_dir {
-        collect_scope_memories(dir, MemoryScope::User, &mut out);
+        collect_scope_memories(dir, None, MemoryScope::User, &mut out);
     }
     out.sort_by(|a, b| {
         a.scope
@@ -225,24 +246,36 @@ fn resolve_scope_dir(
     workspace_root: &Path,
     user_dir: Option<&Path>,
     scope: MemoryScope,
+    create: bool,
 ) -> Result<PathBuf, String> {
     match scope {
-        MemoryScope::Project => Ok(project_memory_dir(workspace_root)),
-        MemoryScope::User => user_dir
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "user memory directory unavailable (HOME is not set)".to_string()),
+        MemoryScope::Project => {
+            crate::workspace::ensure_contained_subdir(workspace_root, &[".oops", "memory"], create)
+        }
+        MemoryScope::User => {
+            let dir = user_dir
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "user memory directory unavailable (HOME is not set)".to_string())?;
+            if create {
+                fs::create_dir_all(&dir)
+                    .map_err(|err| format!("failed to create memory dir: {err}"))?;
+            }
+            Ok(dir)
+        }
     }
 }
 
-fn collect_scope_memories(dir: &Path, scope: MemoryScope, out: &mut Vec<MemoryEntrySummary>) {
+fn collect_scope_memories(
+    dir: &Path,
+    containment_root: Option<&Path>,
+    scope: MemoryScope,
+    out: &mut Vec<MemoryEntrySummary>,
+) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
@@ -252,20 +285,24 @@ fn collect_scope_memories(dir: &Path, scope: MemoryScope, out: &mut Vec<MemoryEn
         let Ok(name) = validate_memory_name(stem) else {
             continue;
         };
-        let summary = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| {
-                raw.lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .map(|line| {
-                        let clean = line.trim_start_matches('#').trim();
-                        let mut s: String = clean.chars().take(MAX_SUMMARY_CHARS).collect();
-                        if clean.chars().count() > MAX_SUMMARY_CHARS {
-                            s.push('…');
-                        }
-                        s
-                    })
+        let Ok(raw) = crate::workspace::read_bounded_regular_file(
+            &path,
+            containment_root,
+            MAX_MEMORY_ENTRY_BYTES,
+        ) else {
+            continue;
+        };
+        let summary = raw
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| {
+                let clean = line.trim_start_matches('#').trim();
+                let mut s: String = clean.chars().take(MAX_SUMMARY_CHARS).collect();
+                if clean.chars().count() > MAX_SUMMARY_CHARS {
+                    s.push('…');
+                }
+                s
             })
             .unwrap_or_else(|| "(empty)".to_string());
         out.push(MemoryEntrySummary {

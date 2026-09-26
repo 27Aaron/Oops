@@ -386,6 +386,170 @@ async fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves (and optionally creates) a nested subdirectory under `workspace_root` while
+/// verifying every path component stays strictly within the canonicalized workspace root.
+pub fn ensure_contained_subdir(
+    workspace_root: &Path,
+    relative_components: &[&str],
+    create: bool,
+) -> Result<PathBuf, String> {
+    let canonical_root = std::fs::canonicalize(workspace_root)
+        .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
+    let mut current = canonical_root.clone();
+
+    for component in relative_components {
+        if component.is_empty()
+            || *component == "."
+            || *component == ".."
+            || component.contains(['/', '\\'])
+        {
+            return Err(format!(
+                "invalid workspace subdirectory segment `{component}`"
+            ));
+        }
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let resolved = std::fs::canonicalize(&current).map_err(|_| {
+                        format!(
+                            "workspace path `{}` escapes workspace boundary",
+                            relative_components.join("/")
+                        )
+                    })?;
+                    if !resolved.starts_with(&canonical_root) {
+                        return Err(format!(
+                            "workspace path `{}` escapes workspace boundary",
+                            relative_components.join("/")
+                        ));
+                    }
+                    let target_meta = std::fs::metadata(&resolved).map_err(|err| {
+                        format!(
+                            "failed to inspect `{}`: {err}",
+                            relative_components.join("/")
+                        )
+                    })?;
+                    if !target_meta.is_dir() {
+                        return Err(format!(
+                            "workspace path `{}` is not a directory",
+                            relative_components.join("/")
+                        ));
+                    }
+                    current = resolved;
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "workspace path `{}` is not a directory",
+                        relative_components.join("/")
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Err(format!(
+                        "workspace path `{}` does not exist",
+                        relative_components.join("/")
+                    ));
+                }
+                std::fs::create_dir(&current).map_err(|create_err| {
+                    format!(
+                        "failed to create workspace directory `{}`: {create_err}",
+                        relative_components.join("/")
+                    )
+                })?;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect workspace path `{}`: {err}",
+                    relative_components.join("/")
+                ));
+            }
+        }
+    }
+
+    let canonical_dir = std::fs::canonicalize(&current)
+        .map_err(|err| format!("failed to canonicalize workspace directory: {err}"))?;
+    if !canonical_dir.starts_with(&canonical_root) {
+        return Err(format!(
+            "workspace path `{}` escapes workspace boundary",
+            relative_components.join("/")
+        ));
+    }
+    Ok(canonical_dir)
+}
+
+/// Verifies that an existing file path (if present) does not escape `workspace_root` via symlink.
+pub(crate) fn verify_contained_existing_file(
+    workspace_root: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(workspace_root)
+        .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let resolved = std::fs::canonicalize(target)
+                    .map_err(|_| "target file escapes workspace boundary".to_string())?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err("target file escapes workspace boundary".to_string());
+                }
+                let target_meta = std::fs::metadata(&resolved)
+                    .map_err(|err| format!("failed to inspect target file: {err}"))?;
+                if !target_meta.is_file() {
+                    return Err("target path is not a regular file".to_string());
+                }
+            } else if !meta.is_file() {
+                return Err("target path is not a regular file".to_string());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to inspect target file: {err}")),
+    }
+}
+
+/// Reads a regular UTF-8 file up to `max_bytes`, optionally enforcing canonical containment
+/// inside `containment_root` to prevent symlink escapes, special-file hangs, or unbounded reads.
+pub fn read_bounded_regular_file(
+    path: &Path,
+    containment_root: Option<&Path>,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read;
+
+    let resolved = if let Some(root) = containment_root {
+        let canonical_root = std::fs::canonicalize(root)
+            .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
+        let canonical_path = std::fs::canonicalize(path)
+            .map_err(|_| "file path escapes workspace boundary or does not exist".to_string())?;
+        if !canonical_path.starts_with(&canonical_root) {
+            return Err("file path escapes workspace boundary".to_string());
+        }
+        canonical_path
+    } else {
+        path.to_path_buf()
+    };
+
+    let meta =
+        std::fs::metadata(&resolved).map_err(|err| format!("failed to inspect file: {err}"))?;
+    if !meta.is_file() {
+        return Err("path is not a regular file".to_string());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!("file exceeds maximum size ({max_bytes} bytes)"));
+    }
+
+    let file =
+        std::fs::File::open(&resolved).map_err(|err| format!("failed to open file: {err}"))?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read file: {err}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("file exceeds maximum size ({max_bytes} bytes)"));
+    }
+    String::from_utf8(buf).map_err(|_| "file is not valid UTF-8".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;

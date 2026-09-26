@@ -88,9 +88,8 @@ pub(super) fn save_clipboard_image(workspace_root: &std::path::Path) -> Result<S
         _ => "png",
     };
 
-    let dir = workspace_root.join(".oops").join("clipboard");
-    std::fs::create_dir_all(&dir)
-        .map_err(|err| format!("failed to create clipboard image directory: {err}"))?;
+    let dir = oops_agent::ensure_contained_subdir(workspace_root, &[".oops", "clipboard"], true)
+        .map_err(|err| format!("failed to resolve clipboard image directory: {err}"))?;
     let name = format!("clip-{}.{ext}", oops_proto::EntryId::generate());
     let dest = dir.join(&name);
     std::fs::write(&dest, &bytes)

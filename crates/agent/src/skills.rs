@@ -70,45 +70,54 @@ pub fn default_user_home() -> Option<PathBuf> {
 /// Returned entries are sorted deterministically by lowercase `name`.
 #[must_use]
 pub fn discover_skills(workspace_root: &Path, user_home: Option<&Path>) -> Vec<SkillSummary> {
-    let mut roots: Vec<(SkillSource, PathBuf, &str)> = vec![
-        (
+    let mut roots: Vec<(SkillSource, PathBuf, &str, Option<&Path>)> = Vec::new();
+    if let Ok(dir) =
+        crate::workspace::ensure_contained_subdir(workspace_root, &[".oops", "skills"], false)
+    {
+        roots.push((
             SkillSource::ProjectOops,
-            workspace_root.join(".oops").join("skills"),
+            dir,
             ".oops/skills",
-        ),
-        (
+            Some(workspace_root),
+        ));
+    }
+    if let Ok(dir) =
+        crate::workspace::ensure_contained_subdir(workspace_root, &[".agents", "skills"], false)
+    {
+        roots.push((
             SkillSource::ProjectAgents,
-            workspace_root.join(".agents").join("skills"),
+            dir,
             ".agents/skills",
-        ),
-    ];
+            Some(workspace_root),
+        ));
+    }
     if let Some(home) = user_home {
         roots.push((
             SkillSource::UserOops,
             home.join(".oops").join("skills"),
             "~/.oops/skills",
+            None,
         ));
         roots.push((
             SkillSource::UserAgents,
             home.join(".agents").join("skills"),
             "~/.agents/skills",
+            None,
         ));
     }
 
     // Keyed by lowercase skill name -> BTreeMap guarantees deterministic alphabetical order.
     let mut by_key: BTreeMap<String, SkillSummary> = BTreeMap::new();
 
-    for (source, root_dir, display_prefix) in roots {
+    for (source, root_dir, display_prefix, containment) in roots {
         let mut dir_entries = read_sorted_subdirs(&root_dir);
         for (dir_name, dir_path) in dir_entries.drain(..) {
             let skill_file = dir_path.join("SKILL.md");
-            let Ok(meta) = fs::metadata(&skill_file) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() > MAX_SKILL_FILE_BYTES as u64 {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(&skill_file) else {
+            let Ok(raw) = crate::workspace::read_bounded_regular_file(
+                &skill_file,
+                containment,
+                MAX_SKILL_FILE_BYTES,
+            ) else {
                 continue;
             };
             let Some(parsed) = parse_skill_markdown(&raw) else {
@@ -162,16 +171,17 @@ pub fn load_skill(
             format!("unknown skill `{name}`. Run `/skills` to list available skills.")
         })?;
 
-    let meta = fs::metadata(&summary.path)
-        .map_err(|err| format!("failed to inspect skill `{}`: {err}", summary.name))?;
-    if meta.len() > MAX_SKILL_FILE_BYTES as u64 {
-        return Err(format!(
-            "skill `{}` exceeds maximum size ({MAX_SKILL_FILE_BYTES} bytes)",
-            summary.name
-        ));
-    }
-    let raw = fs::read_to_string(&summary.path)
-        .map_err(|err| format!("failed to read skill `{}`: {err}", summary.name))?;
+    let containment = matches!(
+        summary.source,
+        SkillSource::ProjectOops | SkillSource::ProjectAgents
+    )
+    .then_some(workspace_root);
+    let raw = crate::workspace::read_bounded_regular_file(
+        &summary.path,
+        containment,
+        MAX_SKILL_FILE_BYTES,
+    )
+    .map_err(|err| format!("failed to read skill `{}`: {err}", summary.name))?;
     let parsed = parse_skill_markdown(&raw)
         .ok_or_else(|| format!("failed to parse `SKILL.md` for `{}`", summary.name))?;
 

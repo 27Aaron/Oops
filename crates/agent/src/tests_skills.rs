@@ -201,3 +201,27 @@ async fn skills_index_injected_in_dynamic_tail_keeps_static_system_prompt_identi
     assert!(user_text.contains("Guides zero-downtime rollout"));
     assert!(!user_text.contains("NEVER_INJECT_UNTRIGGERED_SKILL_BODY"));
 }
+
+#[cfg(unix)]
+#[test]
+fn project_skills_ignore_escaping_symlinks() {
+    let dir = tempfile::TempDir::new().expect("dir");
+    let ws = dir.path().join("ws");
+    let outside_skill = dir.path().join("outside-skill");
+    std::fs::create_dir_all(&outside_skill).expect("mkdir outside");
+    std::fs::write(
+        outside_skill.join("SKILL.md"),
+        "---\nname: escaped\ndescription: OUTSIDE_SKILL_SECRET\n---\nbody\n",
+    )
+    .expect("write outside skill");
+    std::fs::create_dir_all(ws.join(".oops/skills/leak")).expect("mkdir skill");
+    std::os::unix::fs::symlink(
+        outside_skill.join("SKILL.md"),
+        ws.join(".oops/skills/leak/SKILL.md"),
+    )
+    .expect("symlink skill file");
+    std::fs::create_dir_all(ws.join(".agents")).expect("mkdir .agents");
+    std::os::unix::fs::symlink(&outside_skill, ws.join(".agents/skills")).expect("symlink dir");
+
+    assert!(crate::skills::discover_skills(&ws, None).is_empty());
+}
