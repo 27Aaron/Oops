@@ -296,10 +296,12 @@ impl PermissionGate {
                 true
             }
             ApprovalDecision::AllowProject => {
-                if let Some(rule) = build_project_allow_rule(tool, target)
-                    && let Some(compiled) = CompiledRule::parse(&rule)
-                {
-                    self.allow_rules.push(compiled);
+                if let Ok(rules) = build_project_allow_rules(tool, target) {
+                    for rule in rules {
+                        if let Some(compiled) = CompiledRule::parse(&rule) {
+                            self.allow_rules.push(compiled);
+                        }
+                    }
                 }
                 true
             }
@@ -379,13 +381,21 @@ impl PermissionGate {
     }
 }
 
-#[must_use]
-pub(crate) fn build_project_allow_rule(tool: ToolKind, target: Option<&str>) -> Option<String> {
+/// Builds scoped project-allow rules for `AllowProject`, refusing to widen multiline,
+/// unquoted/substituted, or empty targets into unrestricted bare tool rules (such as `"bash"`).
+pub(crate) fn build_project_allow_rules(
+    tool: ToolKind,
+    target: Option<&str>,
+) -> Result<Vec<String>, String> {
     if tool == ToolKind::Mcp {
         return target
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .filter(|s| !s.is_empty() && !s.contains('\n'))
+            .map(|s| vec![s.to_string()])
+            .ok_or_else(|| {
+                "cannot persist project allow rule for unnamed MCP tool; allowing once instead"
+                    .to_string()
+            });
     }
     let tool_name = match tool {
         ToolKind::Read => "read",
@@ -399,13 +409,56 @@ pub(crate) fn build_project_allow_rule(tool: ToolKind, target: Option<&str>) -> 
         ToolKind::WebFetch => "web_fetch",
         ToolKind::WebSearch => "web_search",
         ToolKind::Subagent => "subagent",
-        ToolKind::Mcp | ToolKind::Unknown => return None,
+        ToolKind::Mcp | ToolKind::Unknown => {
+            return Err("cannot persist project allow rule for unknown tool".to_string());
+        }
     };
-    let pat = target.map(str::trim).filter(|s| !s.is_empty());
-    match pat {
-        Some(value) if !value.contains('\n') => Some(format!("{tool_name}({value})")),
-        _ => Some(tool_name.to_string()),
+    let Some(value) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(format!(
+            "cannot persist unscoped project allow rule for `{tool_name}`; allowing once instead"
+        ));
+    };
+    if value.contains('\n') || value.contains('\r') {
+        return Err(format!(
+            "cannot persist scoped project allow rule for multiline `{tool_name}` target; allowing once instead"
+        ));
     }
+
+    if tool == ToolKind::Bash {
+        let parsed = parse_shell_command(value);
+        if parsed.segments.is_empty()
+            || parsed.has_substitution
+            || parsed.has_redirection
+            || parsed.has_unclosed_quote
+        {
+            return Err(
+                "cannot persist scoped project allow rule for shell command with substitutions, redirections, or unclosed quotes; allowing once instead"
+                    .to_string(),
+            );
+        }
+        let mut rules = Vec::with_capacity(parsed.segments.len());
+        for seg in parsed.segments {
+            let candidate = format!("bash({seg})");
+            if CompiledRule::parse(&candidate).is_none() {
+                return Err(
+                    "cannot persist scoped project allow rule for shell command syntax; allowing once instead"
+                        .to_string(),
+                );
+            }
+            if !rules.contains(&candidate) {
+                rules.push(candidate);
+            }
+        }
+        return Ok(rules);
+    }
+
+    let candidate = format!("{tool_name}({value})");
+    if CompiledRule::parse(&candidate).is_none() {
+        return Err(format!(
+            "cannot persist scoped project allow rule `{candidate}`; allowing once instead"
+        ));
+    }
+    Ok(vec![candidate])
 }
 
 /// Persists `rule` into `<workspace_root>/.oops/config.toml` under `[permissions].allow`
@@ -747,5 +800,44 @@ mod tests {
             .expect_err("escaping .oops symlink must be rejected");
         assert!(err.contains("escapes workspace boundary"));
         assert!(!outside.join("config.toml").exists());
+    }
+
+    #[test]
+    fn allow_project_never_widens_multiline_bash_and_splits_compound_commands() {
+        let multi = "echo hello\necho world";
+        assert!(
+            build_project_allow_rules(ToolKind::Bash, Some(multi)).is_err(),
+            "multiline bash must never widen to unscoped `bash`"
+        );
+        let mut gate = PermissionGate::new(PermissionMode::Default, &PermissionRules::default());
+        assert!(gate.apply_decision(ToolKind::Bash, ApprovalDecision::AllowProject, Some(multi)));
+        assert_eq!(
+            gate.check(ToolKind::Bash, Some("rm -rf /tmp/unrelated")),
+            PermissionCheck::NeedsApproval
+        );
+
+        let compound = "cargo fmt --check && cargo test --locked";
+        let rules = build_project_allow_rules(ToolKind::Bash, Some(compound))
+            .expect("compound single-line bash splits into per-segment rules");
+        assert_eq!(
+            rules,
+            vec![
+                "bash(cargo fmt --check)".to_string(),
+                "bash(cargo test --locked)".to_string()
+            ]
+        );
+        assert!(gate.apply_decision(
+            ToolKind::Bash,
+            ApprovalDecision::AllowProject,
+            Some(compound)
+        ));
+        assert_eq!(
+            gate.check(ToolKind::Bash, Some(compound)),
+            PermissionCheck::Allowed
+        );
+        assert_eq!(
+            gate.check(ToolKind::Bash, Some("curl https://example.com")),
+            PermissionCheck::NeedsApproval
+        );
     }
 }

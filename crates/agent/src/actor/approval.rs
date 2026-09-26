@@ -7,7 +7,7 @@ use super::{
     TurnPhase, TurnStepOutcome,
 };
 use crate::llm::ToolCallRequest;
-use crate::permission::{PermissionCheck, build_project_allow_rule, persist_project_allow_rule};
+use crate::permission::{PermissionCheck, build_project_allow_rules, persist_project_allow_rule};
 use crate::tools::{self, PendingAction, ToolOutcome};
 
 const MAX_DENIAL_FEEDBACK_BYTES: usize = 1024;
@@ -34,14 +34,34 @@ impl SessionActor {
 
         let tool = pending.action.tool();
         let target = pending.action.target().to_string();
-        if resolution.decision == ApprovalDecision::AllowProject
-            && let Some(rule) = build_project_allow_rule(tool, Some(&target))
-        {
-            let trust_store =
-                crate::trust::resolve_session_trust_store(self.config.sessions_dir.as_deref());
-            let _ =
-                persist_project_allow_rule(self.workspace.root(), &rule, trust_store.as_deref())
-                    .await;
+        if resolution.decision == ApprovalDecision::AllowProject {
+            match build_project_allow_rules(tool, Some(&target)) {
+                Ok(rules) => {
+                    let trust_store = crate::trust::resolve_session_trust_store(
+                        self.config.sessions_dir.as_deref(),
+                    );
+                    for rule in rules {
+                        if let Err(err) = persist_project_allow_rule(
+                            self.workspace.root(),
+                            &rule,
+                            trust_store.as_deref(),
+                        )
+                        .await
+                        {
+                            let _ = self
+                                .emit(Event::Notice {
+                                    message: format!(
+                                        "Approved once, but failed to persist project rule `{rule}`: {err}"
+                                    ),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Err(reason) => {
+                    let _ = self.emit(Event::Notice { message: reason }).await;
+                }
+            }
         }
         let permitted = self
             .permissions
