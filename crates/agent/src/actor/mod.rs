@@ -139,6 +139,10 @@ impl SessionActor {
         self.run_inner().await;
         self.run_session_end_hooks().await;
         self.mcp.shutdown_all().await;
+        // Close and drain completion notifications before joining background tasks so no task can
+        // block on `bg_done_tx.send()` during shutdown.
+        self.bg_done_rx.close();
+        while self.bg_done_rx.try_recv().is_ok() {}
         self.bg_tasks.shutdown_all().await;
     }
 

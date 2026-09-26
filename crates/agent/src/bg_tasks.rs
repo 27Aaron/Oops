@@ -172,6 +172,7 @@ impl BackgroundTaskManager {
 
         let cancel = self.parent_cancel.child_token();
         let task_cancel = cancel.clone();
+        let session_cancel = self.parent_cancel.clone();
         let ring = Arc::new(Mutex::new(RingBuffer::new()));
         let state = Arc::new(Mutex::new(BgTaskState::Running));
 
@@ -203,20 +204,11 @@ impl BackgroundTaskManager {
                 }
             };
 
-            if let Some(t) = stdout_task {
-                if final_state == BgTaskState::Killed {
-                    t.abort();
-                } else {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), t).await;
-                }
-            }
-            if let Some(t) = stderr_task {
-                if final_state == BgTaskState::Killed {
-                    t.abort();
-                } else {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), t).await;
-                }
-            }
+            let killed = final_state == BgTaskState::Killed;
+            tokio::join!(
+                finish_pump_task(stdout_task, killed),
+                finish_pump_task(stderr_task, killed),
+            );
 
             {
                 let mut guard = state_clone.lock().expect("lock state");
@@ -231,15 +223,17 @@ impl BackgroundTaskManager {
                 BgTaskState::Exited(code) => (false, code),
                 BgTaskState::Killed | BgTaskState::Running => (false, None),
             };
-            let _ = done_tx
-                .send(BgTaskDone {
+            tokio::select! {
+                () = task_cancel.cancelled() => {}
+                () = session_cancel.cancelled() => {}
+                _ = done_tx.send(BgTaskDone {
                     task_id: tid_clone,
                     command: cmd_clone,
                     ok,
                     exit_code,
                     output_tail,
-                })
-                .await;
+                }) => {}
+            }
         });
 
         self.tasks.insert(
@@ -339,6 +333,24 @@ impl BackgroundTaskManager {
             if let Some(handle) = entry.handle.take() {
                 let _ = handle.await;
             }
+        }
+    }
+}
+
+async fn finish_pump_task(task: Option<JoinHandle<()>>, killed: bool) {
+    let Some(mut handle) = task else {
+        return;
+    };
+    if killed {
+        handle.abort();
+        let _ = handle.await;
+        return;
+    }
+    tokio::select! {
+        _ = &mut handle => {}
+        () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+            handle.abort();
+            let _ = handle.await;
         }
     }
 }

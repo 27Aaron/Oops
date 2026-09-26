@@ -265,3 +265,115 @@ async fn session_shutdown_terminates_background_process_group_leaving_no_orphans
         "background grandchild pid {child_pid} survived session shutdown!"
     );
 }
+
+#[tokio::test]
+async fn more_than_sixteen_completed_bg_tasks_mid_turn_do_not_deadlock_kill_or_shutdown() {
+    use tokio::sync::Notify;
+
+    struct HoldAfterSeventeenProvider {
+        steps: Mutex<Vec<Vec<ProviderEvent>>>,
+        hold: Arc<Notify>,
+    }
+
+    impl Provider for HoldAfterSeventeenProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let maybe_events = {
+                let mut g = self.steps.lock().expect("lock");
+                if g.is_empty() {
+                    None
+                } else {
+                    Some(g.remove(0))
+                }
+            };
+            let hold = Arc::clone(&self.hold);
+            Box::pin(async move {
+                match maybe_events {
+                    Some(events) => {
+                        for ev in events {
+                            let _ = tx.send(ev).await;
+                        }
+                        Ok(())
+                    }
+                    None => {
+                        tokio::select! {
+                            () = cancel.cancelled() => Ok(()),
+                            () = hold.notified() => {
+                                let _ = tx.send(ProviderEvent::TextDelta("done".to_string())).await;
+                                Ok(())
+                            }
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let mut steps = Vec::new();
+    for i in 1..=17 {
+        steps.push(vec![ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse(format!("bg-spawn-{i}")).expect("id"),
+            name: "bash".to_string(),
+            arguments_json: r#"{"command":"true","run_in_background":true}"#.to_string(),
+        })]);
+    }
+    // Also exercise mid-turn `kill` on the 17th task while the 16-slot channel is full.
+    steps.push(vec![ProviderEvent::ToolCall(ToolCallRequest {
+        id: ToolCallId::parse("bg-kill-17").expect("id"),
+        name: "bash".to_string(),
+        arguments_json: r#"{"task_action":"kill","task_id":"bg-17"}"#.to_string(),
+    })]);
+    let provider = Arc::new(HoldAfterSeventeenProvider {
+        steps: Mutex::new(steps),
+        hold: Arc::new(Notify::new()),
+    });
+
+    let mut session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: Some(sessions.path().join("missing.md")),
+        },
+        provider,
+    )
+    .await
+    .expect("start");
+    let _ = session.next_event().await;
+
+    session
+        .send(Command::SubmitPrompt {
+            prompt: "spawn 17".to_string(),
+        })
+        .await
+        .expect("send");
+
+    // Wait for all 17 spawns plus the mid-turn kill of bg-17 to complete without deadlocking.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = session.next_event().await {
+            if matches!(
+                ev,
+                Event::ToolCallCompleted { ref tool_call_id, .. } if tool_call_id.as_str() == "bg-kill-17"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mid-turn kill on 17th background task must not deadlock");
+
+    tokio::time::timeout(Duration::from_secs(5), session.shutdown())
+        .await
+        .expect("mid-turn shutdown after 17 completed bg tasks must not deadlock")
+        .expect("shutdown");
+}
