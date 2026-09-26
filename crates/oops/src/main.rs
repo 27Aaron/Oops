@@ -317,7 +317,7 @@ fn apply_project_trust_gate(
 
     if is_headless || !io::stdin().is_terminal() {
         eprintln!(
-            "oops: project `.oops/config.toml` declares untrusted hooks/MCP servers; disabling them in non-interactive mode (pass `--trust-project` to allow)."
+            "oops: project `.oops/config.toml` declares untrusted hooks, MCP servers, or elevated permissions; disabling them in non-interactive mode (pass `--trust-project` to allow)."
         );
         strip_untrusted_project_extensions_restoring_user(config, &declaration);
         return Ok(());

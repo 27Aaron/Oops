@@ -37,7 +37,11 @@ impl SessionActor {
         if resolution.decision == ApprovalDecision::AllowProject
             && let Some(rule) = build_project_allow_rule(tool, Some(&target))
         {
-            let _ = persist_project_allow_rule(self.workspace.root(), &rule).await;
+            let trust_store =
+                crate::trust::resolve_session_trust_store(self.config.sessions_dir.as_deref());
+            let _ =
+                persist_project_allow_rule(self.workspace.root(), &rule, trust_store.as_deref())
+                    .await;
         }
         let permitted = self
             .permissions

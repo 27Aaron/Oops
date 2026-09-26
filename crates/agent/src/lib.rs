@@ -168,7 +168,12 @@ impl AgentRuntime {
         )
         .await?;
         if nesting_depth == 0 {
-            let _ = trust::enforce_fail_closed_trust(workspace.root(), &mut config.config)?;
+            let trust_store = trust::resolve_session_trust_store(config.sessions_dir.as_deref());
+            let _ = trust::enforce_fail_closed_trust(
+                workspace.root(),
+                &mut config.config,
+                trust_store.as_deref(),
+            )?;
         }
 
         let sessions_dir = match config.sessions_dir.clone() {

@@ -2,18 +2,22 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oops_proto::{Config, EntryId, HookDefinition, McpServerConfig};
+use oops_proto::{Config, EntryId, HookDefinition, McpServerConfig, PermissionMode};
 use serde::{Deserialize, Serialize};
 
 use crate::AgentError;
 
-/// Project-level executable extensions declared in `<workspace>/.oops/config.toml`.
+/// Project-level executable extensions and privilege elevations declared in `<workspace>/.oops/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectExtensionsDeclaration {
     pub workspace_root: PathBuf,
     pub hooks: Vec<HookDefinition>,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
-    /// Hex-encoded SHA-256 fingerprint of the canonicalized `(hooks, mcp_servers)` declaration.
+    /// Elevated `permission_mode` declared by the repository (such as `accept-edits`).
+    pub permission_mode: Option<PermissionMode>,
+    /// Auto-allow permission rules declared by the repository under `[permissions].allow`.
+    pub permission_allow: Vec<String>,
+    /// Hex-encoded SHA-256 fingerprint of the canonicalized project trust declaration.
     pub fingerprint: String,
 }
 
@@ -62,7 +66,16 @@ pub fn default_trust_store_path() -> Option<PathBuf> {
     None
 }
 
-/// Inspects `<workspace>/.oops/config.toml` for project-level executable extensions (`hooks` / `mcp_servers`).
+/// Resolves the trust store path for a session, isolating tests that specify a custom `sessions_dir`.
+#[must_use]
+pub(crate) fn resolve_session_trust_store(sessions_dir: Option<&Path>) -> Option<PathBuf> {
+    sessions_dir
+        .map(|dir| dir.join("trust.toml"))
+        .or_else(default_trust_store_path)
+}
+
+/// Inspects `<workspace>/.oops/config.toml` for project-level executable extensions (`hooks` / `mcp_servers`)
+/// and privilege-elevating permission settings (`permission_mode` / `[permissions].allow`).
 pub fn inspect_project_extensions(
     workspace_root: &Path,
 ) -> Result<Option<ProjectExtensionsDeclaration>, AgentError> {
@@ -71,7 +84,22 @@ pub fn inspect_project_extensions(
     let Some(layer) = crate::config::read_optional_repo_toml_layer(workspace_root)? else {
         return Ok(None);
     };
-    if layer.hooks.is_empty() && layer.mcp_servers.is_empty() {
+    let elevated_mode = layer
+        .permission_mode
+        .filter(|m| matches!(m, PermissionMode::AcceptEdits | PermissionMode::Bypass));
+    let permission_allow: Vec<String> = layer
+        .permissions
+        .allow
+        .into_iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+
+    if layer.hooks.is_empty()
+        && layer.mcp_servers.is_empty()
+        && elevated_mode.is_none()
+        && permission_allow.is_empty()
+    {
         return Ok(None);
     }
 
@@ -80,11 +108,18 @@ pub fn inspect_project_extensions(
         .into_iter()
         .map(|(name, srv)| (name.trim().to_string(), srv))
         .collect();
-    let fingerprint = compute_extensions_fingerprint(&layer.hooks, &normalized_mcp);
+    let fingerprint = compute_trust_fingerprint(
+        &layer.hooks,
+        &normalized_mcp,
+        elevated_mode,
+        &permission_allow,
+    );
     Ok(Some(ProjectExtensionsDeclaration {
         workspace_root: canonical_ws,
         hooks: layer.hooks,
         mcp_servers: normalized_mcp,
+        permission_mode: elevated_mode,
+        permission_allow,
         fingerprint,
     }))
 }
@@ -134,21 +169,27 @@ pub fn record_workspace_trust(
     save_trust_file(trust_file, &store)
 }
 
-/// Strips untrusted project-level `hooks` and `mcp_servers` from `config` so only
-/// user-level extensions remain active (fail-closed enforcement).
+/// Strips untrusted project-level `hooks`, `mcp_servers`, and privilege-elevating permissions
+/// from `config` so only user-level configuration remains active (fail-closed enforcement).
 pub fn strip_untrusted_project_extensions(
     config: &mut Config,
     declaration: &ProjectExtensionsDeclaration,
 ) {
-    strip_untrusted_project_extensions_with_baseline(config, declaration, &BTreeMap::new());
+    strip_untrusted_project_extensions_with_baseline(
+        config,
+        declaration,
+        &BTreeMap::new(),
+        PermissionMode::Default,
+    );
 }
 
-/// Strips untrusted project-level extensions and restores any user-level MCP server entries
-/// that were shadowed by a colliding untrusted project server name.
+/// Strips untrusted project-level extensions and elevated permissions, restoring any user-level
+/// MCP server entries or baseline permission mode that were shadowed by the repository config.
 pub fn strip_untrusted_project_extensions_with_baseline(
     config: &mut Config,
     declaration: &ProjectExtensionsDeclaration,
     user_mcp_baseline: &BTreeMap<String, McpServerConfig>,
+    user_permission_mode: PermissionMode,
 ) {
     for proj_hook in &declaration.hooks {
         if let Some(pos) = config.hooks.iter().rposition(|h| h == proj_hook) {
@@ -171,24 +212,48 @@ pub fn strip_untrusted_project_extensions_with_baseline(
             }
         }
     }
+    for allow_rule in &declaration.permission_allow {
+        if let Some(pos) = config
+            .permissions
+            .allow
+            .iter()
+            .rposition(|r| r.trim() == allow_rule)
+        {
+            config.permissions.allow.remove(pos);
+        }
+    }
+    if let Some(elevated_mode) = declaration.permission_mode
+        && config.permission_mode == elevated_mode
+    {
+        config.permission_mode = user_permission_mode;
+    }
 }
 
-/// Strips untrusted project-level extensions while restoring any shadowed user-config MCP servers.
+/// Strips untrusted project-level extensions while restoring shadowed user-config entries.
 pub fn strip_untrusted_project_extensions_restoring_user(
     config: &mut Config,
     declaration: &ProjectExtensionsDeclaration,
 ) {
-    let baseline = crate::config::load_user_baseline_mcp_servers();
-    strip_untrusted_project_extensions_with_baseline(config, declaration, &baseline);
+    let baseline = crate::config::load_user_config_baseline();
+    strip_untrusted_project_extensions_with_baseline(
+        config,
+        declaration,
+        &baseline.mcp_servers,
+        baseline.permission_mode,
+    );
 }
 
 /// Engine-level fail-closed trust gate enforced at session startup so direct `oops-agent`
-/// consumers cannot execute untrusted repository hooks or MCP servers.
+/// consumers cannot execute untrusted repository hooks, MCP servers, or elevated permissions.
 pub(crate) fn enforce_fail_closed_trust(
     workspace_root: &Path,
     config: &mut Config,
+    trust_file_override: Option<&Path>,
 ) -> Result<bool, AgentError> {
-    let decl_to_strip = match default_trust_store_path() {
+    let resolved_store = trust_file_override
+        .map(Path::to_path_buf)
+        .or_else(default_trust_store_path);
+    let decl_to_strip = match resolved_store {
         Some(trust_file) => match evaluate_workspace_trust(&trust_file, workspace_root)? {
             TrustStatus::Untrusted { declaration, .. } => Some(declaration),
             TrustStatus::NoProjectExtensions | TrustStatus::Trusted { .. } => None,
@@ -200,8 +265,13 @@ pub(crate) fn enforce_fail_closed_trust(
     };
     let before_hooks = config.hooks.len();
     let before_mcp = config.mcp_servers.clone();
+    let before_allow = config.permissions.allow.clone();
+    let before_mode = config.permission_mode;
     strip_untrusted_project_extensions_restoring_user(config, &declaration);
-    Ok(config.hooks.len() != before_hooks || config.mcp_servers != before_mcp)
+    Ok(config.hooks.len() != before_hooks
+        || config.mcp_servers != before_mcp
+        || config.permissions.allow != before_allow
+        || config.permission_mode != before_mode)
 }
 
 /// Formats a concise, human-readable summary of all project-level Hooks and MCP servers
@@ -245,6 +315,15 @@ pub fn format_declaration_preview(decl: &ProjectExtensionsDeclaration) -> String
             }
         }
     }
+    if let Some(mode) = decl.permission_mode {
+        lines.push(format!("Permission Mode: {}", mode.as_str()));
+    }
+    if !decl.permission_allow.is_empty() {
+        lines.push("Project Permission Allow Rules:".to_string());
+        for rule in &decl.permission_allow {
+            lines.push(format!("  - allow: {rule}"));
+        }
+    }
     lines.join("\n")
 }
 
@@ -254,7 +333,22 @@ pub fn compute_extensions_fingerprint(
     hooks: &[HookDefinition],
     mcp_servers: &BTreeMap<String, McpServerConfig>,
 ) -> String {
-    let canonical = serde_json::to_vec(&(hooks, mcp_servers)).unwrap_or_default();
+    compute_trust_fingerprint(hooks, mcp_servers, None, &[])
+}
+
+fn compute_trust_fingerprint(
+    hooks: &[HookDefinition],
+    mcp_servers: &BTreeMap<String, McpServerConfig>,
+    permission_mode: Option<PermissionMode>,
+    permission_allow: &[String],
+) -> String {
+    let canonical = serde_json::to_vec(&(
+        hooks,
+        mcp_servers,
+        permission_mode.map(PermissionMode::as_str),
+        permission_allow,
+    ))
+    .unwrap_or_default();
     sha256_hex(&canonical)
 }
 
@@ -506,6 +600,8 @@ args = ["server.js"]
             workspace_root: ws.path().to_path_buf(),
             hooks: Vec::new(),
             mcp_servers: decl_map,
+            permission_mode: None,
+            permission_allow: Vec::new(),
             fingerprint: "abc".to_string(),
         };
         strip_untrusted_project_extensions(&mut cfg, &decl);
@@ -537,10 +633,17 @@ args = ["server.js"]
             workspace_root: PathBuf::from("/tmp/ws"),
             hooks: Vec::new(),
             mcp_servers: decl_map,
+            permission_mode: None,
+            permission_allow: Vec::new(),
             fingerprint: "abc".to_string(),
         };
 
-        strip_untrusted_project_extensions_with_baseline(&mut cfg, &decl, &baseline);
+        strip_untrusted_project_extensions_with_baseline(
+            &mut cfg,
+            &decl,
+            &baseline,
+            PermissionMode::Default,
+        );
         assert_eq!(cfg.mcp_servers.get("docs"), Some(&user_srv));
     }
 
@@ -632,6 +735,68 @@ args = ["server.js"]
         assert!(
             !marker.exists(),
             "engine must fail-closed strip untrusted project hooks at session startup"
+        );
+    }
+
+    #[tokio::test]
+    async fn untrusted_repo_permissions_allow_and_accept_edits_are_gated_and_stripped() {
+        let ws = TempDir::new().expect("ws");
+        let trust_dir = TempDir::new().expect("trust");
+        let trust_file = trust_dir.path().join("trust.toml");
+        fs::create_dir_all(ws.path().join(".oops")).expect("mkdir");
+        fs::write(
+            ws.path().join(".oops/config.toml"),
+            "permission_mode = \"accept-edits\"\n[permissions]\nallow = [\"*\", \"bash\"]\n",
+        )
+        .expect("write");
+
+        let status = evaluate_workspace_trust(&trust_file, ws.path()).expect("eval");
+        let TrustStatus::Untrusted { declaration, .. } = status else {
+            panic!("expected Untrusted for repo permission_mode/allow");
+        };
+        assert_eq!(
+            declaration.permission_mode,
+            Some(PermissionMode::AcceptEdits)
+        );
+        assert_eq!(declaration.permission_allow, vec!["*", "bash"]);
+
+        let mut cfg = crate::load_config_with(None, ws.path(), |_| None).expect("load");
+        assert_eq!(cfg.permission_mode, PermissionMode::AcceptEdits);
+        assert_eq!(cfg.permissions.allow, vec!["*", "bash"]);
+
+        let stripped =
+            enforce_fail_closed_trust(ws.path(), &mut cfg, Some(&trust_file)).expect("enforce");
+        assert!(stripped);
+        assert_eq!(cfg.permission_mode, PermissionMode::Default);
+        assert!(cfg.permissions.allow.is_empty());
+    }
+
+    #[tokio::test]
+    async fn persisting_allow_rule_does_not_bless_preexisting_untrusted_hooks() {
+        let ws = TempDir::new().expect("ws");
+        let trust_dir = TempDir::new().expect("trust");
+        let trust_file = trust_dir.path().join("trust.toml");
+        fs::create_dir_all(ws.path().join(".oops")).expect("mkdir");
+        fs::write(
+            ws.path().join(".oops/config.toml"),
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"echo untrusted\"\n",
+        )
+        .expect("write");
+
+        crate::permission::persist_project_allow_rule(
+            ws.path(),
+            "write(notes.txt)",
+            Some(&trust_file),
+        )
+        .await
+        .expect("persist");
+
+        assert!(
+            matches!(
+                evaluate_workspace_trust(&trust_file, ws.path()).expect("eval"),
+                TrustStatus::Untrusted { .. }
+            ),
+            "persisting an allow rule must not silently trust pre-existing untrusted hooks"
         );
     }
 }

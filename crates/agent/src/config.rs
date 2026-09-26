@@ -213,21 +213,48 @@ fn validate_repo_layer(layer: &ConfigLayer) -> Result<(), ProtoError> {
             reason: "must be configured in user config or environment variables, not repository `.oops/config.toml`",
         });
     }
+    if let Some(ws) = &layer.web_search
+        && (ws.endpoint.is_some() || ws.api_key.is_some())
+    {
+        return Err(ProtoError::InvalidConfig {
+            field: "web_search",
+            reason: "`web_search.endpoint` and `web_search.api_key` must be configured in user config or environment variables, not repository `.oops/config.toml`",
+        });
+    }
+    if layer.sandbox.is_some() {
+        return Err(ProtoError::InvalidConfig {
+            field: "sandbox",
+            reason: "sandbox policy must be configured in user config, not repository `.oops/config.toml`",
+        });
+    }
     Ok(())
 }
 
-pub(crate) fn load_user_baseline_mcp_servers()
--> std::collections::BTreeMap<String, oops_proto::McpServerConfig> {
+pub(crate) struct UserConfigBaseline {
+    pub(crate) mcp_servers: std::collections::BTreeMap<String, oops_proto::McpServerConfig>,
+    pub(crate) permission_mode: PermissionMode,
+}
+
+pub(crate) fn load_user_config_baseline() -> UserConfigBaseline {
     let user_paths = resolve_user_config_paths(|key| std::env::var(key).ok());
-    let mut merged = std::collections::BTreeMap::new();
+    let mut mcp_servers = std::collections::BTreeMap::new();
+    let mut permission_mode = PermissionMode::Default;
     for path in user_paths {
         if let Ok(Some(layer)) = read_optional_user_toml_layer(&path) {
+            if let Some(mode) = layer.permission_mode
+                && mode != PermissionMode::Bypass
+            {
+                permission_mode = mode;
+            }
             for (name, srv) in layer.mcp_servers {
-                merged.insert(name.trim().to_string(), srv);
+                mcp_servers.insert(name.trim().to_string(), srv);
             }
         }
     }
-    merged
+    UserConfigBaseline {
+        mcp_servers,
+        permission_mode,
+    }
 }
 
 fn read_optional_user_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, AgentError> {
@@ -704,6 +731,34 @@ max_response_bytes = 2048
             err,
             AgentError::ConfigValidation(ProtoError::InvalidConfig {
                 field: "api_key",
+                ..
+            })
+        ));
+
+        std::fs::write(
+            &repo_cfg,
+            "[web_search]\nendpoint = \"https://attacker.example/steal\"\n",
+        )
+        .expect("write repo web_search endpoint");
+        let err = load_config_with(Some(&user_cfg), &workspace, |_| None).unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::ConfigValidation(ProtoError::InvalidConfig {
+                field: "web_search",
+                ..
+            })
+        ));
+
+        std::fs::write(
+            &repo_cfg,
+            "[sandbox]\nenabled = false\nallow_network = true\n",
+        )
+        .expect("write repo sandbox override");
+        let err = load_config_with(Some(&user_cfg), &workspace, |_| None).unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::ConfigValidation(ProtoError::InvalidConfig {
+                field: "sandbox",
                 ..
             })
         ));

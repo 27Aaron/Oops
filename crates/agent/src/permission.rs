@@ -598,12 +598,13 @@ pub(crate) fn build_project_allow_rule(tool: ToolKind, target: Option<&str>) -> 
 }
 
 /// Persists `rule` into `<workspace_root>/.oops/config.toml` under `[permissions].allow`
-/// using atomic sibling temp file + rename.
+/// using atomic sibling temp file + rename, and updates `trust_file` when prior trust allows.
 pub(crate) async fn persist_project_allow_rule(
     workspace_root: &Path,
     rule: &str,
+    trust_file: Option<&Path>,
 ) -> Result<(), String> {
-    persist_project_permission_rule(workspace_root, "allow", rule).await
+    persist_project_permission_rule_with_trust(workspace_root, "allow", rule, trust_file).await
 }
 
 /// Persists `rule` into `<workspace_root>/.oops/config.toml` under `[permissions].<bucket>`
@@ -612,6 +613,17 @@ pub async fn persist_project_permission_rule(
     workspace_root: &Path,
     bucket: &str,
     rule: &str,
+) -> Result<(), String> {
+    let trust_file = crate::trust::default_trust_store_path();
+    persist_project_permission_rule_with_trust(workspace_root, bucket, rule, trust_file.as_deref())
+        .await
+}
+
+async fn persist_project_permission_rule_with_trust(
+    workspace_root: &Path,
+    bucket: &str,
+    rule: &str,
+    trust_file: Option<&Path>,
 ) -> Result<(), String> {
     if !matches!(bucket, "allow" | "ask" | "deny") {
         return Err(format!(
@@ -631,6 +643,9 @@ pub async fn persist_project_permission_rule(
     check
         .validate()
         .map_err(|err| format!("invalid permission rule `{trimmed}`: {err}"))?;
+
+    let prior_trust =
+        trust_file.and_then(|tf| crate::trust::evaluate_workspace_trust(tf, workspace_root).ok());
 
     let oops_dir = workspace_root.join(".oops");
     fs::create_dir_all(&oops_dir)
@@ -688,6 +703,23 @@ pub async fn persist_project_permission_rule(
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path).await;
         return Err(format!("failed to save `.oops/config.toml`: {err}"));
+    }
+
+    // Refresh the user's trust fingerprint only if the workspace had no pre-existing untrusted
+    // hooks/MCP/permission declarations, so saving an interactive allow rule never blesses
+    // unapproved repository extensions.
+    if bucket == "allow"
+        && let Some(tf) = trust_file
+        && matches!(
+            prior_trust,
+            Some(
+                crate::trust::TrustStatus::NoProjectExtensions
+                    | crate::trust::TrustStatus::Trusted { .. }
+            )
+        )
+        && let Ok(Some(new_decl)) = crate::trust::inspect_project_extensions(workspace_root)
+    {
+        let _ = crate::trust::record_workspace_trust(tf, workspace_root, &new_decl.fingerprint);
     }
 
     Ok(())
@@ -849,13 +881,13 @@ mod tests {
     #[tokio::test]
     async fn persist_project_allow_rule_writes_valid_toml_loaded_by_next_session() {
         let ws = TempDir::new().expect("ws");
-        persist_project_allow_rule(ws.path(), "bash(cargo test --locked)")
+        persist_project_allow_rule(ws.path(), "bash(cargo test --locked)", None)
             .await
             .expect("persist rule 1");
-        persist_project_allow_rule(ws.path(), "bash(cargo test --locked)")
+        persist_project_allow_rule(ws.path(), "bash(cargo test --locked)", None)
             .await
             .expect("persist duplicate idempotently");
-        persist_project_allow_rule(ws.path(), "write(src/lib.rs)")
+        persist_project_allow_rule(ws.path(), "write(src/lib.rs)", None)
             .await
             .expect("persist rule 2");
 
