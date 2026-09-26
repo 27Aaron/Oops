@@ -91,15 +91,14 @@ pub struct McpServerConfig {
 
 impl McpServerConfig {
     pub(crate) fn validate(&self, server_name: &str) -> Result<(), ProtoError> {
-        let trimmed_name = server_name.trim();
-        if trimmed_name.is_empty()
-            || !trimmed_name
+        if server_name.is_empty()
+            || !server_name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(ProtoError::InvalidConfig {
                 field: "mcp_servers",
-                reason: "server name must use only ASCII letters, digits, `-`, or `_`",
+                reason: "server name must use only ASCII letters, digits, `-`, or `_` without whitespace",
             });
         }
         let has_cmd = self

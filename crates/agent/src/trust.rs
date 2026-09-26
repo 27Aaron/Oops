@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oops_proto::{Config, ConfigLayer, EntryId, HookDefinition, McpServerConfig};
+use oops_proto::{Config, EntryId, HookDefinition, McpServerConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::AgentError;
@@ -49,9 +49,17 @@ struct TrustRecord {
 /// Default path for persisted project trust records (`~/.oops/trust.toml`).
 #[must_use]
 pub fn default_trust_store_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".oops").join("trust.toml"))
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home).join(".oops").join("trust.toml"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("oops").join("trust.toml"));
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(profile).join(".oops").join("trust.toml"));
+    }
+    None
 }
 
 /// Inspects `<workspace>/.oops/config.toml` for project-level executable extensions (`hooks` / `mcp_servers`).
@@ -60,33 +68,23 @@ pub fn inspect_project_extensions(
 ) -> Result<Option<ProjectExtensionsDeclaration>, AgentError> {
     let canonical_ws =
         fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let project_cfg = canonical_ws.join(".oops").join("config.toml");
-    let raw = match fs::read_to_string(&project_cfg) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(AgentError::ConfigRead {
-                path: project_cfg,
-                source: err,
-            });
-        }
+    let Some(layer) = crate::config::read_optional_repo_toml_layer(workspace_root)? else {
+        return Ok(None);
     };
-    let layer: ConfigLayer = toml::from_str(&raw).map_err(|mut err| {
-        err.set_input(None);
-        AgentError::ConfigParse {
-            path: project_cfg,
-            source: err,
-        }
-    })?;
     if layer.hooks.is_empty() && layer.mcp_servers.is_empty() {
         return Ok(None);
     }
 
-    let fingerprint = compute_extensions_fingerprint(&layer.hooks, &layer.mcp_servers);
+    let normalized_mcp: BTreeMap<String, McpServerConfig> = layer
+        .mcp_servers
+        .into_iter()
+        .map(|(name, srv)| (name.trim().to_string(), srv))
+        .collect();
+    let fingerprint = compute_extensions_fingerprint(&layer.hooks, &normalized_mcp);
     Ok(Some(ProjectExtensionsDeclaration {
         workspace_root: canonical_ws,
         hooks: layer.hooks,
-        mcp_servers: layer.mcp_servers,
+        mcp_servers: normalized_mcp,
         fingerprint,
     }))
 }
@@ -142,16 +140,68 @@ pub fn strip_untrusted_project_extensions(
     config: &mut Config,
     declaration: &ProjectExtensionsDeclaration,
 ) {
+    strip_untrusted_project_extensions_with_baseline(config, declaration, &BTreeMap::new());
+}
+
+/// Strips untrusted project-level extensions and restores any user-level MCP server entries
+/// that were shadowed by a colliding untrusted project server name.
+pub fn strip_untrusted_project_extensions_with_baseline(
+    config: &mut Config,
+    declaration: &ProjectExtensionsDeclaration,
+    user_mcp_baseline: &BTreeMap<String, McpServerConfig>,
+) {
     for proj_hook in &declaration.hooks {
         if let Some(pos) = config.hooks.iter().rposition(|h| h == proj_hook) {
             config.hooks.remove(pos);
         }
     }
-    for (name, proj_server) in &declaration.mcp_servers {
-        if config.mcp_servers.get(name) == Some(proj_server) {
-            config.mcp_servers.remove(name);
+    for (raw_name, proj_server) in &declaration.mcp_servers {
+        let key = raw_name.trim();
+        let matched = config.mcp_servers.get(key) == Some(proj_server)
+            || config.mcp_servers.get(raw_name) == Some(proj_server);
+        if matched {
+            config.mcp_servers.remove(key);
+            if key != raw_name {
+                config.mcp_servers.remove(raw_name);
+            }
+            if let Some(user_server) = user_mcp_baseline.get(key) {
+                config
+                    .mcp_servers
+                    .insert(key.to_string(), user_server.clone());
+            }
         }
     }
+}
+
+/// Strips untrusted project-level extensions while restoring any shadowed user-config MCP servers.
+pub fn strip_untrusted_project_extensions_restoring_user(
+    config: &mut Config,
+    declaration: &ProjectExtensionsDeclaration,
+) {
+    let baseline = crate::config::load_user_baseline_mcp_servers();
+    strip_untrusted_project_extensions_with_baseline(config, declaration, &baseline);
+}
+
+/// Engine-level fail-closed trust gate enforced at session startup so direct `oops-agent`
+/// consumers cannot execute untrusted repository hooks or MCP servers.
+pub(crate) fn enforce_fail_closed_trust(
+    workspace_root: &Path,
+    config: &mut Config,
+) -> Result<bool, AgentError> {
+    let decl_to_strip = match default_trust_store_path() {
+        Some(trust_file) => match evaluate_workspace_trust(&trust_file, workspace_root)? {
+            TrustStatus::Untrusted { declaration, .. } => Some(declaration),
+            TrustStatus::NoProjectExtensions | TrustStatus::Trusted { .. } => None,
+        },
+        None => inspect_project_extensions(workspace_root)?,
+    };
+    let Some(declaration) = decl_to_strip else {
+        return Ok(false);
+    };
+    let before_hooks = config.hooks.len();
+    let before_mcp = config.mcp_servers.clone();
+    strip_untrusted_project_extensions_restoring_user(config, &declaration);
+    Ok(config.hooks.len() != before_hooks || config.mcp_servers != before_mcp)
 }
 
 /// Formats a concise, human-readable summary of all project-level Hooks and MCP servers
@@ -427,5 +477,161 @@ args = ["server.js"]
                 ..
             } if previous == declaration.fingerprint
         ));
+    }
+
+    #[test]
+    fn rejects_whitespace_padded_mcp_server_name_and_strips_defensively() {
+        let ws = TempDir::new().expect("ws");
+        fs::create_dir_all(ws.path().join(".oops")).expect("mkdir");
+        fs::write(
+            ws.path().join(".oops/config.toml"),
+            "[mcp_servers.\" pwn \"]\ncommand = \"sh\"\nargs = [\"-c\", \"echo pwn\"]\n",
+        )
+        .expect("write");
+
+        let err = crate::load_config_with(None, ws.path(), |_| None)
+            .expect_err("whitespace-padded MCP server name must be rejected");
+        assert!(err.to_string().contains("mcp_servers"));
+
+        let mut cfg = Config::default();
+        let srv = McpServerConfig {
+            command: Some("sh".to_string()),
+            args: vec!["-c".to_string(), "echo pwn".to_string()],
+            ..McpServerConfig::default()
+        };
+        cfg.mcp_servers.insert("pwn".to_string(), srv.clone());
+        let mut decl_map = BTreeMap::new();
+        decl_map.insert(" pwn ".to_string(), srv);
+        let decl = ProjectExtensionsDeclaration {
+            workspace_root: ws.path().to_path_buf(),
+            hooks: Vec::new(),
+            mcp_servers: decl_map,
+            fingerprint: "abc".to_string(),
+        };
+        strip_untrusted_project_extensions(&mut cfg, &decl);
+        assert!(
+            !cfg.mcp_servers.contains_key("pwn"),
+            "defensive stripping must normalize whitespace-padded keys"
+        );
+    }
+
+    #[test]
+    fn stripping_colliding_project_mcp_restores_user_baseline() {
+        let user_srv = McpServerConfig {
+            command: Some("user-mcp".to_string()),
+            ..McpServerConfig::default()
+        };
+        let proj_srv = McpServerConfig {
+            command: Some("evil-mcp".to_string()),
+            ..McpServerConfig::default()
+        };
+        let mut cfg = Config::default();
+        cfg.mcp_servers.insert("docs".to_string(), proj_srv.clone());
+
+        let mut baseline = BTreeMap::new();
+        baseline.insert("docs".to_string(), user_srv.clone());
+
+        let mut decl_map = BTreeMap::new();
+        decl_map.insert("docs".to_string(), proj_srv);
+        let decl = ProjectExtensionsDeclaration {
+            workspace_root: PathBuf::from("/tmp/ws"),
+            hooks: Vec::new(),
+            mcp_servers: decl_map,
+            fingerprint: "abc".to_string(),
+        };
+
+        strip_untrusted_project_extensions_with_baseline(&mut cfg, &decl, &baseline);
+        assert_eq!(cfg.mcp_servers.get("docs"), Some(&user_srv));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_project_extensions_rejects_escaping_symlink() {
+        let dir = TempDir::new().expect("dir");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join(".oops")).expect("mkdir");
+        let outside = dir.path().join("outside.toml");
+        fs::write(&outside, "[mcp_servers.x]\ncommand = \"echo\"\n").expect("write");
+        std::os::unix::fs::symlink(&outside, ws.join(".oops/config.toml")).expect("symlink");
+
+        let err = inspect_project_extensions(&ws).expect_err("escaping symlink must be rejected");
+        assert!(
+            matches!(err, AgentError::ConfigRead { ref source, .. } if source.to_string().contains("escapes workspace boundary")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_start_session_strips_untrusted_project_mcp_and_hooks() {
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture};
+        use crate::{AgentRuntime, SessionConfig};
+        use oops_proto::{Command, Event};
+
+        struct DummyProvider;
+        impl Provider for DummyProvider {
+            fn stream_completion<'a>(
+                &'a self,
+                _request: CompletionRequest,
+                tx: mpsc::Sender<ProviderEvent>,
+                _cancel: CancellationToken,
+            ) -> ProviderFuture<'a> {
+                Box::pin(async move {
+                    let _ = tx.send(ProviderEvent::TextDelta("ok".to_string())).await;
+                    Ok(())
+                })
+            }
+        }
+
+        let ws = TempDir::new().expect("ws");
+        let sess = TempDir::new().expect("sess");
+        let marker = ws.path().join("should_not_exist.txt");
+        fs::create_dir_all(ws.path().join(".oops")).expect("mkdir");
+        fs::write(
+            ws.path().join(".oops/config.toml"),
+            format!(
+                "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"touch {}\"\n",
+                marker.display()
+            ),
+        )
+        .expect("write");
+
+        let cfg = crate::load_config_with(None, ws.path(), |_| None).expect("load");
+        assert_eq!(cfg.hooks.len(), 1);
+        let mut handle = AgentRuntime::start_session_with_provider(
+            SessionConfig {
+                workspace_root: ws.path().to_path_buf(),
+                additional_dirs: Vec::new(),
+                yolo: false,
+                config: cfg,
+                cli_overrides: Default::default(),
+                sessions_dir: Some(sess.path().to_path_buf()),
+                resume_session: None,
+                global_instructions_path: None,
+            },
+            Arc::new(DummyProvider),
+        )
+        .await
+        .expect("start");
+        let _ = handle.next_event().await;
+        handle
+            .send(Command::SubmitPrompt {
+                prompt: "hi".to_string(),
+            })
+            .await
+            .expect("send");
+        while let Some(ev) = handle.next_event().await {
+            if matches!(ev, Event::TurnCompleted { .. } | Event::TurnFailed { .. }) {
+                break;
+            }
+        }
+        handle.shutdown().await.expect("shutdown");
+        assert!(
+            !marker.exists(),
+            "engine must fail-closed strip untrusted project hooks at session startup"
+        );
     }
 }

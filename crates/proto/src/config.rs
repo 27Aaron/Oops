@@ -449,9 +449,7 @@ impl Config {
 
             for (name, server) in &layer.mcp_servers {
                 server.validate(name)?;
-                resolved
-                    .mcp_servers
-                    .insert(name.trim().to_string(), server.clone());
+                resolved.mcp_servers.insert(name.clone(), server.clone());
             }
 
             if let Some(sandbox_layer) = &layer.sandbox {

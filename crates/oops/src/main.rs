@@ -288,14 +288,15 @@ fn apply_project_trust_gate(
 ) -> Result<()> {
     use oops_agent::trust::{
         TrustStatus, UntrustedReason, default_trust_store_path, evaluate_workspace_trust,
-        format_declaration_preview, record_workspace_trust, strip_untrusted_project_extensions,
+        format_declaration_preview, record_workspace_trust,
+        strip_untrusted_project_extensions_restoring_user,
     };
 
     let Some(trust_file) = default_trust_store_path() else {
         if let Some(decl) = oops_agent::trust::inspect_project_extensions(workspace_root)?
             && !trust_flag
         {
-            strip_untrusted_project_extensions(config, &decl);
+            strip_untrusted_project_extensions_restoring_user(config, &decl);
         }
         return Ok(());
     };
@@ -318,7 +319,7 @@ fn apply_project_trust_gate(
         eprintln!(
             "oops: project `.oops/config.toml` declares untrusted hooks/MCP servers; disabling them in non-interactive mode (pass `--trust-project` to allow)."
         );
-        strip_untrusted_project_extensions(config, &declaration);
+        strip_untrusted_project_extensions_restoring_user(config, &declaration);
         return Ok(());
     }
 
@@ -341,7 +342,7 @@ fn apply_project_trust_gate(
         record_workspace_trust(&trust_file, workspace_root, &declaration.fingerprint)?;
     } else {
         eprintln!("oops: project extensions disabled for this session.");
-        strip_untrusted_project_extensions(config, &declaration);
+        strip_untrusted_project_extensions_restoring_user(config, &declaration);
     }
     Ok(())
 }

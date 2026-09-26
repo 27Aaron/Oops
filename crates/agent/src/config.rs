@@ -216,6 +216,20 @@ fn validate_repo_layer(layer: &ConfigLayer) -> Result<(), ProtoError> {
     Ok(())
 }
 
+pub(crate) fn load_user_baseline_mcp_servers()
+-> std::collections::BTreeMap<String, oops_proto::McpServerConfig> {
+    let user_paths = resolve_user_config_paths(|key| std::env::var(key).ok());
+    let mut merged = std::collections::BTreeMap::new();
+    for path in user_paths {
+        if let Ok(Some(layer)) = read_optional_user_toml_layer(&path) {
+            for (name, srv) in layer.mcp_servers {
+                merged.insert(name.trim().to_string(), srv);
+            }
+        }
+    }
+    merged
+}
+
 fn read_optional_user_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, AgentError> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
@@ -231,7 +245,9 @@ fn read_optional_user_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, Age
     read_bounded_toml_file(path, path).map(Some)
 }
 
-fn read_optional_repo_toml_layer(workspace_root: &Path) -> Result<Option<ConfigLayer>, AgentError> {
+pub(crate) fn read_optional_repo_toml_layer(
+    workspace_root: &Path,
+) -> Result<Option<ConfigLayer>, AgentError> {
     let oops_dir = workspace_root.join(".oops");
     let repo_config_path = oops_dir.join("config.toml");
 
