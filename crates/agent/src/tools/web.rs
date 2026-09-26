@@ -449,6 +449,7 @@ async fn execute_search(
     };
 
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(SEARCH_TIMEOUT)
         .user_agent("oops-agent/0.1")
         .build()
@@ -952,5 +953,25 @@ mod tests {
         assert!(res.output.contains("Rust Docs"));
         assert!(res.output.contains("https://doc.rust-lang.org"));
         assert!(res.output.contains("Official Rust documentation"));
+
+        // Redirects must not be followed so search API keys cannot leak across hosts/schemes.
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let redir_addr = redir_listener.local_addr().expect("addr");
+        let redir_srv = tokio::spawn(async move {
+            let (mut sock, _) = redir_listener.accept().await.expect("accept");
+            let mut tmp = [0u8; 1024];
+            let _ = sock.read(&mut tmp).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let brave_cfg = WebSearchConfig {
+            provider: WebSearchProvider::Brave,
+            endpoint: format!("http://{redir_addr}/search"),
+            api_key: Some(oops_proto::SecretString::new("BSA-SECRET-KEY").expect("key")),
+        };
+        let redir_res = execute_search("test", 3, Some(&brave_cfg), CancellationToken::new()).await;
+        redir_srv.await.expect("redir server");
+        assert!(!redir_res.ok, "302 redirect must be rejected");
+        assert!(redir_res.output.contains("HTTP 302"));
     }
 }

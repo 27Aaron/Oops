@@ -66,7 +66,7 @@ impl HookDefinition {
 }
 
 /// Declarative MCP server entry under `[mcp_servers.<name>]` in `config.toml`.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
     /// Stdio transport: executable command to spawn.
@@ -87,6 +87,29 @@ pub struct McpServerConfig {
     /// Optional per-request timeout in seconds (defaults to 30s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: BTreeMap<&str, &str> = self
+            .env
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("McpServerConfig")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .field("url", &self.url)
+            .field("headers", &redacted_headers)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
 }
 
 impl McpServerConfig {
@@ -177,5 +200,36 @@ impl SandboxConfig {
         if let Some(fallback_on_missing) = layer.fallback_on_missing {
             self.fallback_on_missing = fallback_on_missing;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_server_config_debug_redacts_env_and_headers() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "API_TOKEN".to_string(),
+            "super-secret-env-token".to_string(),
+        );
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-API-Key".to_string(),
+            "super-secret-header-key".to_string(),
+        );
+        let srv = McpServerConfig {
+            url: Some("https://mcp.example/rpc".to_string()),
+            env,
+            headers,
+            ..McpServerConfig::default()
+        };
+        let rendered = format!("{srv:?}");
+        assert!(!rendered.contains("super-secret-env-token"));
+        assert!(!rendered.contains("super-secret-header-key"));
+        assert!(rendered.contains("API_TOKEN"));
+        assert!(rendered.contains("X-API-Key"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

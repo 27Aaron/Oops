@@ -33,6 +33,7 @@ impl HttpMcpClient {
             extra_headers.insert(name, val);
         }
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()
             .map_err(|err| format!("failed to build MCP HTTP client: {err}"))?;
@@ -168,7 +169,6 @@ async fn read_bounded_body(
 
 fn parse_sse_json_rpc(body: &str, expected_id: u64) -> Result<Value, String> {
     let mut data_lines: Vec<&str> = Vec::new();
-    let mut fallback: Option<JsonRpcResponse> = None;
 
     for raw_line in body.lines().chain(std::iter::once("")) {
         let line = raw_line.trim_end_matches('\r');
@@ -176,11 +176,10 @@ fn parse_sse_json_rpc(body: &str, expected_id: u64) -> Result<Value, String> {
             if !data_lines.is_empty() {
                 let joined = data_lines.join("\n");
                 data_lines.clear();
-                if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(joined.trim()) {
-                    if response_matches_id(&resp, expected_id) {
-                        return unwrap_rpc_response(resp);
-                    }
-                    fallback = Some(resp);
+                if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(joined.trim())
+                    && response_matches_id(&resp, expected_id)
+                {
+                    return unwrap_rpc_response(resp);
                 }
             }
             continue;
@@ -190,8 +189,17 @@ fn parse_sse_json_rpc(body: &str, expected_id: u64) -> Result<Value, String> {
         }
     }
 
-    if let Some(resp) = fallback {
-        return unwrap_rpc_response(resp);
-    }
     Err("MCP SSE stream ended without a matching JSON-RPC response".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sse_json_rpc_rejects_mismatched_response_id() {
+        let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"wrong\":true}}\n\n";
+        let err = parse_sse_json_rpc(sse, 1).expect_err("mismatched id must fail");
+        assert!(err.contains("without a matching JSON-RPC response"));
+    }
 }

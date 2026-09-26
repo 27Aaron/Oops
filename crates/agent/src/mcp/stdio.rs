@@ -78,37 +78,24 @@ impl StdioMcpClient {
         let mut line = serde_json::to_vec(&req).map_err(|e| format!("encode request: {e}"))?;
         line.push(b'\n');
 
+        let deadline = tokio::time::Instant::now() + timeout;
         let Some(stdin) = self.stdin.as_mut() else {
             return Err("stdio MCP stdin closed".to_string());
         };
-        stdin
-            .write_all(&line)
-            .await
-            .map_err(|e| format!("write to stdio MCP stdin failed: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("flush stdio MCP stdin failed: {e}"))?;
+        write_line_bounded(stdin, &line, method, deadline, &cancel).await?;
 
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut buf = Vec::new();
         loop {
-            buf.clear();
             let read_res = tokio::select! {
                 () = cancel.cancelled() => return Err("MCP request cancelled".to_string()),
                 () = tokio::time::sleep_until(deadline) => {
                     return Err(format!("MCP request `{method}` timed out after {}s", timeout.as_secs()));
                 }
-                res = self.stdout.read_until(b'\n', &mut buf) => res,
+                res = read_bounded_line(&mut self.stdout, &mut buf, MAX_MCP_RESPONSE_BYTES) => res,
             };
-            let n = read_res.map_err(|e| format!("read from stdio MCP stdout failed: {e}"))?;
+            let n = read_res?;
             if n == 0 {
                 return Err("stdio MCP server closed stdout unexpectedly".to_string());
-            }
-            if buf.len() > MAX_MCP_RESPONSE_BYTES {
-                return Err(format!(
-                    "stdio MCP response exceeded maximum size ({MAX_MCP_RESPONSE_BYTES} bytes)"
-                ));
             }
             let text = String::from_utf8_lossy(&buf);
             let trimmed = text.trim();
@@ -129,6 +116,8 @@ impl StdioMcpClient {
         &mut self,
         method: &str,
         params: Option<Value>,
+        timeout: Duration,
+        cancel: CancellationToken,
     ) -> Result<(), String> {
         let notif = JsonRpcNotification {
             jsonrpc: "2.0",
@@ -137,17 +126,11 @@ impl StdioMcpClient {
         };
         let mut line = serde_json::to_vec(&notif).map_err(|e| format!("encode notify: {e}"))?;
         line.push(b'\n');
+        let deadline = tokio::time::Instant::now() + timeout;
         let Some(stdin) = self.stdin.as_mut() else {
             return Err("stdio MCP stdin closed".to_string());
         };
-        stdin
-            .write_all(&line)
-            .await
-            .map_err(|e| format!("write stdio MCP notification: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("flush stdio MCP notification: {e}"))
+        write_line_bounded(stdin, &line, method, deadline, &cancel).await
     }
 
     pub(super) async fn shutdown(&mut self) {
@@ -155,5 +138,69 @@ impl StdioMcpClient {
         crate::tools::bash::kill_process_tree(self.pid);
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
+    }
+}
+
+async fn write_line_bounded(
+    stdin: &mut ChildStdin,
+    line: &[u8],
+    method: &str,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    tokio::select! {
+        () = cancel.cancelled() => Err("MCP request cancelled".to_string()),
+        () = tokio::time::sleep_until(deadline) => {
+            Err(format!("MCP write for `{method}` timed out"))
+        }
+        res = async {
+            stdin
+                .write_all(line)
+                .await
+                .map_err(|e| format!("write to stdio MCP stdin failed: {e}"))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| format!("flush stdio MCP stdin failed: {e}"))
+        } => res,
+    }
+}
+
+/// Reads a single newline-delimited frame from `reader` without buffering more than `max_bytes`.
+async fn read_bounded_line(
+    reader: &mut BufReader<ChildStdout>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    out.clear();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("read from stdio MCP stdout failed: {e}"))?;
+        if available.is_empty() {
+            return Ok(out.len());
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(format!(
+                    "stdio MCP response exceeded maximum size ({max_bytes} bytes)"
+                ));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(out.len());
+        }
+        let avail_len = available.len();
+        if out.len().saturating_add(avail_len) > max_bytes {
+            reader.consume(avail_len);
+            return Err(format!(
+                "stdio MCP response exceeded maximum size ({max_bytes} bytes)"
+            ));
+        }
+        out.extend_from_slice(available);
+        reader.consume(avail_len);
     }
 }

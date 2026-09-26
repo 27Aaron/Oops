@@ -476,3 +476,65 @@ done
 
     http_task.abort();
 }
+
+#[tokio::test]
+async fn mcp_stdio_rejects_oversized_newline_free_stream_and_http_rejects_redirects() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let ws = tempfile::TempDir::new().expect("ws");
+
+    // 1. Stdio server flooding >1 MiB with no newline must fail cleanly at MAX_MCP_RESPONSE_BYTES.
+    let mut stdio_cfgs = BTreeMap::new();
+    stdio_cfgs.insert(
+        "flood".to_string(),
+        McpServerConfig {
+            command: Some("sh".to_string()),
+            args: vec![
+                "-c".to_string(),
+                "dd if=/dev/zero bs=65536 count=24 2>/dev/null | tr '\\0' 'A'".to_string(),
+            ],
+            timeout_secs: Some(5),
+            ..McpServerConfig::default()
+        },
+    );
+    let mut stdio_mgr = crate::mcp::McpManager::new(ws.path().to_path_buf(), stdio_cfgs);
+    let errs = stdio_mgr.connect_all(CancellationToken::new()).await;
+    stdio_mgr.shutdown_all().await;
+    assert!(
+        errs.iter().any(|e| e.contains("exceeded maximum size")),
+        "expected size-cap rejection on newline-free stdio flood, got: {errs:?}"
+    );
+
+    // 2. HTTP MCP server returning 302 redirect must not be followed (protects custom headers).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let redir_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut tmp = [0u8; 1024];
+            let _ = sock.read(&mut tmp).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let mut http_cfgs = BTreeMap::new();
+    let mut headers = BTreeMap::new();
+    headers.insert("X-API-Key".to_string(), "mcp-secret-999".to_string());
+    http_cfgs.insert(
+        "redir".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            headers,
+            timeout_secs: Some(5),
+            ..McpServerConfig::default()
+        },
+    );
+    let mut http_mgr = crate::mcp::McpManager::new(ws.path().to_path_buf(), http_cfgs);
+    let http_errs = http_mgr.connect_all(CancellationToken::new()).await;
+    http_mgr.shutdown_all().await;
+    let _ = redir_srv.await;
+    assert!(
+        http_errs.iter().any(|e| e.contains("302")),
+        "expected HTTP 302 rejection without following redirect, got: {http_errs:?}"
+    );
+}

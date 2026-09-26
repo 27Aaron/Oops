@@ -116,7 +116,11 @@ impl McpClient {
         cancel: CancellationToken,
     ) -> Result<(), String> {
         match self {
-            Self::Stdio(client) => client.send_notification(method, params).await,
+            Self::Stdio(client) => {
+                client
+                    .send_notification(method, params, timeout, cancel)
+                    .await
+            }
             Self::Http(client) => {
                 client
                     .send_notification(method, params, timeout, cancel)
