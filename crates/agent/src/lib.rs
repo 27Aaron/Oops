@@ -303,10 +303,10 @@ impl AgentRuntime {
         let checkpoints = CheckpointStore::open_sync(&sessions_dir, &session_id);
         let (bg_done_tx, bg_done_rx) = mpsc::channel(16);
         let bg_tasks = bg_tasks::BackgroundTaskManager::new(cancel.clone(), bg_done_tx);
-        let mcp = mcp::McpManager::new(
+        let mcp = Arc::new(tokio::sync::Mutex::new(mcp::McpManager::new(
             workspace.root().to_path_buf(),
             config.config.mcp_servers.clone(),
-        );
+        )));
         let actor = SessionActor {
             session_id: session_id.clone(),
             nesting_depth,

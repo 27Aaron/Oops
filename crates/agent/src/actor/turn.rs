@@ -5,6 +5,7 @@ use oops_proto::{Event, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKin
 use tokio::sync::mpsc;
 
 use super::batch::{ReadOnlySlot, RunningToolBatch};
+use super::helpers::{HookTurnStatus, PreHookStatus};
 use super::{
     ActiveTurn, AdmitOutcome, PROVIDER_CHANNEL_CAPACITY, RunningToolStep, SessionActor,
     StreamingStep, TOOL_OUTPUT_CHANNEL_CAPACITY, ToolRecordOutcome, TurnContext, TurnPhase,
@@ -106,8 +107,9 @@ impl SessionActor {
                         None
                     };
                     let auto_compacting = compaction_plan.is_some();
-                    if !self.run_stop_hooks().await {
-                        return TurnStepOutcome::StopActor;
+                    match self.run_stop_hooks().await {
+                        HookTurnStatus::Completed | HookTurnStatus::Cancelled => {}
+                        HookTurnStatus::StopActor => return TurnStepOutcome::StopActor,
                     }
                     if !self
                         .emit(Event::TurnCompleted {
@@ -198,10 +200,17 @@ impl SessionActor {
         let mut journal_err = None;
         for (call, tool, outcome) in outcomes {
             match self
-                .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
+                .record_and_emit_tool_result_inner(
+                    &turn_id,
+                    &call,
+                    tool,
+                    outcome,
+                    &mut turn_messages,
+                    false,
+                )
                 .await
             {
-                ToolRecordOutcome::Recorded => {}
+                ToolRecordOutcome::Recorded | ToolRecordOutcome::Cancelled => {}
                 ToolRecordOutcome::JournalFailed(err) => {
                     journal_err = Some(err);
                     break;
@@ -234,6 +243,16 @@ impl SessionActor {
                 .await
             {
                 ToolRecordOutcome::Recorded => {}
+                ToolRecordOutcome::Cancelled => {
+                    return if self
+                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                        .await
+                    {
+                        TurnStepOutcome::Finished
+                    } else {
+                        TurnStepOutcome::StopActor
+                    };
+                }
                 ToolRecordOutcome::JournalFailed(err) => {
                     return self
                         .emit_turn_failed_only(ctx.turn_id, err.to_string())
@@ -312,7 +331,7 @@ impl SessionActor {
                                 .run_pre_tool_hooks(&call, Some(read.target_display()))
                                 .await
                             {
-                                Ok(Some(reason)) => {
+                                PreHookStatus::Blocked(reason) => {
                                     slots.push(ReadOnlySlot::Immediate {
                                         call,
                                         tool: ToolKind::Read,
@@ -326,8 +345,18 @@ impl SessionActor {
                                     });
                                     continue;
                                 }
-                                Ok(None) => {}
-                                Err(()) => return TurnStepOutcome::StopActor,
+                                PreHookStatus::Proceed => {}
+                                PreHookStatus::Cancelled => {
+                                    return if self
+                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                        .await
+                                    {
+                                        TurnStepOutcome::Finished
+                                    } else {
+                                        TurnStepOutcome::StopActor
+                                    };
+                                }
+                                PreHookStatus::StopActor => return TurnStepOutcome::StopActor,
                             }
                             match self
                                 .permissions
@@ -376,7 +405,7 @@ impl SessionActor {
                                 .run_pre_tool_hooks(&call, Some(search.target_display()))
                                 .await
                             {
-                                Ok(Some(reason)) => {
+                                PreHookStatus::Blocked(reason) => {
                                     slots.push(ReadOnlySlot::Immediate {
                                         call,
                                         tool,
@@ -390,8 +419,18 @@ impl SessionActor {
                                     });
                                     continue;
                                 }
-                                Ok(None) => {}
-                                Err(()) => return TurnStepOutcome::StopActor,
+                                PreHookStatus::Proceed => {}
+                                PreHookStatus::Cancelled => {
+                                    return if self
+                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                        .await
+                                    {
+                                        TurnStepOutcome::Finished
+                                    } else {
+                                        TurnStepOutcome::StopActor
+                                    };
+                                }
+                                PreHookStatus::StopActor => return TurnStepOutcome::StopActor,
                             }
                             match self.permissions.check(tool, Some(search.target_display())) {
                                 PermissionCheck::Allowed => {
@@ -436,7 +475,7 @@ impl SessionActor {
                                 .run_pre_tool_hooks(&call, Some(sub.role.as_str()))
                                 .await
                             {
-                                Ok(Some(reason)) => {
+                                PreHookStatus::Blocked(reason) => {
                                     slots.push(ReadOnlySlot::Immediate {
                                         call,
                                         tool: ToolKind::Subagent,
@@ -450,8 +489,18 @@ impl SessionActor {
                                     });
                                     continue;
                                 }
-                                Ok(None) => {}
-                                Err(()) => return TurnStepOutcome::StopActor,
+                                PreHookStatus::Proceed => {}
+                                PreHookStatus::Cancelled => {
+                                    return if self
+                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                        .await
+                                    {
+                                        TurnStepOutcome::Finished
+                                    } else {
+                                        TurnStepOutcome::StopActor
+                                    };
+                                }
+                                PreHookStatus::StopActor => return TurnStepOutcome::StopActor,
                             }
                             match self
                                 .permissions
@@ -539,6 +588,16 @@ impl SessionActor {
                                 .await
                             {
                                 ToolRecordOutcome::Recorded => {}
+                                ToolRecordOutcome::Cancelled => {
+                                    return if self
+                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                        .await
+                                    {
+                                        TurnStepOutcome::Finished
+                                    } else {
+                                        TurnStepOutcome::StopActor
+                                    };
+                                }
                                 ToolRecordOutcome::JournalFailed(err) => {
                                     return self
                                         .emit_turn_failed_only(ctx.turn_id, err.to_string())
@@ -563,7 +622,8 @@ impl SessionActor {
             let Some(call) = queue.pop_front() else {
                 break;
             };
-            if let Some(mcp_info) = self.mcp.lookup_tool(&call.name).cloned() {
+            let mcp_info = self.mcp.lock().await.lookup_tool(&call.name).cloned();
+            if let Some(mcp_info) = mcp_info {
                 let action = PendingAction::Mcp {
                     full_name: mcp_info.full_name.clone(),
                     arguments_json: call.arguments_json.clone(),
@@ -616,6 +676,16 @@ impl SessionActor {
                         .await
                     {
                         ToolRecordOutcome::Recorded => {}
+                        ToolRecordOutcome::Cancelled => {
+                            return if self
+                                .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                .await
+                            {
+                                TurnStepOutcome::Finished
+                            } else {
+                                TurnStepOutcome::StopActor
+                            };
+                        }
                         ToolRecordOutcome::JournalFailed(err) => {
                             return self
                                 .emit_turn_failed_only(ctx.turn_id, err.to_string())
@@ -738,8 +808,12 @@ impl SessionActor {
         turn_messages: &mut Vec<Message>,
         run_post_hooks: bool,
     ) -> ToolRecordOutcome {
-        if run_post_hooks && !self.run_post_tool_hooks(call, &mut outcome).await {
-            return ToolRecordOutcome::ChannelClosed;
+        if run_post_hooks {
+            match self.run_post_tool_hooks(call, &mut outcome).await {
+                HookTurnStatus::Completed => {}
+                HookTurnStatus::Cancelled => return ToolRecordOutcome::Cancelled,
+                HookTurnStatus::StopActor => return ToolRecordOutcome::ChannelClosed,
+            }
         }
         if outcome.ok
             && matches!(

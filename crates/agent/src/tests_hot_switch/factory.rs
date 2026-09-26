@@ -254,7 +254,10 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
         checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
         bg_tasks: crate::bg_tasks::BackgroundTaskManager::new(cancel.clone(), mpsc::channel(4).0),
         bg_done_rx: mpsc::channel(4).1,
-        mcp: crate::mcp::McpManager::new(ws.path().to_path_buf(), Default::default()),
+        mcp: Arc::new(tokio::sync::Mutex::new(crate::mcp::McpManager::new(
+            ws.path().to_path_buf(),
+            Default::default(),
+        ))),
         mcp_tool_defs: Vec::new(),
         compaction_summary: None,
         active_turns: Vec::new(),

@@ -415,3 +415,143 @@ async fn large_hook_stdin_payload_respects_timeout_cancel_and_concurrent_stdout(
     .expect("hook with detached stderr grandchild must finish within grace window");
     assert_eq!(blocked.blocked_reason.as_deref(), Some("kept-stdout"));
 }
+
+#[tokio::test]
+async fn cancel_turn_promptly_aborts_inflight_web_search_and_hooks() {
+    use oops_proto::{WebSearchConfig, WebSearchProvider};
+    use tokio::net::TcpListener;
+
+    // 1. CancelTurn aborts a stalled `web_search` request promptly instead of waiting for timeout.
+    let ws = tempfile::TempDir::new().expect("ws");
+    let sessions = tempfile::TempDir::new().expect("sessions");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let stall_srv = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+    let web_cfg = Config {
+        web_search: Some(WebSearchConfig {
+            provider: WebSearchProvider::Searxng,
+            api_key: None,
+            endpoint: format!("http://127.0.0.1:{port}/search"),
+        }),
+        ..Config::default()
+    };
+    let web_prov = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("ws-hang").expect("id"),
+            name: "web_search".to_string(),
+            arguments_json: r#"{"query":"stall"}"#.to_string(),
+        })],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]));
+    let mut web_session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: web_cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: Some(sessions.path().join("missing.md")),
+        },
+        web_prov,
+    )
+    .await
+    .expect("start web session");
+    let _ = web_session.next_event().await;
+    web_session
+        .send(Command::SubmitPrompt {
+            prompt: "search".to_string(),
+        })
+        .await
+        .expect("submit");
+    while let Some(ev) = web_session.next_event().await {
+        if matches!(ev, Event::ToolCallStarted { .. }) {
+            break;
+        }
+    }
+    web_session.send(Command::CancelTurn).await.expect("cancel");
+    let cancelled_web = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(ev) = web_session.next_event().await {
+            if matches!(ev, Event::TurnFailed { ref reason, .. } if reason.contains("cancelled")) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("CancelTurn must abort web_search well before HTTP timeout");
+    assert!(cancelled_web);
+    web_session.shutdown().await.expect("shutdown web");
+    stall_srv.abort();
+
+    // 2. CancelTurn aborts a long-running PreToolUse hook promptly instead of blocking until timeout_secs.
+    let hook_cfg = Config {
+        permission_mode: PermissionMode::Bypass,
+        hooks: vec![HookDefinition {
+            event: HookEvent::PreToolUse,
+            matcher: Some("read".to_string()),
+            command: "sleep 30".to_string(),
+            timeout_secs: Some(30),
+        }],
+        ..Config::default()
+    };
+    fs::write(ws.path().join("a.txt"), "hello\n").expect("write");
+    let hook_prov = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("r-hook").expect("id"),
+            name: "read".to_string(),
+            arguments_json: r#"{"path":"a.txt"}"#.to_string(),
+        })],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]));
+    let mut hook_session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: hook_cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: Some(sessions.path().join("missing.md")),
+        },
+        hook_prov,
+    )
+    .await
+    .expect("start hook session");
+    let _ = hook_session.next_event().await;
+    hook_session
+        .send(Command::SubmitPrompt {
+            prompt: "read a".to_string(),
+        })
+        .await
+        .expect("submit");
+    while let Some(ev) = hook_session.next_event().await {
+        if matches!(ev, Event::TurnStarted { .. }) {
+            break;
+        }
+    }
+    // Give the actor a tick to enter PreToolUse hook, then send CancelTurn.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    hook_session
+        .send(Command::CancelTurn)
+        .await
+        .expect("cancel hook");
+    let cancelled_hook = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(ev) = hook_session.next_event().await {
+            if matches!(ev, Event::TurnFailed { ref reason, .. } if reason.contains("cancelled")) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("CancelTurn must abort slow PreToolUse hook promptly");
+    assert!(cancelled_hook);
+    hook_session.shutdown().await.expect("shutdown hook");
+}

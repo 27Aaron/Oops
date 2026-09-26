@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::bg_tasks::{BackgroundTaskManager, BgTaskDone, BgTaskOp};
+use crate::bg_tasks::{BackgroundTaskManager, BgTaskDone};
 use crate::checkpoint::CheckpointStore;
 use crate::journal::{CompletedTurn, SessionJournal};
 use crate::llm::{Message, Provider, ProviderEvent, ToolCallRequest};
@@ -99,6 +99,7 @@ enum AdmitOutcome {
 
 enum ToolRecordOutcome {
     Recorded,
+    Cancelled,
     JournalFailed(AgentError),
     ChannelClosed,
 }
@@ -119,7 +120,7 @@ pub(crate) struct SessionActor {
     pub(crate) checkpoints: CheckpointStore,
     pub(crate) bg_tasks: BackgroundTaskManager,
     pub(crate) bg_done_rx: mpsc::Receiver<BgTaskDone>,
-    pub(crate) mcp: McpManager,
+    pub(crate) mcp: Arc<tokio::sync::Mutex<McpManager>>,
     pub(crate) mcp_tool_defs: Vec<DynamicToolDefinition>,
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
@@ -138,7 +139,7 @@ impl SessionActor {
     pub(crate) async fn run(mut self) {
         self.run_inner().await;
         self.run_session_end_hooks().await;
-        self.mcp.shutdown_all().await;
+        self.mcp.lock().await.shutdown_all().await;
         // Close and drain completion notifications before joining background tasks so no task can
         // block on `bg_done_tx.send()` during shutdown.
         self.bg_done_rx.close();
@@ -172,12 +173,16 @@ impl SessionActor {
                 | crate::sandbox::SandboxStartupCheck::Active { .. } => {}
             }
         }
-        if self.mcp.has_servers() {
-            let errors = self.mcp.connect_all(self.cancel.child_token()).await;
-            self.mcp_tool_defs = self.mcp.dynamic_tool_definitions();
-            for err in errors {
-                if !self.emit(Event::Notice { message: err }).await {
-                    return;
+        {
+            let mut mcp = self.mcp.lock().await;
+            if mcp.has_servers() {
+                let errors = mcp.connect_all(self.cancel.child_token()).await;
+                self.mcp_tool_defs = mcp.dynamic_tool_definitions();
+                drop(mcp);
+                for err in errors {
+                    if !self.emit(Event::Notice { message: err }).await {
+                        return;
+                    }
                 }
             }
         }
@@ -423,16 +428,18 @@ impl SessionActor {
                                         let tool = running.tool;
                                         let outcome = Self::abort_running_tool(running).await;
                                         match self
-                                            .record_and_emit_tool_result(
+                                            .record_and_emit_tool_result_inner(
                                                 &turn.ctx.turn_id,
                                                 &tool_call,
                                                 tool,
                                                 outcome,
                                                 &mut turn.ctx.turn_messages,
+                                                false,
                                             )
                                             .await
                                         {
-                                            ToolRecordOutcome::Recorded => {
+                                            ToolRecordOutcome::Recorded
+                                            | ToolRecordOutcome::Cancelled => {
                                                 if !self
                                                     .fail_turn(
                                                         turn.ctx.turn_id,
@@ -537,6 +544,15 @@ impl SessionActor {
                                     .await
                                 {
                                     ToolRecordOutcome::Recorded => {}
+                                    ToolRecordOutcome::Cancelled => {
+                                        if !self
+                                            .fail_turn(turn.ctx.turn_id, "turn cancelled".to_string())
+                                            .await
+                                        {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     ToolRecordOutcome::JournalFailed(err) => {
                                         if matches!(
                                             self.emit_turn_failed_only(turn.ctx.turn_id, err.to_string()).await,
@@ -926,59 +942,9 @@ impl SessionActor {
                 scope,
             } => self.handle_rewind(target_turn_id, scope).await,
             Command::BackgroundTaskAction { action, task_id } => {
-                let op = match action.trim().to_ascii_lowercase().as_str() {
-                    "list" => Ok(BgTaskOp::List),
-                    "status" => task_id
-                        .filter(|s| !s.trim().is_empty())
-                        .map(BgTaskOp::Status)
-                        .ok_or_else(|| "task_id required for status".to_string()),
-                    "output" => task_id
-                        .filter(|s| !s.trim().is_empty())
-                        .map(BgTaskOp::Output)
-                        .ok_or_else(|| "task_id required for output".to_string()),
-                    "kill" => task_id
-                        .filter(|s| !s.trim().is_empty())
-                        .map(BgTaskOp::Kill)
-                        .ok_or_else(|| "task_id required for kill".to_string()),
-                    other => Err(format!("unknown background task action `{other}`")),
-                };
-                match op {
-                    Ok(op) => match self.bg_tasks.execute_op(op).await {
-                        Ok(message) => {
-                            if self.emit(Event::BackgroundTaskReport { message }).await {
-                                TurnStepOutcome::Finished
-                            } else {
-                                TurnStepOutcome::StopActor
-                            }
-                        }
-                        Err(reason) => self.reject_command(reason).await,
-                    },
-                    Err(reason) => self.reject_command(reason).await,
-                }
+                self.handle_background_task_action(action, task_id).await
             }
-            Command::McpAction { action } => {
-                let trimmed = action.trim().to_ascii_lowercase();
-                let message = match trimmed.as_str() {
-                    "" | "status" | "list" => self.mcp.format_status(),
-                    "reload" | "reconnect" => {
-                        let report = self.mcp.reload(self.cancel.child_token()).await;
-                        self.mcp_tool_defs = self.mcp.dynamic_tool_definitions();
-                        report
-                    }
-                    other => {
-                        return self
-                            .reject_command(format!(
-                                "unknown MCP action `{other}` (expected `status` or `reload`)"
-                            ))
-                            .await;
-                    }
-                };
-                if self.emit(Event::Notice { message }).await {
-                    TurnStepOutcome::Finished
-                } else {
-                    TurnStepOutcome::StopActor
-                }
-            }
+            Command::McpAction { action } => self.handle_mcp_action(action).await,
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
         }
     }

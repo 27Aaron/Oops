@@ -263,9 +263,9 @@ impl SessionActor {
         .await;
     }
 
-    pub(super) async fn run_stop_hooks(&self) -> bool {
+    pub(super) async fn run_stop_hooks(&mut self) -> HookTurnStatus {
         if self.config.config.hooks.is_empty() {
-            return true;
+            return HookTurnStatus::Completed;
         }
         let payload = HookPayload {
             event: HookEvent::Stop.as_str(),
@@ -277,26 +277,27 @@ impl SessionActor {
             ok: None,
             output: None,
         };
-        let outcome = crate::hooks::run_hooks(
-            &self.config.config.hooks,
-            HookEvent::Stop,
-            &payload,
-            self.workspace.root(),
-            self.cancel.child_token(),
-        )
-        .await;
-        self.emit_hook_warnings(&outcome).await
+        match self.run_cancellable_hooks(HookEvent::Stop, &payload).await {
+            CancellableHookResult::Completed(outcome) => {
+                if self.emit_hook_warnings(&outcome).await {
+                    HookTurnStatus::Completed
+                } else {
+                    HookTurnStatus::StopActor
+                }
+            }
+            CancellableHookResult::Cancelled => HookTurnStatus::Cancelled,
+            CancellableHookResult::StopActor => HookTurnStatus::StopActor,
+        }
     }
 
-    /// Runs `PreToolUse` hooks. Returns `Ok(None)` to proceed, `Ok(Some(reason))` if blocked,
-    /// or `Err(())` if the event channel closed while emitting warnings.
+    /// Runs `PreToolUse` hooks while remaining responsive to `Command::CancelTurn`.
     pub(super) async fn run_pre_tool_hooks(
-        &self,
+        &mut self,
         call: &ToolCallRequest,
         target: Option<&str>,
-    ) -> Result<Option<String>, ()> {
+    ) -> PreHookStatus {
         if self.config.config.hooks.is_empty() {
-            return Ok(None);
+            return PreHookStatus::Proceed;
         }
         let payload = HookPayload {
             event: HookEvent::PreToolUse.as_str(),
@@ -308,29 +309,33 @@ impl SessionActor {
             ok: None,
             output: None,
         };
-        let outcome = crate::hooks::run_hooks(
-            &self.config.config.hooks,
-            HookEvent::PreToolUse,
-            &payload,
-            self.workspace.root(),
-            self.cancel.child_token(),
-        )
-        .await;
-        if !self.emit_hook_warnings(&outcome).await {
-            return Err(());
+        match self
+            .run_cancellable_hooks(HookEvent::PreToolUse, &payload)
+            .await
+        {
+            CancellableHookResult::Completed(outcome) => {
+                if !self.emit_hook_warnings(&outcome).await {
+                    return PreHookStatus::StopActor;
+                }
+                match outcome.blocked_reason {
+                    Some(reason) => PreHookStatus::Blocked(reason),
+                    None => PreHookStatus::Proceed,
+                }
+            }
+            CancellableHookResult::Cancelled => PreHookStatus::Cancelled,
+            CancellableHookResult::StopActor => PreHookStatus::StopActor,
         }
-        Ok(outcome.blocked_reason)
     }
 
-    /// Runs `PostToolUse` hooks and appends any returned `additional_context` to `outcome.output`.
-    /// Returns `false` if the event channel closed while emitting warnings.
+    /// Runs `PostToolUse` hooks while remaining responsive to `Command::CancelTurn`,
+    /// appending any returned `additional_context` to `outcome.output`.
     pub(super) async fn run_post_tool_hooks(
-        &self,
+        &mut self,
         call: &ToolCallRequest,
         outcome: &mut ToolOutcome,
-    ) -> bool {
+    ) -> HookTurnStatus {
         if self.config.config.hooks.is_empty() {
-            return true;
+            return HookTurnStatus::Completed;
         }
         let payload = HookPayload {
             event: HookEvent::PostToolUse.as_str(),
@@ -342,16 +347,16 @@ impl SessionActor {
             ok: Some(outcome.ok),
             output: Some(outcome.output.clone()),
         };
-        let hook_out = crate::hooks::run_hooks(
-            &self.config.config.hooks,
-            HookEvent::PostToolUse,
-            &payload,
-            self.workspace.root(),
-            self.cancel.child_token(),
-        )
-        .await;
+        let hook_out = match self
+            .run_cancellable_hooks(HookEvent::PostToolUse, &payload)
+            .await
+        {
+            CancellableHookResult::Completed(out) => out,
+            CancellableHookResult::Cancelled => return HookTurnStatus::Cancelled,
+            CancellableHookResult::StopActor => return HookTurnStatus::StopActor,
+        };
         if !self.emit_hook_warnings(&hook_out).await {
-            return false;
+            return HookTurnStatus::StopActor;
         }
         let mut extras = hook_out.additional_context;
         if let Some(reason) = hook_out.blocked_reason {
@@ -362,7 +367,137 @@ impl SessionActor {
             outcome.output.push_str(&extras.join("\n"));
             outcome.output.push_str("\n</hook_context>");
         }
-        true
+        HookTurnStatus::Completed
+    }
+
+    async fn run_cancellable_hooks(
+        &mut self,
+        event: HookEvent,
+        payload: &HookPayload,
+    ) -> CancellableHookResult {
+        let hook_cancel = self.cancel.child_token();
+        let hooks = self.config.config.hooks.clone();
+        let workspace_root = self.workspace.root().to_path_buf();
+        let hook_fut =
+            crate::hooks::run_hooks(&hooks, event, payload, &workspace_root, hook_cancel.clone());
+        tokio::pin!(hook_fut);
+
+        loop {
+            tokio::select! {
+                outcome = &mut hook_fut => return CancellableHookResult::Completed(outcome),
+                () = self.cancel.cancelled() => {
+                    hook_cancel.cancel();
+                    let _ = hook_fut.await;
+                    return CancellableHookResult::StopActor;
+                }
+                maybe_cmd = self.cmd_rx.recv() => {
+                    match maybe_cmd {
+                        None => {
+                            hook_cancel.cancel();
+                            let _ = hook_fut.await;
+                            return CancellableHookResult::StopActor;
+                        }
+                        Some(Command::CancelTurn) => {
+                            hook_cancel.cancel();
+                            let _ = hook_fut.await;
+                            return CancellableHookResult::Cancelled;
+                        }
+                        Some(Command::ResolveApproval { .. }) => {}
+                        Some(other) => {
+                            if !self.reject_busy_turn_command(&other).await {
+                                hook_cancel.cancel();
+                                let _ = hook_fut.await;
+                                return CancellableHookResult::StopActor;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn spawn_async_tool_step<F, Fut>(
+        &self,
+        call: ToolCallRequest,
+        tool: oops_proto::ToolKind,
+        remaining_calls: std::collections::VecDeque<ToolCallRequest>,
+        build_fut: F,
+    ) -> super::RunningToolStep
+    where
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = ToolOutcome> + Send + 'static,
+    {
+        let cancel = self.cancel.child_token();
+        let task = tokio::spawn(build_fut(cancel.clone()));
+        super::RunningToolStep {
+            tool_call: call,
+            tool,
+            cancel,
+            output_rx: None,
+            task,
+            remaining_calls,
+        }
+    }
+
+    pub(super) async fn handle_background_task_action(
+        &mut self,
+        action: String,
+        task_id: Option<String>,
+    ) -> TurnStepOutcome {
+        let op = match action.trim().to_ascii_lowercase().as_str() {
+            "list" => Ok(crate::bg_tasks::BgTaskOp::List),
+            "status" => task_id
+                .filter(|s| !s.trim().is_empty())
+                .map(crate::bg_tasks::BgTaskOp::Status)
+                .ok_or_else(|| "task_id required for status".to_string()),
+            "output" => task_id
+                .filter(|s| !s.trim().is_empty())
+                .map(crate::bg_tasks::BgTaskOp::Output)
+                .ok_or_else(|| "task_id required for output".to_string()),
+            "kill" => task_id
+                .filter(|s| !s.trim().is_empty())
+                .map(crate::bg_tasks::BgTaskOp::Kill)
+                .ok_or_else(|| "task_id required for kill".to_string()),
+            other => Err(format!("unknown background task action `{other}`")),
+        };
+        match op {
+            Ok(op) => match self.bg_tasks.execute_op(op).await {
+                Ok(message) => {
+                    if self.emit(Event::BackgroundTaskReport { message }).await {
+                        TurnStepOutcome::Finished
+                    } else {
+                        TurnStepOutcome::StopActor
+                    }
+                }
+                Err(reason) => self.reject_command(reason).await,
+            },
+            Err(reason) => self.reject_command(reason).await,
+        }
+    }
+
+    pub(super) async fn handle_mcp_action(&mut self, action: String) -> TurnStepOutcome {
+        let trimmed = action.trim().to_ascii_lowercase();
+        let message = match trimmed.as_str() {
+            "" | "status" | "list" => self.mcp.lock().await.format_status(),
+            "reload" | "reconnect" => {
+                let mut mcp = self.mcp.lock().await;
+                let report = mcp.reload(self.cancel.child_token()).await;
+                self.mcp_tool_defs = mcp.dynamic_tool_definitions();
+                report
+            }
+            other => {
+                return self
+                    .reject_command(format!(
+                        "unknown MCP action `{other}` (expected `status` or `reload`)"
+                    ))
+                    .await;
+            }
+        };
+        if self.emit(Event::Notice { message }).await {
+            TurnStepOutcome::Finished
+        } else {
+            TurnStepOutcome::StopActor
+        }
     }
 
     async fn emit_hook_warnings(&self, outcome: &HookRunOutcome) -> bool {
@@ -378,4 +513,23 @@ impl SessionActor {
         }
         true
     }
+}
+
+pub(super) enum PreHookStatus {
+    Proceed,
+    Blocked(String),
+    Cancelled,
+    StopActor,
+}
+
+pub(super) enum HookTurnStatus {
+    Completed,
+    Cancelled,
+    StopActor,
+}
+
+enum CancellableHookResult {
+    Completed(HookRunOutcome),
+    Cancelled,
+    StopActor,
 }

@@ -248,16 +248,16 @@ async fn execute_fetch_with_policy(
             };
         };
         let port = current_url.port_or_known_default().unwrap_or(80);
-        let safe_addrs = match resolve_and_validate_host(host, port, hop < allow_private_hops).await
-        {
-            Ok(addrs) => addrs,
-            Err(reason) => {
-                return ToolOutcome {
-                    ok: false,
-                    output: reason,
-                };
-            }
-        };
+        let safe_addrs =
+            match resolve_and_validate_host(host, port, hop < allow_private_hops, &cancel).await {
+                Ok(addrs) => addrs,
+                Err(reason) => {
+                    return ToolOutcome {
+                        ok: false,
+                        output: reason,
+                    };
+                }
+            };
 
         let client = match reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
@@ -375,6 +375,7 @@ async fn resolve_and_validate_host(
     host: &str,
     port: u16,
     allow_private_for_test: bool,
+    cancel: &CancellationToken,
 ) -> Result<Vec<SocketAddr>, String> {
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare_host.parse::<IpAddr>() {
@@ -386,10 +387,16 @@ async fn resolve_and_validate_host(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let resolved: Vec<SocketAddr> = lookup_host((bare_host, port))
-        .await
-        .map_err(|err| format!("failed to resolve host `{host}`: {err}"))?
-        .collect();
+    let resolved: Vec<SocketAddr> = tokio::select! {
+        () = cancel.cancelled() => return Err("web_fetch cancelled".to_string()),
+        () = tokio::time::sleep(FETCH_TIMEOUT) => {
+            return Err(format!("DNS lookup timed out for host `{host}`"));
+        }
+        res = lookup_host((bare_host, port)) => {
+            res.map_err(|err| format!("failed to resolve host `{host}`: {err}"))?
+                .collect()
+        }
+    };
     if resolved.is_empty() {
         return Err(format!("DNS lookup returned no addresses for `{host}`"));
     }
