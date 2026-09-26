@@ -151,13 +151,9 @@ pub fn model_supports_vision(model: &str) -> bool {
         "qwen-coder",
         "starcoder",
     ];
-    if text_only_prefixes.iter().any(|p| lower.starts_with(p))
+    !(text_only_prefixes.iter().any(|p| lower.starts_with(p))
         || lower.contains("text-only")
-        || lower.contains("no-vision")
-    {
-        return false;
-    }
-    true
+        || lower.contains("no-vision"))
 }
 
 /// RFC 4648 standard Base64 encoder.

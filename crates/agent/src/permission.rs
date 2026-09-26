@@ -150,13 +150,11 @@ impl CompiledRule {
                     return true;
                 }
                 // Match against basename when pattern has no `/` separator.
-                if !raw.contains('/')
-                    && let Some(name) = path.rsplit('/').next()
-                    && matcher.is_match(name)
-                {
-                    return true;
-                }
-                false
+                !raw.contains('/')
+                    && path
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| matcher.is_match(name))
             }
             PatternMatcher::CommandPrefix { .. } => false,
         }
