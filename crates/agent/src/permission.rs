@@ -1,3 +1,5 @@
+mod shell;
+
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -5,6 +7,8 @@ use globset::{GlobBuilder, GlobMatcher};
 use oops_proto::{ApprovalDecision, PermissionMode, PermissionRules, ToolKind};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+
+use shell::{extract_substituted_commands, matches_command_prefix, parse_shell_command};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PermissionCheck {
@@ -177,203 +181,6 @@ impl CompiledRule {
             PatternMatcher::Glob { matcher, .. } => matcher.is_match(trimmed),
         }
     }
-}
-
-fn matches_command_prefix(segment: &str, pattern: &str) -> bool {
-    let seg = segment.trim();
-    let pat = pattern.trim();
-    if seg == pat {
-        return true;
-    }
-    if let Some(rest) = seg.strip_prefix(pat) {
-        return rest.starts_with(char::is_whitespace);
-    }
-    false
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedShellCommand {
-    segments: Vec<String>,
-    has_substitution: bool,
-    has_redirection: bool,
-}
-
-/// Splits a shell command into top-level command segments separated by `&&`, `||`, `;`, `|`,
-/// `|&`, `&`, or newlines while tracking quoting, command substitutions, and redirections.
-fn parse_shell_command(command: &str) -> ParsedShellCommand {
-    let bytes = command.as_bytes();
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut has_substitution = false;
-    let mut has_redirection = false;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let ch = command[i..].chars().next().unwrap_or('\0');
-        let ch_len = ch.len_utf8();
-
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            i += ch_len;
-            continue;
-        }
-
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            current.push(ch);
-            i += ch_len;
-            continue;
-        }
-
-        if ch == '\\' {
-            escaped = true;
-            current.push(ch);
-            i += ch_len;
-            continue;
-        }
-
-        if in_double {
-            if ch == '"' {
-                in_double = false;
-            } else if ch == '`' || (ch == '$' && bytes.get(i + 1) == Some(&b'(')) {
-                has_substitution = true;
-            }
-            current.push(ch);
-            i += ch_len;
-            continue;
-        }
-
-        match ch {
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-                i += ch_len;
-            }
-            '"' => {
-                in_double = true;
-                current.push(ch);
-                i += ch_len;
-            }
-            '`' => {
-                has_substitution = true;
-                current.push(ch);
-                i += ch_len;
-            }
-            '$' if bytes.get(i + 1) == Some(&b'(') => {
-                has_substitution = true;
-                current.push_str("$(");
-                i += 2;
-            }
-            '<' | '>' if bytes.get(i + 1) == Some(&b'(') => {
-                has_substitution = true;
-                current.push(ch);
-                current.push('(');
-                i += 2;
-            }
-            '>' => {
-                has_redirection = true;
-                current.push(ch);
-                i += ch_len;
-            }
-            ';' | '\n' => {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    segments.push(trimmed.to_string());
-                }
-                current.clear();
-                i += ch_len;
-            }
-            '&' => {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    segments.push(trimmed.to_string());
-                }
-                current.clear();
-                if bytes.get(i + 1) == Some(&b'&') {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            '|' => {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    segments.push(trimmed.to_string());
-                }
-                current.clear();
-                if matches!(bytes.get(i + 1), Some(b'|' | b'&')) {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => {
-                current.push(ch);
-                i += ch_len;
-            }
-        }
-    }
-
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        segments.push(trimmed.to_string());
-    }
-
-    ParsedShellCommand {
-        segments,
-        has_substitution,
-        has_redirection,
-    }
-}
-
-/// Extracts inner snippets from `$(...)` and `` `...` `` so `deny`/`ask` rules also catch
-/// dangerous commands hidden inside command substitutions.
-fn extract_substituted_commands(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = command.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
-            i += 2;
-            let start = i;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'(' {
-                    depth += 1;
-                } else if bytes[i] == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        let inner = command[start..i].trim();
-                        if !inner.is_empty() {
-                            out.push(inner.to_string());
-                        }
-                        break;
-                    }
-                }
-                i += 1;
-            }
-        } else if bytes[i] == b'`' {
-            i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'`' {
-                i += 1;
-            }
-            if i < bytes.len() {
-                let inner = command[start..i].trim();
-                if !inner.is_empty() {
-                    out.push(inner.to_string());
-                }
-            }
-        }
-        i += 1;
-    }
-    out
 }
 
 #[derive(Debug, Default)]
@@ -552,7 +359,11 @@ impl PermissionGate {
                 return true;
             }
             let parsed = parse_shell_command(cmd);
-            if parsed.segments.is_empty() || parsed.has_substitution || parsed.has_redirection {
+            if parsed.segments.is_empty()
+                || parsed.has_substitution
+                || parsed.has_redirection
+                || parsed.has_unclosed_quote
+            {
                 return false;
             }
             return parsed.segments.iter().all(|seg| {
@@ -861,12 +672,19 @@ mod tests {
             );
         }
 
-        // Deny rules catch dangerous commands anywhere in pipelines or command substitutions.
+        // Deny rules catch dangerous commands anywhere in pipelines, ANSI-C quotes,
+        // process substitutions, quoted parentheses inside `$(...)`, or comments.
         for denied in [
             "git status && rm -rf /",
             "echo ok; rm -rf /tmp/x",
             "echo $(rm -rf /tmp/x)",
             "echo `rm -rf /tmp/x`",
+            r#"git status $'\'' ; rm -rf /tmp/x #'"#,
+            "git status <(rm -rf /tmp/x)",
+            "git status >(rm -rf /tmp/x)",
+            r#"git status $(echo ")" ; rm -rf /tmp/x)"#,
+            "git status $(echo $(rm -rf /tmp/x))",
+            "git status #'\nrm -rf /tmp/x",
         ] {
             assert!(
                 matches!(
@@ -874,6 +692,19 @@ mod tests {
                     PermissionCheck::Denied(_)
                 ),
                 "deny rule must block: {denied}"
+            );
+        }
+
+        // ANSI-C quoting and unclosed quotes must not bypass allow prefix matching.
+        for must_ask in [
+            r#"git status $'\'' ; touch bypassed.txt #'"#,
+            "git status $'\\\\' ; touch bypassed.txt",
+            "git status 'unterminated",
+        ] {
+            assert_eq!(
+                gate.check(ToolKind::Bash, Some(must_ask)),
+                PermissionCheck::NeedsApproval,
+                "shell quoting edge case must require approval: {must_ask}"
             );
         }
     }
