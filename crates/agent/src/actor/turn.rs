@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use oops_proto::{Event, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKind, TurnId};
+use oops_proto::{Event, HistoryItem, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKind};
 use tokio::sync::mpsc;
 
 use super::batch::{ReadOnlySlot, RunningToolBatch};
@@ -75,6 +75,21 @@ impl SessionActor {
                         .await;
                 }
 
+                for block in &thinking_blocks {
+                    if let ThinkingBlock::Thinking { text, .. } = block
+                        && !text.is_empty()
+                    {
+                        ctx.history_items.push(HistoryItem::Thinking {
+                            content: text.clone(),
+                        });
+                    }
+                }
+                if !step.text_buf.is_empty() {
+                    ctx.history_items.push(HistoryItem::Assistant {
+                        content: step.text_buf.clone(),
+                    });
+                }
+
                 ctx.turn_messages.push(Message::Assistant {
                     content: step.text_buf,
                     thinking_blocks,
@@ -94,11 +109,12 @@ impl SessionActor {
                             .emit_turn_failed_only(ctx.turn_id, err.to_string())
                             .await;
                     }
-                    self.register_completed_turn_checkpoint(&ctx.turn_id, &ctx.turn_messages)
+                    self.register_completed_turn_checkpoint(&ctx.turn_id, &ctx.raw_prompt)
                         .await;
                     self.active_turns.push(CompletedTurn {
                         turn_id: ctx.turn_id.clone(),
                         messages: ctx.turn_messages,
+                        history_items: ctx.history_items,
                     });
                     self.turn_baseline_context_tokens = None;
                     let compaction_plan = if self.should_auto_compact() {
@@ -192,22 +208,14 @@ impl SessionActor {
 
     pub(super) async fn cancel_readonly_batch(
         &mut self,
-        turn_id: TurnId,
-        mut turn_messages: Vec<Message>,
+        mut ctx: TurnContext,
         batch: RunningToolBatch,
     ) -> bool {
         let outcomes = Self::abort_readonly_batch(batch).await;
         let mut journal_err = None;
         for (call, tool, outcome) in outcomes {
             match self
-                .record_and_emit_tool_result_inner(
-                    &turn_id,
-                    &call,
-                    tool,
-                    outcome,
-                    &mut turn_messages,
-                    false,
-                )
+                .record_and_emit_tool_result_inner(&mut ctx, &call, tool, outcome, false)
                 .await
             {
                 ToolRecordOutcome::Recorded | ToolRecordOutcome::Cancelled => {}
@@ -222,7 +230,7 @@ impl SessionActor {
             Some(err) => format!("turn cancelled (failed to persist tool result: {err})"),
             None => "turn cancelled".to_string(),
         };
-        self.fail_turn(turn_id, reason).await
+        self.fail_turn(ctx.turn_id, reason).await
     }
 
     pub(super) async fn finish_readonly_batch(
@@ -233,13 +241,7 @@ impl SessionActor {
     ) -> TurnStepOutcome {
         for (call, tool, outcome) in results {
             match self
-                .record_and_emit_tool_result(
-                    &ctx.turn_id,
-                    &call,
-                    tool,
-                    outcome,
-                    &mut ctx.turn_messages,
-                )
+                .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                 .await
             {
                 ToolRecordOutcome::Recorded => {}
@@ -578,13 +580,7 @@ impl SessionActor {
                         } = slot
                         {
                             match self
-                                .record_and_emit_tool_result(
-                                    &ctx.turn_id,
-                                    &call,
-                                    tool,
-                                    outcome,
-                                    &mut ctx.turn_messages,
-                                )
+                                .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                                 .await
                             {
                                 ToolRecordOutcome::Recorded => {}
@@ -666,13 +662,7 @@ impl SessionActor {
                         return TurnStepOutcome::StopActor;
                     }
                     match self
-                        .record_and_emit_tool_result(
-                            &ctx.turn_id,
-                            &call,
-                            tool,
-                            outcome,
-                            &mut ctx.turn_messages,
-                        )
+                        .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                         .await
                     {
                         ToolRecordOutcome::Recorded => {}
@@ -789,23 +779,21 @@ impl SessionActor {
 
     pub(super) async fn record_and_emit_tool_result(
         &mut self,
-        turn_id: &TurnId,
+        ctx: &mut TurnContext,
         call: &ToolCallRequest,
         tool: oops_proto::ToolKind,
         outcome: ToolOutcome,
-        turn_messages: &mut Vec<Message>,
     ) -> ToolRecordOutcome {
-        self.record_and_emit_tool_result_inner(turn_id, call, tool, outcome, turn_messages, true)
+        self.record_and_emit_tool_result_inner(ctx, call, tool, outcome, true)
             .await
     }
 
     pub(super) async fn record_and_emit_tool_result_inner(
         &mut self,
-        turn_id: &TurnId,
+        ctx: &mut TurnContext,
         call: &ToolCallRequest,
         tool: oops_proto::ToolKind,
         mut outcome: ToolOutcome,
-        turn_messages: &mut Vec<Message>,
         run_post_hooks: bool,
     ) -> ToolRecordOutcome {
         if run_post_hooks {
@@ -846,7 +834,7 @@ impl SessionActor {
         if let Err(err) = self
             .journal
             .append(JournalPayload::ToolResult {
-                turn_id: turn_id.clone(),
+                turn_id: ctx.turn_id.clone(),
                 tool_call_id: call.id.clone(),
                 tool_name: call.name.clone(),
                 ok: outcome.ok,
@@ -857,15 +845,22 @@ impl SessionActor {
             return ToolRecordOutcome::JournalFailed(err);
         }
 
-        turn_messages.push(Message::Tool {
+        ctx.turn_messages.push(Message::Tool {
             tool_call_id: call.id.clone(),
             ok: outcome.ok,
             content: outcome.output.clone(),
         });
+        ctx.history_items.push(HistoryItem::Tool {
+            tool_call_id: call.id.clone(),
+            tool,
+            summary: call.name.clone(),
+            ok: outcome.ok,
+            output: outcome.output.clone(),
+        });
 
         if self
             .emit(Event::ToolCallCompleted {
-                turn_id: turn_id.clone(),
+                turn_id: ctx.turn_id.clone(),
                 tool_call_id: call.id.clone(),
                 tool,
                 ok: outcome.ok,

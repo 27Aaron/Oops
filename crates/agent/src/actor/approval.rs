@@ -88,13 +88,7 @@ impl SessionActor {
         let outcome = ToolOutcome { ok: false, output };
 
         match self
-            .record_and_emit_tool_result(
-                &ctx.turn_id,
-                &pending.tool_call,
-                tool,
-                outcome,
-                &mut ctx.turn_messages,
-            )
+            .record_and_emit_tool_result(&mut ctx, &pending.tool_call, tool, outcome)
             .await
         {
             ToolRecordOutcome::Recorded => {}
@@ -163,13 +157,7 @@ impl SessionActor {
             PendingAction::Mutation(mutation) => {
                 let outcome = self.apply_mutation_with_checkpoint(&ctx, &mutation).await;
                 match self
-                    .record_and_emit_tool_result(
-                        &ctx.turn_id,
-                        &call,
-                        tool,
-                        outcome,
-                        &mut ctx.turn_messages,
-                    )
+                    .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                     .await
                 {
                     ToolRecordOutcome::Recorded => {}
@@ -215,13 +203,7 @@ impl SessionActor {
                         },
                     };
                     match self
-                        .record_and_emit_tool_result(
-                            &ctx.turn_id,
-                            &call,
-                            tool,
-                            outcome,
-                            &mut ctx.turn_messages,
-                        )
+                        .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                         .await
                     {
                         ToolRecordOutcome::Recorded => {}
@@ -295,13 +277,7 @@ impl SessionActor {
                     output: tools::format_todo_outcome(&items),
                 };
                 match self
-                    .record_and_emit_tool_result(
-                        &ctx.turn_id,
-                        &call,
-                        tool,
-                        outcome,
-                        &mut ctx.turn_messages,
-                    )
+                    .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                     .await
                 {
                     ToolRecordOutcome::Recorded => {}
@@ -330,13 +306,7 @@ impl SessionActor {
                     Err(output) => ToolOutcome { ok: false, output },
                 };
                 match self
-                    .record_and_emit_tool_result(
-                        &ctx.turn_id,
-                        &call,
-                        tool,
-                        outcome,
-                        &mut ctx.turn_messages,
-                    )
+                    .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                     .await
                 {
                     ToolRecordOutcome::Recorded => {}
@@ -401,14 +371,7 @@ impl SessionActor {
                     ),
                 };
                 return match self
-                    .record_and_emit_tool_result_inner(
-                        &ctx.turn_id,
-                        &call,
-                        tool,
-                        outcome,
-                        &mut ctx.turn_messages,
-                        false,
-                    )
+                    .record_and_emit_tool_result_inner(&mut ctx, &call, tool, outcome, false)
                     .await
                 {
                     ToolRecordOutcome::Recorded | ToolRecordOutcome::Cancelled => {
@@ -488,13 +451,7 @@ impl SessionActor {
                     PendingAction::Mutation(mutation) => {
                         let outcome = self.apply_mutation_with_checkpoint(&ctx, &mutation).await;
                         match self
-                            .record_and_emit_tool_result(
-                                &ctx.turn_id,
-                                &call,
-                                tool,
-                                outcome,
-                                &mut ctx.turn_messages,
-                            )
+                            .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                             .await
                         {
                             ToolRecordOutcome::Recorded => {}
@@ -545,13 +502,7 @@ impl SessionActor {
                                 },
                             };
                             match self
-                                .record_and_emit_tool_result(
-                                    &ctx.turn_id,
-                                    &call,
-                                    tool,
-                                    outcome,
-                                    &mut ctx.turn_messages,
-                                )
+                                .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                                 .await
                             {
                                 ToolRecordOutcome::Recorded => {}
@@ -631,13 +582,7 @@ impl SessionActor {
                             output: tools::format_todo_outcome(&items),
                         };
                         match self
-                            .record_and_emit_tool_result(
-                                &ctx.turn_id,
-                                &call,
-                                tool,
-                                outcome,
-                                &mut ctx.turn_messages,
-                            )
+                            .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                             .await
                         {
                             ToolRecordOutcome::Recorded => {}
@@ -671,13 +616,7 @@ impl SessionActor {
                             Err(output) => ToolOutcome { ok: false, output },
                         };
                         match self
-                            .record_and_emit_tool_result(
-                                &ctx.turn_id,
-                                &call,
-                                tool,
-                                outcome,
-                                &mut ctx.turn_messages,
-                            )
+                            .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                             .await
                         {
                             ToolRecordOutcome::Recorded => {}
@@ -759,13 +698,7 @@ impl SessionActor {
                     output: format!("blocked {}: {reason}", action.summary()),
                 };
                 match self
-                    .record_and_emit_tool_result(
-                        &ctx.turn_id,
-                        &call,
-                        tool,
-                        outcome,
-                        &mut ctx.turn_messages,
-                    )
+                    .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
                     .await
                 {
                     ToolRecordOutcome::Recorded => AdmitOutcome::ContinueLoop { ctx, remaining },

@@ -66,7 +66,9 @@ enum TurnPhase {
 pub(super) struct TurnContext {
     pub(super) turn_id: TurnId,
     pub(super) step_count: usize,
+    pub(super) raw_prompt: String,
     pub(super) turn_messages: Vec<Message>,
+    pub(super) history_items: Vec<HistoryItem>,
     pub(super) turn_usage: TokenUsage,
 }
 
@@ -430,11 +432,10 @@ impl SessionActor {
                                         let outcome = Self::abort_running_tool(running).await;
                                         match self
                                             .record_and_emit_tool_result_inner(
-                                                &turn.ctx.turn_id,
+                                                &mut turn.ctx,
                                                 &tool_call,
                                                 tool,
                                                 outcome,
-                                                &mut turn.ctx.turn_messages,
                                                 false,
                                             )
                                             .await
@@ -536,11 +537,10 @@ impl SessionActor {
                                 });
                                 match self
                                     .record_and_emit_tool_result(
-                                        &turn.ctx.turn_id,
+                                        &mut turn.ctx,
                                         &running.tool_call,
                                         running.tool,
                                         outcome,
-                                        &mut turn.ctx.turn_messages,
                                     )
                                     .await
                                 {
@@ -591,14 +591,7 @@ impl SessionActor {
                                         break;
                                     }
                                     Some(Command::CancelTurn) => {
-                                        if !self
-                                            .cancel_readonly_batch(
-                                                turn.ctx.turn_id,
-                                                turn.ctx.turn_messages,
-                                                batch,
-                                            )
-                                            .await
-                                        {
+                                        if !self.cancel_readonly_batch(turn.ctx, batch).await {
                                             break;
                                         }
                                     }
@@ -887,12 +880,17 @@ impl SessionActor {
                 let turn_messages = vec![Message::User {
                     content: outbound_prompt,
                 }];
+                let history_items = vec![HistoryItem::User {
+                    content: prompt.clone(),
+                }];
                 let step = self.spawn_model_step(&turn_messages);
                 TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx: TurnContext {
                         turn_id,
                         step_count: 1,
+                        raw_prompt: prompt,
                         turn_messages,
+                        history_items,
                         turn_usage: TokenUsage::default(),
                     },
                     phase: TurnPhase::Streaming(step),

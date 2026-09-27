@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use oops_proto::{Event, JournalPayload, TurnId};
+use oops_proto::{Event, HistoryItem, JournalPayload, TurnId};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -83,6 +83,11 @@ impl SessionActor {
         self.active_turns.push(CompletedTurn {
             turn_id: TurnId::from(&entry_id),
             messages: vec![context_msg],
+            history_items: vec![HistoryItem::LocalShell {
+                command: command.clone(),
+                ok: outcome.ok,
+                output: outcome.output.clone(),
+            }],
         });
 
         self.emit(Event::LocalShellCompleted {

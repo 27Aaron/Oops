@@ -1,10 +1,7 @@
-use oops_proto::{
-    Event, HistoryItem, JournalPayload, RewindScope, ThinkingBlock, ToolKind, TurnId,
-};
+use oops_proto::{Event, HistoryItem, JournalPayload, RewindScope, TurnId};
 
 use super::{SessionActor, TurnContext, TurnStepOutcome};
 use crate::journal::CompletedTurn;
-use crate::llm::Message;
 use crate::tools::{self, PreparedMutation, ToolOutcome};
 
 impl SessionActor {
@@ -13,28 +10,25 @@ impl SessionActor {
         ctx: &TurnContext,
         mutation: &PreparedMutation,
     ) -> ToolOutcome {
-        let preview = first_user_prompt(&ctx.turn_messages);
         self.checkpoints
-            .record_pre_image(&ctx.turn_id, &preview, &self.workspace, mutation)
+            .record_pre_image(&ctx.turn_id, &ctx.raw_prompt, &self.workspace, mutation)
             .await;
         tools::apply_mutation(&self.workspace, mutation).await
     }
 
     pub(super) async fn record_bash_checkpoint(&mut self, ctx: &TurnContext) {
-        let preview = first_user_prompt(&ctx.turn_messages);
         self.checkpoints
-            .mark_bash_executed(&ctx.turn_id, &preview)
+            .mark_bash_executed(&ctx.turn_id, &ctx.raw_prompt)
             .await;
     }
 
     pub(super) async fn register_completed_turn_checkpoint(
         &mut self,
         turn_id: &TurnId,
-        messages: &[Message],
+        raw_prompt: &str,
     ) {
-        let preview = first_user_prompt(messages);
         self.checkpoints
-            .register_completed_turn(turn_id, &preview)
+            .register_completed_turn(turn_id, raw_prompt)
             .await;
     }
 
@@ -53,31 +47,25 @@ impl SessionActor {
                 .await;
         }
 
-        let mut restored_files = Vec::new();
-        let mut removed_files = Vec::new();
-        let mut bash_side_effect_warning = self.checkpoints.had_bash_after(&target_turn_id);
-
-        if matches!(scope, RewindScope::FilesOnly | RewindScope::Both) {
-            let truncate_manifest = scope == RewindScope::Both;
+        // Validate checkpoint existence, workspace containment, and snapshot blobs BEFORE
+        // writing the journal or mutating any files.
+        let prepared_files = if matches!(scope, RewindScope::FilesOnly | RewindScope::Both) {
             match self
                 .checkpoints
-                .rewind_files_after(&target_turn_id, &self.workspace, truncate_manifest)
+                .prepare_rewind_files_after(&target_turn_id, &self.workspace)
                 .await
             {
-                Ok(report) => {
-                    restored_files = report.restored_files;
-                    removed_files = report.removed_files;
-                    bash_side_effect_warning = report.bash_side_effect_warning;
-                }
-                Err(reason) => {
-                    return self.reject_command(reason).await;
-                }
+                Ok(prepared) => Some(prepared),
+                Err(reason) => return self.reject_command(reason).await,
             }
-        }
+        } else {
+            None
+        };
 
-        let mut history_items = Vec::new();
+        let mut bash_side_effect_warning = self.checkpoints.had_bash_after(&target_turn_id);
+
         if matches!(scope, RewindScope::ConversationOnly | RewindScope::Both) {
-            // Persist durability marker BEFORE mutating in-memory turns or emitting completion.
+            // Persist durability marker BEFORE mutating workspace files, manifest, or turns.
             if let Err(err) = self
                 .journal
                 .append(JournalPayload::SessionRewound {
@@ -93,11 +81,37 @@ impl SessionActor {
             if let Some(pos) = turn_pos {
                 self.active_turns.truncate(pos + 1);
             }
+            self.loaded_instruction_dirs.clear();
+        }
+
+        let mut restored_files = Vec::new();
+        let mut removed_files = Vec::new();
+        if let Some(prepared) = prepared_files {
+            let truncate_manifest = scope == RewindScope::Both;
+            match self
+                .checkpoints
+                .apply_prepared_rewind(prepared, &self.workspace, truncate_manifest)
+                .await
+            {
+                Ok(report) => {
+                    restored_files = report.restored_files;
+                    removed_files = report.removed_files;
+                    bash_side_effect_warning = report.bash_side_effect_warning;
+                }
+                Err(reason) => {
+                    return self.reject_command(reason).await;
+                }
+            }
+        }
+
+        let history_items = if matches!(scope, RewindScope::ConversationOnly | RewindScope::Both) {
             if scope == RewindScope::ConversationOnly {
                 self.checkpoints.truncate_after(&target_turn_id).await;
             }
-            history_items = rebuild_history_items(&self.compaction_summary, &self.active_turns);
-        }
+            rebuild_history_items(&self.compaction_summary, &self.active_turns)
+        } else {
+            Vec::new()
+        };
 
         if self
             .emit(Event::SessionRewound {
@@ -117,16 +131,6 @@ impl SessionActor {
     }
 }
 
-fn first_user_prompt(messages: &[Message]) -> String {
-    messages
-        .iter()
-        .find_map(|m| match m {
-            Message::User { content } => Some(content.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 pub(crate) fn rebuild_history_items(
     compaction_summary: &Option<String>,
     turns: &[CompletedTurn],
@@ -138,48 +142,7 @@ pub(crate) fn rebuild_history_items(
         });
     }
     for turn in turns {
-        for msg in &turn.messages {
-            match msg {
-                Message::User { content } => {
-                    items.push(HistoryItem::User {
-                        content: content.clone(),
-                    });
-                }
-                Message::Assistant {
-                    content,
-                    thinking_blocks,
-                    ..
-                } => {
-                    for block in thinking_blocks {
-                        if let ThinkingBlock::Thinking { text, .. } = block
-                            && !text.is_empty()
-                        {
-                            items.push(HistoryItem::Thinking {
-                                content: text.clone(),
-                            });
-                        }
-                    }
-                    if !content.is_empty() {
-                        items.push(HistoryItem::Assistant {
-                            content: content.clone(),
-                        });
-                    }
-                }
-                Message::Tool {
-                    tool_call_id,
-                    ok,
-                    content,
-                } => {
-                    items.push(HistoryItem::Tool {
-                        tool_call_id: tool_call_id.clone(),
-                        tool: ToolKind::Unknown,
-                        summary: "tool".to_string(),
-                        ok: *ok,
-                        output: content.clone(),
-                    });
-                }
-            }
-        }
+        items.extend(turn.history_items.iter().cloned());
     }
     items
 }

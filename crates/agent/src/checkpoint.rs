@@ -44,6 +44,25 @@ pub(crate) struct RewindFileReport {
     pub(crate) bash_side_effect_warning: bool,
 }
 
+enum PreparedFileOp {
+    Restore {
+        rel_path: String,
+        verified_target: PathBuf,
+        bytes: Vec<u8>,
+    },
+    Remove {
+        rel_path: String,
+        verified_target: PathBuf,
+    },
+}
+
+/// Validated, preloaded file rewind plan ready to execute after durable journal persistence.
+pub(crate) struct PreparedFileRewind {
+    target_pos: usize,
+    bash_side_effect_warning: bool,
+    operations: Vec<PreparedFileOp>,
+}
+
 /// Pure local file snapshot store for `/rewind`, stored alongside the session journal.
 ///
 /// Never invokes `git` or modifies the user's git index, stash, or commit history.
@@ -200,13 +219,13 @@ impl CheckpointStore {
         self.manifest.turns[pos + 1..].iter().any(|t| t.ran_bash)
     }
 
-    /// Rewinds workspace files modified in turns strictly after `target_turn_id`.
-    pub(crate) async fn rewind_files_after(
-        &mut self,
+    /// Validates targets and preloads snapshot blobs for turns strictly after `target_turn_id`
+    /// without mutating workspace files or the checkpoint manifest.
+    pub(crate) async fn prepare_rewind_files_after(
+        &self,
         target_turn_id: &TurnId,
         workspace: &Workspace,
-        truncate_manifest: bool,
-    ) -> Result<RewindFileReport, String> {
+    ) -> Result<PreparedFileRewind, String> {
         let Some(pos) = self
             .manifest
             .turns
@@ -227,12 +246,7 @@ impl CheckpointStore {
             }
         }
 
-        let mut report = RewindFileReport {
-            restored_files: Vec::new(),
-            removed_files: Vec::new(),
-            bash_side_effect_warning,
-        };
-
+        let mut operations = Vec::with_capacity(earliest_snapshots.len());
         for (rel_path, entry) in earliest_snapshots {
             let verified_target =
                 workspace
@@ -252,24 +266,68 @@ impl CheckpointStore {
                 let bytes = fs::read(&blob_path).await.map_err(|err| {
                     format!("failed to read snapshot blob for `{rel_path}`: {err}")
                 })?;
-                workspace
-                    .write_verified_bytes(&verified_target, true, &bytes)
-                    .await
-                    .map_err(|err| format!("failed to restore `{rel_path}`: {err}"))?;
-                report.restored_files.push(rel_path);
+                operations.push(PreparedFileOp::Restore {
+                    rel_path,
+                    verified_target,
+                    bytes,
+                });
             } else {
-                match fs::remove_file(&verified_target).await {
+                operations.push(PreparedFileOp::Remove {
+                    rel_path,
+                    verified_target,
+                });
+            }
+        }
+
+        Ok(PreparedFileRewind {
+            target_pos: pos,
+            bash_side_effect_warning,
+            operations,
+        })
+    }
+
+    /// Applies a previously validated [`PreparedFileRewind`] to the workspace and optionally
+    /// truncates the checkpoint manifest.
+    pub(crate) async fn apply_prepared_rewind(
+        &mut self,
+        prepared: PreparedFileRewind,
+        workspace: &Workspace,
+        truncate_manifest: bool,
+    ) -> Result<RewindFileReport, String> {
+        let mut report = RewindFileReport {
+            restored_files: Vec::new(),
+            removed_files: Vec::new(),
+            bash_side_effect_warning: prepared.bash_side_effect_warning,
+        };
+
+        for op in prepared.operations {
+            match op {
+                PreparedFileOp::Restore {
+                    rel_path,
+                    verified_target,
+                    bytes,
+                } => {
+                    workspace
+                        .write_verified_bytes(&verified_target, true, &bytes)
+                        .await
+                        .map_err(|err| format!("failed to restore `{rel_path}`: {err}"))?;
+                    report.restored_files.push(rel_path);
+                }
+                PreparedFileOp::Remove {
+                    rel_path,
+                    verified_target,
+                } => match fs::remove_file(&verified_target).await {
                     Ok(()) => report.removed_files.push(rel_path),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => {
                         return Err(format!("failed to remove created file `{rel_path}`: {err}"));
                     }
-                }
+                },
             }
         }
 
         if truncate_manifest {
-            self.manifest.turns.truncate(pos + 1);
+            self.manifest.turns.truncate(prepared.target_pos + 1);
             let _ = self.save_manifest().await;
         }
 

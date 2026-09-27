@@ -189,6 +189,7 @@ impl SessionActor {
                 self.compaction_summary = Some(summary.clone());
                 self.active_turns = self.active_turns.split_off(step.split_index);
                 strip_provider_specific_signatures(&mut self.active_turns);
+                self.loaded_instruction_dirs.clear();
                 self.latest_context_tokens = 0;
 
                 self.emit(Event::ContextCompacted { summary }).await
