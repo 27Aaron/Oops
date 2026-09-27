@@ -25,7 +25,7 @@ pub(super) struct ApprovalResolution {
 impl SessionActor {
     pub(super) async fn handle_approval(
         &mut self,
-        mut ctx: TurnContext,
+        ctx: TurnContext,
         pending: PendingApproval,
         resolution: ApprovalResolution,
     ) -> TurnStepOutcome {
@@ -86,40 +86,49 @@ impl SessionActor {
             None => format!("user denied {}", pending.action.summary()),
         };
         let outcome = ToolOutcome { ok: false, output };
-
         match self
-            .record_and_emit_tool_result_inner(&mut ctx, &pending.tool_call, tool, outcome, false)
+            .record_outcome_or_return(
+                ctx,
+                &pending.tool_call,
+                tool,
+                outcome,
+                false,
+                pending.remaining_calls,
+            )
             .await
         {
-            ToolRecordOutcome::Recorded => {}
-            ToolRecordOutcome::Cancelled => {
-                return if self
-                    .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                    .await
-                {
-                    TurnStepOutcome::Finished
-                } else {
-                    TurnStepOutcome::StopActor
-                };
+            AdmitOutcome::ContinueLoop { ctx, remaining } => {
+                self.process_tool_queue(ctx, remaining).await
             }
-            ToolRecordOutcome::JournalFailed(err) => {
-                return self
-                    .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                    .await;
-            }
-            ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
+            AdmitOutcome::Return(outcome) => outcome,
         }
-
-        self.process_tool_queue(ctx, pending.remaining_calls).await
     }
 
     pub(super) async fn execute_permitted_action(
         &mut self,
-        mut ctx: TurnContext,
+        ctx: TurnContext,
         call: ToolCallRequest,
         action: PendingAction,
         remaining_calls: VecDeque<ToolCallRequest>,
     ) -> TurnStepOutcome {
+        match self
+            .run_permitted_action(ctx, call, action, remaining_calls)
+            .await
+        {
+            AdmitOutcome::ContinueLoop { ctx, remaining } => {
+                self.process_tool_queue(ctx, remaining).await
+            }
+            AdmitOutcome::Return(outcome) => outcome,
+        }
+    }
+
+    async fn run_permitted_action(
+        &mut self,
+        ctx: TurnContext,
+        call: ToolCallRequest,
+        action: PendingAction,
+        remaining: VecDeque<ToolCallRequest>,
+    ) -> AdmitOutcome {
         let tool = action.tool();
         if !self
             .emit(Event::ToolCallStarted {
@@ -130,55 +139,34 @@ impl SessionActor {
             })
             .await
         {
-            return TurnStepOutcome::StopActor;
+            return AdmitOutcome::Return(TurnStepOutcome::StopActor);
         }
 
         match action {
             PendingAction::Read(read) => {
-                let running = self.spawn_async_tool_step(call, tool, remaining_calls, |cancel| {
+                let running = self.spawn_async_tool_step(call, tool, remaining, |cancel| {
                     tools::execute_read(read, cancel)
                 });
-                TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx,
                     phase: TurnPhase::RunningTool(running),
-                }))
+                })))
             }
             PendingAction::Search(search) => {
                 let root = self.workspace.root().to_path_buf();
                 let allowed_roots = self.workspace.allowed_roots();
-                let running = self.spawn_async_tool_step(call, tool, remaining_calls, |cancel| {
+                let running = self.spawn_async_tool_step(call, tool, remaining, |cancel| {
                     tools::execute_search(root, allowed_roots, search, cancel)
                 });
-                TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx,
                     phase: TurnPhase::RunningTool(running),
-                }))
+                })))
             }
             PendingAction::Mutation(mutation) => {
                 let outcome = self.apply_mutation_with_checkpoint(&ctx, &mutation).await;
-                match self
-                    .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
+                self.record_outcome_or_return(ctx, &call, tool, outcome, true, remaining)
                     .await
-                {
-                    ToolRecordOutcome::Recorded => {}
-                    ToolRecordOutcome::Cancelled => {
-                        return if self
-                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                            .await
-                        {
-                            TurnStepOutcome::Finished
-                        } else {
-                            TurnStepOutcome::StopActor
-                        };
-                    }
-                    ToolRecordOutcome::JournalFailed(err) => {
-                        return self
-                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                            .await;
-                    }
-                    ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
-                }
-                self.process_tool_queue(ctx, remaining_calls).await
             }
             PendingAction::Command(command) => {
                 self.record_bash_checkpoint(&ctx).await;
@@ -202,54 +190,34 @@ impl SessionActor {
                             output: err,
                         },
                     };
-                    match self
-                        .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
-                        .await
-                    {
-                        ToolRecordOutcome::Recorded => {}
-                        ToolRecordOutcome::Cancelled => {
-                            return if self
-                                .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                .await
-                            {
-                                TurnStepOutcome::Finished
-                            } else {
-                                TurnStepOutcome::StopActor
-                            };
-                        }
-                        ToolRecordOutcome::JournalFailed(err) => {
-                            return self
-                                .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                .await;
-                        }
-                        ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
-                    }
-                    return self.process_tool_queue(ctx, remaining_calls).await;
+                    return self
+                        .record_outcome_or_return(ctx, &call, tool, outcome, true, remaining)
+                        .await;
                 }
-                let running = self.spawn_command_step(call, command, remaining_calls);
-                TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                let running = self.spawn_command_step(call, command, remaining);
+                AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx,
                     phase: TurnPhase::RunningTool(running),
-                }))
+                })))
             }
             PendingAction::Web(web_task) => {
-                let running = self.spawn_async_tool_step(call, tool, remaining_calls, |cancel| {
+                let running = self.spawn_async_tool_step(call, tool, remaining, |cancel| {
                     tools::web::execute(web_task, cancel)
                 });
-                TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx,
                     phase: TurnPhase::RunningTool(running),
-                }))
+                })))
             }
             PendingAction::Subagent(sub) => {
                 let running = self.spawn_readonly_batch(
                     vec![ReadOnlySlot::Subagent { call, task: sub }],
-                    remaining_calls,
+                    remaining,
                 );
-                TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx,
                     phase: TurnPhase::RunningToolBatch(running),
-                }))
+                })))
             }
             PendingAction::TodoUpdate { items, .. } => {
                 if let Err(err) = self
@@ -259,9 +227,10 @@ impl SessionActor {
                     })
                     .await
                 {
-                    return self
-                        .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                        .await;
+                    return AdmitOutcome::Return(
+                        self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .await,
+                    );
                 }
                 self.todo_items = items.clone();
                 if !self
@@ -270,64 +239,22 @@ impl SessionActor {
                     })
                     .await
                 {
-                    return TurnStepOutcome::StopActor;
+                    return AdmitOutcome::Return(TurnStepOutcome::StopActor);
                 }
                 let outcome = ToolOutcome {
                     ok: true,
                     output: tools::format_todo_outcome(&items),
                 };
-                match self
-                    .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
+                self.record_outcome_or_return(ctx, &call, tool, outcome, true, remaining)
                     .await
-                {
-                    ToolRecordOutcome::Recorded => {}
-                    ToolRecordOutcome::Cancelled => {
-                        return if self
-                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                            .await
-                        {
-                            TurnStepOutcome::Finished
-                        } else {
-                            TurnStepOutcome::StopActor
-                        };
-                    }
-                    ToolRecordOutcome::JournalFailed(err) => {
-                        return self
-                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                            .await;
-                    }
-                    ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
-                }
-                self.process_tool_queue(ctx, remaining_calls).await
             }
             PendingAction::BackgroundTaskOp { op, .. } => {
                 let outcome = match self.bg_tasks.execute_op(op).await {
                     Ok(output) => ToolOutcome { ok: true, output },
                     Err(output) => ToolOutcome { ok: false, output },
                 };
-                match self
-                    .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
+                self.record_outcome_or_return(ctx, &call, tool, outcome, true, remaining)
                     .await
-                {
-                    ToolRecordOutcome::Recorded => {}
-                    ToolRecordOutcome::Cancelled => {
-                        return if self
-                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                            .await
-                        {
-                            TurnStepOutcome::Finished
-                        } else {
-                            TurnStepOutcome::StopActor
-                        };
-                    }
-                    ToolRecordOutcome::JournalFailed(err) => {
-                        return self
-                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                            .await;
-                    }
-                    ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
-                }
-                self.process_tool_queue(ctx, remaining_calls).await
             }
             PendingAction::Mcp {
                 full_name,
@@ -335,26 +262,54 @@ impl SessionActor {
                 ..
             } => {
                 let mcp = Arc::clone(&self.mcp);
-                let running = self.spawn_async_tool_step(
-                    call,
-                    tool,
-                    remaining_calls,
-                    move |cancel| async move {
+                let running =
+                    self.spawn_async_tool_step(call, tool, remaining, move |cancel| async move {
                         let mut guard = mcp.lock().await;
                         guard.call_tool(&full_name, &arguments_json, cancel).await
-                    },
-                );
-                TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                    });
+                AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     ctx,
                     phase: TurnPhase::RunningTool(running),
-                }))
+                })))
             }
+        }
+    }
+
+    async fn record_outcome_or_return(
+        &mut self,
+        mut ctx: TurnContext,
+        call: &ToolCallRequest,
+        tool: oops_proto::ToolKind,
+        outcome: ToolOutcome,
+        run_post_hooks: bool,
+        remaining: VecDeque<ToolCallRequest>,
+    ) -> AdmitOutcome {
+        match self
+            .record_and_emit_tool_result_inner(&mut ctx, call, tool, outcome, run_post_hooks)
+            .await
+        {
+            ToolRecordOutcome::Recorded => AdmitOutcome::ContinueLoop { ctx, remaining },
+            ToolRecordOutcome::Cancelled => AdmitOutcome::Return(
+                if self
+                    .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                    .await
+                {
+                    TurnStepOutcome::Finished
+                } else {
+                    TurnStepOutcome::StopActor
+                },
+            ),
+            ToolRecordOutcome::JournalFailed(err) => AdmitOutcome::Return(
+                self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                    .await,
+            ),
+            ToolRecordOutcome::ChannelClosed => AdmitOutcome::Return(TurnStepOutcome::StopActor),
         }
     }
 
     pub(super) async fn admit_action(
         &mut self,
-        mut ctx: TurnContext,
+        ctx: TurnContext,
         call: ToolCallRequest,
         action: PendingAction,
         remaining: VecDeque<ToolCallRequest>,
@@ -370,21 +325,9 @@ impl SessionActor {
                         action.summary()
                     ),
                 };
-                return match self
-                    .record_and_emit_tool_result_inner(&mut ctx, &call, tool, outcome, false)
-                    .await
-                {
-                    ToolRecordOutcome::Recorded | ToolRecordOutcome::Cancelled => {
-                        AdmitOutcome::ContinueLoop { ctx, remaining }
-                    }
-                    ToolRecordOutcome::JournalFailed(err) => AdmitOutcome::Return(
-                        self.emit_turn_failed_only(ctx.turn_id, err.to_string())
-                            .await,
-                    ),
-                    ToolRecordOutcome::ChannelClosed => {
-                        AdmitOutcome::Return(TurnStepOutcome::StopActor)
-                    }
-                };
+                return self
+                    .record_outcome_or_return(ctx, &call, tool, outcome, false, remaining)
+                    .await;
             }
             PreHookStatus::Proceed => {}
             PreHookStatus::Cancelled => {
@@ -416,255 +359,8 @@ impl SessionActor {
         };
         match check {
             PermissionCheck::Allowed => {
-                if !self
-                    .emit(Event::ToolCallStarted {
-                        turn_id: ctx.turn_id.clone(),
-                        tool_call_id: call.id.clone(),
-                        tool,
-                        summary: action.summary().to_string(),
-                    })
+                self.run_permitted_action(ctx, call, action, remaining)
                     .await
-                {
-                    return AdmitOutcome::Return(TurnStepOutcome::StopActor);
-                }
-                match action {
-                    PendingAction::Read(read) => {
-                        let running = self.spawn_async_tool_step(call, tool, remaining, |cancel| {
-                            tools::execute_read(read, cancel)
-                        });
-                        AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                            ctx,
-                            phase: TurnPhase::RunningTool(running),
-                        })))
-                    }
-                    PendingAction::Search(search) => {
-                        let root = self.workspace.root().to_path_buf();
-                        let allowed_roots = self.workspace.allowed_roots();
-                        let running = self.spawn_async_tool_step(call, tool, remaining, |cancel| {
-                            tools::execute_search(root, allowed_roots, search, cancel)
-                        });
-                        AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                            ctx,
-                            phase: TurnPhase::RunningTool(running),
-                        })))
-                    }
-                    PendingAction::Mutation(mutation) => {
-                        let outcome = self.apply_mutation_with_checkpoint(&ctx, &mutation).await;
-                        match self
-                            .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
-                            .await
-                        {
-                            ToolRecordOutcome::Recorded => {}
-                            ToolRecordOutcome::Cancelled => {
-                                return AdmitOutcome::Return(
-                                    if self
-                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                        .await
-                                    {
-                                        TurnStepOutcome::Finished
-                                    } else {
-                                        TurnStepOutcome::StopActor
-                                    },
-                                );
-                            }
-                            ToolRecordOutcome::JournalFailed(err) => {
-                                return AdmitOutcome::Return(
-                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                        .await,
-                                );
-                            }
-                            ToolRecordOutcome::ChannelClosed => {
-                                return AdmitOutcome::Return(TurnStepOutcome::StopActor);
-                            }
-                        }
-                        AdmitOutcome::ContinueLoop { ctx, remaining }
-                    }
-                    PendingAction::Command(command) => {
-                        self.record_bash_checkpoint(&ctx).await;
-                        if command.run_in_background {
-                            let outcome = match self.bg_tasks.spawn_with_sandbox(
-                                self.workspace.root().to_path_buf(),
-                                &command.writable_dirs,
-                                &command.sandbox,
-                                command.unsandboxed,
-                                command.command.clone(),
-                            ) {
-                                Ok(task_id) => ToolOutcome {
-                                    ok: true,
-                                    output: format!(
-                                        "started background task `{task_id}` for command: {}",
-                                        command.command
-                                    ),
-                                },
-                                Err(err) => ToolOutcome {
-                                    ok: false,
-                                    output: err,
-                                },
-                            };
-                            match self
-                                .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
-                                .await
-                            {
-                                ToolRecordOutcome::Recorded => {}
-                                ToolRecordOutcome::Cancelled => {
-                                    return AdmitOutcome::Return(
-                                        if self
-                                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                            .await
-                                        {
-                                            TurnStepOutcome::Finished
-                                        } else {
-                                            TurnStepOutcome::StopActor
-                                        },
-                                    );
-                                }
-                                ToolRecordOutcome::JournalFailed(err) => {
-                                    return AdmitOutcome::Return(
-                                        self.emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                            .await,
-                                    );
-                                }
-                                ToolRecordOutcome::ChannelClosed => {
-                                    return AdmitOutcome::Return(TurnStepOutcome::StopActor);
-                                }
-                            }
-                            return AdmitOutcome::ContinueLoop { ctx, remaining };
-                        }
-                        let running = self.spawn_command_step(call, command, remaining);
-                        AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                            ctx,
-                            phase: TurnPhase::RunningTool(running),
-                        })))
-                    }
-                    PendingAction::Web(web_task) => {
-                        let running = self.spawn_async_tool_step(call, tool, remaining, |cancel| {
-                            tools::web::execute(web_task, cancel)
-                        });
-                        AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                            ctx,
-                            phase: TurnPhase::RunningTool(running),
-                        })))
-                    }
-                    PendingAction::Subagent(sub) => {
-                        let running = self.spawn_readonly_batch(
-                            vec![ReadOnlySlot::Subagent { call, task: sub }],
-                            remaining,
-                        );
-                        AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                            ctx,
-                            phase: TurnPhase::RunningToolBatch(running),
-                        })))
-                    }
-                    PendingAction::TodoUpdate { items, .. } => {
-                        if let Err(err) = self
-                            .journal
-                            .append(JournalPayload::TodoListUpdated {
-                                items: items.clone(),
-                            })
-                            .await
-                        {
-                            return AdmitOutcome::Return(
-                                self.emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                    .await,
-                            );
-                        }
-                        self.todo_items = items.clone();
-                        if !self
-                            .emit(Event::TodoListUpdated {
-                                items: items.clone(),
-                            })
-                            .await
-                        {
-                            return AdmitOutcome::Return(TurnStepOutcome::StopActor);
-                        }
-                        let outcome = ToolOutcome {
-                            ok: true,
-                            output: tools::format_todo_outcome(&items),
-                        };
-                        match self
-                            .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
-                            .await
-                        {
-                            ToolRecordOutcome::Recorded => {}
-                            ToolRecordOutcome::Cancelled => {
-                                return AdmitOutcome::Return(
-                                    if self
-                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                        .await
-                                    {
-                                        TurnStepOutcome::Finished
-                                    } else {
-                                        TurnStepOutcome::StopActor
-                                    },
-                                );
-                            }
-                            ToolRecordOutcome::JournalFailed(err) => {
-                                return AdmitOutcome::Return(
-                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                        .await,
-                                );
-                            }
-                            ToolRecordOutcome::ChannelClosed => {
-                                return AdmitOutcome::Return(TurnStepOutcome::StopActor);
-                            }
-                        }
-                        AdmitOutcome::ContinueLoop { ctx, remaining }
-                    }
-                    PendingAction::BackgroundTaskOp { op, .. } => {
-                        let outcome = match self.bg_tasks.execute_op(op).await {
-                            Ok(output) => ToolOutcome { ok: true, output },
-                            Err(output) => ToolOutcome { ok: false, output },
-                        };
-                        match self
-                            .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
-                            .await
-                        {
-                            ToolRecordOutcome::Recorded => {}
-                            ToolRecordOutcome::Cancelled => {
-                                return AdmitOutcome::Return(
-                                    if self
-                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                        .await
-                                    {
-                                        TurnStepOutcome::Finished
-                                    } else {
-                                        TurnStepOutcome::StopActor
-                                    },
-                                );
-                            }
-                            ToolRecordOutcome::JournalFailed(err) => {
-                                return AdmitOutcome::Return(
-                                    self.emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                        .await,
-                                );
-                            }
-                            ToolRecordOutcome::ChannelClosed => {
-                                return AdmitOutcome::Return(TurnStepOutcome::StopActor);
-                            }
-                        }
-                        AdmitOutcome::ContinueLoop { ctx, remaining }
-                    }
-                    PendingAction::Mcp {
-                        full_name,
-                        arguments_json,
-                        ..
-                    } => {
-                        let mcp = Arc::clone(&self.mcp);
-                        let running = self.spawn_async_tool_step(
-                            call,
-                            tool,
-                            remaining,
-                            move |cancel| async move {
-                                let mut guard = mcp.lock().await;
-                                guard.call_tool(&full_name, &arguments_json, cancel).await
-                            },
-                        );
-                        AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                            ctx,
-                            phase: TurnPhase::RunningTool(running),
-                        })))
-                    }
-                }
             }
             PermissionCheck::NeedsApproval => {
                 let request = ApprovalRequest {
@@ -697,29 +393,8 @@ impl SessionActor {
                     ok: false,
                     output: format!("blocked {}: {reason}", action.summary()),
                 };
-                match self
-                    .record_and_emit_tool_result_inner(&mut ctx, &call, tool, outcome, false)
+                self.record_outcome_or_return(ctx, &call, tool, outcome, false, remaining)
                     .await
-                {
-                    ToolRecordOutcome::Recorded => AdmitOutcome::ContinueLoop { ctx, remaining },
-                    ToolRecordOutcome::Cancelled => AdmitOutcome::Return(
-                        if self
-                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                            .await
-                        {
-                            TurnStepOutcome::Finished
-                        } else {
-                            TurnStepOutcome::StopActor
-                        },
-                    ),
-                    ToolRecordOutcome::JournalFailed(err) => AdmitOutcome::Return(
-                        self.emit_turn_failed_only(ctx.turn_id, err.to_string())
-                            .await,
-                    ),
-                    ToolRecordOutcome::ChannelClosed => {
-                        AdmitOutcome::Return(TurnStepOutcome::StopActor)
-                    }
-                }
             }
         }
     }
