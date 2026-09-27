@@ -352,6 +352,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
             tool_call_id: None,
         });
     }
+    let read_tool_ids = crate::media::image_capable_tool_calls(&request.messages);
     let mut deferred_tool_images: Vec<WireContentPart> = Vec::new();
     let flush_tool_images = |out: &mut Vec<WireMessage<'_>>, pending: &mut Vec<WireContentPart>| {
         if !pending.is_empty() {
@@ -430,7 +431,10 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
                 content,
                 ..
             } => {
-                let (text_part, images) = crate::media::split_text_and_images(content);
+                let (text_part, images) = crate::media::split_tool_text_and_images(
+                    content,
+                    read_tool_ids.contains(tool_call_id),
+                );
                 if images.is_empty() {
                     messages.push(WireMessage {
                         role: "tool",

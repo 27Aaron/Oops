@@ -210,9 +210,18 @@ async fn mentions_handle_unicode_whitespace_and_enforce_stream_read_caps() {
     let growing_path = ws_dir.path().join("src/growing.txt");
     std::fs::write(&growing_path, "line\n".repeat(400)).expect("write growing");
     let mut budget = 64usize;
-    let summary = summarize_or_inline_file(&growing_path, "src/growing.txt", 0, &mut budget)
-        .await
-        .expect("summary for grown file");
+    let mut image_count = 4usize;
+    let mut image_bytes = 10 * 1024 * 1024usize;
+    let summary = summarize_or_inline_file(
+        &growing_path,
+        "src/growing.txt",
+        0,
+        &mut budget,
+        &mut image_count,
+        &mut image_bytes,
+    )
+    .await
+    .expect("summary for grown file");
     assert_eq!(budget, 64, "grown file must not consume inline budget");
     assert!(summary.contains("omitted=\"exceeds 24 KiB pre-injection budget"));
     assert!(summary.contains("lines=\"400\""));

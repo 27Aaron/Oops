@@ -9,6 +9,10 @@ use crate::workspace::{Workspace, display_relative_posix};
 /// Maximum total UTF-8 bytes of `@path` files inlined per user turn.
 pub const MAX_MENTION_INLINE_BYTES: usize = 24 * 1024;
 const MAX_MENTIONS_PER_TURN: usize = 32;
+/// Maximum number of `@image` attachments inlined per user turn.
+const MAX_MENTION_IMAGES_PER_TURN: usize = 4;
+/// Maximum combined raw image bytes inlined via `@image` mentions per user turn (10 MiB).
+const MAX_MENTION_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_LINE_COUNT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DIR_ENTRIES_COUNT: usize = 500;
 const LINE_COUNT_BUF_BYTES: usize = 8 * 1024;
@@ -138,6 +142,8 @@ pub(crate) async fn expand_prompt_mentions(workspace: &Workspace, prompt: &str) 
     }
 
     let mut remaining_budget = MAX_MENTION_INLINE_BYTES;
+    let mut remaining_image_count = MAX_MENTION_IMAGES_PER_TURN;
+    let mut remaining_image_bytes = MAX_MENTION_IMAGE_BYTES;
     let mut seen_canonical: HashSet<(PathBuf, Option<(usize, usize)>)> = HashSet::new();
     let mut blocks: Vec<String> = Vec::new();
 
@@ -181,6 +187,8 @@ pub(crate) async fn expand_prompt_mentions(workspace: &Workspace, prompt: &str) 
                         rel_display,
                         meta.len(),
                         &mut remaining_budget,
+                        &mut remaining_image_count,
+                        &mut remaining_image_bytes,
                     )
                     .await
                 }
@@ -281,12 +289,24 @@ pub(crate) async fn summarize_or_inline_file(
     rel: &str,
     byte_len: u64,
     remaining_budget: &mut usize,
+    remaining_image_count: &mut usize,
+    remaining_image_bytes: &mut usize,
 ) -> Option<String> {
     if crate::media::is_supported_image_extension(canonical) {
+        if *remaining_image_count == 0 {
+            return Some(format!(
+                "<file path=\"{rel}\" bytes=\"{byte_len}\" omitted=\"exceeds per-turn @image attachment limit ({MAX_MENTION_IMAGES_PER_TURN} images); use read to inspect\" />"
+            ));
+        }
         if byte_len > crate::media::MAX_IMAGE_BYTES {
             return Some(format!(
                 "<file path=\"{rel}\" bytes=\"{byte_len}\" omitted=\"image exceeds {} byte limit\" />",
                 crate::media::MAX_IMAGE_BYTES
+            ));
+        }
+        if byte_len > *remaining_image_bytes as u64 {
+            return Some(format!(
+                "<file path=\"{rel}\" bytes=\"{byte_len}\" omitted=\"exceeds per-turn @image byte budget ({MAX_MENTION_IMAGE_BYTES} bytes); use read to inspect\" />"
             ));
         }
         let Ok(bytes) =
@@ -296,7 +316,15 @@ pub(crate) async fn summarize_or_inline_file(
                 "<file path=\"{rel}\" bytes=\"{byte_len}\" omitted=\"failed to read image\" />"
             ));
         };
+        if bytes.len() > *remaining_image_bytes {
+            return Some(format!(
+                "<file path=\"{rel}\" bytes=\"{}\" omitted=\"exceeds per-turn @image byte budget ({MAX_MENTION_IMAGE_BYTES} bytes); use read to inspect\" />",
+                bytes.len()
+            ));
+        }
         if let Some(media_type) = crate::media::detect_image_media_type(&bytes) {
+            *remaining_image_count = remaining_image_count.saturating_sub(1);
+            *remaining_image_bytes = remaining_image_bytes.saturating_sub(bytes.len());
             return Some(crate::media::format_image_block(rel, media_type, &bytes));
         }
     }

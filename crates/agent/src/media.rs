@@ -1,10 +1,14 @@
+use std::collections::HashSet;
 use std::path::Path;
+
+use oops_proto::ToolCallId;
 
 use crate::llm::Message;
 
 /// Hard maximum image size accepted for multimodal attachments (5 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
+const IMAGE_ATTACHED_HEADER: &str = "[image attached: ";
 const IMAGE_OPEN_PREFIX: &str = "<oops_image ";
 const IMAGE_CLOSE_TAG: &str = "</oops_image>";
 
@@ -57,13 +61,18 @@ pub fn format_image_block(display_path: &str, media_type: &str, bytes: &[u8]) ->
     let safe_path = display_path.replace(['"', '<', '>', '\n', '\r'], "_");
     let b64 = encode_base64(bytes);
     format!(
-        "[image attached: {safe_path} ({media_type}, {} bytes)]\n<oops_image media_type=\"{media_type}\" path=\"{safe_path}\" bytes=\"{}\">{b64}</oops_image>",
+        "{IMAGE_ATTACHED_HEADER}{safe_path} ({media_type}, {} bytes)]\n<oops_image media_type=\"{media_type}\" path=\"{safe_path}\" bytes=\"{}\">{b64}</oops_image>",
         bytes.len(),
         bytes.len()
     )
 }
 
-/// Splits a message body into plain text (with image tags stripped) and decoded [`ImageAttachment`]s.
+/// Splits a message body into plain text (with validated image envelopes stripped) and decoded
+/// [`ImageAttachment`]s.
+///
+/// Only strictly validated `<oops_image ...>...</oops_image>` envelopes with a supported MIME
+/// type, exact byte length, valid RFC 4648 base64 payload, and matching image magic bytes are
+/// extracted; literal source code or malformed tags remain verbatim text.
 #[must_use]
 pub fn split_text_and_images(content: &str) -> (String, Vec<ImageAttachment>) {
     if !content.contains(IMAGE_OPEN_PREFIX) {
@@ -87,28 +96,59 @@ pub fn split_text_and_images(content: &str) -> (String, Vec<ImageAttachment>) {
             text_out.push_str(&rest[open_idx..]);
             return (text_out, images);
         };
-        let b64 = body_start[..close_idx].trim();
-        let media_type = extract_attr(attrs, "media_type").unwrap_or("image/png");
-        let display_path = extract_attr(attrs, "path").unwrap_or("image");
-        let byte_len = extract_attr(attrs, "bytes")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        if !b64.is_empty() {
-            images.push(ImageAttachment {
-                media_type: media_type.to_string(),
-                display_path: display_path.to_string(),
-                byte_len,
-                data_base64: b64.to_string(),
-            });
+
+        let b64 = &body_start[..close_idx];
+        if let Some(attachment) = parse_validated_image_envelope(attrs, b64) {
+            images.push(attachment);
+            rest = &body_start[close_idx + IMAGE_CLOSE_TAG.len()..];
+        } else {
+            // Not a genuine image envelope (e.g. Rust source code or prose discussing the tag):
+            // keep it untouched as literal text and continue scanning after the prefix.
+            text_out.push_str(IMAGE_OPEN_PREFIX);
+            rest = after_open;
         }
-        rest = &body_start[close_idx + IMAGE_CLOSE_TAG.len()..];
     }
 
     text_out.push_str(rest);
-    (text_out.trim().to_string(), images)
+    if images.is_empty() {
+        (content.to_string(), images)
+    } else {
+        (text_out.trim().to_string(), images)
+    }
 }
 
-/// Replaces raw `<oops_image ...>base64</oops_image>` tags with compact human-readable labels for UI display.
+/// Collects tool-call IDs that originated from the built-in `read` tool, which is the only
+/// tool permitted to produce multimodal image attachments.
+#[must_use]
+pub(crate) fn image_capable_tool_calls(messages: &[Message]) -> HashSet<&ToolCallId> {
+    let mut ids = HashSet::new();
+    for msg in messages {
+        if let Message::Assistant { tool_calls, .. } = msg {
+            for tc in tool_calls {
+                if tc.name == "read" {
+                    ids.insert(&tc.id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Splits a `Message::Tool` body into text and images only when the tool call originated from
+/// `read` (and begins with the trusted image header emitted for binary images, never numbered
+/// UTF-8 source lines like `"1| ..."`).
+#[must_use]
+pub(crate) fn split_tool_text_and_images(
+    content: &str,
+    allow_tool_images: bool,
+) -> (String, Vec<ImageAttachment>) {
+    if !allow_tool_images || !content.starts_with(IMAGE_ATTACHED_HEADER) {
+        return (content.to_string(), Vec::new());
+    }
+    split_text_and_images(content)
+}
+
+/// Replaces validated `<oops_image ...>base64</oops_image>` tags with compact human-readable labels for UI display.
 #[must_use]
 pub fn redact_image_blocks_for_display(content: &str) -> String {
     if !content.contains(IMAGE_OPEN_PREFIX) {
@@ -118,15 +158,114 @@ pub fn redact_image_blocks_for_display(content: &str) -> String {
     text
 }
 
-/// Returns true if any message in the request carries an image attachment.
+/// Returns true if any message in the request carries a verified multimodal image attachment.
 #[must_use]
 pub(crate) fn request_contains_images(messages: &[Message]) -> bool {
+    let read_ids = image_capable_tool_calls(messages);
     messages.iter().any(|msg| match msg {
-        Message::User { content } | Message::Tool { content, .. } => {
-            content.contains(IMAGE_OPEN_PREFIX)
-        }
+        Message::User { content } => !split_text_and_images(content).1.is_empty(),
+        Message::Tool {
+            tool_call_id,
+            content,
+            ..
+        } => !split_tool_text_and_images(content, read_ids.contains(tool_call_id))
+            .1
+            .is_empty(),
         Message::Assistant { .. } => false,
     })
+}
+
+fn parse_validated_image_envelope(attrs: &str, b64: &str) -> Option<ImageAttachment> {
+    let media_type = extract_attr(attrs, "media_type")?;
+    if !matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) {
+        return None;
+    }
+    let display_path = extract_attr(attrs, "path")?;
+    if display_path.is_empty() {
+        return None;
+    }
+    let byte_len = extract_attr(attrs, "bytes")?.parse::<usize>().ok()?;
+    if byte_len == 0 || (byte_len as u64) > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let decoded = decode_base64_strict(b64, byte_len)?;
+    if decoded.len() != byte_len {
+        return None;
+    }
+    if detect_image_media_type(&decoded) != Some(media_type) {
+        return None;
+    }
+    Some(ImageAttachment {
+        media_type: media_type.to_string(),
+        display_path: display_path.to_string(),
+        byte_len,
+        data_base64: b64.to_string(),
+    })
+}
+
+/// Strict RFC 4648 Base64 decoder rejecting non-alphabet bytes, invalid padding, or unexpected lengths.
+fn decode_base64_strict(input: &str, expected_len: usize) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let expected_b64_len = expected_len.div_ceil(3).checked_mul(4)?;
+    if bytes.len() != expected_b64_len {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(expected_len);
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == bytes.len();
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+
+        if pad_c && (!pad_d || !is_last) {
+            return None;
+        }
+        if pad_d && !is_last {
+            return None;
+        }
+
+        out.push((a << 2) | (b >> 4));
+        if pad_c {
+            if (b & 0x0f) != 0 {
+                return None;
+            }
+        } else {
+            let c = b64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if pad_d {
+                if (c & 0x03) != 0 {
+                    return None;
+                }
+            } else {
+                let d = b64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn b64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 /// Returns `false` for known text-only models so callers get an immediate, actionable error

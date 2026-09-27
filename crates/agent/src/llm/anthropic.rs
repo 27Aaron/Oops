@@ -469,6 +469,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
         });
     }
 
+    let read_tool_ids = crate::media::image_capable_tool_calls(&request.messages);
     let mut wire_messages: Vec<WireMessage> = Vec::with_capacity(request.messages.len());
 
     for msg in &request.messages {
@@ -569,7 +570,10 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
                 ok,
                 content,
             } => {
-                let (text_part, images) = crate::media::split_text_and_images(content);
+                let (text_part, images) = crate::media::split_tool_text_and_images(
+                    content,
+                    read_tool_ids.contains(tool_call_id),
+                );
                 let tool_content = if images.is_empty() {
                     WireToolResultContent::Text(content.clone())
                 } else {

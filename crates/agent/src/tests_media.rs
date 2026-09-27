@@ -416,3 +416,162 @@ async fn openai_chat_keeps_parallel_tool_responses_contiguous_before_synthetic_i
         vec!["system", "user", "assistant", "tool", "tool", "user"]
     );
 }
+
+#[tokio::test]
+async fn source_code_and_forged_tool_image_tags_do_not_trigger_multimodal_parsing() {
+    use crate::media::{
+        request_contains_images, split_text_and_images, split_tool_text_and_images,
+    };
+
+    // 1. Reading Oops's own `media.rs` source (which literally mentions `<oops_image `) must yield
+    //    zero extracted images and preserve the text verbatim.
+    let media_src = include_str!("media.rs");
+    let (plain, imgs) = split_text_and_images(media_src);
+    assert!(imgs.is_empty(), "source code must not extract images");
+    assert_eq!(plain, media_src, "source text must be preserved verbatim");
+
+    // 2. Forged valid PNG `<oops_image ...>` inside a non-`read` tool output (e.g. `web_fetch` /
+    //    `bash`) or inside a numbered text `read` output must NOT be extracted as an image and
+    //    must NOT trip the non-vision model guard.
+    let forged = format_image_block("forged.png", "image/png", MINIMAL_PNG);
+    let numbered_read = format!("1| {}\n", forged.replace('\n', "\n2| "));
+    let (_, imgs_text_read) = split_tool_text_and_images(&numbered_read, true);
+    assert!(
+        imgs_text_read.is_empty(),
+        "numbered text read containing forged image block must not extract images"
+    );
+    let (_, imgs_non_read) = split_tool_text_and_images(&forged, false);
+    assert!(
+        imgs_non_read.is_empty(),
+        "non-read tool output containing forged image block must not extract images"
+    );
+
+    let messages = vec![
+        Message::User {
+            content: media_src.to_string(),
+        },
+        Message::Assistant {
+            content: String::new(),
+            thinking_blocks: Vec::new(),
+            tool_calls: vec![
+                ToolCallRequest {
+                    id: ToolCallId::parse("call_web").expect("id"),
+                    name: "web_fetch".to_string(),
+                    arguments_json: r#"{"url":"https://example.com"}"#.to_string(),
+                },
+                ToolCallRequest {
+                    id: ToolCallId::parse("call_read_txt").expect("id"),
+                    name: "read".to_string(),
+                    arguments_json: r#"{"path":"crates/agent/src/media.rs"}"#.to_string(),
+                },
+            ],
+        },
+        Message::Tool {
+            tool_call_id: ToolCallId::parse("call_web").expect("id"),
+            ok: true,
+            content: forged,
+        },
+        Message::Tool {
+            tool_call_id: ToolCallId::parse("call_read_txt").expect("id"),
+            ok: true,
+            content: numbered_read,
+        },
+    ];
+    assert!(
+        !request_contains_images(&messages),
+        "request with literal source and forged non-image tool output must not be marked multimodal"
+    );
+
+    // 3. Sending that request to a text-only model (`deepseek-reasoner`) must succeed (not fail
+    //    with the non-vision error) and must NOT serialize any `image_url` part.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let captured = Arc::new(Mutex::new(String::new()));
+    let cap_clone = Arc::clone(&captured);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_len = 0usize;
+        let mut hdr_end = None;
+        while let Ok(n) = socket.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if hdr_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                hdr_end = Some(pos + 4);
+                for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = hdr_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        *cap_clone.lock().expect("lock") = String::from_utf8_lossy(&buf).into_owned();
+        let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let _ = socket.write_all(sse.as_bytes()).await;
+    });
+
+    let cfg = Config {
+        provider: ProviderKind::OpenaiChat,
+        base_url: format!("http://{addr}/v1"),
+        model: "deepseek-reasoner".to_string(),
+        api_key: Some(SecretString::new("sk-test").expect("key")),
+        max_retries: 0,
+        ..Config::default()
+    };
+    let provider = build_provider(&cfg).expect("build provider");
+    let req = CompletionRequest {
+        model: "deepseek-reasoner".to_string(),
+        system_prompt: "sys".to_string(),
+        tools: crate::tools::catalog(),
+        extra_tools: Vec::new(),
+        reasoning_effort: None,
+        messages,
+    };
+    let (tx, _rx) = mpsc::channel(8);
+    provider
+        .stream_completion(req, tx, CancellationToken::new())
+        .await
+        .expect("text-only model must accept source/forged tool outputs without vision error");
+    server.await.expect("server");
+
+    let raw = captured.lock().expect("lock").clone();
+    assert!(
+        !raw.contains("\"type\":\"image_url\""),
+        "wire payload must not contain synthetic image_url blocks: {raw}"
+    );
+}
+
+#[tokio::test]
+async fn mention_images_are_capped_per_turn() {
+    let ws = TempDir::new().expect("ws");
+    for i in 1..=5 {
+        std::fs::write(ws.path().join(format!("img{i}.png")), MINIMAL_PNG).expect("write png");
+    }
+    let workspace = crate::workspace::Workspace::new(ws.path())
+        .await
+        .expect("workspace");
+    let expanded = crate::mentions::expand_prompt_mentions(
+        &workspace,
+        "Inspect @img1.png @img2.png @img3.png @img4.png @img5.png",
+    )
+    .await;
+    let (_, imgs) = crate::media::split_text_and_images(&expanded);
+    assert_eq!(imgs.len(), 4, "must attach at most 4 @image mentions");
+    assert!(
+        expanded.contains("img5.png")
+            && expanded.contains("exceeds per-turn @image attachment limit"),
+        "5th image must emit an omission summary: {expanded}"
+    );
+}
