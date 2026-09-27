@@ -98,7 +98,7 @@ oops sessions rm <session-id>
 
 ### TUI Keybindings
 
-Bracketed paste is enabled, ANSI escapes are stripped from tool/model output, and terminal mouse capture stays disabled so native drag-to-copy works unmodified.
+Bracketed paste and terminal mouse wheel scrolling are enabled, and ANSI escapes are stripped from tool/model output. Use `/copy` to copy replies or code blocks via OSC 52, or hold your terminal's mouse-bypass modifier (typically <kbd>Shift</kbd> or <kbd>Option</kbd>) while dragging for native text selection.
 
 | Key | Action |
 | --- | --- |
@@ -109,7 +109,7 @@ Bracketed paste is enabled, ANSI escapes are stripped from tool/model output, an
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>G</kbd> | Stash or restore composer draft; open draft in external `$VISUAL` / `$EDITOR` |
 | `!command` | Enter local shell mode on empty input (<kbd>Tab</kbd> for shell history) |
 | <kbd>?</kbd> | Open or close the help overlay on empty input |
-| <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd> / <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Scroll transcript |
+| <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd> / <kbd>PgUp</kbd> / <kbd>PgDn</kbd> / mouse wheel | Scroll transcript |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | Expand or collapse tool, thinking, and compaction blocks |
 | <kbd>a</kbd> / <kbd>s</kbd> / <kbd>d</kbd> (<kbd>Esc</kbd>) / <kbd>r</kbd> | In approval modal: allow once, allow session, deny, or deny with reason (<kbd>↑</kbd>/<kbd>↓</kbd>/<kbd>PgUp</kbd>/<kbd>PgDn</kbd> scrolls diff/command) |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd> | Cancel active turn, compaction, or modal; quit when idle |
