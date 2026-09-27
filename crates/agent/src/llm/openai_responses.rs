@@ -346,9 +346,20 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
     }
 
     let mut input = Vec::with_capacity(request.messages.len());
+    let mut deferred_tool_images: Vec<WireInputPart> = Vec::new();
+    let flush_tool_images = |out: &mut Vec<WireInputItem<'_>>, pending: &mut Vec<WireInputPart>| {
+        if !pending.is_empty() {
+            out.push(WireInputItem::Message {
+                role: "user",
+                content: WireInputContent::Parts(std::mem::take(pending)),
+            });
+        }
+    };
+
     for msg in &request.messages {
         match msg {
             Message::User { content } => {
+                flush_tool_images(&mut input, &mut deferred_tool_images);
                 let (text_part, images) = crate::media::split_text_and_images(content);
                 if images.is_empty() {
                     input.push(WireInputItem::Message {
@@ -376,6 +387,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
                 tool_calls,
                 ..
             } => {
+                flush_tool_images(&mut input, &mut deferred_tool_images);
                 if !content.is_empty() || tool_calls.is_empty() {
                     input.push(WireInputItem::Message {
                         role: "assistant",
@@ -410,20 +422,16 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
                             text_part
                         }),
                     });
-                    let parts = images
-                        .into_iter()
-                        .map(|img| WireInputPart::InputImage {
+                    for img in images {
+                        deferred_tool_images.push(WireInputPart::InputImage {
                             image_url: img.data_url(),
-                        })
-                        .collect();
-                    input.push(WireInputItem::Message {
-                        role: "user",
-                        content: WireInputContent::Parts(parts),
-                    });
+                        });
+                    }
                 }
             }
         }
     }
+    flush_tool_images(&mut input, &mut deferred_tool_images);
 
     let mut tools: Vec<WireTool<'_>> = cached_tool_schemas(request.tools)?
         .into_iter()

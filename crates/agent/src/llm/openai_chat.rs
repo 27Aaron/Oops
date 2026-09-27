@@ -352,9 +352,22 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
             tool_call_id: None,
         });
     }
+    let mut deferred_tool_images: Vec<WireContentPart> = Vec::new();
+    let flush_tool_images = |out: &mut Vec<WireMessage<'_>>, pending: &mut Vec<WireContentPart>| {
+        if !pending.is_empty() {
+            out.push(WireMessage {
+                role: "user",
+                content: Some(WireMessageContent::Parts(std::mem::take(pending))),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            });
+        }
+    };
+
     for msg in &request.messages {
         match msg {
             Message::User { content } => {
+                flush_tool_images(&mut messages, &mut deferred_tool_images);
                 let (text_part, images) = crate::media::split_text_and_images(content);
                 if images.is_empty() {
                     messages.push(WireMessage {
@@ -388,6 +401,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
                 tool_calls,
                 ..
             } => {
+                flush_tool_images(&mut messages, &mut deferred_tool_images);
                 let wire_calls = tool_calls
                     .iter()
                     .map(|tc| WireOutgoingToolCall {
@@ -435,24 +449,18 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
                         tool_calls: Vec::new(),
                         tool_call_id: Some(tool_call_id.as_str()),
                     });
-                    let parts = images
-                        .into_iter()
-                        .map(|img| WireContentPart::ImageUrl {
+                    for img in images {
+                        deferred_tool_images.push(WireContentPart::ImageUrl {
                             image_url: WireImageUrl {
                                 url: img.data_url(),
                             },
-                        })
-                        .collect();
-                    messages.push(WireMessage {
-                        role: "user",
-                        content: Some(WireMessageContent::Parts(parts)),
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                    });
+                        });
+                    }
                 }
             }
         }
     }
+    flush_tool_images(&mut messages, &mut deferred_tool_images);
 
     let mut tools: Vec<WireTool<'_>> = cached_tool_schemas(request.tools)?
         .into_iter()

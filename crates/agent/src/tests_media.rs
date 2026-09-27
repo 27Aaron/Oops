@@ -306,3 +306,113 @@ async fn all_three_providers_encode_multimodal_images_and_reject_non_vision_mode
         );
     }
 }
+
+#[tokio::test]
+async fn openai_chat_keeps_parallel_tool_responses_contiguous_before_synthetic_image_user_message()
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let captured = Arc::new(Mutex::new(String::new()));
+    let cap_clone = Arc::clone(&captured);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_len = 0usize;
+        let mut hdr_end = None;
+        while let Ok(n) = socket.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if hdr_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                hdr_end = Some(pos + 4);
+                for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = hdr_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        *cap_clone.lock().expect("lock") = String::from_utf8_lossy(&buf).into_owned();
+        let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let _ = socket.write_all(sse.as_bytes()).await;
+    });
+
+    let cfg = Config {
+        provider: ProviderKind::OpenaiChat,
+        base_url: format!("http://{addr}/v1"),
+        model: "gpt-4o".to_string(),
+        api_key: Some(SecretString::new("sk-test").expect("key")),
+        max_retries: 0,
+        ..Config::default()
+    };
+    let provider = build_provider(&cfg).expect("build provider");
+    let req = CompletionRequest {
+        model: "gpt-4o".to_string(),
+        system_prompt: "sys".to_string(),
+        tools: crate::tools::catalog(),
+        extra_tools: Vec::new(),
+        reasoning_effort: None,
+        messages: vec![
+            Message::User {
+                content: "read both".to_string(),
+            },
+            Message::Assistant {
+                content: String::new(),
+                thinking_blocks: Vec::new(),
+                tool_calls: vec![
+                    ToolCallRequest {
+                        id: ToolCallId::parse("call_img").expect("id"),
+                        name: "read".to_string(),
+                        arguments_json: r#"{"path":"a.png"}"#.to_string(),
+                    },
+                    ToolCallRequest {
+                        id: ToolCallId::parse("call_txt").expect("id"),
+                        name: "read".to_string(),
+                        arguments_json: r#"{"path":"b.txt"}"#.to_string(),
+                    },
+                ],
+            },
+            Message::Tool {
+                tool_call_id: ToolCallId::parse("call_img").expect("id"),
+                ok: true,
+                content: format_image_block("a.png", "image/png", MINIMAL_PNG),
+            },
+            Message::Tool {
+                tool_call_id: ToolCallId::parse("call_txt").expect("id"),
+                ok: true,
+                content: "1| hello\n".to_string(),
+            },
+        ],
+    };
+    let (tx, _rx) = mpsc::channel(8);
+    provider
+        .stream_completion(req, tx, CancellationToken::new())
+        .await
+        .expect("request succeeds");
+    server.await.expect("server");
+
+    let raw = captured.lock().expect("lock").clone();
+    let body = raw.split("\r\n\r\n").nth(1).expect("http body");
+    let json: serde_json::Value = serde_json::from_str(body).expect("json body");
+    let roles: Vec<&str> = json["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .map(|m| m["role"].as_str().expect("role"))
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "assistant", "tool", "tool", "user"]
+    );
+}
