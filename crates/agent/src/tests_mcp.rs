@@ -538,3 +538,83 @@ async fn mcp_stdio_rejects_oversized_newline_free_stream_and_http_rejects_redire
         "expected HTTP 302 rejection without following redirect, got: {http_errs:?}"
     );
 }
+
+#[tokio::test]
+async fn compaction_preserves_mcp_extra_tools_for_prompt_cache_prefix_reuse() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir_all(&ws).expect("ws");
+
+    let (http_url, http_task) = spawn_mock_http_mcp_server().await;
+    let mut mcp_servers = BTreeMap::new();
+    mcp_servers.insert(
+        "remote_http".to_string(),
+        McpServerConfig {
+            url: Some(http_url),
+            timeout_secs: Some(10),
+            ..McpServerConfig::default()
+        },
+    );
+
+    let cfg = Config {
+        mcp_servers,
+        ..Config::default()
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::TextDelta("turn one".to_string())],
+        vec![ProviderEvent::TextDelta("compacted summary".to_string())],
+    ]));
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws,
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start session");
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "hello mcp".to_string(),
+        })
+        .await
+        .expect("submit");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    handle
+        .send(Command::Compact { focus: None })
+        .await
+        .expect("compact");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::ContextCompacted { .. }) {
+            break;
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+    http_task.abort();
+
+    let reqs = provider.requests.lock().expect("lock");
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        !reqs[0].extra_tools.is_empty(),
+        "normal turn should carry discovered MCP tools"
+    );
+    assert_eq!(
+        reqs[0].extra_tools, reqs[1].extra_tools,
+        "compaction request must include identical MCP extra_tools to reuse prompt cache prefix"
+    );
+    assert_eq!(reqs[0].messages[0], reqs[1].messages[0]);
+}

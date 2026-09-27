@@ -879,17 +879,20 @@ impl SessionActor {
         }
     }
 
+    pub(super) fn attach_session_context_index(&self, messages: &mut [Message]) {
+        if let Some(index_suffix) = &self.session_context_index
+            && let Some(Message::User { content }) = messages.first_mut()
+        {
+            content.push_str(index_suffix);
+        }
+    }
+
     pub(super) fn spawn_model_step(&self, turn_messages: &[Message]) -> StreamingStep {
         let mut messages = self.outbound_history_messages();
         let turn_start = messages.len();
         messages.extend_from_slice(turn_messages);
 
-        if turn_start == 0
-            && let Some(Message::User { content }) = messages.get_mut(0)
-        {
-            crate::memory::append_dynamic_memory_index(self.workspace.root(), content);
-            crate::skills::append_dynamic_skills_index(self.workspace.root(), content);
-        }
+        self.attach_session_context_index(&mut messages);
 
         if self.permissions.mode() == oops_proto::PermissionMode::Plan
             && let Some(Message::User { content }) = messages.get_mut(turn_start)

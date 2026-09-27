@@ -312,6 +312,7 @@ async fn local_shell_journal_failure_rejects_without_emitting_completed() {
         nesting_depth: 0,
         config: base_session_config(ws.path(), sessions.path()),
         system_prompt: Config::default().system_prompt,
+        session_context_index: None,
         loaded_instruction_dirs: std::collections::HashSet::new(),
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
         permissions: PermissionGate::new(

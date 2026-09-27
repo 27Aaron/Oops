@@ -111,6 +111,7 @@ pub(crate) struct SessionActor {
     pub(crate) nesting_depth: u8,
     pub(crate) config: SessionConfig,
     pub(crate) system_prompt: String,
+    pub(crate) session_context_index: Option<String>,
     pub(crate) loaded_instruction_dirs: HashSet<PathBuf>,
     pub(crate) workspace: Workspace,
     pub(crate) permissions: PermissionGate,

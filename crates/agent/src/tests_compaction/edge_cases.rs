@@ -110,6 +110,7 @@ async fn compaction_error_empty_summary_and_journal_failure_roll_back_cleanly() 
             global_instructions_path: None,
         },
         system_prompt: cfg.system_prompt,
+        session_context_index: None,
         loaded_instruction_dirs: std::collections::HashSet::new(),
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
         permissions: PermissionGate::new(

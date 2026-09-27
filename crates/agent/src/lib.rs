@@ -300,6 +300,16 @@ impl AgentRuntime {
         config.config.permission_mode = effective_mode;
         let permissions = PermissionGate::new(effective_mode, &config.config.permissions);
 
+        let index_ws_root = workspace.root().to_path_buf();
+        let session_context_index = tokio::task::spawn_blocking(move || {
+            let mut suffix = String::new();
+            memory::append_dynamic_memory_index(&index_ws_root, &mut suffix);
+            skills::append_dynamic_skills_index(&index_ws_root, &mut suffix);
+            (!suffix.is_empty()).then_some(suffix)
+        })
+        .await
+        .unwrap_or(None);
+
         let checkpoints = CheckpointStore::open_sync(&sessions_dir, &session_id);
         let (bg_done_tx, bg_done_rx) = mpsc::channel(16);
         let bg_tasks = bg_tasks::BackgroundTaskManager::new(cancel.clone(), bg_done_tx);
@@ -312,6 +322,7 @@ impl AgentRuntime {
             nesting_depth,
             config,
             system_prompt,
+            session_context_index,
             loaded_instruction_dirs: std::collections::HashSet::new(),
             workspace,
             permissions,

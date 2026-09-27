@@ -179,23 +179,53 @@ async fn new_session_perceives_saved_memory_in_dynamic_tail_without_mutating_sta
             break;
         }
     }
+
+    // Adding a memory mid-session must not mutate Session B's cached Turn 1 prefix, and Turn 2
+    // must retain the exact byte-identical `messages[0]` (preserving KV cache & `<memory_index>`).
+    save_memory(
+        ws.path(),
+        None,
+        MemoryScope::Project,
+        "mid-session",
+        "Added while Session B is live.",
+    )
+    .expect("save mid-session memory");
+
+    sess_b
+        .send(Command::SubmitPrompt {
+            prompt: "follow-up B".to_string(),
+        })
+        .await
+        .expect("send B2");
+    while let Some(ev) = sess_b.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
     sess_b.shutdown().await.expect("shutdown B");
 
     let req_a = &prov_a.requests.lock().expect("lock")[0];
-    let req_b = &prov_b.requests.lock().expect("lock")[0];
+    let reqs_b = prov_b.requests.lock().expect("lock");
+    let req_b1 = &reqs_b[0];
+    let req_b2 = &reqs_b[1];
 
     // Static system prompt & tool definitions MUST be 100% byte-identical!
-    assert_eq!(req_a.system_prompt, req_b.system_prompt);
-    assert_eq!(serialize_tools(req_a.tools), serialize_tools(req_b.tools));
-    assert!(!req_b.system_prompt.contains("Use tabs=4"));
+    assert_eq!(req_a.system_prompt, req_b1.system_prompt);
+    assert_eq!(serialize_tools(req_a.tools), serialize_tools(req_b1.tools));
+    assert!(!req_b1.system_prompt.contains("Use tabs=4"));
 
-    // Memory index appears strictly in the dynamic user message of Session B!
-    let Message::User { content: user_b } = &req_b.messages[0] else {
+    // Memory index appears strictly in the dynamic user message of Session B and stays
+    // byte-identical across Turn 1 and Turn 2!
+    let Message::User { content: user_b1 } = &req_b1.messages[0] else {
         panic!("expected user message");
     };
-    assert!(user_b.contains("<memory_index>"));
-    assert!(user_b.contains("prefs"));
-    assert!(user_b.contains("Use tabs=4 and prefer concise diffs."));
+    assert!(user_b1.contains("<memory_index>"));
+    assert!(user_b1.contains("prefs"));
+    assert!(user_b1.contains("Use tabs=4 and prefer concise diffs."));
+    assert_eq!(
+        req_b1.messages[0], req_b2.messages[0],
+        "Turn 2 must preserve byte-identical messages[0] prefix with `<memory_index>`"
+    );
 }
 
 #[cfg(unix)]

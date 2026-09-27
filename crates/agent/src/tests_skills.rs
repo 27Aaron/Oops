@@ -178,10 +178,23 @@ async fn skills_index_injected_in_dynamic_tail_keeps_static_system_prompt_identi
             break;
         }
     }
+    handle2
+        .send(Command::SubmitPrompt {
+            prompt: "follow-up".to_string(),
+        })
+        .await
+        .expect("send 2b");
+    while let Some(ev) = handle2.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
     handle2.shutdown().await.expect("shutdown 2");
 
     let r1 = &provider1.requests.lock().expect("lock")[0];
-    let r2 = &provider2.requests.lock().expect("lock")[0];
+    let reqs2 = provider2.requests.lock().expect("lock");
+    let r2 = &reqs2[0];
+    let r2_turn2 = &reqs2[1];
     assert_eq!(
         r1.system_prompt, r2.system_prompt,
         "skills index must never mutate static system prompt"
@@ -200,6 +213,10 @@ async fn skills_index_injected_in_dynamic_tail_keeps_static_system_prompt_identi
     assert!(user_text.contains("deploy-helper"));
     assert!(user_text.contains("Guides zero-downtime rollout"));
     assert!(!user_text.contains("NEVER_INJECT_UNTRIGGERED_SKILL_BODY"));
+    assert_eq!(
+        r2.messages[0], r2_turn2.messages[0],
+        "Turn 2 must preserve byte-identical messages[0] prefix with `<skills_index>`"
+    );
 }
 
 #[cfg(unix)]

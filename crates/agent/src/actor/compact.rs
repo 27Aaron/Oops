@@ -104,9 +104,10 @@ impl SessionActor {
         messages.push(Message::User {
             content: build_compaction_prompt(focus),
         });
+        self.attach_session_context_index(&mut messages);
 
-        // Reuse the session system prompt and tool catalog to keep the prompt-cache prefix warm;
-        // prefer the configured `fast_model` when available.
+        // Reuse the session system prompt and tool catalog (including MCP tools) to keep the
+        // prompt-cache prefix warm; prefer the configured `fast_model` when available.
         let compaction_model = self
             .config
             .config
@@ -117,7 +118,7 @@ impl SessionActor {
             model: compaction_model,
             system_prompt: self.system_prompt.clone(),
             tools: tools::catalog(),
-            extra_tools: Vec::new(),
+            extra_tools: self.mcp_tool_defs.clone(),
             reasoning_effort: self.config.config.reasoning_effort,
             messages,
         };
