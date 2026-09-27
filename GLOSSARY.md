@@ -1,23 +1,151 @@
-# GLOSSARY.md
+# Oops
 
-Canonical domain vocabulary for **Oops**. Use these terms consistently across code, specs, ADRs, issues, and tests.
+Canonical domain vocabulary for **Oops**, an engine-first coding agent runtime shared across terminal and future external frontends. Use these terms consistently across code, specs, ADRs, issues, and tests.
 
-| Term | Definition |
-|---|---|
-| **Session** | A persistent, resumable conversation and task execution history identified by a `SessionId` and stored as an append-only JSONL journal. |
-| **Turn** | One user prompt submission (`TurnId`) through all resulting model completions, tool executions, and the final assistant response or failure/cancellation. |
-| **Event** | A structured, versionable notification emitted from `oops-agent` to a `Surface` (defined in `oops-proto::Event`), such as streaming text deltas, tool calls, diff previews, approval requests, or completion summaries. |
-| **Command** | A structured directive sent from a `Surface` to `oops-agent` (defined in `oops-proto::Command`), such as submitting a prompt, approving/denying a tool call, or cancelling an active turn. |
-| **Journal** | The append-only JSONL file recording durable session nodes (`id` + optional `parent_id`), enabling crash-safe resume and tree-structured branching. |
-| **Workspace** | The bounded local project directory root that Oops operates within. All filesystem mutations and reads validate paths against the workspace boundary (and future turn checkpoints/rewind live here). |
-| **Tool** | A capability exposed to the model with a stable name and JSON schema. The deterministic built-in toolset consists of `read`, `ls`, `glob`, `grep`, `write`, `edit`, `bash`, `todo_write`, `web_fetch`, `web_search`, and `subagent`, with session-mounted `mcp__<server>__<tool>` definitions appended deterministically at the tail. |
-| **Approval** | The runtime permission gate evaluating `deny > ask > allow > session > mode` across `plan`, `default`, `accept-edits`, and `bypass` modes (`AllowOnce`, `AllowSession`, `AllowProject`, `Deny`). |
-| **Checkpoint** | A local per-turn file snapshot captured before `write`/`edit` mutations so `/rewind` can restore files and/or conversation history without touching git state. |
-| **Subagent** | An isolated child session (`explore` or `general`, optionally in a temporary `git worktree`) that returns only a concise summary to its parent session while inheriting workspace boundaries, permissions, and cancellation. |
-| **Skill** | A reusable `SKILL.md` instruction document discovered from `.oops/skills/`, `.agents/skills/`, `~/.oops/skills/`, and `~/.agents/skills/` whose metadata index is injected in the dynamic tail and whose body loads on demand. |
-| **Hook** | A user- or project-configured lifecycle command (`PreToolUse`, `PostToolUse`, `SessionStart`, `SessionEnd`, `Stop`) communicating over JSON stdin/stdout and exit codes under explicit timeouts and trust gating. |
-| **MCP** | Model Context Protocol client integration (`stdio` and Streamable HTTP) exposing external tools as `mcp__<server>__<tool>` behind unified permission rules and project trust gating. |
-| **Sandbox** | Optional OS-level isolation for `bash` subprocesses (Linux `bwrap` / macOS Seatbelt `sandbox-exec`) restricting writes to the workspace, `--add-dir` roots, and temp directories, with optional network blocking and explicit-approval `unsandboxed` escape hatch. |
-| **Provider** | A model protocol adapter inside `oops-agent` translating normalized requests/responses to an external LLM HTTP API (`openai_chat`, `openai_responses`, `anthropic`). |
-| **Surface** | Any user-facing frontend or protocol adapter consuming `oops-proto` and driving `oops-agent`—including the headless CLI (`oops run`), interactive TUI (`oops`), a future standalone desktop ADE, or a future RPC/ACP server. |
-| **Seam** | The public interface boundary at which a module is driven and tested without reaching into its internal implementation details. |
+## Core Execution
+
+### Session
+
+A persistent, resumable conversation and task execution history identified by a `SessionId` and backed by an append-only **Journal**. Forking a **Session** creates a new independent **Session** from a copy of the source history without mutating the original.
+
+_Avoid_: Conversation, Chat, Thread
+
+### Turn
+
+One user prompt submission (`TurnId`) through all resulting **Step**s until the final assistant response, failure, or cancellation.
+
+_Avoid_: Step, Message, Request
+
+### Step
+
+One model completion cycle and its resulting **Tool** executions within a **Turn**. Token usage and per-turn step limits are measured per **Step**.
+
+_Avoid_: Turn, Iteration
+
+### Local Shell
+
+A user-initiated shell command executed directly in the **Workspace** without invoking a model, whose outcome is persisted in the **Journal** so subsequent **Turn**s can reference it.
+
+_Avoid_: Bash tool, Subshell
+
+## Persistence & Recovery
+
+### Journal
+
+The append-only record of durable **Session** nodes (`id` and optional `parent_id`) flushed before observable **Event**s are emitted, serving as the single source of truth for crash-safe resume, rewind, and fork.
+
+_Avoid_: Log, Transcript, History
+
+### Checkpoint
+
+A per-**Turn** pre-mutation snapshot of files inside the primary **Workspace** root, stored alongside the **Journal** so rewind can restore edited files without touching Git state. It does not revert shell side effects.
+
+_Avoid_: Git stash, Backup, Commit
+
+### Compaction
+
+Summarizing earlier **Turn**s in a **Session** into a handoff record while preserving recent **Turn**s verbatim, appended to the **Journal** without mutating prior history.
+
+_Avoid_: Truncation, Pruning, Summarization
+
+## Boundaries & Safety
+
+### Workspace
+
+The primary local project directory root—together with any explicitly allowlisted additional directories—that defines the filesystem boundary enforced for **Tool** operations.
+
+_Avoid_: Repo, CWD, Project root
+
+### Permission Gate
+
+The runtime admission policy that evaluates whether a **Tool** call is allowed, denied, or requires interactive **Approval**, combining explicit deny/ask/allow rules, session grants, and the active permission mode. `bypass` short-circuits all checks, while `plan` blocks mutating, shell, and **MCP** calls before ask/allow rules.
+
+_Avoid_: Auth, ACL, Approval
+
+### Approval
+
+An interactive user decision—allow once, allow for the session, persist a project allow rule, or deny with optional guidance—requested when the **Permission Gate** pauses a gated **Tool** call.
+
+_Avoid_: Confirmation, Permission Gate
+
+### Project Trust
+
+An explicit, fingerprint-verified user opt-in required before repository-declared **Hook**s, **MCP** servers, or privilege-elevating permission settings take effect for a **Workspace**.
+
+_Avoid_: Allowlist, Trust store
+
+### Sandbox
+
+Optional OS-level isolation for shell **Tool** subprocesses that restricts filesystem writes to allowed **Workspace** roots and temporary directories, with optional network blocking and an explicit-**Approval** escape hatch.
+
+_Avoid_: Container, Jail
+
+## Capabilities & Context
+
+### Tool
+
+A named capability exposed to the model with a deterministic JSON schema whose name, schema, and ordering remain fixed throughout a **Session** to preserve prompt-cache stability.
+
+_Avoid_: Function, Plugin, Action
+
+### Subagent
+
+An isolated child **Session** delegated a self-contained task—either strictly read-only or general-purpose (optionally in a temporary Git worktree)—that inherits **Workspace** boundaries, permission constraints, and cancellation while returning only a concise summary to its parent.
+
+_Avoid_: Worker, Child thread
+
+### Instructions
+
+Static user and project guidance documents loaded hierarchically into the session context (with subdirectory guidance discovered on demand) to govern agent behavior.
+
+_Avoid_: System prompt, Memory, Rules
+
+### Memory
+
+Persistent user- or project-scoped notes carried across **Session**s, exposed via a compact index in the dynamic context tail so the stable prompt prefix remains cacheable.
+
+_Avoid_: Instructions, Context, Journal
+
+### Skill
+
+A reusable, on-demand task instruction package whose metadata index is advertised in the dynamic context tail and whose full body is loaded only when needed.
+
+_Avoid_: Prompt template, Command, Instructions
+
+### Hook
+
+A user- or project-configured lifecycle command invoked around **Session** and **Tool** boundaries under explicit timeouts and **Project Trust** gating.
+
+_Avoid_: Callback, Middleware, Trigger
+
+### MCP
+
+Model Context Protocol client integration that mounts external server capabilities as session-scoped **Tool**s behind the **Permission Gate** and **Project Trust**.
+
+_Avoid_: Plugin, Extension
+
+## Runtime Interfaces
+
+### Provider
+
+A model protocol adapter translating normalized agent requests and streaming responses to and from an external LLM API while keeping provider wire formats private.
+
+_Avoid_: Model, Backend, Client
+
+### Surface
+
+Any user-facing frontend or protocol adapter—such as the headless CLI, interactive TUI, or a future desktop or RPC frontend—that drives the runtime via **Command**s and consumes **Event**s.
+
+_Avoid_: Frontend, Client, UI
+
+### Command
+
+A typed, versionable directive sent from a **Surface** to the agent runtime to steer execution or mutate session state, such as submitting a prompt, resolving an **Approval**, cancelling a **Turn**, compacting, or rewinding.
+
+_Avoid_: Request, Action, RPC
+
+### Event
+
+A typed, versionable notification emitted from the agent runtime to a **Surface** describing streaming output, **Tool** activity, **Approval** requests, or durable state transitions.
+
+_Avoid_: Message, Notification, Log
