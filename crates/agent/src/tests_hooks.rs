@@ -685,3 +685,109 @@ async fn post_tool_use_hooks_do_not_run_for_denied_or_blocked_tools() {
     assert!(!logged.contains("rm -rf nope"));
     assert!(!logged.contains("nope.txt"));
 }
+
+#[tokio::test]
+async fn hook_exit_code_2_blocks_nonzero_warns_and_malformed_json_does_not_block() {
+    use crate::hooks::{HookPayload, run_hooks};
+
+    let ws = tempfile::TempDir::new().expect("ws");
+    let payload = HookPayload {
+        event: "PreToolUse",
+        session_id: "sess-edge".to_string(),
+        workspace_root: ws.path().display().to_string(),
+        tool: Some("edit".to_string()),
+        target: Some("src/lib.rs".to_string()),
+        arguments: None,
+        ok: None,
+        output: None,
+    };
+
+    // 1. Exit code 2 blocks using stderr message and short-circuits later hooks.
+    let marker = ws.path().join("second_hook_ran");
+    let hooks_exit2 = vec![
+        HookDefinition {
+            event: HookEvent::PreToolUse,
+            matcher: Some("write|edit".to_string()),
+            command: "echo 'exit-2-policy' >&2; exit 2".to_string(),
+            timeout_secs: Some(5),
+        },
+        HookDefinition {
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            command: format!("touch \"{}\"", marker.display()),
+            timeout_secs: Some(5),
+        },
+    ];
+    let res_exit2 = run_hooks(
+        &hooks_exit2,
+        HookEvent::PreToolUse,
+        &payload,
+        ws.path(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(res_exit2.blocked_reason.as_deref(), Some("exit-2-policy"));
+    assert!(
+        !marker.exists(),
+        "blocking hook must short-circuit subsequent PreToolUse hooks"
+    );
+
+    // 2. Exit code 2 with JSON stdout extracts structured reason.
+    let hooks_exit2_json = vec![HookDefinition {
+        event: HookEvent::PreToolUse,
+        matcher: Some("edit".to_string()),
+        command: r#"printf '{"reason":"json-exit-2"}'; exit 2"#.to_string(),
+        timeout_secs: Some(5),
+    }];
+    let res_exit2_json = run_hooks(
+        &hooks_exit2_json,
+        HookEvent::PreToolUse,
+        &payload,
+        ws.path(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(
+        res_exit2_json.blocked_reason.as_deref(),
+        Some("json-exit-2")
+    );
+
+    // 3. Exit code 1 emits warning without blocking; malformed JSON on exit 0 neither blocks nor
+    //    warns; non-matching matcher is skipped.
+    let hooks_mixed = vec![
+        HookDefinition {
+            event: HookEvent::PreToolUse,
+            matcher: Some("bash".to_string()),
+            command: "echo should-not-run >&2; exit 2".to_string(),
+            timeout_secs: Some(5),
+        },
+        HookDefinition {
+            event: HookEvent::PreToolUse,
+            matcher: Some("edit".to_string()),
+            command: "echo 'not valid json {'".to_string(),
+            timeout_secs: Some(5),
+        },
+        HookDefinition {
+            event: HookEvent::PreToolUse,
+            matcher: Some("edit".to_string()),
+            command: "echo 'hook soft error' >&2; exit 1".to_string(),
+            timeout_secs: Some(5),
+        },
+    ];
+    let res_mixed = run_hooks(
+        &hooks_mixed,
+        HookEvent::PreToolUse,
+        &payload,
+        ws.path(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(res_mixed.blocked_reason, None);
+    assert_eq!(res_mixed.warnings.len(), 1);
+    assert!(
+        res_mixed.warnings[0].contains("exit 1")
+            && res_mixed.warnings[0].contains("hook soft error"),
+        "unexpected warning: {:?}",
+        res_mixed.warnings
+    );
+}

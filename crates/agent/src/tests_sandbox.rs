@@ -129,6 +129,83 @@ fn missing_sandbox_dependency_fails_closed_by_default_and_warns_on_fallback() {
     assert!(matches!(active, SandboxStartupCheck::Active { .. }));
 }
 
+#[test]
+fn sandbox_policy_escaping_deduplication_and_executable_detection() {
+    let weird_ws = PathBuf::from(r#"/tmp/ws "quoted"\slash"#);
+    let seatbelt = build_seatbelt_profile(&weird_ws, &[], false);
+    assert!(
+        seatbelt.contains(r#"(subpath "/tmp/ws \"quoted\"\\slash")"#),
+        "SBPL profile must escape quotes and backslashes: {seatbelt}"
+    );
+
+    // Duplicate workspace + writable_dirs must collapse to a single `--bind` entry, and
+    // commands starting with `-` must follow `-- bash -c` so bwrap never treats them as flags.
+    let ws = PathBuf::from("/workspace/app");
+    let bwrap = build_bwrap_args(&ws, std::slice::from_ref(&ws), false, "--help");
+    let bind_count = bwrap
+        .windows(3)
+        .filter(|w| *w == ["--bind", "/workspace/app", "/workspace/app"])
+        .count();
+    assert_eq!(
+        bind_count, 1,
+        "duplicate writable dirs must be deduplicated"
+    );
+    assert_eq!(
+        &bwrap[bwrap.len() - 4..],
+        &["--", "bash", "-c", "--help"],
+        "command must follow explicit `-- bash -c` separator"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_bwrap = tmp.path().join("bwrap");
+        fs::write(&fake_bwrap, "#!/bin/sh\nexit 0\n").expect("write fake bwrap");
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(
+            matches!(
+                detect_sandbox_with_path(Some(tmp.path().as_os_str())),
+                SandboxAvailability::Unavailable { .. }
+            ),
+            "non-executable bwrap file in PATH must be ignored"
+        );
+
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(
+            matches!(
+                detect_sandbox_with_path(Some(tmp.path().as_os_str())),
+                SandboxAvailability::Available {
+                    platform: SandboxPlatform::LinuxBubblewrap,
+                    ..
+                }
+            ),
+            "executable bwrap file in PATH must be detected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn disabled_and_unsandboxed_commands_still_scrub_provider_api_keys() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = SandboxConfig {
+        enabled: true,
+        allow_network: false,
+        fallback_on_missing: false,
+    };
+    let mut cmd = crate::sandbox::build_bash_with_sandbox(
+        tmp.path(),
+        &[],
+        &cfg,
+        true,
+        "printf '%s|%s|%s' \"$OPENAI_API_KEY\" \"$ANTHROPIC_API_KEY\" \"$OOPS_API_KEY\"",
+    )
+    .expect("unsandboxed command builds without requiring bwrap");
+    let out = cmd.output().await.expect("run unsandboxed");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "||");
+}
+
 #[tokio::test]
 async fn unsandboxed_escape_hatch_forces_explicit_approval_even_when_bash_allow_rule_matches() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -262,6 +339,19 @@ async fn live_bwrap_blocks_outside_writes_and_network_while_allowing_workspace_w
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws).expect("ws");
+
+    // Probe whether this kernel/container permits unprivileged user namespaces for bwrap
+    // (e.g. AppArmor `restrict_unprivileged_userns` or container seccomp may block it).
+    let probe_out = tokio::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--", "true"])
+        .output()
+        .await
+        .expect("probe bwrap");
+    if !probe_out.status.success() {
+        let stderr = String::from_utf8_lossy(&probe_out.stderr);
+        eprintln!("skipping live bwrap kernel assertions (userns restricted): {stderr}");
+        return;
+    }
 
     // Start a local listener on host loopback; `--unshare-net` must isolate the sandbox from it!
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
