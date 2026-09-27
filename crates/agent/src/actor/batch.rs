@@ -12,9 +12,18 @@ use crate::tools::{self, PreparedRead, PreparedSearch, ToolOutcome};
 
 const MAX_CONCURRENT_READONLY_TOOLS: usize = 8;
 
+pub(super) struct BatchSlotResult {
+    pub(super) call: ToolCallRequest,
+    pub(super) tool: ToolKind,
+    pub(super) outcome: ToolOutcome,
+    /// `true` only when the tool actually executed (false for pre-hook blocks, denials, or
+    /// argument-preparation errors).
+    pub(super) executed: bool,
+}
+
 pub(super) struct RunningToolBatch {
     pub(super) cancel: CancellationToken,
-    pub(super) task: JoinHandle<Vec<(ToolCallRequest, ToolKind, ToolOutcome)>>,
+    pub(super) task: JoinHandle<Vec<BatchSlotResult>>,
     pub(super) remaining_calls: VecDeque<ToolCallRequest>,
 }
 
@@ -56,7 +65,7 @@ impl SessionActor {
 
         let task = tokio::spawn(async move {
             let total = slots.len();
-            let mut metadata: Vec<(ToolCallRequest, ToolKind)> = Vec::with_capacity(total);
+            let mut metadata: Vec<(ToolCallRequest, ToolKind, bool)> = Vec::with_capacity(total);
             let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; total];
             let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_READONLY_TOOLS));
             let subagent_semaphore =
@@ -70,11 +79,11 @@ impl SessionActor {
                         tool,
                         outcome,
                     } => {
-                        metadata.push((call, tool));
+                        metadata.push((call, tool, false));
                         outcomes[idx] = Some(outcome);
                     }
                     ReadOnlySlot::Read { call, task } => {
-                        metadata.push((call, ToolKind::Read));
+                        metadata.push((call, ToolKind::Read, true));
                         let sem = Arc::clone(&semaphore);
                         let cancel = task_cancel.clone();
                         join_set.spawn(async move {
@@ -102,7 +111,7 @@ impl SessionActor {
                     }
                     ReadOnlySlot::Search { call, task } => {
                         let tool = task.tool();
-                        metadata.push((call, tool));
+                        metadata.push((call, tool, true));
                         let sem = Arc::clone(&semaphore);
                         let cancel = task_cancel.clone();
                         let root = workspace_root.clone();
@@ -131,7 +140,7 @@ impl SessionActor {
                         });
                     }
                     ReadOnlySlot::Subagent { call, task } => {
-                        metadata.push((call, ToolKind::Subagent));
+                        metadata.push((call, ToolKind::Subagent, true));
                         let sem = Arc::clone(&subagent_semaphore);
                         let cancel = task_cancel.clone();
                         let run_ctx = crate::subagent::SubagentRunContext {
@@ -179,15 +188,14 @@ impl SessionActor {
             metadata
                 .into_iter()
                 .zip(outcomes)
-                .map(|((call, tool), outcome)| {
-                    (
-                        call,
-                        tool,
-                        outcome.unwrap_or_else(|| ToolOutcome {
-                            ok: false,
-                            output: "tool task terminated unexpectedly".to_string(),
-                        }),
-                    )
+                .map(|((call, tool, executed), outcome)| BatchSlotResult {
+                    call,
+                    tool,
+                    outcome: outcome.unwrap_or_else(|| ToolOutcome {
+                        ok: false,
+                        output: "tool task terminated unexpectedly".to_string(),
+                    }),
+                    executed,
                 })
                 .collect()
         });

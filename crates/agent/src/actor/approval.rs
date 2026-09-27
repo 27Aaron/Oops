@@ -88,7 +88,7 @@ impl SessionActor {
         let outcome = ToolOutcome { ok: false, output };
 
         match self
-            .record_and_emit_tool_result(&mut ctx, &pending.tool_call, tool, outcome)
+            .record_and_emit_tool_result_inner(&mut ctx, &pending.tool_call, tool, outcome, false)
             .await
         {
             ToolRecordOutcome::Recorded => {}
@@ -698,7 +698,7 @@ impl SessionActor {
                     output: format!("blocked {}: {reason}", action.summary()),
                 };
                 match self
-                    .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
+                    .record_and_emit_tool_result_inner(&mut ctx, &call, tool, outcome, false)
                     .await
                 {
                     ToolRecordOutcome::Recorded => AdmitOutcome::ContinueLoop { ctx, remaining },

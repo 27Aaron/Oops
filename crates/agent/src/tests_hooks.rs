@@ -555,3 +555,133 @@ async fn cancel_turn_promptly_aborts_inflight_web_search_and_hooks() {
     assert!(cancelled_hook);
     hook_session.shutdown().await.expect("shutdown hook");
 }
+
+#[tokio::test]
+async fn post_tool_use_hooks_do_not_run_for_denied_or_blocked_tools() {
+    use oops_proto::{ApprovalDecision, PermissionRules};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir_all(&ws).expect("ws");
+    fs::write(ws.join("ok.txt"), "hello\n").expect("write ok");
+    fs::write(ws.join("blocked_read.txt"), "secret\n").expect("write blocked");
+    fs::write(ws.join("denied_read.txt"), "denied\n").expect("write denied");
+
+    let post_log = tmp.path().join("post_hook.log");
+    let cfg = Config {
+        permission_mode: PermissionMode::Default,
+        permissions: PermissionRules {
+            allow: Vec::new(),
+            ask: Vec::new(),
+            deny: vec!["read(denied_read.txt)".to_string(), "bash(rm)".to_string()],
+        },
+        hooks: vec![
+            HookDefinition {
+                event: HookEvent::PreToolUse,
+                matcher: Some("read".to_string()),
+                command: r#"payload=$(cat); if echo "$payload" | grep -q "blocked_read.txt"; then echo '{"decision":"block","reason":"blocked by pre hook"}'; fi"#.to_string(),
+                timeout_secs: Some(5),
+            },
+            HookDefinition {
+                event: HookEvent::PostToolUse,
+                matcher: None,
+                command: format!(
+                    r#"payload=$(cat); echo "$payload" >> "{}""#,
+                    post_log.display()
+                ),
+                timeout_secs: Some(5),
+            },
+        ],
+        ..Config::default()
+    };
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            // 1. Mixed read-only batch: allowed read + pre-hook blocked read + permission-denied read
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_ok_read").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"ok.txt"}"#.to_string(),
+            }),
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_pre_blocked").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"blocked_read.txt"}"#.to_string(),
+            }),
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_rule_denied_read").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"denied_read.txt"}"#.to_string(),
+            }),
+            // 2. Permission-denied bash
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_rule_denied_bash").expect("id"),
+                name: "bash".to_string(),
+                arguments_json: r#"{"command":"rm -rf nope"}"#.to_string(),
+            }),
+            // 3. User-denied write
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_user_denied_write").expect("id"),
+                name: "write".to_string(),
+                arguments_json: r#"{"path":"nope.txt","content":"no"}"#.to_string(),
+            }),
+        ],
+        vec![ProviderEvent::TextDelta("done".to_string())],
+    ]));
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws,
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        provider,
+    )
+    .await
+    .expect("start session");
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "exercise hooks".to_string(),
+        })
+        .await
+        .expect("send");
+
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                handle
+                    .send(Command::ResolveApproval {
+                        tool_call_id: request.tool_call_id,
+                        decision: ApprovalDecision::Deny,
+                        feedback: Some("nope".to_string()),
+                    })
+                    .await
+                    .expect("deny");
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let logged = fs::read_to_string(&post_log).expect("post hook log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "PostToolUse must run ONLY for the single executed tool (ok.txt), got: {lines:?}"
+    );
+    assert!(lines[0].contains("ok.txt"), "got: {}", lines[0]);
+    assert!(!logged.contains("blocked_read.txt"));
+    assert!(!logged.contains("denied_read.txt"));
+    assert!(!logged.contains("rm -rf nope"));
+    assert!(!logged.contains("nope.txt"));
+}

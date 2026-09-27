@@ -4,7 +4,7 @@ use std::sync::Arc;
 use oops_proto::{Event, HistoryItem, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKind};
 use tokio::sync::mpsc;
 
-use super::batch::{ReadOnlySlot, RunningToolBatch};
+use super::batch::{BatchSlotResult, ReadOnlySlot, RunningToolBatch};
 use super::helpers::{HookTurnStatus, PreHookStatus};
 use super::{
     ActiveTurn, AdmitOutcome, PROVIDER_CHANNEL_CAPACITY, RunningToolStep, SessionActor,
@@ -203,9 +203,7 @@ impl SessionActor {
         }
     }
 
-    pub(super) async fn abort_readonly_batch(
-        batch: RunningToolBatch,
-    ) -> Vec<(ToolCallRequest, ToolKind, ToolOutcome)> {
+    pub(super) async fn abort_readonly_batch(batch: RunningToolBatch) -> Vec<BatchSlotResult> {
         batch.cancel.cancel();
         batch.task.await.unwrap_or_default()
     }
@@ -217,9 +215,15 @@ impl SessionActor {
     ) -> bool {
         let outcomes = Self::abort_readonly_batch(batch).await;
         let mut journal_err = None;
-        for (call, tool, outcome) in outcomes {
+        for result in outcomes {
             match self
-                .record_and_emit_tool_result_inner(&mut ctx, &call, tool, outcome, false)
+                .record_and_emit_tool_result_inner(
+                    &mut ctx,
+                    &result.call,
+                    result.tool,
+                    result.outcome,
+                    false,
+                )
                 .await
             {
                 ToolRecordOutcome::Recorded | ToolRecordOutcome::Cancelled => {}
@@ -240,12 +244,18 @@ impl SessionActor {
     pub(super) async fn finish_readonly_batch(
         &mut self,
         mut ctx: TurnContext,
-        results: Vec<(ToolCallRequest, ToolKind, ToolOutcome)>,
+        results: Vec<BatchSlotResult>,
         remaining_calls: VecDeque<ToolCallRequest>,
     ) -> TurnStepOutcome {
-        for (call, tool, outcome) in results {
+        for result in results {
             match self
-                .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
+                .record_and_emit_tool_result_inner(
+                    &mut ctx,
+                    &result.call,
+                    result.tool,
+                    result.outcome,
+                    result.executed,
+                )
                 .await
             {
                 ToolRecordOutcome::Recorded => {}
@@ -581,7 +591,9 @@ impl SessionActor {
                         } = slot
                         {
                             match self
-                                .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
+                                .record_and_emit_tool_result_inner(
+                                    &mut ctx, &call, tool, outcome, false,
+                                )
                                 .await
                             {
                                 ToolRecordOutcome::Recorded => {}
@@ -663,7 +675,7 @@ impl SessionActor {
                         return TurnStepOutcome::StopActor;
                     }
                     match self
-                        .record_and_emit_tool_result(&mut ctx, &call, tool, outcome)
+                        .record_and_emit_tool_result_inner(&mut ctx, &call, tool, outcome, false)
                         .await
                     {
                         ToolRecordOutcome::Recorded => {}
