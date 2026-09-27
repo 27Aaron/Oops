@@ -12,9 +12,11 @@ use tokio_util::sync::CancellationToken;
 use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
 };
+#[cfg(target_os = "linux")]
+use crate::sandbox::detect_sandbox;
 use crate::sandbox::{
     SandboxAvailability, SandboxPlatform, SandboxStartupCheck, build_bwrap_args,
-    build_seatbelt_profile, detect_sandbox, detect_sandbox_with_path, evaluate_startup_check,
+    build_seatbelt_profile, detect_sandbox_with_path, evaluate_startup_check,
 };
 use crate::{AgentRuntime, SessionConfig};
 

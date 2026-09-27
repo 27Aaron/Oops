@@ -10,6 +10,8 @@ use crate::AgentError;
 pub(crate) struct Workspace {
     root: PathBuf,
     additional_dirs: Vec<PathBuf>,
+    /// Non-canonical lexical aliases (e.g. macOS `/tmp/...` -> `/private/tmp/...`) for configured roots.
+    lexical_aliases: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Workspace {
@@ -39,6 +41,9 @@ impl Workspace {
             });
         }
 
+        let mut lexical_aliases = Vec::new();
+        record_lexical_alias(root, &canonical, &mut lexical_aliases);
+
         let mut canonical_extras = Vec::with_capacity(additional_dirs.len());
         for dir in additional_dirs {
             let extra =
@@ -58,6 +63,7 @@ impl Workspace {
                     path: dir.to_path_buf(),
                 });
             }
+            record_lexical_alias(dir, &extra, &mut lexical_aliases);
             if extra != canonical && !canonical_extras.contains(&extra) {
                 canonical_extras.push(extra);
             }
@@ -66,6 +72,7 @@ impl Workspace {
         Ok(Self {
             root: canonical,
             additional_dirs: canonical_extras,
+            lexical_aliases,
         })
     }
 
@@ -96,6 +103,21 @@ impl Workspace {
         self.containing_root(path).is_some()
     }
 
+    /// Maps a lexically normalized candidate path to `(canonical_base_root, remapped_path)` when
+    /// it falls inside a canonical root or a configured non-canonical root alias (such as `/tmp`
+    /// on macOS). Lexical `..` escapes are already folded before matching.
+    fn match_allowed_lexical(&self, normalized: &Path) -> Option<(&Path, PathBuf)> {
+        if let Some(base) = self.containing_root(normalized) {
+            return Some((base, normalized.to_path_buf()));
+        }
+        for (alias, canonical) in &self.lexical_aliases {
+            if let Ok(rel) = normalized.strip_prefix(alias) {
+                return Some((canonical.as_path(), canonical.join(rel)));
+            }
+        }
+        None
+    }
+
     pub(crate) async fn resolve_existing_file(&self, raw_path: &str) -> Result<PathBuf, String> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
@@ -123,7 +145,7 @@ impl Workspace {
         let candidate = self.root.join(trimmed);
         let normalized = normalize_lexical(&candidate)
             .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
-        if !self.is_within_allowed_roots(&normalized) {
+        if self.match_allowed_lexical(&normalized).is_none() {
             return Err(format!("path `{trimmed}` escapes workspace boundary"));
         }
 
@@ -146,12 +168,12 @@ impl Workspace {
         let candidate = self.root.join(trimmed);
         let normalized = normalize_lexical(&candidate)
             .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
-        let base_root = self
-            .containing_root(&normalized)
-            .ok_or_else(|| format!("path `{trimmed}` escapes workspace boundary"))?
-            .to_path_buf();
+        let (base_root, remapped) = self
+            .match_allowed_lexical(&normalized)
+            .ok_or_else(|| format!("path `{trimmed}` escapes workspace boundary"))?;
+        let base_root = base_root.to_path_buf();
 
-        let rel = normalized
+        let rel = remapped
             .strip_prefix(&base_root)
             .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
         self.resolve_write_components(&base_root, rel, trimmed)
@@ -323,6 +345,22 @@ pub(crate) fn display_relative_posix(root: &Path, resolved: &Path) -> String {
             }
         }
         Err(_) => resolved.to_string_lossy().into_owned(),
+    }
+}
+
+fn record_lexical_alias(raw: &Path, canonical: &Path, aliases: &mut Vec<(PathBuf, PathBuf)>) {
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
+    } else {
+        return;
+    };
+    if let Ok(norm) = normalize_lexical(&abs)
+        && norm != canonical
+        && !aliases.iter().any(|(existing, _)| existing == &norm)
+    {
+        aliases.push((norm, canonical.to_path_buf()));
     }
 }
 

@@ -265,9 +265,12 @@ pub fn build_skills_index_block(workspace_root: &Path, user_home: Option<&Path>)
 
 /// Appends the lightweight `<skills_index>` to the dynamic first user message without altering
 /// the static system prompt or tool definitions.
-pub(crate) fn append_dynamic_skills_index(workspace_root: &Path, user_content: &mut String) {
-    let home = default_user_home();
-    if let Some(index) = build_skills_index_block(workspace_root, home.as_deref()) {
+pub(crate) fn append_dynamic_skills_index(
+    workspace_root: &Path,
+    user_home: Option<&Path>,
+    user_content: &mut String,
+) {
+    if let Some(index) = build_skills_index_block(workspace_root, user_home) {
         user_content.push_str("\n\n");
         user_content.push_str(&index);
     }

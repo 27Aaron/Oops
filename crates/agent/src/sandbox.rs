@@ -34,7 +34,18 @@ pub enum SandboxStartupCheck {
 /// Detects whether the OS-level sandbox executable is available on this host.
 #[must_use]
 pub fn detect_sandbox() -> SandboxAvailability {
-    detect_sandbox_with_path(std::env::var_os("PATH").as_deref())
+    let from_path = detect_sandbox_with_path(std::env::var_os("PATH").as_deref());
+    #[cfg(target_os = "macos")]
+    if matches!(from_path, SandboxAvailability::Unavailable { .. }) {
+        let default_path = PathBuf::from("/usr/bin/sandbox-exec");
+        if is_executable_file(&default_path) {
+            return SandboxAvailability::Available {
+                binary: default_path,
+                platform: SandboxPlatform::MacOsSeatbelt,
+            };
+        }
+    }
+    from_path
 }
 
 /// Testable variant of [`detect_sandbox`] taking an explicit `PATH` value.
@@ -55,13 +66,6 @@ pub fn detect_sandbox_with_path(path_env: Option<&std::ffi::OsStr>) -> SandboxAv
     }
     #[cfg(target_os = "macos")]
     {
-        let default_path = PathBuf::from("/usr/bin/sandbox-exec");
-        if default_path.is_file() {
-            return SandboxAvailability::Available {
-                binary: default_path,
-                platform: SandboxPlatform::MacOsSeatbelt,
-            };
-        }
         if let Some(binary) = find_executable_in_path("sandbox-exec", path_env) {
             SandboxAvailability::Available {
                 binary,
@@ -69,7 +73,7 @@ pub fn detect_sandbox_with_path(path_env: Option<&std::ffi::OsStr>) -> SandboxAv
             }
         } else {
             SandboxAvailability::Unavailable {
-                reason: "macOS Seatbelt (`sandbox-exec`) was not found".to_string(),
+                reason: "macOS Seatbelt (`sandbox-exec`) was not found in PATH".to_string(),
             }
         }
     }

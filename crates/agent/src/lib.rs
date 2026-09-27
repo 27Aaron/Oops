@@ -302,10 +302,19 @@ impl AgentRuntime {
         let permissions = PermissionGate::new(effective_mode, &config.config.permissions);
 
         let index_ws_root = workspace.root().to_path_buf();
+        let use_host_user_dirs = config.sessions_dir.is_none();
         let session_context_index = tokio::task::spawn_blocking(move || {
             let mut suffix = String::new();
-            memory::append_dynamic_memory_index(&index_ws_root, &mut suffix);
-            skills::append_dynamic_skills_index(&index_ws_root, &mut suffix);
+            let user_memory_dir = use_host_user_dirs
+                .then(memory::default_user_memory_dir)
+                .flatten();
+            let user_home = use_host_user_dirs.then(skills::default_user_home).flatten();
+            memory::append_dynamic_memory_index(
+                &index_ws_root,
+                user_memory_dir.as_deref(),
+                &mut suffix,
+            );
+            skills::append_dynamic_skills_index(&index_ws_root, user_home.as_deref(), &mut suffix);
             (!suffix.is_empty()).then_some(suffix)
         })
         .await

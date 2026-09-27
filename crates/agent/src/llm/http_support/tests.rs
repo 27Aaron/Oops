@@ -159,7 +159,29 @@ async fn error_body_read_redacts_echoed_secret_and_honors_cancellation() {
     srv.await.expect("join");
 }
 
-#[tokio::test(start_paused = true)]
+/// Drives an SSE request on real loopback TCP while advancing `RetryScheduled` backoffs via
+/// temporarily paused Tokio time (avoiding `start_paused = true` auto-advance racing OS TCP I/O).
+async fn collect_events_advancing_retries(
+    mut rx: mpsc::Receiver<ProviderEvent>,
+) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let retry_delay = match &ev {
+            ProviderEvent::RetryScheduled { delay_ms, .. } => Some(*delay_ms),
+            _ => None,
+        };
+        events.push(ev);
+        if let Some(delay_ms) = retry_delay {
+            tokio::time::pause();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(delay_ms)).await;
+            tokio::time::resume();
+        }
+    }
+    events
+}
+
+#[tokio::test]
 async fn retries_429_with_retry_after_and_529_overloaded_redacting_secrets() {
     let secret = SecretString::new("sk-retry-secret-999").expect("secret");
     let r429 = format!(
@@ -172,7 +194,8 @@ async fn retries_429_with_retry_after_and_529_overloaded_redacting_secrets() {
 
     let (url, hits, srv) = spawn_sequence_server(vec![r429, r529, r200]).await;
     let client = build_http_client(Duration::from_secs(30)).expect("client");
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
+    let collector = tokio::spawn(collect_events_advancing_retries(rx));
 
     send_and_stream_sse(
         || client.post(&url),
@@ -194,10 +217,7 @@ async fn retries_429_with_retry_after_and_529_overloaded_redacting_secrets() {
 
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    let mut events = Vec::new();
-    while let Some(ev) = rx.recv().await {
-        events.push(ev);
-    }
+    let events = collector.await.expect("collector join");
     assert_eq!(events.len(), 3);
     match &events[0] {
         ProviderEvent::RetryScheduled {
@@ -229,13 +249,14 @@ async fn retries_429_with_retry_after_and_529_overloaded_redacting_secrets() {
     assert_eq!(events[2], ProviderEvent::TextDelta("recovered".to_string()));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn retry_exhaustion_returns_last_error_and_retry_after_clamps_to_timeout() {
     let r429 = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 999\r\nConnection: close\r\n\r\nrate limited".to_vec();
     let r503 = b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\nstill down".to_vec();
     let (url, hits, srv) = spawn_sequence_server(vec![r429, r503]).await;
     let client = build_http_client(Duration::from_secs(5)).expect("client");
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel(8);
+    let collector = tokio::spawn(collect_events_advancing_retries(rx));
 
     let err = send_and_stream_sse(
         || client.post(&url),
@@ -252,13 +273,15 @@ async fn retry_exhaustion_returns_last_error_and_retry_after_clamps_to_timeout()
     )
     .await
     .unwrap_err();
+    drop(tx);
     srv.await.expect("join");
 
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(err.to_string().contains("503"));
-    match rx.recv().await {
+    let events = collector.await.expect("collector join");
+    match events.first() {
         Some(ProviderEvent::RetryScheduled { delay_ms, .. }) => {
-            assert_eq!(delay_ms, 5000);
+            assert_eq!(*delay_ms, 5000);
         }
         other => panic!("expected clamped RetryScheduled, got {other:?}"),
     }
@@ -494,7 +517,7 @@ async fn sse_parser_handles_bom_multiline_data_empty_keepalives_and_cr_endings()
     assert_eq!(deltas, vec!["line1\nline2", "cr-only", "split-crlf"]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn retries_pre_stream_connection_reset_and_recovers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -524,7 +547,8 @@ async fn retries_pre_stream_connection_reset_and_recovers() {
 
     let client = build_http_client(Duration::from_secs(10)).expect("client");
     let url = format!("http://{addr}/v1/test");
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel(8);
+    let collector = tokio::spawn(collect_events_advancing_retries(rx));
 
     send_and_stream_sse(
         || client.post(&url),
@@ -545,10 +569,7 @@ async fn retries_pre_stream_connection_reset_and_recovers() {
     srv.await.expect("join");
 
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    let mut events = Vec::new();
-    while let Some(ev) = rx.recv().await {
-        events.push(ev);
-    }
+    let events = collector.await.expect("collector join");
     assert_eq!(events.len(), 2);
     assert!(matches!(
         events[0],

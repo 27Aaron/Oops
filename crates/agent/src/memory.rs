@@ -234,9 +234,12 @@ pub fn build_memory_index_block(workspace_root: &Path, user_dir: Option<&Path>) 
 
 /// Appends the bounded memory index block to the dynamic user message of the current turn
 /// (keeping static system prompt and tool catalog 100% byte-identical for prompt cache reuse).
-pub(crate) fn append_dynamic_memory_index(workspace_root: &Path, user_content: &mut String) {
-    let user_dir = default_user_memory_dir();
-    if let Some(index) = build_memory_index_block(workspace_root, user_dir.as_deref()) {
+pub(crate) fn append_dynamic_memory_index(
+    workspace_root: &Path,
+    user_dir: Option<&Path>,
+    user_content: &mut String,
+) {
+    if let Some(index) = build_memory_index_block(workspace_root, user_dir) {
         user_content.push_str("\n\n");
         user_content.push_str(&index);
     }
