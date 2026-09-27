@@ -141,8 +141,10 @@ pub(crate) struct SessionActor {
 impl SessionActor {
     pub(crate) async fn run(mut self) {
         self.run_inner().await;
-        self.run_session_end_hooks().await;
-        self.mcp.lock().await.shutdown_all().await;
+        if self.nesting_depth == 0 {
+            self.run_session_end_hooks().await;
+            self.mcp.lock().await.shutdown_all().await;
+        }
         // Close and drain completion notifications before joining background tasks so no task can
         // block on `bg_done_tx.send()` during shutdown.
         self.bg_done_rx.close();
@@ -159,7 +161,7 @@ impl SessionActor {
         {
             return;
         }
-        if !self.run_session_start_hooks().await {
+        if self.nesting_depth == 0 && !self.run_session_start_hooks().await {
             return;
         }
         if self.config.config.sandbox.enabled {
@@ -176,7 +178,7 @@ impl SessionActor {
                 | crate::sandbox::SandboxStartupCheck::Active { .. } => {}
             }
         }
-        {
+        if self.nesting_depth == 0 {
             let mut mcp = self.mcp.lock().await;
             if mcp.has_servers() {
                 let errors = mcp.connect_all(self.cancel.child_token()).await;

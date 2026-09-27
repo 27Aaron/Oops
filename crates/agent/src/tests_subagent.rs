@@ -380,7 +380,7 @@ async fn worktree_subagent_isolates_edits_cleans_up_when_clean_and_reports_diff_
     // 1. Non-git workspace fails gracefully without erroring the whole session.
     let non_git = TempDir::new().expect("non-git");
     assert!(
-        crate::worktree::PreparedWorktree::create(non_git.path(), None)
+        crate::worktree::PreparedWorktree::create(non_git.path(), None, &CancellationToken::new())
             .await
             .is_err()
     );
@@ -800,5 +800,194 @@ async fn worktree_subagent_preserves_subdirectory_workspace_boundary() {
         outs[1].contains("INSIDE_ALLOWED"),
         "worktree subagent must still read files inside its scoped subdirectory: {:?}",
         outs[1]
+    );
+}
+
+#[tokio::test]
+async fn shared_workspace_general_subagents_run_serially_and_skip_session_hooks_and_mcp_duplication()
+ {
+    use oops_proto::{HookDefinition, HookEvent, McpServerConfig};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SerialCheckProvider {
+        parent_step: Mutex<usize>,
+        active_children: Arc<AtomicUsize>,
+        max_concurrent_children: Arc<AtomicUsize>,
+    }
+
+    impl Provider for SerialCheckProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let is_child = request.messages.first().is_some_and(
+                |m| matches!(m, Message::User { content } if content.contains("[Subagent role: general]")),
+            );
+            if is_child {
+                let active = Arc::clone(&self.active_children);
+                let max_conc = Arc::clone(&self.max_concurrent_children);
+                return Box::pin(async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_conc.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta("child done".to_string()))
+                        .await;
+                    Ok(())
+                });
+            }
+
+            let step = {
+                let mut g = self.parent_step.lock().expect("lock");
+                *g += 1;
+                *g
+            };
+            Box::pin(async move {
+                if step == 1 {
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("call-gen-1").expect("id"),
+                            name: "subagent".to_string(),
+                            arguments_json: r#"{"role":"general","prompt":"edit first"}"#
+                                .to_string(),
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("call-gen-2").expect("id"),
+                            name: "subagent".to_string(),
+                            arguments_json: r#"{"role":"general","prompt":"edit second"}"#
+                                .to_string(),
+                        }))
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta("all done".to_string()))
+                        .await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tmp");
+    let ws = tmp.path().join("ws");
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::create_dir_all(&sessions).expect("mkdir sessions");
+
+    let start_log = tmp.path().join("session_start.log");
+    let end_log = tmp.path().join("session_end.log");
+    let mcp_log = tmp.path().join("mcp_spawn.log");
+    let mcp_script = tmp.path().join("count_mcp.sh");
+    std::fs::write(
+        &mcp_script,
+        format!(
+            "#!/usr/bin/env bash\necho spawn >> \"{}\"\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}}}}}}\\n' \"$id\" ;;\n    *'\"method\":\"tools/list\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"tools\":[]}}}}\\n' \"$id\" ;;\n  esac\ndone\n",
+            mcp_log.display()
+        ),
+    )
+    .expect("write mcp script");
+
+    let mut mcp_servers = BTreeMap::new();
+    mcp_servers.insert(
+        "counter".to_string(),
+        McpServerConfig {
+            command: Some("bash".to_string()),
+            args: vec![mcp_script.display().to_string()],
+            timeout_secs: Some(10),
+            ..McpServerConfig::default()
+        },
+    );
+
+    let cfg = Config {
+        hooks: vec![
+            HookDefinition {
+                event: HookEvent::SessionStart,
+                matcher: None,
+                command: format!("echo start >> \"{}\"", start_log.display()),
+                timeout_secs: Some(5),
+            },
+            HookDefinition {
+                event: HookEvent::SessionEnd,
+                matcher: None,
+                command: format!("echo end >> \"{}\"", end_log.display()),
+                timeout_secs: Some(5),
+            },
+        ],
+        mcp_servers,
+        ..Config::default()
+    };
+
+    let active_children = Arc::new(AtomicUsize::new(0));
+    let max_concurrent_children = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(SerialCheckProvider {
+        parent_step: Mutex::new(0),
+        active_children: Arc::clone(&active_children),
+        max_concurrent_children: Arc::clone(&max_concurrent_children),
+    });
+
+    let mut session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws,
+            additional_dirs: Vec::new(),
+            yolo: true,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.clone()),
+            resume_session: None,
+            global_instructions_path: Some(sessions.join("missing.md")),
+        },
+        provider,
+    )
+    .await
+    .expect("start");
+    let _ = session.next_event().await;
+
+    session
+        .send(Command::SubmitPrompt {
+            prompt: "run two general subagents".to_string(),
+        })
+        .await
+        .expect("send");
+    while let Some(ev) = session.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. } | Event::TurnFailed { .. }) {
+            break;
+        }
+    }
+    session.shutdown().await.expect("shutdown");
+
+    assert_eq!(
+        max_concurrent_children.load(Ordering::SeqCst),
+        1,
+        "non-worktree general subagents must execute serially, never concurrently in a read-only batch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&start_log)
+            .expect("start log")
+            .lines()
+            .count(),
+        1,
+        "SessionStart hook must run only for parent session, not child subagents"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&end_log)
+            .expect("end log")
+            .lines()
+            .count(),
+        1,
+        "SessionEnd hook must run only for parent session, not child subagents"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mcp_log)
+            .expect("mcp log")
+            .lines()
+            .count(),
+        1,
+        "MCP servers must connect only for parent session, not per child subagent"
     );
 }

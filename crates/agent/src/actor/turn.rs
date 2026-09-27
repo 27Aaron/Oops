@@ -16,8 +16,12 @@ use crate::llm::{CompletionRequest, Message, ToolCallRequest};
 use crate::permission::PermissionCheck;
 use crate::tools::{self, PendingAction, PreparedCommand, PreparedTool, ToolOutcome};
 
-fn is_read_only_tool(name: &str) -> bool {
-    matches!(name, "read" | "ls" | "glob" | "grep" | "subagent")
+fn is_batchable_tool(call: &ToolCallRequest) -> bool {
+    match call.name.as_str() {
+        "read" | "ls" | "glob" | "grep" => true,
+        "subagent" => crate::subagent::is_isolated_or_readonly_subagent(&call.arguments_json),
+        _ => false,
+    }
 }
 
 fn extract_tool_path_arg(arguments_json: &str) -> Option<String> {
@@ -282,12 +286,9 @@ impl SessionActor {
         }
 
         while let Some(front) = queue.front() {
-            if is_read_only_tool(&front.name) {
+            if is_batchable_tool(front) {
                 let mut batch_calls = Vec::new();
-                while queue
-                    .front()
-                    .is_some_and(|call| is_read_only_tool(&call.name))
-                {
+                while queue.front().is_some_and(is_batchable_tool) {
                     if let Some(call) = queue.pop_front() {
                         batch_calls.push(call);
                     }
@@ -684,10 +685,21 @@ impl SessionActor {
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
                 }
-                PreparedTool::Read(_) | PreparedTool::Search(_) | PreparedTool::Subagent(_) => {
-                    unreachable!(
-                        "non-batchable tools never prepare read, search, or subagent tasks"
-                    )
+                PreparedTool::Read(_) | PreparedTool::Search(_) => {
+                    unreachable!("non-batchable tools never prepare read or search tasks")
+                }
+                PreparedTool::Subagent(sub) => {
+                    let action = PendingAction::Subagent(sub);
+                    match self.admit_action(ctx, call, action, queue).await {
+                        AdmitOutcome::ContinueLoop {
+                            ctx: next_ctx,
+                            remaining,
+                        } => {
+                            ctx = next_ctx;
+                            queue = remaining;
+                        }
+                        AdmitOutcome::Return(outcome) => return outcome,
+                    }
                 }
                 PreparedTool::Mutation(mutation) => {
                     let action = PendingAction::Mutation(mutation);

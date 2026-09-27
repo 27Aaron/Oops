@@ -50,6 +50,26 @@ struct SubagentInput {
     worktree: bool,
 }
 
+/// Returns true if a `subagent` tool call is safe to execute concurrently in a read-only/isolated
+/// batch (either read-only `explore` role, or isolated `general` with `worktree: true`).
+#[must_use]
+pub(crate) fn is_isolated_or_readonly_subagent(arguments_json: &str) -> bool {
+    #[derive(Deserialize)]
+    struct BatchProbe {
+        role: Option<String>,
+        #[serde(default)]
+        worktree: bool,
+    }
+    let Ok(probe) = serde_json::from_str::<BatchProbe>(arguments_json) else {
+        return false;
+    };
+    let is_explore = probe
+        .role
+        .as_deref()
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("explore"));
+    is_explore || probe.worktree
+}
+
 pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
     let input = match serde_json::from_str::<SubagentInput>(arguments_json) {
         Ok(parsed) => parsed,
@@ -173,6 +193,7 @@ pub(crate) async fn execute_subagent(
         match crate::worktree::PreparedWorktree::create(
             &ctx.parent_config.workspace_root,
             ctx.parent_config.sessions_dir.as_deref(),
+            &cancel,
         )
         .await
         {
@@ -273,6 +294,18 @@ pub(crate) async fn execute_subagent(
         .is_err()
     {
         let _ = child_session.shutdown().await;
+        if let Some(wt) = &active_worktree {
+            wt.cleanup().await;
+        }
+        let _ = ctx
+            .event_tx
+            .send(Event::SubagentStatus {
+                child_session_id: child_id.clone(),
+                role: task.role.as_str().to_string(),
+                summary: task.summary.clone(),
+                done: true,
+            })
+            .await;
         return ToolOutcome {
             ok: false,
             output: "subagent failed to accept delegated prompt".to_string(),
@@ -355,7 +388,7 @@ pub(crate) async fn execute_subagent(
     if !final_ok {
         let mut extra = String::new();
         if let Some(wt) = &active_worktree {
-            match wt.inspect_changes().await {
+            match wt.inspect_changes(&CancellationToken::new()).await {
                 Ok(report) if report.has_changes => {
                     extra = format!(
                         "\n(leftover worktree preserved at `{}` on branch `{}` because partial changes exist)",
@@ -395,7 +428,7 @@ pub(crate) async fn execute_subagent(
     };
 
     if let Some(wt) = &active_worktree {
-        match wt.inspect_changes().await {
+        match wt.inspect_changes(&cancel).await {
             Ok(report) if report.has_changes => {
                 body.push_str(&format!(
                     "\n\n[worktree preserved]\nbranch: {}\npath: {}\nstatus:\n{}",
