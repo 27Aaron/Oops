@@ -771,6 +771,101 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
     assert!(app.composer.text().ends_with("@Cargo"));
 }
 
+#[test]
+fn rewind_and_plan_modals_sanitize_scroll_show_footer_hints_and_hide_composer_cursor() {
+    use crate::tui::modals::{PlanApprovalModal, RewindModal};
+    use oops_proto::{CheckpointSummary, TurnId};
+    use ratatui::layout::Position;
+
+    let mut app = AppState::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4".to_string(),
+        Path::new("/tmp/oops-modals"),
+        false,
+    );
+
+    let checkpoints: Vec<CheckpointSummary> = (1..=15)
+        .map(|i| CheckpointSummary {
+            turn_id: TurnId::parse(format!("turn-{i:02}")).expect("turn id"),
+            turn_index: i,
+            prompt_preview: if i == 15 {
+                "\x1b[31mLAST_SELECTED\x1b[0m \x1b]0;spoof\x07".to_string()
+            } else {
+                format!("checkpoint {i}")
+            },
+            modified_files_after: vec!["src/lib.rs".to_string()],
+            had_bash_after: i == 15,
+        })
+        .collect();
+
+    app.rewind_modal = Some(RewindModal {
+        checkpoints,
+        selected: 14, // Last item must scroll into view inside small terminal!
+    });
+
+    let mut term = Terminal::new(TestBackend::new(90, 14)).expect("term");
+    term.set_cursor_position(Position::new(0, 0))
+        .expect("reset cursor");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw rewind modal");
+    let screen = buffer_to_string(term.backend().buffer());
+    assert_eq!(
+        term.get_cursor_position().expect("cursor"),
+        Position::new(0, 0),
+        "composer cursor must stay hidden while RewindModal is open"
+    );
+    assert!(
+        screen.contains("LAST_SELECTED"),
+        "selected bottom checkpoint must scroll into viewport:\n{screen}"
+    );
+    assert!(
+        !screen.contains("\x1b") && !screen.contains("spoof"),
+        "ANSI/OSC sequences in checkpoint preview must be stripped:\n{screen}"
+    );
+    assert!(
+        screen.contains("bash commands executed after this checkpoint"),
+        "bash warning must remain visible:\n{screen}"
+    );
+    assert!(
+        screen.contains("[b] Both") && screen.contains("[f] Files"),
+        "footer must show rewind modal hints:\n{screen}"
+    );
+
+    // PlanApprovalModal must also hide composer cursor and show plan footer hints.
+    app.rewind_modal = None;
+    app.plan_modal = Some(PlanApprovalModal {
+        plan_text: "## Plan\n1. Step one".to_string(),
+        scroll: 0,
+        max_scroll: 0,
+        feedback_mode: false,
+        feedback_input: crate::tui::composer::LineInput::new(512),
+    });
+    term.set_cursor_position(Position::new(0, 0))
+        .expect("reset cursor");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw plan modal");
+    let plan_screen = buffer_to_string(term.backend().buffer());
+    assert_eq!(
+        term.get_cursor_position().expect("cursor"),
+        Position::new(0, 0),
+        "composer cursor must stay hidden while PlanApprovalModal is open"
+    );
+    assert!(
+        plan_screen.contains("[a] Approve (default)") && plan_screen.contains("[e] Approve"),
+        "footer must show plan modal hints:\n{plan_screen}"
+    );
+
+    // Closing modals restores composer cursor placement (proving the cursor check above is non-trivial).
+    app.plan_modal = None;
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw idle");
+    assert_ne!(
+        term.get_cursor_position().expect("cursor"),
+        Position::new(0, 0),
+        "idle composer must position the cursor inside the composer box"
+    );
+}
+
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
     let mut out = String::new();
     for y in 0..buf.area.height {

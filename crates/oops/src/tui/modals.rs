@@ -382,8 +382,31 @@ pub(super) fn render_rewind_modal(frame: &mut Frame, area: Rect, modal: &RewindM
         return;
     }
 
-    let mut lines: Vec<Line<'_>> = Vec::with_capacity(modal.checkpoints.len() + 2);
-    for (idx, cp) in modal.checkpoints.iter().enumerate() {
+    let show_bash_warning = modal
+        .checkpoints
+        .get(modal.selected)
+        .is_some_and(|sel| sel.had_bash_after);
+    let inner_h = inner.height as usize;
+    let reserve_warning = if show_bash_warning && inner_h > 2 {
+        2
+    } else if show_bash_warning && inner_h > 1 {
+        1
+    } else {
+        0
+    };
+    let visible_rows = inner_h.saturating_sub(reserve_warning).max(1);
+    let start = modal
+        .selected
+        .saturating_sub(visible_rows.saturating_sub(1));
+
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(visible_rows + reserve_warning);
+    for (idx, cp) in modal
+        .checkpoints
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_rows)
+    {
         let is_selected = idx == modal.selected;
         let marker = if is_selected { "▶ " } else { "  " };
         let style = if is_selected {
@@ -400,19 +423,20 @@ pub(super) fn render_rewind_modal(frame: &mut Frame, area: Rect, modal: &RewindM
         if cp.had_bash_after {
             suffix.push_str(" [bash ran after!]");
         }
+        let clean_preview = strip_ansi_escapes(&cp.prompt_preview);
         lines.push(Line::from(vec![
             Span::styled(marker, style),
             Span::styled(
-                format!("#{} {} — {}", cp.turn_index, cp.turn_id, cp.prompt_preview),
+                format!("#{} {} — {clean_preview}", cp.turn_index, cp.turn_id),
                 style,
             ),
             Span::styled(suffix, Style::default().fg(Color::DarkGray)),
         ]));
     }
-    if let Some(sel) = modal.checkpoints.get(modal.selected)
-        && sel.had_bash_after
-    {
-        lines.push(Line::from(""));
+    if show_bash_warning && reserve_warning > 0 {
+        if reserve_warning >= 2 {
+            lines.push(Line::from(""));
+        }
         lines.push(Line::from(Span::styled(
             "Warning: bash commands executed after this checkpoint cannot be auto-reverted.",
             Style::default().fg(Color::Red),

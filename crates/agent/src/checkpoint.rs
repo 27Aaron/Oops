@@ -407,9 +407,74 @@ pub(crate) fn compact_preview(raw: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .map(str::trim)
         .unwrap_or("");
-    let mut out: String = single_line.chars().take(MAX_PROMPT_PREVIEW_CHARS).collect();
-    if single_line.chars().count() > MAX_PROMPT_PREVIEW_CHARS {
+    let cleaned = sanitize_preview_controls(single_line);
+    let mut out: String = cleaned.chars().take(MAX_PROMPT_PREVIEW_CHARS).collect();
+    if cleaned.chars().count() > MAX_PROMPT_PREVIEW_CHARS {
         out.push('…');
     }
     out
+}
+
+fn sanitize_preview_controls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if let Some(&next) = chars.peek() {
+                if next == '[' {
+                    let _ = chars.next();
+                    while let Some(&c) = chars.peek() {
+                        let _ = chars.next();
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                } else if next == ']' {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+        if ch == '\u{009b}' {
+            while let Some(&c) = chars.peek() {
+                let _ = chars.next();
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch.is_control() {
+            if matches!(ch, '\t' | '\r' | '\n') {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_preview_strips_ansi_and_control_sequences() {
+        let dirty = "\x1b[31mred\x1b[0m \x1b]0;evil-title\x07\u{009b}2Jhello\tworld\x08";
+        let clean = compact_preview(dirty);
+        assert_eq!(clean, "red hello world");
+        assert!(!clean.chars().any(char::is_control));
+    }
 }

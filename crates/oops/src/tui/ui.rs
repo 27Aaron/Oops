@@ -524,6 +524,8 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
     if app.help_modal.is_none()
         && app.copy_modal.is_none()
         && app.approval_modal.is_none()
+        && app.plan_modal.is_none()
+        && app.rewind_modal.is_none()
         && app.sessions_modal.is_none()
     {
         let vis_row = layout.cursor_row.saturating_sub(scroll_y);
@@ -549,6 +551,10 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
         " [↑/↓/j/k] Select block · [Enter] Copy via OSC 52 · [Esc/q] Close "
     } else if app.approval_modal.is_some() {
         " [a] Allow once · [s] Session · [p] Project · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll "
+    } else if app.plan_modal.is_some() {
+        " [a] Approve (default) · [e] Approve (accept-edits) · [r] Revise · [↑/↓] Scroll · [Esc] Stay in plan "
+    } else if app.rewind_modal.is_some() {
+        " [↑/↓/j/k] Select checkpoint · [b] Both · [f] Files · [c] Chat · [Esc/q] Cancel "
     } else if app.sessions_modal.is_some() {
         " [↑/↓/j/k] Select session · [Enter] Switch · [Esc/q/Ctrl+C] Close "
     } else if app.completion_popup.is_some() {
