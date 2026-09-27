@@ -514,3 +514,54 @@ model = "claude-haiku-4"
         .expect("switch back to openai_chat");
     assert_eq!(cfg.fast_model, None);
 }
+
+#[test]
+fn example_config_parses_and_resolves_both_default_and_uncommented() {
+    let raw = include_str!("../../../../examples/config.toml");
+
+    let active_layer: ConfigLayer = toml::from_str(raw).expect("parse active examples/config.toml");
+    let active = Config::resolve([active_layer]).expect("resolve active examples/config.toml");
+    assert_eq!(active.provider, ProviderKind::OpenaiChat);
+    assert_eq!(active.permission_mode, PermissionMode::Default);
+    assert_eq!(active.timeout_secs, oops_proto::DEFAULT_TIMEOUT_SECS);
+    assert_eq!(active.max_retries, oops_proto::DEFAULT_MAX_RETRIES);
+    assert_eq!(active.max_tool_steps, oops_proto::DEFAULT_MAX_TOOL_STEPS);
+    assert_eq!(
+        active.max_response_bytes,
+        oops_proto::DEFAULT_MAX_RESPONSE_BYTES
+    );
+    assert_eq!(
+        active.bash_timeout_secs,
+        oops_proto::DEFAULT_BASH_TIMEOUT_SECS
+    );
+    assert_eq!(
+        active.bash_max_output_bytes,
+        oops_proto::DEFAULT_BASH_MAX_OUTPUT_BYTES
+    );
+    assert!(!active.sandbox.enabled);
+    assert!(active.hooks.is_empty());
+    assert!(active.mcp_servers.is_empty());
+
+    // Uncomment every `# ` sample setting (preserving `##` prose comments) to keep
+    // all optional sections schema-verified under `deny_unknown_fields`.
+    let uncommented: String = raw
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix("# ") {
+                rest
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let full_layer: ConfigLayer =
+        toml::from_str(&uncommented).expect("parse uncommented examples/config.toml");
+    let full = Config::resolve([full_layer]).expect("resolve uncommented examples/config.toml");
+    assert!(full.model_profiles.contains_key("fast"));
+    assert!(full.model_pricing.contains_key("custom-model"));
+    assert!(full.web_search.is_some());
+    assert_eq!(full.hooks.len(), 1);
+    assert_eq!(full.mcp_servers.len(), 2);
+    assert!(!full.permissions.is_empty());
+}
