@@ -217,7 +217,7 @@ async fn run_cli() -> Result<ExitCode> {
         Some(raw) => Some(Some(ReasoningEffort::parse(raw)?)),
     };
 
-    let (mut config, cli_overrides) = load_config_with_cli_layer(
+    let (mut config, mut cli_overrides) = load_config_with_cli_layer(
         &workspace_root,
         ConfigLayer {
             provider: cli_provider,
@@ -228,6 +228,9 @@ async fn run_cli() -> Result<ExitCode> {
             ..ConfigLayer::default()
         },
     )?;
+    if cli_effort.is_some() {
+        cli_overrides.effort = true;
+    }
     if cli_effort == Some(None) {
         config.switch_reasoning_effort(None);
     }

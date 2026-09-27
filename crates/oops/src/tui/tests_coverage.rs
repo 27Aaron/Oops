@@ -894,3 +894,63 @@ fn custom_slash_command_expands_arguments_completes_and_shows_source_in_help() {
         })]
     );
 }
+
+#[test]
+fn resumed_session_usage_populates_status_and_cost_before_and_after_new_turns() {
+    use oops_proto::TokenUsage;
+
+    let mut app = AppState::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4".to_string(),
+        Path::new("/tmp/oops-resumed-cost"),
+        false,
+    );
+    app.apply_agent_event(Event::SessionUsageRestored {
+        session_usage: TokenUsage {
+            input_tokens: 2_000,
+            output_tokens: 500,
+            cache_read_tokens: 1_000,
+            cache_write_tokens: 200,
+        },
+    });
+    assert_eq!(app.session_usage.input_tokens, 2_000);
+
+    assert!(app.dispatch_prompt("/cost".to_string()).is_empty());
+    let Some(TranscriptItem::Notice(cost_before)) = app.transcript.last() else {
+        panic!("expected cost notice");
+    };
+    assert!(
+        cost_before.contains("2000 in / 500 out"),
+        "resumed /cost must show restored session usage: {cost_before}"
+    );
+
+    // After a new turn streams usage, /cost shows both live per-model usage and resumed prior delta.
+    let turn = TurnId::parse("turn-live").expect("turn");
+    app.apply_agent_event(Event::UsageUpdated {
+        turn_id: turn,
+        step_usage: TokenUsage {
+            input_tokens: 300,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        session_usage: TokenUsage {
+            input_tokens: 2_300,
+            output_tokens: 550,
+            cache_read_tokens: 1_000,
+            cache_write_tokens: 200,
+        },
+    });
+    assert!(app.dispatch_prompt("/cost".to_string()).is_empty());
+    let Some(TranscriptItem::Notice(cost_after)) = app.transcript.last() else {
+        panic!("expected cost notice");
+    };
+    assert!(
+        cost_after.contains("(resumed prior turns)"),
+        "breakdown must account for prior resumed turns: {cost_after}"
+    );
+    assert!(
+        cost_after.contains("2300 in / 550 out"),
+        "total must reflect cumulative session usage: {cost_after}"
+    );
+}

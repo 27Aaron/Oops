@@ -480,13 +480,11 @@ impl Config {
             .unwrap_or_else(|| default_provider_profile(active_provider));
         resolved.base_url = active_profile.base_url;
         resolved.model = active_profile.model;
-        resolved.fast_model = active_profile.fast_model.or_else(|| {
-            resolved
-                .model_profiles
-                .get("fast")
-                .filter(|p| p.provider.is_none() || p.provider == Some(active_provider))
-                .map(|p| p.model.clone())
-        });
+        resolved.fast_model = resolve_fast_model(
+            active_provider,
+            active_profile.fast_model,
+            &resolved.model_profiles,
+        );
         resolved.api_key = active_profile.api_key;
         resolved.reasoning_effort = active_profile.reasoning_effort;
 
@@ -537,7 +535,8 @@ impl Config {
             Some(m) => m,
             None => profile.model,
         };
-        next.fast_model = profile.fast_model;
+        let profile_fast_model = profile.fast_model.clone();
+        next.fast_model = resolve_fast_model(provider, profile.fast_model, &next.model_profiles);
         next.api_key = profile.api_key;
         next.reasoning_effort = profile.reasoning_effort;
         next.validate()?;
@@ -546,7 +545,7 @@ impl Config {
             ResolvedProviderProfile {
                 base_url: next.base_url.clone(),
                 model: next.model.clone(),
-                fast_model: next.fast_model.clone(),
+                fast_model: profile_fast_model,
                 api_key: next.api_key.clone(),
                 reasoning_effort: next.reasoning_effort,
             },
@@ -656,6 +655,19 @@ fn validate_and_normalize_profile(
     }
     *model = trimmed_model.to_string();
     Ok(())
+}
+
+fn resolve_fast_model(
+    provider: ProviderKind,
+    profile_fast_model: Option<String>,
+    model_profiles: &BTreeMap<String, ResolvedModelProfile>,
+) -> Option<String> {
+    profile_fast_model.or_else(|| {
+        model_profiles
+            .get("fast")
+            .filter(|p| p.provider.is_none() || p.provider == Some(provider))
+            .map(|p| p.model.clone())
+    })
 }
 
 #[cfg(test)]

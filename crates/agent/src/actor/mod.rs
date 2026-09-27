@@ -219,6 +219,16 @@ impl SessionActor {
         {
             return;
         }
+        if self.nesting_depth == 0
+            && !self.session_usage.is_empty()
+            && !self
+                .emit(Event::SessionUsageRestored {
+                    session_usage: self.session_usage,
+                })
+                .await
+        {
+            return;
+        }
 
         let mut active_work: Option<ActiveWork> = None;
 

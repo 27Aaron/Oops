@@ -172,6 +172,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
             cli_overrides: CliOverrides {
                 provider: true,
                 model: true,
+                effort: false,
             },
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: Some(session_id.clone()),
@@ -236,6 +237,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
             cli_overrides: CliOverrides {
                 provider: true,
                 model: false,
+                effort: false,
             },
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: Some(session_id.clone()),
@@ -287,6 +289,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
             cli_overrides: CliOverrides {
                 provider: true,
                 model: false,
+                effort: false,
             },
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: Some(session_id.clone()),
@@ -350,6 +353,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
             cli_overrides: CliOverrides {
                 provider: false,
                 model: true,
+                effort: false,
             },
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: Some(session_id),
@@ -468,6 +472,7 @@ async fn resume_propagates_invalid_saved_config_changed_errors_instead_of_swallo
             cli_overrides: CliOverrides {
                 provider: true,
                 model: true,
+                effort: false,
             },
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: Some(bad_id),
@@ -498,6 +503,7 @@ fn load_config_with_cli_provenance_records_explicit_cli_flags() {
         CliOverrides {
             provider: true,
             model: true,
+            effort: false,
         }
     );
 
@@ -505,4 +511,147 @@ fn load_config_with_cli_provenance_records_explicit_cli_flags() {
         load_config_with_cli_provenance(None, ws.path(), |_| None, None, None)
             .expect("load without overrides");
     assert_eq!(none_overrides, CliOverrides::default());
+}
+
+#[tokio::test]
+async fn resume_respects_cli_effort_override_and_emits_restored_session_usage() {
+    use oops_proto::{ReasoningEffort, TokenUsage};
+
+    struct UsageRecordingProvider {
+        seen: Mutex<Vec<CompletionRequest>>,
+        usage: Option<TokenUsage>,
+    }
+
+    impl Provider for UsageRecordingProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            self.seen.lock().expect("lock").push(request);
+            let usage = self.usage;
+            Box::pin(async move {
+                if let Some(u) = usage {
+                    let _ = tx.send(ProviderEvent::Usage(u)).await;
+                }
+                let _ = tx.send(ProviderEvent::TextDelta("ok".to_string())).await;
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let p1 = Arc::new(UsageRecordingProvider {
+        seen: Mutex::new(Vec::new()),
+        usage: Some(TokenUsage {
+            input_tokens: 1200,
+            output_tokens: 300,
+            cache_read_tokens: 400,
+            cache_write_tokens: 100,
+        }),
+    });
+
+    let mut s1 = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::clone(&p1) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start s1");
+    let session_id = s1.session_id().clone();
+    let _ = s1.next_event().await;
+
+    s1.send(Command::SwitchReasoningEffort {
+        effort: Some(ReasoningEffort::High),
+    })
+    .await
+    .expect("switch effort");
+    let _ = s1.next_event().await;
+
+    s1.send(Command::SubmitPrompt {
+        prompt: "turn 1".to_string(),
+    })
+    .await
+    .expect("send");
+    while let Some(ev) = s1.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    s1.shutdown().await.expect("shutdown s1");
+
+    // Resume with explicit CLI `--effort off` -> must override journaled `High` effort
+    // AND emit `Event::SessionUsageRestored` with the recorded session usage.
+    let p2 = Arc::new(UsageRecordingProvider {
+        seen: Mutex::new(Vec::new()),
+        usage: None,
+    });
+    let mut cfg = Config::default();
+    cfg.switch_reasoning_effort(None);
+    let mut s2 = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: cfg,
+            cli_overrides: CliOverrides {
+                provider: false,
+                model: false,
+                effort: true,
+            },
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: Some(session_id),
+            global_instructions_path: None,
+        },
+        Arc::clone(&p2) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("resume s2");
+
+    let mut restored_usage = None;
+    let mut saw_config_updated = false;
+    s2.send(Command::SubmitPrompt {
+        prompt: "turn 2".to_string(),
+    })
+    .await
+    .expect("send 2");
+    while let Some(ev) = s2.next_event().await {
+        match ev {
+            Event::SessionUsageRestored { session_usage } => restored_usage = Some(session_usage),
+            Event::ConfigUpdated { .. } => saw_config_updated = true,
+            Event::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    s2.shutdown().await.expect("shutdown s2");
+
+    assert!(
+        !saw_config_updated,
+        "explicit CLI --effort override must not be overwritten by journal ReasoningEffortChanged"
+    );
+    assert_eq!(
+        p2.seen.lock().expect("lock")[0].reasoning_effort,
+        None,
+        "explicit CLI --effort off must stay None"
+    );
+    assert_eq!(
+        restored_usage,
+        Some(TokenUsage {
+            input_tokens: 1200,
+            output_tokens: 300,
+            cache_read_tokens: 400,
+            cache_write_tokens: 100,
+        }),
+        "resuming a session with prior usage must emit SessionUsageRestored"
+    );
 }

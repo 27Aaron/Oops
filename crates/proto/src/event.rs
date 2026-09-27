@@ -157,6 +157,10 @@ pub enum Event {
     SessionHistory {
         items: Vec<HistoryItem>,
     },
+    /// Emitted during session resume when the journal contains previously recorded token usage.
+    SessionUsageRestored {
+        session_usage: TokenUsage,
+    },
     TurnStarted {
         turn_id: TurnId,
     },

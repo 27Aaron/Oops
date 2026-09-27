@@ -140,7 +140,15 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
             u.cache_write_tokens
         ));
     } else {
+        let mut accounted_in = 0u64;
+        let mut accounted_out = 0u64;
+        let mut accounted_cache_read = 0u64;
+        let mut accounted_cache_write = 0u64;
         for ((provider, model), usage) in &app.per_model_usage {
+            accounted_in = accounted_in.saturating_add(usage.input_tokens);
+            accounted_out = accounted_out.saturating_add(usage.output_tokens);
+            accounted_cache_read = accounted_cache_read.saturating_add(usage.cache_read_tokens);
+            accounted_cache_write = accounted_cache_write.saturating_add(usage.cache_write_tokens);
             let cost_str = match lookup_model_pricing(model, &app.model_pricing) {
                 Some(p) => {
                     let usd = p.estimate_cost_usd(*usage);
@@ -162,6 +170,31 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
                 usage.cache_read_tokens,
                 usage.cache_write_tokens,
                 hit
+            ));
+        }
+        let prior = oops_proto::TokenUsage {
+            input_tokens: app.session_usage.input_tokens.saturating_sub(accounted_in),
+            output_tokens: app
+                .session_usage
+                .output_tokens
+                .saturating_sub(accounted_out),
+            cache_read_tokens: app
+                .session_usage
+                .cache_read_tokens
+                .saturating_sub(accounted_cache_read),
+            cache_write_tokens: app
+                .session_usage
+                .cache_write_tokens
+                .saturating_sub(accounted_cache_write),
+        };
+        if !prior.is_empty() {
+            any_unpriced = true;
+            lines.push(format!(
+                "  (resumed prior turns) — {} in / {} out (cache read: {}, write: {}) | est. n/a",
+                prior.input_tokens,
+                prior.output_tokens,
+                prior.cache_read_tokens,
+                prior.cache_write_tokens
             ));
         }
     }

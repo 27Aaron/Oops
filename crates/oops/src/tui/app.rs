@@ -391,6 +391,9 @@ impl AppState {
             Event::SessionStarted { session_id } => {
                 self.session_id = Some(session_id);
             }
+            Event::SessionUsageRestored { session_usage } => {
+                self.session_usage = session_usage;
+            }
             Event::SessionHistory { items } => {
                 for item in items {
                     match item {

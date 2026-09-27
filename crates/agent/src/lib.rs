@@ -236,6 +236,7 @@ impl AgentRuntime {
                     }
                 }
                 if let Some(saved_effort) = replay.last_reasoning_effort
+                    && !config.cli_overrides.effort
                     && (!config.cli_overrides.provider
                         || replay.active_provider == Some(config.config.provider))
                 {

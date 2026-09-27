@@ -213,7 +213,8 @@ async fn run_headless_loop(
                             OutputFormat::StreamJson => {}
                         }
                     }
-                    Event::UsageUpdated { session_usage, .. } => {
+                    Event::UsageUpdated { session_usage, .. }
+                    | Event::SessionUsageRestored { session_usage } => {
                         usage = session_usage;
                     }
                     Event::RetryScheduled {
