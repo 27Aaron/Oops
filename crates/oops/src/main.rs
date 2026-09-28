@@ -3,7 +3,7 @@ mod cli_tests;
 mod headless;
 mod tui;
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use oops_agent::{
-    SessionConfig, SessionSummary, default_global_instructions_path, default_sessions_dir,
-    delete_session, fork_session, inspect_session, latest_session_for_workspace, list_sessions,
-    load_config_with_cli_layer,
+    EffortOverride, LoadedConfig, SessionConfig, SessionSummary, default_global_instructions_path,
+    default_sessions_dir, delete_session, fork_session, inspect_session,
+    latest_session_for_workspace, list_sessions, load_config,
 };
 use oops_proto::{ConfigLayer, PermissionMode, ProviderKind, ReasoningEffort, SessionId};
 
@@ -210,30 +210,27 @@ async fn run_cli() -> Result<ExitCode> {
     };
 
     let cli_effort = match cli.effort.as_deref() {
-        None => None,
+        None => EffortOverride::Unchanged,
         Some(raw) if matches!(raw.trim().to_ascii_lowercase().as_str(), "off" | "none") => {
-            Some(None)
+            EffortOverride::Off
         }
-        Some(raw) => Some(Some(ReasoningEffort::parse(raw)?)),
+        Some(raw) => EffortOverride::Set(ReasoningEffort::parse(raw)?),
     };
 
-    let (mut config, mut cli_overrides) = load_config_with_cli_layer(
+    let LoadedConfig {
+        mut config,
+        cli_overrides,
+    } = load_config(
         &workspace_root,
         ConfigLayer {
             provider: cli_provider,
             model: cli.model,
             max_tool_steps: cli.max_turns,
-            reasoning_effort: cli_effort.flatten(),
             permission_mode: cli_permission_mode,
             ..ConfigLayer::default()
         },
+        cli_effort,
     )?;
-    if cli_effort.is_some() {
-        cli_overrides.effort = true;
-    }
-    if cli_effort == Some(None) {
-        config.switch_reasoning_effort(None);
-    }
 
     let headless_prompt = match cli.command {
         Some(CliCommand::Run { prompt }) => Some(prompt),
@@ -289,14 +286,39 @@ fn apply_project_trust_gate(
     trust_flag: bool,
     is_headless: bool,
 ) -> Result<()> {
+    let trust_file = oops_agent::trust::default_trust_store_path();
+    let is_interactive = !is_headless && io::stdin().is_terminal();
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut stderr = io::stderr();
+    apply_project_trust_gate_with(
+        workspace_root,
+        config,
+        trust_file.as_deref(),
+        trust_flag,
+        is_interactive,
+        &mut input,
+        &mut stderr,
+    )
+}
+
+fn apply_project_trust_gate_with(
+    workspace_root: &std::path::Path,
+    config: &mut oops_proto::Config,
+    trust_file: Option<&Path>,
+    trust_flag: bool,
+    is_interactive: bool,
+    input: &mut dyn BufRead,
+    err_out: &mut dyn Write,
+) -> Result<()> {
     use oops_agent::trust::{
-        TrustStatus, UntrustedReason, default_trust_store_path, evaluate_workspace_trust,
-        format_declaration_preview, record_workspace_trust,
+        TrustStatus, UntrustedReason, evaluate_workspace_trust, format_declaration_preview,
+        inspect_project_extensions, record_workspace_trust,
         strip_untrusted_project_extensions_restoring_user,
     };
 
-    let Some(trust_file) = default_trust_store_path() else {
-        if let Some(decl) = oops_agent::trust::inspect_project_extensions(workspace_root)?
+    let Some(trust_file) = trust_file else {
+        if let Some(decl) = inspect_project_extensions(workspace_root)?
             && !trust_flag
         {
             strip_untrusted_project_extensions_restoring_user(config, &decl);
@@ -304,7 +326,7 @@ fn apply_project_trust_gate(
         return Ok(());
     };
 
-    let status = evaluate_workspace_trust(&trust_file, workspace_root)?;
+    let status = evaluate_workspace_trust(trust_file, workspace_root)?;
     let TrustStatus::Untrusted {
         declaration,
         reason,
@@ -314,12 +336,13 @@ fn apply_project_trust_gate(
     };
 
     if trust_flag {
-        record_workspace_trust(&trust_file, workspace_root, &declaration.fingerprint)?;
+        record_workspace_trust(trust_file, workspace_root, &declaration.fingerprint)?;
         return Ok(());
     }
 
-    if is_headless || !io::stdin().is_terminal() {
-        eprintln!(
+    if !is_interactive {
+        let _ = writeln!(
+            err_out,
             "oops: project `.oops/config.toml` declares untrusted hooks, MCP servers, or elevated permissions; disabling them in non-interactive mode (pass `--trust-project` to allow)."
         );
         strip_untrusted_project_extensions_restoring_user(config, &declaration);
@@ -332,19 +355,26 @@ fn apply_project_trust_gate(
             "Project-level executable extensions changed since last approval:"
         }
     };
-    eprintln!(
+    let _ = writeln!(
+        err_out,
         "\n{reason_msg}\n{}\n",
         format_declaration_preview(&declaration)
     );
-    eprint!("Trust these project extensions and save to ~/.oops/trust.toml? [y/N]: ");
-    let _ = io::stderr().flush();
+    let _ = write!(
+        err_out,
+        "Trust these project extensions and save to ~/.oops/trust.toml? [y/N]: "
+    );
+    let _ = err_out.flush();
 
     let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
+    let _ = input.read_line(&mut line);
     if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        record_workspace_trust(&trust_file, workspace_root, &declaration.fingerprint)?;
+        record_workspace_trust(trust_file, workspace_root, &declaration.fingerprint)?;
     } else {
-        eprintln!("oops: project extensions disabled for this session.");
+        let _ = writeln!(
+            err_out,
+            "oops: project extensions disabled for this session."
+        );
         strip_untrusted_project_extensions_restoring_user(config, &declaration);
     }
     Ok(())

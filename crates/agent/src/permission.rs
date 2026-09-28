@@ -758,7 +758,15 @@ mod tests {
             .await
             .expect("persist rule 2");
 
-        let cfg = crate::load_config_with(None, ws.path(), |_| None).expect("reload config");
+        let cfg = crate::load_config_with(
+            None,
+            ws.path(),
+            |_| None,
+            oops_proto::ConfigLayer::default(),
+            crate::EffortOverride::Unchanged,
+        )
+        .expect("reload config")
+        .config;
         assert_eq!(
             cfg.permissions.allow,
             vec![

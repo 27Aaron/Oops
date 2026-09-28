@@ -859,3 +859,110 @@ async fn headless_non_interactive_denies_write_without_hanging_and_leaves_worksp
     let err_out = String::from_utf8(stderr).expect("utf8 stderr");
     assert!(err_out.contains("non-interactive stdin; denying"));
 }
+
+#[test]
+fn apply_project_trust_gate_handles_flag_interactive_and_fail_closed_paths() {
+    use std::io::Cursor;
+
+    let base = std::env::temp_dir().join(format!(
+        "oops-trust-gate-{}",
+        oops_proto::SessionId::generate()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("repo");
+    let trust_file = base.join("trust.toml");
+    std::fs::create_dir_all(ws.join(".oops")).expect("mkdir .oops");
+    std::fs::write(
+        ws.join(".oops/config.toml"),
+        r#"
+permission_mode = "accept-edits"
+[[hooks]]
+event = "PreToolUse"
+command = "echo hook"
+"#,
+    )
+    .expect("write repo config");
+
+    let base_cfg = oops_agent::load_config_with(
+        None,
+        &ws,
+        |_| None,
+        oops_proto::ConfigLayer::default(),
+        oops_agent::EffortOverride::Unchanged,
+    )
+    .expect("load config")
+    .config;
+    assert_eq!(base_cfg.hooks.len(), 1);
+    assert_eq!(base_cfg.permission_mode, PermissionMode::AcceptEdits);
+
+    // 1. Non-interactive without --trust-project fails closed and strips untrusted extensions.
+    let mut cfg_non_int = base_cfg.clone();
+    let mut err_buf = Vec::new();
+    apply_project_trust_gate_with(
+        &ws,
+        &mut cfg_non_int,
+        Some(&trust_file),
+        false,
+        false,
+        &mut Cursor::new(b""),
+        &mut err_buf,
+    )
+    .expect("non-interactive gate");
+    assert!(cfg_non_int.hooks.is_empty());
+    assert_eq!(cfg_non_int.permission_mode, PermissionMode::Default);
+    assert!(
+        String::from_utf8(err_buf)
+            .expect("utf8")
+            .contains("non-interactive mode")
+    );
+
+    // 2. Interactive decline strips untrusted extensions and does not persist trust.
+    let mut cfg_decline = base_cfg.clone();
+    let mut err_buf = Vec::new();
+    apply_project_trust_gate_with(
+        &ws,
+        &mut cfg_decline,
+        Some(&trust_file),
+        false,
+        true,
+        &mut Cursor::new(b"n\n"),
+        &mut err_buf,
+    )
+    .expect("interactive decline");
+    assert!(cfg_decline.hooks.is_empty());
+    assert!(!trust_file.exists());
+
+    // 3. Interactive accept keeps extensions and persists trust.
+    let mut cfg_accept = base_cfg.clone();
+    let mut err_buf = Vec::new();
+    apply_project_trust_gate_with(
+        &ws,
+        &mut cfg_accept,
+        Some(&trust_file),
+        false,
+        true,
+        &mut Cursor::new(b"y\n"),
+        &mut err_buf,
+    )
+    .expect("interactive accept");
+    assert_eq!(cfg_accept.hooks.len(), 1);
+    assert!(trust_file.exists());
+
+    // 4. --trust-project persists trust without prompting on a fresh trust file.
+    let fresh_trust = base.join("trust_flag.toml");
+    let mut cfg_flag = base_cfg;
+    let mut err_buf = Vec::new();
+    apply_project_trust_gate_with(
+        &ws,
+        &mut cfg_flag,
+        Some(&fresh_trust),
+        true,
+        false,
+        &mut Cursor::new(b""),
+        &mut err_buf,
+    )
+    .expect("trust flag");
+    assert_eq!(cfg_flag.hooks.len(), 1);
+    assert!(fresh_trust.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}

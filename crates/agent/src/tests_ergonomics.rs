@@ -327,8 +327,15 @@ async fn max_tool_steps_is_configurable_validated_and_enforced() {
     let sessions = TempDir::new().expect("sessions");
 
     let env = HashMap::from([("OOPS_MAX_TOOL_STEPS", "4")]);
-    let cfg = load_config_with(None, ws.path(), |k| env.get(k).map(|v| (*v).to_string()))
-        .expect("load config");
+    let cfg = load_config_with(
+        None,
+        ws.path(),
+        |k| env.get(k).map(|v| (*v).to_string()),
+        ConfigLayer::default(),
+        crate::EffortOverride::Unchanged,
+    )
+    .expect("load config")
+    .config;
     assert_eq!(cfg.max_tool_steps, 4);
 
     let zero_err = Config::resolve([ConfigLayer {
@@ -356,9 +363,13 @@ async fn max_tool_steps_is_configurable_validated_and_enforced() {
     ));
 
     let bad_env = HashMap::from([("OOPS_MAX_TOOL_STEPS", "not-a-number")]);
-    let err = load_config_with(None, ws.path(), |k| {
-        bad_env.get(k).map(|v| (*v).to_string())
-    })
+    let err = load_config_with(
+        None,
+        ws.path(),
+        |k| bad_env.get(k).map(|v| (*v).to_string()),
+        ConfigLayer::default(),
+        crate::EffortOverride::Unchanged,
+    )
     .unwrap_err();
     assert!(matches!(
         err,
@@ -520,7 +531,10 @@ async fn allow_project_persists_rule_for_next_session_and_mode_switch_preserves_
         }
     }
     assert!(saw_approval);
-    assert!(saw_rules_updated, "AllowProject must emit PermissionRulesUpdated");
+    assert!(
+        saw_rules_updated,
+        "AllowProject must emit PermissionRulesUpdated"
+    );
     assert_eq!(
         std::fs::read_to_string(ws.path().join("notes.txt")).expect("read notes"),
         "persisted\n"
@@ -570,7 +584,15 @@ async fn allow_project_persists_rule_for_next_session_and_mode_switch_preserves_
     }
 
     // Session 2: freshly loads `.oops/config.toml` -> `write(notes.txt)` auto-executes without approval!
-    let reloaded = load_config_with(None, ws.path(), |_| None).expect("reload repo config");
+    let reloaded = load_config_with(
+        None,
+        ws.path(),
+        |_| None,
+        ConfigLayer::default(),
+        crate::EffortOverride::Unchanged,
+    )
+    .expect("reload repo config")
+    .config;
     assert!(
         reloaded
             .permissions
@@ -878,7 +900,15 @@ async fn add_permission_rule_command_updates_live_session_and_rejects_when_busy(
     handle.shutdown().await.expect("shutdown");
 
     // Verify all three rules persisted to `.oops/config.toml`.
-    let persisted = load_config_with(None, ws.path(), |_| None).expect("reload persisted");
+    let persisted = load_config_with(
+        None,
+        ws.path(),
+        |_| None,
+        ConfigLayer::default(),
+        crate::EffortOverride::Unchanged,
+    )
+    .expect("reload persisted")
+    .config;
     assert!(
         persisted
             .permissions

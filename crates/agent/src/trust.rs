@@ -361,15 +361,6 @@ fn sanitize_terminal_text(raw: &str) -> String {
     out
 }
 
-/// Computes a deterministic SHA-256 hex digest over the canonicalized project extensions.
-#[must_use]
-pub fn compute_extensions_fingerprint(
-    hooks: &[HookDefinition],
-    mcp_servers: &BTreeMap<String, McpServerConfig>,
-) -> String {
-    compute_trust_fingerprint(hooks, mcp_servers, None, &[])
-}
-
 fn compute_trust_fingerprint(
     hooks: &[HookDefinition],
     mcp_servers: &BTreeMap<String, McpServerConfig>,
@@ -565,7 +556,13 @@ args = ["server.js"]
         assert!(preview.contains("docs [stdio]: node server.js"));
 
         // Fail-closed stripping removes untrusted project extensions from resolved Config
-        let mut cfg = crate::load_config(ws.path()).expect("load config");
+        let mut cfg = crate::load_config(
+            ws.path(),
+            oops_proto::ConfigLayer::default(),
+            crate::EffortOverride::Unchanged,
+        )
+        .expect("load config")
+        .config;
         assert!(!cfg.hooks.is_empty());
         assert!(cfg.mcp_servers.contains_key("docs"));
         strip_untrusted_project_extensions(&mut cfg, &declaration);
@@ -617,8 +614,14 @@ args = ["server.js"]
         )
         .expect("write");
 
-        let err = crate::load_config_with(None, ws.path(), |_| None)
-            .expect_err("whitespace-padded MCP server name must be rejected");
+        let err = crate::load_config_with(
+            None,
+            ws.path(),
+            |_| None,
+            oops_proto::ConfigLayer::default(),
+            crate::EffortOverride::Unchanged,
+        )
+        .expect_err("whitespace-padded MCP server name must be rejected");
         assert!(err.to_string().contains("mcp_servers"));
 
         let mut cfg = Config::default();
@@ -736,7 +739,15 @@ args = ["server.js"]
         )
         .expect("write");
 
-        let cfg = crate::load_config_with(None, ws.path(), |_| None).expect("load");
+        let cfg = crate::load_config_with(
+            None,
+            ws.path(),
+            |_| None,
+            oops_proto::ConfigLayer::default(),
+            crate::EffortOverride::Unchanged,
+        )
+        .expect("load")
+        .config;
         assert_eq!(cfg.hooks.len(), 1);
         let mut handle = AgentRuntime::start_session_with_provider(
             SessionConfig {
@@ -794,7 +805,15 @@ args = ["server.js"]
         );
         assert_eq!(declaration.permission_allow, vec!["*", "bash"]);
 
-        let mut cfg = crate::load_config_with(None, ws.path(), |_| None).expect("load");
+        let mut cfg = crate::load_config_with(
+            None,
+            ws.path(),
+            |_| None,
+            oops_proto::ConfigLayer::default(),
+            crate::EffortOverride::Unchanged,
+        )
+        .expect("load")
+        .config;
         assert_eq!(cfg.permission_mode, PermissionMode::AcceptEdits);
         assert_eq!(cfg.permissions.allow, vec!["*", "bash"]);
 

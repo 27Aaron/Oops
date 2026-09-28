@@ -19,91 +19,53 @@ pub struct CliOverrides {
     pub effort: bool,
 }
 
-/// Precedence: defaults -> XDG user config -> `~/.oops/config.toml` -> `<workspace>/.oops/config.toml` -> env vars.
-pub fn load_config(workspace_root: &Path) -> Result<Config, AgentError> {
-    load_config_with_overrides(workspace_root, None, None)
+/// Tri-state CLI override for reasoning effort so `--effort off` beats journaled effort on resume.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum EffortOverride {
+    #[default]
+    Unchanged,
+    Off,
+    Set(ReasoningEffort),
 }
 
-/// Same as [`load_config`], with CLI `--provider` and `--model` at highest precedence.
-pub fn load_config_with_overrides(
+/// Resolved configuration paired with explicit CLI override provenance.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub cli_overrides: CliOverrides,
+}
+
+/// Loads layered configuration (`defaults -> XDG -> ~/.oops -> <workspace>/.oops -> env -> CLI`)
+/// and returns explicit [`CliOverrides`] provenance for session resume precedence.
+pub fn load_config(
     workspace_root: &Path,
-    cli_provider: Option<ProviderKind>,
-    cli_model: Option<String>,
-) -> Result<Config, AgentError> {
+    cli_layer: ConfigLayer,
+    effort_override: EffortOverride,
+) -> Result<LoadedConfig, AgentError> {
     let user_config_paths = resolve_user_config_paths(|key| std::env::var(key).ok());
     load_config_with_user_paths(
         &user_config_paths,
         workspace_root,
         |key| std::env::var(key).ok(),
-        ConfigLayer {
-            provider: cli_provider,
-            model: cli_model,
-            ..ConfigLayer::default()
-        },
-    )
-}
-
-/// Same as [`load_config_with_overrides`], also returning explicit [`CliOverrides`] provenance.
-pub fn load_config_with_override_provenance(
-    workspace_root: &Path,
-    cli_provider: Option<ProviderKind>,
-    cli_model: Option<String>,
-) -> Result<(Config, CliOverrides), AgentError> {
-    load_config_with_cli_layer(
-        workspace_root,
-        ConfigLayer {
-            provider: cli_provider,
-            model: cli_model,
-            ..ConfigLayer::default()
-        },
-    )
-}
-
-/// Loads layered config with an explicit highest-precedence CLI [`ConfigLayer`]
-/// and returns [`CliOverrides`] provenance for resume handling.
-pub fn load_config_with_cli_layer(
-    workspace_root: &Path,
-    cli_layer: ConfigLayer,
-) -> Result<(Config, CliOverrides), AgentError> {
-    let user_config_paths = resolve_user_config_paths(|key| std::env::var(key).ok());
-    let overrides = CliOverrides {
-        provider: cli_layer.provider.is_some(),
-        model: cli_layer.model.is_some(),
-        effort: cli_layer.reasoning_effort.is_some(),
-    };
-    let config = load_config_with_user_paths(
-        &user_config_paths,
-        workspace_root,
-        |key| std::env::var(key).ok(),
         cli_layer,
-    )?;
-    Ok((config, overrides))
+        effort_override,
+    )
 }
 
-#[cfg(test)]
-pub(crate) fn load_config_with_cli_provenance(
-    user_config_path: Option<&Path>,
-    workspace_root: &Path,
-    env_get: impl Fn(&str) -> Option<String>,
-    cli_provider: Option<ProviderKind>,
-    cli_model: Option<String>,
-) -> Result<(Config, CliOverrides), AgentError> {
-    let overrides = CliOverrides {
-        provider: cli_provider.is_some(),
-        model: cli_model.is_some(),
-        effort: false,
-    };
-    let config = load_config_with_cli(
-        user_config_path,
-        workspace_root,
-        env_get,
-        ConfigLayer {
-            provider: cli_provider,
-            model: cli_model,
-            ..ConfigLayer::default()
-        },
-    )?;
-    Ok((config, overrides))
+/// Lists existing configuration files that contribute to layered config resolution, in precedence order.
+#[must_use]
+pub fn active_config_paths(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = resolve_user_config_paths(|key| std::env::var(key).ok())
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect();
+    let repo_cfg = workspace_root.join(".oops").join("config.toml");
+    if repo_cfg.is_file()
+        && crate::workspace::verify_contained_existing_file(workspace_root, &repo_cfg).is_ok()
+    {
+        paths.push(repo_cfg);
+    }
+    paths
 }
 
 fn resolve_user_config_paths(env_get: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
@@ -129,40 +91,47 @@ fn resolve_user_config_paths(env_get: impl Fn(&str) -> Option<String>) -> Vec<Pa
     paths
 }
 
-/// [`load_config`] with explicit user config path and env lookup.
+/// [`load_config`] with explicit user config path and env lookup (isolated from process env).
 pub fn load_config_with(
     user_config_path: Option<&Path>,
     workspace_root: &Path,
     env_get: impl Fn(&str) -> Option<String>,
-) -> Result<Config, AgentError> {
-    load_config_with_cli(
-        user_config_path,
-        workspace_root,
-        env_get,
-        ConfigLayer::default(),
-    )
-}
-
-/// [`load_config`] with explicit user config path, env lookup, and highest-precedence CLI layer.
-pub fn load_config_with_cli(
-    user_config_path: Option<&Path>,
-    workspace_root: &Path,
-    env_get: impl Fn(&str) -> Option<String>,
     cli_layer: ConfigLayer,
-) -> Result<Config, AgentError> {
+    effort_override: EffortOverride,
+) -> Result<LoadedConfig, AgentError> {
     let user_paths: Vec<PathBuf> = user_config_path
         .map(Path::to_path_buf)
         .into_iter()
         .collect();
-    load_config_with_user_paths(&user_paths, workspace_root, env_get, cli_layer)
+    load_config_with_user_paths(
+        &user_paths,
+        workspace_root,
+        env_get,
+        cli_layer,
+        effort_override,
+    )
 }
 
 fn load_config_with_user_paths(
     user_config_paths: &[PathBuf],
     workspace_root: &Path,
     env_get: impl Fn(&str) -> Option<String>,
-    cli_layer: ConfigLayer,
-) -> Result<Config, AgentError> {
+    mut cli_layer: ConfigLayer,
+    effort_override: EffortOverride,
+) -> Result<LoadedConfig, AgentError> {
+    match effort_override {
+        EffortOverride::Unchanged => {}
+        EffortOverride::Off => cli_layer.reasoning_effort = None,
+        EffortOverride::Set(level) => cli_layer.reasoning_effort = Some(level),
+    }
+
+    let cli_overrides = CliOverrides {
+        provider: cli_layer.provider.is_some(),
+        model: cli_layer.model.is_some(),
+        effort: !matches!(effort_override, EffortOverride::Unchanged)
+            || cli_layer.reasoning_effort.is_some(),
+    };
+
     let mut layers = Vec::with_capacity(user_config_paths.len() + 3);
 
     for path in user_config_paths {
@@ -180,7 +149,14 @@ fn load_config_with_user_paths(
 
     layers.push(read_env_layer(env_get)?);
     layers.push(cli_layer);
-    Ok(Config::resolve(layers)?)
+    let mut config = Config::resolve(layers)?;
+    if matches!(effort_override, EffortOverride::Off) {
+        config.switch_reasoning_effort(None);
+    }
+    Ok(LoadedConfig {
+        config,
+        cli_overrides,
+    })
 }
 
 fn validate_file_permission_mode(layer: &ConfigLayer) -> Result<(), ProtoError> {

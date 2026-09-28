@@ -9,9 +9,11 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::load_config_with_cli_provenance;
 use crate::llm::{CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture};
-use crate::{AgentError, AgentRuntime, CliOverrides, SessionConfig, journal_path};
+use crate::{
+    AgentError, AgentRuntime, CliOverrides, EffortOverride, SessionConfig, journal_path,
+    load_config_with,
+};
 
 struct RecordingThinkingProvider {
     emit_signed_thinking: bool,
@@ -486,31 +488,52 @@ async fn resume_propagates_invalid_saved_config_changed_errors_instead_of_swallo
 }
 
 #[test]
-fn load_config_with_cli_provenance_records_explicit_cli_flags() {
+fn load_config_records_explicit_cli_flags_including_effort_off() {
     let ws = TempDir::new().expect("ws");
-    let (cfg, overrides) = load_config_with_cli_provenance(
+    std::fs::create_dir_all(ws.path().join(".oops")).expect("mkdir .oops");
+    std::fs::write(
+        ws.path().join(".oops/config.toml"),
+        "reasoning_effort = \"high\"\n",
+    )
+    .expect("write repo config");
+
+    let loaded = load_config_with(
         None,
         ws.path(),
         |_| None,
-        Some(ProviderKind::Anthropic),
-        Some("claude-custom".to_string()),
+        ConfigLayer {
+            provider: Some(ProviderKind::Anthropic),
+            model: Some("claude-custom".to_string()),
+            ..ConfigLayer::default()
+        },
+        EffortOverride::Off,
     )
     .expect("load with overrides");
-    assert_eq!(cfg.provider, ProviderKind::Anthropic);
-    assert_eq!(cfg.model, "claude-custom");
+    assert_eq!(loaded.config.provider, ProviderKind::Anthropic);
+    assert_eq!(loaded.config.model, "claude-custom");
+    assert_eq!(loaded.config.reasoning_effort, None);
     assert_eq!(
-        overrides,
+        loaded.cli_overrides,
         CliOverrides {
             provider: true,
             model: true,
-            effort: false,
+            effort: true,
         }
     );
 
-    let (_, none_overrides) =
-        load_config_with_cli_provenance(None, ws.path(), |_| None, None, None)
-            .expect("load without overrides");
-    assert_eq!(none_overrides, CliOverrides::default());
+    let unchanged = load_config_with(
+        None,
+        ws.path(),
+        |_| None,
+        ConfigLayer::default(),
+        EffortOverride::Unchanged,
+    )
+    .expect("load without overrides");
+    assert_eq!(
+        unchanged.config.reasoning_effort,
+        Some(oops_proto::ReasoningEffort::High)
+    );
+    assert_eq!(unchanged.cli_overrides, CliOverrides::default());
 }
 
 #[tokio::test]

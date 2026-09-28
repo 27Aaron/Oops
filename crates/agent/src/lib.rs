@@ -79,13 +79,10 @@ use actor::{SessionActor, SessionActorInit};
 use checkpoint::CheckpointStore;
 pub use checkpoint::list_session_checkpoints;
 pub use config::{
-    CliOverrides, load_config, load_config_with, load_config_with_cli, load_config_with_cli_layer,
-    load_config_with_override_provenance, load_config_with_overrides,
+    CliOverrides, EffortOverride, LoadedConfig, active_config_paths, load_config, load_config_with,
 };
 pub use error::AgentError;
-pub use instructions::{
-    active_config_paths, active_instruction_paths, default_global_instructions_path,
-};
+pub use instructions::{active_instruction_paths, default_global_instructions_path};
 use journal::SessionJournal;
 pub use journal::{
     SessionSummary, default_sessions_dir, delete_session, fork_session, inspect_session,
