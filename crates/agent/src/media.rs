@@ -13,23 +13,23 @@ const IMAGE_OPEN_PREFIX: &str = "<oops_image ";
 const IMAGE_CLOSE_TAG: &str = "</oops_image>";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageAttachment {
-    pub media_type: String,
-    pub display_path: String,
-    pub byte_len: usize,
-    pub data_base64: String,
+pub(crate) struct ImageAttachment {
+    pub(crate) media_type: String,
+    pub(crate) display_path: String,
+    pub(crate) byte_len: usize,
+    pub(crate) data_base64: String,
 }
 
 impl ImageAttachment {
     #[must_use]
-    pub fn data_url(&self) -> String {
+    pub(crate) fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.media_type, self.data_base64)
     }
 }
 
 /// Returns true if `path` has a supported image file extension (PNG, JPEG, WebP, or GIF).
 #[must_use]
-pub fn is_supported_image_extension(path: &Path) -> bool {
+pub(crate) fn is_supported_image_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -57,7 +57,7 @@ pub fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
 /// Encodes an image attachment into the normalized text+image envelope transported inside
 /// `Message::User` / `Message::Tool` and decoded by every provider adapter.
 #[must_use]
-pub fn format_image_block(display_path: &str, media_type: &str, bytes: &[u8]) -> String {
+pub(crate) fn format_image_block(display_path: &str, media_type: &str, bytes: &[u8]) -> String {
     let safe_path = display_path.replace(['"', '<', '>', '\n', '\r'], "_");
     let b64 = encode_base64(bytes);
     format!(
@@ -74,7 +74,7 @@ pub fn format_image_block(display_path: &str, media_type: &str, bytes: &[u8]) ->
 /// type, exact byte length, valid RFC 4648 base64 payload, and matching image magic bytes are
 /// extracted; literal source code or malformed tags remain verbatim text.
 #[must_use]
-pub fn split_text_and_images(content: &str) -> (String, Vec<ImageAttachment>) {
+pub(crate) fn split_text_and_images(content: &str) -> (String, Vec<ImageAttachment>) {
     if !content.contains(IMAGE_OPEN_PREFIX) {
         return (content.to_string(), Vec::new());
     }
@@ -271,7 +271,7 @@ fn b64_val(byte: u8) -> Option<u8> {
 /// Returns `false` for known text-only models so callers get an immediate, actionable error
 /// instead of an opaque upstream 400 response.
 #[must_use]
-pub fn model_supports_vision(model: &str) -> bool {
+pub(crate) fn model_supports_vision(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return true;
@@ -297,7 +297,7 @@ pub fn model_supports_vision(model: &str) -> bool {
 
 /// RFC 4648 standard Base64 encoder.
 #[must_use]
-pub fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {

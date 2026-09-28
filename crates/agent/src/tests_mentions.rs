@@ -179,23 +179,14 @@ async fn mentions_inline_small_files_enforce_24k_budget_summarize_dirs_and_block
 }
 
 #[tokio::test]
-async fn mentions_handle_unicode_whitespace_and_enforce_stream_read_caps() {
-    use crate::mentions::{
-        MAX_LINE_COUNT_FILE_BYTES, count_file_lines_bounded, expand_prompt_mentions,
-        extract_mentions, summarize_or_inline_file,
-    };
+async fn mentions_handle_unicode_whitespace_through_prompt_expansion() {
+    use crate::mentions::expand_prompt_mentions;
     use crate::workspace::Workspace;
 
     let ws_dir = TempDir::new().expect("ws");
     std::fs::create_dir_all(ws_dir.path().join("src")).expect("mkdir src");
     let small_path = ws_dir.path().join("src/small.rs");
     std::fs::write(&small_path, "pub fn hi() {}\n").expect("write small");
-
-    assert_eq!(
-        extract_mentions("请查看\u{3000}@src/small.rs\u{3000}和\u{00A0}@\u{3000}以及@\u{00A0}"),
-        vec!["src/small.rs".to_string()]
-    );
-    assert!(extract_mentions("hello @\u{3000}world @\u{00A0}").is_empty());
 
     let workspace = Workspace::new(ws_dir.path()).await.expect("workspace");
     let stray_expanded = expand_prompt_mentions(&workspace, "check @\u{3000} and @\u{00A0}").await;
@@ -206,30 +197,6 @@ async fn mentions_handle_unicode_whitespace_and_enforce_stream_read_caps() {
         expand_prompt_mentions(&workspace, "看看\u{3000}@src/small.rs\u{3000}代码").await;
     assert!(cjk_expanded.contains("<file path=\"src/small.rs\""));
     assert!(cjk_expanded.contains("pub fn hi() {}"));
-
-    let growing_path = ws_dir.path().join("src/growing.txt");
-    std::fs::write(&growing_path, "line\n".repeat(400)).expect("write growing");
-    let mut budget = 64usize;
-    let mut image_count = 4usize;
-    let mut image_bytes = 10 * 1024 * 1024usize;
-    let summary = summarize_or_inline_file(
-        &growing_path,
-        "src/growing.txt",
-        0,
-        &mut budget,
-        &mut image_count,
-        &mut image_bytes,
-    )
-    .await
-    .expect("summary for grown file");
-    assert_eq!(budget, 64, "grown file must not consume inline budget");
-    assert!(summary.contains("omitted=\"exceeds 24 KiB pre-injection budget"));
-    assert!(summary.contains("lines=\"400\""));
-
-    let huge_path = ws_dir.path().join("src/huge.log");
-    let huge_size = (MAX_LINE_COUNT_FILE_BYTES as usize) + 64;
-    std::fs::write(&huge_path, vec![b'a'; huge_size]).expect("write huge");
-    assert_eq!(count_file_lines_bounded(&huge_path, 0).await, None);
 }
 
 #[tokio::test]

@@ -5,11 +5,12 @@ use std::process::Stdio;
 use oops_proto::SandboxConfig;
 use tokio::process::Command;
 
+// Each variant is constructed under its respective `#[cfg(target_os = "...")]` branch.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SandboxPlatform {
+pub(crate) enum SandboxPlatform {
     LinuxBubblewrap,
     MacOsSeatbelt,
-    Unsupported,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +101,6 @@ pub fn evaluate_startup_check(
             let kind = match platform {
                 SandboxPlatform::LinuxBubblewrap => "Linux bubblewrap",
                 SandboxPlatform::MacOsSeatbelt => "macOS Seatbelt",
-                SandboxPlatform::Unsupported => "unsupported",
             };
             let net = if config.allow_network {
                 "network=allow"
@@ -247,9 +247,6 @@ pub(crate) fn build_bash_with_sandbox(
                         sandbox.allow_network,
                     );
                     cmd.args(["-p", &profile, "bash", "-c", command]);
-                }
-                SandboxPlatform::Unsupported => {
-                    return Err("OS sandbox platform is unsupported".to_string());
                 }
             }
             cmd.current_dir(workspace_root)

@@ -39,12 +39,12 @@ impl McpToolInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpServerStatus {
-    pub name: String,
-    pub transport: &'static str,
-    pub connected: bool,
-    pub tool_count: usize,
-    pub error: Option<String>,
+pub(crate) struct McpServerStatus {
+    pub(crate) name: String,
+    pub(crate) transport: &'static str,
+    pub(crate) connected: bool,
+    pub(crate) tool_count: usize,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,11 +162,6 @@ impl McpManager {
     #[must_use]
     pub fn has_servers(&self) -> bool {
         !self.configs.is_empty()
-    }
-
-    #[must_use]
-    pub fn statuses(&self) -> Vec<McpServerStatus> {
-        self.statuses.values().cloned().collect()
     }
 
     #[must_use]

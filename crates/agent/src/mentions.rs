@@ -13,20 +13,20 @@ const MAX_MENTIONS_PER_TURN: usize = 32;
 const MAX_MENTION_IMAGES_PER_TURN: usize = 4;
 /// Maximum combined raw image bytes inlined via `@image` mentions per user turn (10 MiB).
 const MAX_MENTION_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-pub(crate) const MAX_LINE_COUNT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LINE_COUNT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DIR_ENTRIES_COUNT: usize = 500;
 const LINE_COUNT_BUF_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ParsedMention {
-    pub(crate) path: String,
+struct ParsedMention {
+    path: String,
     /// Optional 1-based inclusive line range `(start, end)`.
-    pub(crate) line_range: Option<(usize, usize)>,
+    line_range: Option<(usize, usize)>,
 }
 
 #[cfg(test)]
 #[must_use]
-pub(crate) fn extract_mentions(prompt: &str) -> Vec<String> {
+fn extract_mentions(prompt: &str) -> Vec<String> {
     extract_parsed_mentions(prompt)
         .into_iter()
         .map(|m| m.path)
@@ -34,7 +34,7 @@ pub(crate) fn extract_mentions(prompt: &str) -> Vec<String> {
 }
 
 #[must_use]
-pub(crate) fn extract_parsed_mentions(prompt: &str) -> Vec<ParsedMention> {
+fn extract_parsed_mentions(prompt: &str) -> Vec<ParsedMention> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut iter = prompt.char_indices().peekable();
@@ -284,7 +284,7 @@ async fn summarize_or_inline_file_range(
     }
 }
 
-pub(crate) async fn summarize_or_inline_file(
+async fn summarize_or_inline_file(
     canonical: &Path,
     rel: &str,
     byte_len: u64,
@@ -374,7 +374,7 @@ pub(crate) async fn summarize_or_inline_file(
     ))
 }
 
-pub(crate) async fn count_file_lines_bounded(path: &Path, byte_len: u64) -> Option<usize> {
+async fn count_file_lines_bounded(path: &Path, byte_len: u64) -> Option<usize> {
     if byte_len > MAX_LINE_COUNT_FILE_BYTES {
         return None;
     }
@@ -431,4 +431,47 @@ async fn summarize_directory(canonical: &Path, rel: &str) -> Option<String> {
         "<directory path=\"{rel}\" entries=\"{count_str}\" \
          hint=\"use ls, glob, or grep to inspect this directory\" />"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn internal_mention_parsing_and_stream_caps_handle_unicode_and_growing_files() {
+        let ws_dir = TempDir::new().expect("ws");
+        std::fs::create_dir_all(ws_dir.path().join("src")).expect("mkdir src");
+
+        assert_eq!(
+            extract_mentions("请查看\u{3000}@src/small.rs\u{3000}和\u{00A0}@\u{3000}以及@\u{00A0}"),
+            vec!["src/small.rs".to_string()]
+        );
+        assert!(extract_mentions("hello @\u{3000}world @\u{00A0}").is_empty());
+
+        let growing_path = ws_dir.path().join("src/growing.txt");
+        std::fs::write(&growing_path, "line\n".repeat(400)).expect("write growing");
+        let mut budget = 64usize;
+        let mut image_count = 4usize;
+        let mut image_bytes = 10 * 1024 * 1024usize;
+        let summary = summarize_or_inline_file(
+            &growing_path,
+            "src/growing.txt",
+            0,
+            &mut budget,
+            &mut image_count,
+            &mut image_bytes,
+        )
+        .await
+        .expect("summary for grown file");
+        assert_eq!(budget, 64, "grown file must not consume inline budget");
+        assert!(summary.contains("omitted=\"exceeds 24 KiB pre-injection budget"));
+        assert!(summary.contains("lines=\"400\""));
+
+        let huge_path = ws_dir.path().join("src/huge.log");
+        let huge_size = (MAX_LINE_COUNT_FILE_BYTES as usize) + 64;
+        std::fs::write(&huge_path, vec![b'a'; huge_size]).expect("write huge");
+        assert_eq!(count_file_lines_bounded(&huge_path, 0).await, None);
+    }
 }
