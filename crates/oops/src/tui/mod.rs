@@ -55,7 +55,7 @@ use futures_util::StreamExt;
 use oops_agent::{
     AgentError, AgentRuntime, CliOverrides, SessionConfig, SessionHandle, active_config_paths,
     active_instruction_paths, default_sessions_dir, list_session_checkpoints, list_sessions,
-    list_workspace_paths, persist_project_permission_rule,
+    list_workspace_paths,
 };
 use oops_proto::{Event, SessionId, ToolKind};
 use ratatui::Terminal;
@@ -784,26 +784,6 @@ async fn execute_app_effects(
                     Err(err) => app.push_error(err),
                 }
             }
-            AppEffect::PersistPermissionRule { bucket, rule } => {
-                match persist_project_permission_rule(&config.workspace_root, &bucket, &rule).await
-                {
-                    Ok(()) => {
-                        let target_list = match bucket.as_str() {
-                            "allow" => &mut app.permission_rules.allow,
-                            "ask" => &mut app.permission_rules.ask,
-                            _ => &mut app.permission_rules.deny,
-                        };
-                        if !target_list.iter().any(|r| r == &rule) {
-                            target_list.push(rule.clone());
-                        }
-                        config.config.permissions = app.permission_rules.clone();
-                        app.push_notice(format!(
-                            "Saved `[permissions].{bucket}` rule `{rule}` to `.oops/config.toml` (takes full effect on new sessions)."
-                        ));
-                    }
-                    Err(err) => app.push_error(err),
-                }
-            }
             AppEffect::OpenExternalEditor => match editor::resolve_editor_command() {
                 Ok(cmd) => {
                     let initial_draft = app.composer.expanded_text();
@@ -931,6 +911,9 @@ fn sync_runtime_config(config: &mut SessionConfig, event: &oops_proto::Event) {
         oops_proto::Event::PermissionModeUpdated { mode } => {
             config.config.permission_mode = *mode;
             config.yolo = *mode == oops_proto::PermissionMode::Bypass;
+        }
+        oops_proto::Event::PermissionRulesUpdated { rules } => {
+            config.config.permissions = rules.clone();
         }
         _ => {}
     }

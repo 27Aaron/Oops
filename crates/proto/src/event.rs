@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    PermissionMode, ProviderKind, ReasoningEffort, RewindScope, SessionId, ToolCallId, TurnId,
+    PermissionMode, PermissionRules, ProviderKind, ReasoningEffort, RewindScope, SessionId,
+    ToolCallId, TurnId,
 };
 
 /// Normalized token and prompt-cache counts for a model step or session.
@@ -288,6 +289,10 @@ pub enum Event {
     /// Emitted when the active runtime permission admission mode changes.
     PermissionModeUpdated {
         mode: PermissionMode,
+    },
+    /// Emitted after active permission rules are updated in the live session and persisted to disk.
+    PermissionRulesUpdated {
+        rules: PermissionRules,
     },
     /// Emitted when manual (`auto: false`) or automatic (`auto: true`) context compaction begins.
     ContextCompactionStarted {

@@ -54,6 +54,7 @@ impl SessionActor {
                     let trust_store = crate::trust::resolve_session_trust_store(
                         self.config.sessions_dir.as_deref(),
                     );
+                    let mut rules_changed = false;
                     for rule in rules {
                         if let Err(err) = persist_project_allow_rule(
                             self.workspace.root(),
@@ -69,7 +70,23 @@ impl SessionActor {
                                     ),
                                 })
                                 .await;
+                        } else if self
+                            .config
+                            .config
+                            .permissions
+                            .insert_unique(oops_proto::PermissionRuleBucket::Allow, &rule)
+                        {
+                            rules_changed = true;
                         }
+                    }
+                    if rules_changed
+                        && !self
+                            .emit(Event::PermissionRulesUpdated {
+                                rules: self.config.config.permissions.clone(),
+                            })
+                            .await
+                    {
+                        return TurnStepOutcome::StopActor;
                     }
                 }
                 Err(reason) => {

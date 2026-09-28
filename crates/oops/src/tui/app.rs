@@ -34,7 +34,6 @@ pub(super) enum AppEffect {
     PasteClipboardImage,
     MemoryCommand(String),
     SkillsCommand(String),
-    PersistPermissionRule { bucket: String, rule: String },
     OpenExternalEditor,
     Redraw,
     Quit,
@@ -728,6 +727,9 @@ impl AppState {
                     mode.as_str()
                 )));
                 self.follow_tail = true;
+            }
+            Event::PermissionRulesUpdated { rules } => {
+                self.permission_rules = rules;
             }
             Event::ContextCompactionStarted { .. } => {
                 self.compacting = true;

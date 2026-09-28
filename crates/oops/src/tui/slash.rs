@@ -1,5 +1,6 @@
 use oops_proto::{
-    BackgroundTaskAction, Command, McpAction, PermissionMode, ProviderKind, ReasoningEffort,
+    BackgroundTaskAction, Command, McpAction, PermissionMode, PermissionRuleBucket, ProviderKind,
+    ReasoningEffort,
 };
 
 use crate::tui::app::{AppEffect, AppState, TranscriptItem};
@@ -249,7 +250,7 @@ pub(super) enum SlashAction {
     SwitchEffort(Option<ReasoningEffort>),
     Plan(Option<String>),
     SwitchMode(Option<PermissionMode>),
-    Permissions(Option<(String, String)>),
+    Permissions(Option<(PermissionRuleBucket, String)>),
     Compact(Option<String>),
     Exit,
     Invalid(String),
@@ -324,16 +325,14 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
             if tail.is_empty() {
                 SlashAction::Permissions(None)
             } else if let Some((bucket, rule)) = tail.split_once(char::is_whitespace) {
-                let bucket_lower = bucket.trim().to_ascii_lowercase();
                 let rule_trimmed = rule.trim();
-                if matches!(bucket_lower.as_str(), "allow" | "ask" | "deny")
-                    && !rule_trimmed.is_empty()
-                {
-                    SlashAction::Permissions(Some((bucket_lower, rule_trimmed.to_string())))
-                } else {
-                    SlashAction::Invalid(
+                match PermissionRuleBucket::parse(bucket) {
+                    Ok(parsed_bucket) if !rule_trimmed.is_empty() => {
+                        SlashAction::Permissions(Some((parsed_bucket, rule_trimmed.to_string())))
+                    }
+                    _ => SlashAction::Invalid(
                         "Usage: /permissions [allow|ask|deny <rule>]".to_string(),
-                    )
+                    ),
                 }
             } else {
                 SlashAction::Invalid("Usage: /permissions [allow|ask|deny <rule>]".to_string())
@@ -591,7 +590,10 @@ impl AppState {
                 Vec::new()
             }
             SlashAction::Permissions(Some((bucket, rule))) => {
-                vec![AppEffect::PersistPermissionRule { bucket, rule }]
+                vec![AppEffect::SendCommand(Command::AddPermissionRule {
+                    bucket,
+                    rule,
+                })]
             }
             SlashAction::Compact(focus) => {
                 self.busy = true;

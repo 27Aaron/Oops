@@ -52,6 +52,38 @@ impl PermissionMode {
     }
 }
 
+/// Permission rule bucket under `[permissions]` (`allow`, `ask`, or `deny`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRuleBucket {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl PermissionRuleBucket {
+    pub fn parse(value: &str) -> Result<Self, ProtoError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "allow" => Ok(Self::Allow),
+            "ask" => Ok(Self::Ask),
+            "deny" => Ok(Self::Deny),
+            _ => Err(ProtoError::InvalidConfig {
+                field: "permissions",
+                reason: "expected permission bucket `allow`, `ask`, or `deny`",
+            }),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+}
+
 /// Fine-grained tool permission rules under `[permissions]` in `config.toml`.
 ///
 /// Rules use `tool` or `tool(pattern)` syntax (e.g. `write(src/**/*.rs)`, `bash(git status)`).
@@ -77,6 +109,21 @@ impl PermissionRules {
         extend_unique(&mut self.allow, &other.allow);
         extend_unique(&mut self.ask, &other.ask);
         extend_unique(&mut self.deny, &other.deny);
+    }
+
+    /// Inserts a trimmed rule into `bucket` if not already present; returns `true` if inserted.
+    pub fn insert_unique(&mut self, bucket: PermissionRuleBucket, rule: &str) -> bool {
+        let trimmed = rule.trim();
+        let target = match bucket {
+            PermissionRuleBucket::Allow => &mut self.allow,
+            PermissionRuleBucket::Ask => &mut self.ask,
+            PermissionRuleBucket::Deny => &mut self.deny,
+        };
+        if target.iter().any(|existing| existing == trimmed) {
+            return false;
+        }
+        target.push(trimmed.to_string());
+        true
     }
 
     pub fn validate(&self) -> Result<(), ProtoError> {

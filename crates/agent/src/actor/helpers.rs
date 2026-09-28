@@ -104,6 +104,47 @@ impl SessionActor {
                     TurnStepOutcome::StopActor
                 }
             }
+            Command::AddPermissionRule { bucket, rule } => {
+                let trimmed = rule.trim().to_string();
+                let trust_store =
+                    crate::trust::resolve_session_trust_store(self.config.sessions_dir.as_deref());
+                if let Err(err) = crate::permission::persist_project_permission_rule_with_trust(
+                    self.workspace.root(),
+                    bucket,
+                    &trimmed,
+                    trust_store.as_deref(),
+                )
+                .await
+                {
+                    return self.reject_command(err).await;
+                }
+                self.permissions.add_rule(bucket, &trimmed);
+                self.config
+                    .config
+                    .permissions
+                    .insert_unique(bucket, &trimmed);
+                if !self
+                    .emit(Event::PermissionRulesUpdated {
+                        rules: self.config.config.permissions.clone(),
+                    })
+                    .await
+                {
+                    return TurnStepOutcome::StopActor;
+                }
+                if self
+                    .emit(Event::Notice {
+                        message: format!(
+                            "Saved and activated `[permissions].{}` rule `{trimmed}`.",
+                            bucket.as_str()
+                        ),
+                    })
+                    .await
+                {
+                    TurnStepOutcome::Finished
+                } else {
+                    TurnStepOutcome::StopActor
+                }
+            }
             Command::Compact { focus } => match self.plan_compaction(focus.as_deref(), false) {
                 Ok(plan) => {
                     if !self
@@ -287,6 +328,7 @@ impl SessionActor {
                     Command::SwitchProvider { .. } => "switch provider",
                     Command::SwitchReasoningEffort { .. } => "change reasoning effort",
                     Command::SwitchPermissionMode { .. } => "change permission mode",
+                    Command::AddPermissionRule { .. } => "update permission rules",
                     Command::Compact { .. } => "compact context",
                     Command::Rewind { .. } => "rewind session",
                     Command::BackgroundTaskAction { .. } => "run background task action",

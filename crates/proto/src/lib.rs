@@ -31,6 +31,6 @@ pub use journal::{
     JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, RecordedToolCall, SessionSummary,
     ThinkingBlock,
 };
-pub use permission::{PermissionMode, PermissionRules};
+pub use permission::{PermissionMode, PermissionRuleBucket, PermissionRules};
 pub use pricing::{ModelPricing, ModelProfileLayer, ResolvedModelProfile, lookup_model_pricing};
 pub use web::{WebSearchConfig, WebSearchConfigLayer, WebSearchProvider};

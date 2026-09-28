@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{PermissionMode, ProviderKind, ReasoningEffort, ToolCallId, TurnId};
+use crate::{
+    PermissionMode, PermissionRuleBucket, ProviderKind, ReasoningEffort, ToolCallId, TurnId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -74,6 +76,11 @@ pub enum Command {
     /// Switches the active runtime permission admission mode while idle.
     SwitchPermissionMode {
         mode: PermissionMode,
+    },
+    /// Validates, persists to `.oops/config.toml`, and activates a permission rule immediately while idle.
+    AddPermissionRule {
+        bucket: PermissionRuleBucket,
+        rule: String,
     },
     /// Compacts earlier turns into a summary while preserving recent turns.
     Compact {

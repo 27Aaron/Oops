@@ -496,6 +496,7 @@ async fn allow_project_persists_rule_for_next_session_and_mode_switch_preserves_
     .await
     .expect("submit s1");
     let mut saw_approval = false;
+    let mut saw_rules_updated = false;
     while let Some(ev) = s1.next_event().await {
         match ev {
             Event::ApprovalRequested { request, .. } => {
@@ -508,12 +509,18 @@ async fn allow_project_persists_rule_for_next_session_and_mode_switch_preserves_
                 .await
                 .expect("approve project");
             }
+            Event::PermissionRulesUpdated { rules } => {
+                if rules.allow.iter().any(|r| r == "write(notes.txt)") {
+                    saw_rules_updated = true;
+                }
+            }
             Event::TurnCompleted { .. } => break,
             Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
             _ => {}
         }
     }
     assert!(saw_approval);
+    assert!(saw_rules_updated, "AllowProject must emit PermissionRulesUpdated");
     assert_eq!(
         std::fs::read_to_string(ws.path().join("notes.txt")).expect("read notes"),
         "persisted\n"
@@ -612,4 +619,285 @@ async fn allow_project_persists_rule_for_next_session_and_mode_switch_preserves_
     }
     assert!(auto_succeeded);
     s2.shutdown().await.expect("shutdown s2");
+}
+
+#[tokio::test]
+async fn add_permission_rule_command_updates_live_session_and_rejects_when_busy() {
+    use oops_proto::{ApprovalDecision, PermissionRuleBucket};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct MultiTurnProvider {
+        step: AtomicUsize,
+        gate: Arc<Notify>,
+        started: Arc<Notify>,
+    }
+
+    impl Provider for MultiTurnProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let step = self.step.fetch_add(1, Ordering::SeqCst);
+            let gate = Arc::clone(&self.gate);
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                match step {
+                    // Turn 1: write allowed by Command::AddPermissionRule(Allow) without prompt
+                    0 => {
+                        let _ = tx
+                            .send(ProviderEvent::ToolCall(ToolCallRequest {
+                                id: ToolCallId::parse("call-live-allow").expect("id"),
+                                name: "write".to_string(),
+                                arguments_json: r#"{"path":"live.txt","content":"ok\n"}"#
+                                    .to_string(),
+                            }))
+                            .await;
+                    }
+                    1 => {
+                        let _ = tx.send(ProviderEvent::TextDelta("wrote".to_string())).await;
+                    }
+                    // Turn 2: read gated by Command::AddPermissionRule(Ask), then denied by Deny
+                    2 => {
+                        let _ = tx
+                            .send(ProviderEvent::ToolCall(ToolCallRequest {
+                                id: ToolCallId::parse("call-live-ask").expect("id"),
+                                name: "read".to_string(),
+                                arguments_json: r#"{"path":"live.txt"}"#.to_string(),
+                            }))
+                            .await;
+                    }
+                    3 => {
+                        let _ = tx.send(ProviderEvent::TextDelta("asked".to_string())).await;
+                    }
+                    // Turn 3: read denied immediately by Command::AddPermissionRule(Deny)
+                    4 => {
+                        let _ = tx
+                            .send(ProviderEvent::ToolCall(ToolCallRequest {
+                                id: ToolCallId::parse("call-live-deny").expect("id"),
+                                name: "read".to_string(),
+                                arguments_json: r#"{"path":"live.txt"}"#.to_string(),
+                            }))
+                            .await;
+                    }
+                    5 => {
+                        let _ = tx
+                            .send(ProviderEvent::TextDelta("denied".to_string()))
+                            .await;
+                    }
+                    // Turn 4: blocks while busy so we verify AddPermissionRule is rejected
+                    _ => {
+                        let _ = tx.send(ProviderEvent::TextDelta("busy".to_string())).await;
+                        started.notify_one();
+                        tokio::select! {
+                            () = gate.notified() => {}
+                            () = cancel.cancelled() => {}
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let gate = Arc::new(Notify::new());
+    let started = Arc::new(Notify::new());
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: Config::default(),
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(MultiTurnProvider {
+            step: AtomicUsize::new(0),
+            gate: Arc::clone(&gate),
+            started: Arc::clone(&started),
+        }),
+    )
+    .await
+    .expect("start session");
+    let _ = handle.next_event().await; // SessionStarted
+
+    // 1. Add live allow rule for write(live.txt) -> persists + emits PermissionRulesUpdated + takes effect now!
+    handle
+        .send(Command::AddPermissionRule {
+            bucket: PermissionRuleBucket::Allow,
+            rule: "write(live.txt)".to_string(),
+        })
+        .await
+        .expect("send allow rule");
+    match handle.next_event().await {
+        Some(Event::PermissionRulesUpdated { rules }) => {
+            assert!(rules.allow.iter().any(|r| r == "write(live.txt)"));
+        }
+        other => panic!("expected PermissionRulesUpdated, got {other:?}"),
+    }
+    assert!(matches!(
+        handle.next_event().await,
+        Some(Event::Notice { .. })
+    ));
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "write now".to_string(),
+        })
+        .await
+        .expect("submit 1");
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { .. } => {
+                panic!("live allow rule must auto-allow write(live.txt) in current session")
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("live.txt")).expect("read live"),
+        "ok\n"
+    );
+
+    // 2. Add live ask rule for read(live.txt) -> forces Approval immediately!
+    handle
+        .send(Command::AddPermissionRule {
+            bucket: PermissionRuleBucket::Ask,
+            rule: "read(live.txt)".to_string(),
+        })
+        .await
+        .expect("send ask rule");
+    assert!(matches!(
+        handle.next_event().await,
+        Some(Event::PermissionRulesUpdated { rules }) if rules.ask.iter().any(|r| r == "read(live.txt)")
+    ));
+    let _ = handle.next_event().await; // Notice
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "read ask".to_string(),
+        })
+        .await
+        .expect("submit 2");
+    let mut saw_ask = false;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                saw_ask = true;
+                handle
+                    .send(Command::ResolveApproval {
+                        tool_call_id: request.tool_call_id,
+                        decision: ApprovalDecision::AllowOnce,
+                        feedback: None,
+                    })
+                    .await
+                    .expect("approve once");
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(saw_ask, "live ask rule must force approval immediately");
+
+    // 3. Add live deny rule for read(live.txt) -> overrides ask & denies immediately!
+    handle
+        .send(Command::AddPermissionRule {
+            bucket: PermissionRuleBucket::Deny,
+            rule: "read(live.txt)".to_string(),
+        })
+        .await
+        .expect("send deny rule");
+    assert!(matches!(
+        handle.next_event().await,
+        Some(Event::PermissionRulesUpdated { rules }) if rules.deny.iter().any(|r| r == "read(live.txt)")
+    ));
+    let _ = handle.next_event().await; // Notice
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "read deny".to_string(),
+        })
+        .await
+        .expect("submit 3");
+    let mut saw_denied = false;
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { .. } => panic!("deny must override ask"),
+            Event::ToolCallCompleted { ok, output, .. } => {
+                assert!(!ok);
+                assert!(output.contains("denied by permission rule"));
+                saw_denied = true;
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(saw_denied);
+
+    // 4. AddPermissionRule while busy must be rejected cleanly with CommandRejected.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "busy turn".to_string(),
+        })
+        .await
+        .expect("submit 4");
+    started.notified().await;
+    handle
+        .send(Command::AddPermissionRule {
+            bucket: PermissionRuleBucket::Deny,
+            rule: "bash(rm *)".to_string(),
+        })
+        .await
+        .expect("send busy rule");
+    let mut saw_rejected = false;
+    while let Some(ev) = handle.next_event().await {
+        if let Event::CommandRejected { reason } = ev {
+            assert!(reason.contains("update permission rules"));
+            saw_rejected = true;
+            break;
+        }
+    }
+    assert!(saw_rejected);
+    gate.notify_one();
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    // Verify all three rules persisted to `.oops/config.toml`.
+    let persisted = load_config_with(None, ws.path(), |_| None).expect("reload persisted");
+    assert!(
+        persisted
+            .permissions
+            .allow
+            .iter()
+            .any(|r| r == "write(live.txt)")
+    );
+    assert!(
+        persisted
+            .permissions
+            .ask
+            .iter()
+            .any(|r| r == "read(live.txt)")
+    );
+    assert!(
+        persisted
+            .permissions
+            .deny
+            .iter()
+            .any(|r| r == "read(live.txt)")
+    );
 }

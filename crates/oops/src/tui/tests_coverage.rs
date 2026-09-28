@@ -690,10 +690,10 @@ fn m1_slash_commands_cover_mode_permissions_exit_status_sources_and_typo_suggest
 
     assert_eq!(
         app.dispatch_prompt("/permissions deny bash(curl *)".to_string()),
-        vec![AppEffect::PersistPermissionRule {
-            bucket: "deny".to_string(),
+        vec![AppEffect::SendCommand(Command::AddPermissionRule {
+            bucket: oops_proto::PermissionRuleBucket::Deny,
             rule: "bash(curl *)".to_string(),
-        }]
+        })]
     );
 
     // `/exit` quits cleanly.
