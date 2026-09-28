@@ -4,8 +4,11 @@ use std::sync::Arc;
 use oops_proto::{Event, HistoryItem, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKind};
 use tokio::sync::mpsc;
 
-use super::batch::{BatchSlotResult, ReadOnlySlot, RunningToolBatch};
-use super::helpers::{HookTurnStatus, PreHookStatus};
+use super::approval::AdmissionResult;
+use super::batch::{
+    BatchSlotConversion, BatchSlotResult, DeferredBatchFollowup, ReadOnlySlot, RunningToolBatch,
+};
+use super::helpers::HookTurnStatus;
 use super::{
     ActiveTurn, AdmitOutcome, PROVIDER_CHANNEL_CAPACITY, RunningToolStep, SessionActor,
     StreamingStep, TOOL_OUTPUT_CHANNEL_CAPACITY, ToolRecordOutcome, TurnContext, TurnPhase,
@@ -13,15 +16,10 @@ use super::{
 };
 use crate::journal::CompletedTurn;
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
-use crate::permission::PermissionCheck;
-use crate::tools::{self, PendingAction, PreparedCall, PreparedCommand, ToolOutcome};
+use crate::tools::{self, PreparedCall, PreparedCommand, ToolOutcome};
 
-fn is_batchable_tool(call: &ToolCallRequest) -> bool {
-    match call.name.as_str() {
-        "read" | "ls" | "glob" | "grep" => true,
-        "subagent" => crate::subagent::is_isolated_or_readonly_subagent(&call.arguments_json),
-        _ => false,
-    }
+fn may_be_batchable_tool_name(name: &str) -> bool {
+    matches!(name, "read" | "ls" | "glob" | "grep" | "subagent")
 }
 
 fn extract_tool_path_arg(arguments_json: &str) -> Option<String> {
@@ -245,6 +243,7 @@ impl SessionActor {
         &mut self,
         mut ctx: TurnContext,
         results: Vec<BatchSlotResult>,
+        deferred: Option<DeferredBatchFollowup>,
         remaining_calls: VecDeque<ToolCallRequest>,
     ) -> TurnStepOutcome {
         for result in results {
@@ -277,7 +276,39 @@ impl SessionActor {
                 ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
             }
         }
-        self.process_tool_queue(ctx, remaining_calls).await
+        match deferred {
+            Some(DeferredBatchFollowup::NeedsApproval { call, action }) => {
+                self.request_approval(ctx, call, action, remaining_calls)
+                    .await
+            }
+            Some(DeferredBatchFollowup::Prepared { call, action }) => {
+                match self.admit_action(ctx, call, action, remaining_calls).await {
+                    AdmitOutcome::ContinueLoop {
+                        ctx: next_ctx,
+                        remaining,
+                    } => self.process_tool_queue(next_ctx, remaining).await,
+                    AdmitOutcome::Return(outcome) => outcome,
+                }
+            }
+            None => self.process_tool_queue(ctx, remaining_calls).await,
+        }
+    }
+
+    async fn prepare_queued_call(&self, call: &ToolCallRequest) -> PreparedCall {
+        let mcp_name = self
+            .mcp
+            .lock()
+            .await
+            .lookup_tool(&call.name)
+            .map(|info| info.full_name.clone());
+        tools::prepare_tool_call(
+            &self.workspace,
+            &self.config.config,
+            mcp_name.as_deref(),
+            &call.name,
+            &call.arguments_json,
+        )
+        .await
     }
 
     pub(super) async fn process_tool_queue(
@@ -295,361 +326,8 @@ impl SessionActor {
             };
         }
 
-        while let Some(front) = queue.front() {
-            if is_batchable_tool(front) {
-                let mut batch_calls = Vec::new();
-                while queue.front().is_some_and(is_batchable_tool) {
-                    if let Some(call) = queue.pop_front() {
-                        batch_calls.push(call);
-                    }
-                }
-
-                let mut slots = Vec::with_capacity(batch_calls.len());
-                let mut has_async_work = false;
-                let mut deferred_call: Option<(ToolCallRequest, PendingAction)> = None;
-                let mut batch_iter = batch_calls.into_iter();
-                while let Some(call) = batch_iter.next() {
-                    match tools::prepare_tool_call(
-                        &self.workspace,
-                        &self.config.config,
-                        None,
-                        &call.name,
-                        &call.arguments_json,
-                    )
-                    .await
-                    {
-                        PreparedCall::Immediate {
-                            tool,
-                            summary,
-                            outcome,
-                        } => {
-                            if !self
-                                .emit(Event::ToolCallStarted {
-                                    turn_id: ctx.turn_id.clone(),
-                                    tool_call_id: call.id.clone(),
-                                    tool,
-                                    summary,
-                                })
-                                .await
-                            {
-                                return TurnStepOutcome::StopActor;
-                            }
-                            slots.push(ReadOnlySlot::Immediate {
-                                call,
-                                tool,
-                                outcome,
-                            });
-                        }
-                        PreparedCall::Action(PendingAction::Read(read)) => {
-                            match self
-                                .run_pre_tool_hooks(&call, Some(read.target_display()))
-                                .await
-                            {
-                                PreHookStatus::Blocked(reason) => {
-                                    slots.push(ReadOnlySlot::Immediate {
-                                        call,
-                                        tool: ToolKind::Read,
-                                        outcome: ToolOutcome {
-                                            ok: false,
-                                            output: format!(
-                                                "blocked by PreToolUse hook ({}): {reason}",
-                                                read.summary()
-                                            ),
-                                        },
-                                    });
-                                    continue;
-                                }
-                                PreHookStatus::Proceed => {}
-                                PreHookStatus::Cancelled => {
-                                    return if self
-                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                        .await
-                                    {
-                                        TurnStepOutcome::Finished
-                                    } else {
-                                        TurnStepOutcome::StopActor
-                                    };
-                                }
-                                PreHookStatus::StopActor => return TurnStepOutcome::StopActor,
-                            }
-                            match self
-                                .permissions
-                                .check(ToolKind::Read, Some(read.target_display()))
-                            {
-                                PermissionCheck::Allowed => {
-                                    if !self
-                                        .emit(Event::ToolCallStarted {
-                                            turn_id: ctx.turn_id.clone(),
-                                            tool_call_id: call.id.clone(),
-                                            tool: ToolKind::Read,
-                                            summary: read.summary().to_string(),
-                                        })
-                                        .await
-                                    {
-                                        return TurnStepOutcome::StopActor;
-                                    }
-                                    has_async_work = true;
-                                    slots.push(ReadOnlySlot::Read { call, task: read });
-                                }
-                                PermissionCheck::Denied(reason) => {
-                                    let output = format!("blocked {}: {reason}", read.summary());
-                                    slots.push(ReadOnlySlot::Immediate {
-                                        call,
-                                        tool: ToolKind::Read,
-                                        outcome: ToolOutcome { ok: false, output },
-                                    });
-                                }
-                                PermissionCheck::NeedsApproval => {
-                                    let rest: Vec<ToolCallRequest> = batch_iter.collect();
-                                    for pending_call in rest.into_iter().rev() {
-                                        queue.push_front(pending_call);
-                                    }
-                                    if slots.is_empty() {
-                                        deferred_call = Some((call, PendingAction::Read(read)));
-                                    } else {
-                                        queue.push_front(call);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        PreparedCall::Action(PendingAction::Search(search)) => {
-                            let tool = search.tool();
-                            match self
-                                .run_pre_tool_hooks(&call, Some(search.target_display()))
-                                .await
-                            {
-                                PreHookStatus::Blocked(reason) => {
-                                    slots.push(ReadOnlySlot::Immediate {
-                                        call,
-                                        tool,
-                                        outcome: ToolOutcome {
-                                            ok: false,
-                                            output: format!(
-                                                "blocked by PreToolUse hook ({}): {reason}",
-                                                search.summary()
-                                            ),
-                                        },
-                                    });
-                                    continue;
-                                }
-                                PreHookStatus::Proceed => {}
-                                PreHookStatus::Cancelled => {
-                                    return if self
-                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                        .await
-                                    {
-                                        TurnStepOutcome::Finished
-                                    } else {
-                                        TurnStepOutcome::StopActor
-                                    };
-                                }
-                                PreHookStatus::StopActor => return TurnStepOutcome::StopActor,
-                            }
-                            match self.permissions.check(tool, Some(search.target_display())) {
-                                PermissionCheck::Allowed => {
-                                    if !self
-                                        .emit(Event::ToolCallStarted {
-                                            turn_id: ctx.turn_id.clone(),
-                                            tool_call_id: call.id.clone(),
-                                            tool,
-                                            summary: search.summary().to_string(),
-                                        })
-                                        .await
-                                    {
-                                        return TurnStepOutcome::StopActor;
-                                    }
-                                    has_async_work = true;
-                                    slots.push(ReadOnlySlot::Search { call, task: search });
-                                }
-                                PermissionCheck::Denied(reason) => {
-                                    let output = format!("blocked {}: {reason}", search.summary());
-                                    slots.push(ReadOnlySlot::Immediate {
-                                        call,
-                                        tool,
-                                        outcome: ToolOutcome { ok: false, output },
-                                    });
-                                }
-                                PermissionCheck::NeedsApproval => {
-                                    let rest: Vec<ToolCallRequest> = batch_iter.collect();
-                                    for pending_call in rest.into_iter().rev() {
-                                        queue.push_front(pending_call);
-                                    }
-                                    if slots.is_empty() {
-                                        deferred_call = Some((call, PendingAction::Search(search)));
-                                    } else {
-                                        queue.push_front(call);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        PreparedCall::Action(PendingAction::Subagent(sub)) => {
-                            match self
-                                .run_pre_tool_hooks(&call, Some(sub.role.as_str()))
-                                .await
-                            {
-                                PreHookStatus::Blocked(reason) => {
-                                    slots.push(ReadOnlySlot::Immediate {
-                                        call,
-                                        tool: ToolKind::Subagent,
-                                        outcome: ToolOutcome {
-                                            ok: false,
-                                            output: format!(
-                                                "blocked by PreToolUse hook ({}): {reason}",
-                                                sub.summary
-                                            ),
-                                        },
-                                    });
-                                    continue;
-                                }
-                                PreHookStatus::Proceed => {}
-                                PreHookStatus::Cancelled => {
-                                    return if self
-                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                        .await
-                                    {
-                                        TurnStepOutcome::Finished
-                                    } else {
-                                        TurnStepOutcome::StopActor
-                                    };
-                                }
-                                PreHookStatus::StopActor => return TurnStepOutcome::StopActor,
-                            }
-                            match self
-                                .permissions
-                                .check(ToolKind::Subagent, Some(sub.role.as_str()))
-                            {
-                                PermissionCheck::Allowed => {
-                                    if !self
-                                        .emit(Event::ToolCallStarted {
-                                            turn_id: ctx.turn_id.clone(),
-                                            tool_call_id: call.id.clone(),
-                                            tool: ToolKind::Subagent,
-                                            summary: sub.summary.clone(),
-                                        })
-                                        .await
-                                    {
-                                        return TurnStepOutcome::StopActor;
-                                    }
-                                    has_async_work = true;
-                                    slots.push(ReadOnlySlot::Subagent { call, task: sub });
-                                }
-                                PermissionCheck::Denied(reason) => {
-                                    let output = format!("blocked {}: {reason}", sub.summary);
-                                    slots.push(ReadOnlySlot::Immediate {
-                                        call,
-                                        tool: ToolKind::Subagent,
-                                        outcome: ToolOutcome { ok: false, output },
-                                    });
-                                }
-                                PermissionCheck::NeedsApproval => {
-                                    let rest: Vec<ToolCallRequest> = batch_iter.collect();
-                                    for pending_call in rest.into_iter().rev() {
-                                        queue.push_front(pending_call);
-                                    }
-                                    if slots.is_empty() {
-                                        deferred_call = Some((call, PendingAction::Subagent(sub)));
-                                    } else {
-                                        queue.push_front(call);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        PreparedCall::Action(
-                            PendingAction::Mutation(_)
-                            | PendingAction::Command(_)
-                            | PendingAction::Web(_)
-                            | PendingAction::TodoUpdate { .. }
-                            | PendingAction::BackgroundTaskOp { .. }
-                            | PendingAction::Mcp { .. },
-                        ) => {
-                            unreachable!(
-                                "read-only tools never prepare mutations, commands, todo updates, or bg ops"
-                            )
-                        }
-                    }
-                }
-
-                if let Some((call, action)) = deferred_call {
-                    match self.admit_action(ctx, call, action, queue).await {
-                        AdmitOutcome::ContinueLoop {
-                            ctx: next_ctx,
-                            remaining,
-                        } => {
-                            ctx = next_ctx;
-                            queue = remaining;
-                            continue;
-                        }
-                        AdmitOutcome::Return(outcome) => return outcome,
-                    }
-                }
-
-                if !has_async_work {
-                    for slot in slots {
-                        if let ReadOnlySlot::Immediate {
-                            call,
-                            tool,
-                            outcome,
-                        } = slot
-                        {
-                            match self
-                                .record_and_emit_tool_result_inner(
-                                    &mut ctx, &call, tool, outcome, false,
-                                )
-                                .await
-                            {
-                                ToolRecordOutcome::Recorded => {}
-                                ToolRecordOutcome::Cancelled => {
-                                    return if self
-                                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                                        .await
-                                    {
-                                        TurnStepOutcome::Finished
-                                    } else {
-                                        TurnStepOutcome::StopActor
-                                    };
-                                }
-                                ToolRecordOutcome::JournalFailed(err) => {
-                                    return self
-                                        .emit_turn_failed_only(ctx.turn_id, err.to_string())
-                                        .await;
-                                }
-                                ToolRecordOutcome::ChannelClosed => {
-                                    return TurnStepOutcome::StopActor;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let running = self.spawn_readonly_batch(slots, queue);
-                return TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                    ctx,
-                    phase: TurnPhase::RunningToolBatch(running),
-                }));
-            }
-
-            let Some(call) = queue.pop_front() else {
-                break;
-            };
-            let mcp_name = self
-                .mcp
-                .lock()
-                .await
-                .lookup_tool(&call.name)
-                .map(|info| info.full_name.clone());
-            match tools::prepare_tool_call(
-                &self.workspace,
-                &self.config.config,
-                mcp_name.as_deref(),
-                &call.name,
-                &call.arguments_json,
-            )
-            .await
-            {
+        while let Some(call) = queue.pop_front() {
+            match self.prepare_queued_call(&call).await {
                 PreparedCall::Immediate {
                     tool,
                     summary,
@@ -689,7 +367,7 @@ impl SessionActor {
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
                 }
-                PreparedCall::Action(action) => {
+                PreparedCall::Action(action) if !action.is_batchable() => {
                     match self.admit_action(ctx, call, action, queue).await {
                         AdmitOutcome::ContinueLoop {
                             ctx: next_ctx,
@@ -700,6 +378,179 @@ impl SessionActor {
                         }
                         AdmitOutcome::Return(outcome) => return outcome,
                     }
+                }
+                PreparedCall::Action(first_action) => {
+                    let mut slots = Vec::new();
+                    let mut has_async_work = false;
+                    let mut deferred: Option<DeferredBatchFollowup> = None;
+                    let mut current = Some((call, PreparedCall::Action(first_action)));
+
+                    while let Some((call, prepared)) = current.take() {
+                        match prepared {
+                            PreparedCall::Immediate {
+                                tool,
+                                summary,
+                                outcome,
+                            } => {
+                                if !self
+                                    .emit(Event::ToolCallStarted {
+                                        turn_id: ctx.turn_id.clone(),
+                                        tool_call_id: call.id.clone(),
+                                        tool,
+                                        summary,
+                                    })
+                                    .await
+                                {
+                                    return TurnStepOutcome::StopActor;
+                                }
+                                slots.push(ReadOnlySlot::Immediate {
+                                    call,
+                                    tool,
+                                    outcome,
+                                });
+                            }
+                            PreparedCall::Action(action) if !action.is_batchable() => {
+                                deferred = Some(DeferredBatchFollowup::Prepared { call, action });
+                                break;
+                            }
+                            PreparedCall::Action(action) => {
+                                let tool = action.tool();
+                                let summary = action.summary().to_string();
+                                match self.evaluate_admission(&call, &action).await {
+                                    AdmissionResult::Allowed => {
+                                        if !self
+                                            .emit(Event::ToolCallStarted {
+                                                turn_id: ctx.turn_id.clone(),
+                                                tool_call_id: call.id.clone(),
+                                                tool,
+                                                summary,
+                                            })
+                                            .await
+                                        {
+                                            return TurnStepOutcome::StopActor;
+                                        }
+                                        match ReadOnlySlot::from_batchable(call, action) {
+                                            BatchSlotConversion::Slot(slot) => {
+                                                has_async_work = true;
+                                                slots.push(slot);
+                                            }
+                                            BatchSlotConversion::NonBatchable { call, action } => {
+                                                deferred = Some(DeferredBatchFollowup::Prepared {
+                                                    call,
+                                                    action,
+                                                });
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    AdmissionResult::BlockedOrDenied(outcome) => {
+                                        slots.push(ReadOnlySlot::Immediate {
+                                            call,
+                                            tool,
+                                            outcome,
+                                        });
+                                    }
+                                    AdmissionResult::NeedsApproval => {
+                                        if slots.is_empty() {
+                                            return self
+                                                .request_approval(ctx, call, action, queue)
+                                                .await;
+                                        }
+                                        deferred = Some(DeferredBatchFollowup::NeedsApproval {
+                                            call,
+                                            action,
+                                        });
+                                        break;
+                                    }
+                                    AdmissionResult::Cancelled => {
+                                        return if self
+                                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                            .await
+                                        {
+                                            TurnStepOutcome::Finished
+                                        } else {
+                                            TurnStepOutcome::StopActor
+                                        };
+                                    }
+                                    AdmissionResult::StopActor => {
+                                        return TurnStepOutcome::StopActor;
+                                    }
+                                }
+                            }
+                        }
+
+                        if queue
+                            .front()
+                            .is_some_and(|next| may_be_batchable_tool_name(&next.name))
+                            && let Some(next_call) = queue.pop_front()
+                        {
+                            let next_prepared = self.prepare_queued_call(&next_call).await;
+                            current = Some((next_call, next_prepared));
+                        }
+                    }
+
+                    if !has_async_work {
+                        for slot in slots {
+                            if let ReadOnlySlot::Immediate {
+                                call,
+                                tool,
+                                outcome,
+                            } = slot
+                            {
+                                match self
+                                    .record_and_emit_tool_result_inner(
+                                        &mut ctx, &call, tool, outcome, false,
+                                    )
+                                    .await
+                                {
+                                    ToolRecordOutcome::Recorded => {}
+                                    ToolRecordOutcome::Cancelled => {
+                                        return if self
+                                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                            .await
+                                        {
+                                            TurnStepOutcome::Finished
+                                        } else {
+                                            TurnStepOutcome::StopActor
+                                        };
+                                    }
+                                    ToolRecordOutcome::JournalFailed(err) => {
+                                        return self
+                                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                            .await;
+                                    }
+                                    ToolRecordOutcome::ChannelClosed => {
+                                        return TurnStepOutcome::StopActor;
+                                    }
+                                }
+                            }
+                        }
+                        match deferred {
+                            Some(DeferredBatchFollowup::NeedsApproval { call, action }) => {
+                                return self.request_approval(ctx, call, action, queue).await;
+                            }
+                            Some(DeferredBatchFollowup::Prepared { call, action }) => {
+                                match self.admit_action(ctx, call, action, queue).await {
+                                    AdmitOutcome::ContinueLoop {
+                                        ctx: next_ctx,
+                                        remaining,
+                                    } => {
+                                        ctx = next_ctx;
+                                        queue = remaining;
+                                    }
+                                    AdmitOutcome::Return(outcome) => return outcome,
+                                }
+                            }
+                            None => {}
+                        }
+                        continue;
+                    }
+
+                    let running = self.spawn_readonly_batch(slots, deferred, queue);
+                    return TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                        ctx,
+                        phase: TurnPhase::RunningToolBatch(running),
+                    }));
                 }
             }
         }

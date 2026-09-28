@@ -637,6 +637,7 @@ impl SessionActor {
                                     .finish_readonly_batch(
                                         turn.ctx,
                                         results,
+                                        batch.deferred,
                                         batch.remaining_calls,
                                     )
                                     .await

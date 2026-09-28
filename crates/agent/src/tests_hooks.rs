@@ -791,3 +791,161 @@ async fn hook_exit_code_2_blocks_nonzero_warns_and_malformed_json_does_not_block
         res_mixed.warnings
     );
 }
+
+#[tokio::test]
+async fn pre_tool_use_runs_once_for_ask_gated_batchable_tools_solo_and_mid_batch() {
+    use oops_proto::{ApprovalDecision, PermissionRules, SandboxConfig};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir_all(&ws).expect("ws");
+    fs::write(ws.join("ok.txt"), "allowed\n").expect("write ok");
+    fs::write(ws.join("gated.txt"), "secret\n").expect("write gated");
+
+    let pre_log = tmp.path().join("pre_hook_calls.log");
+    let cfg = Config {
+        permission_mode: PermissionMode::Default,
+        sandbox: SandboxConfig {
+            enabled: true,
+            ..SandboxConfig::default()
+        },
+        permissions: PermissionRules {
+            allow: vec!["bash(echo ok)".to_string()],
+            ask: vec![
+                "read(gated.txt)".to_string(),
+                "glob".to_string(),
+                "subagent(explore)".to_string(),
+            ],
+            deny: Vec::new(),
+        },
+        hooks: vec![HookDefinition {
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            command: format!(r#"cat >/dev/null; echo "hit" >> "{}""#, pre_log.display()),
+            timeout_secs: Some(5),
+        }],
+        ..Config::default()
+    };
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // Step 1: solo ask-gated batchable read -> PreToolUse must run once
+        vec![ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("call_solo_read").expect("id"),
+            name: "read".to_string(),
+            arguments_json: r#"{"path":"gated.txt"}"#.to_string(),
+        })],
+        // Step 2: allowed read followed by ask-gated glob + ask-gated explore subagent
+        vec![
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_ok_read").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"ok.txt"}"#.to_string(),
+            }),
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_mid_glob").expect("id"),
+                name: "glob".to_string(),
+                arguments_json: r#"{"pattern":"*.txt"}"#.to_string(),
+            }),
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_tail_sub").expect("id"),
+                name: "subagent".to_string(),
+                arguments_json: r#"{"role":"explore","prompt":"check files"}"#.to_string(),
+            }),
+        ],
+        // Step 3: subagent child completion
+        vec![ProviderEvent::TextDelta("sub ok".to_string())],
+        // Step 4: unsandboxed bash escape on an allow-listed command must still require approval
+        vec![ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("call_escape").expect("id"),
+            name: "bash".to_string(),
+            arguments_json: r#"{"command":"echo ok","unsandboxed":true}"#.to_string(),
+        })],
+        // Step 5: final reply
+        vec![ProviderEvent::TextDelta("all checked".to_string())],
+    ]));
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws,
+            additional_dirs: Vec::new(),
+            yolo: false,
+            config: cfg,
+            cli_overrides: Default::default(),
+            sessions_dir: Some(sessions),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        provider,
+    )
+    .await
+    .expect("start session");
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "test admission".to_string(),
+        })
+        .await
+        .expect("submit");
+
+    let mut approvals = Vec::new();
+    let mut completed_ids = Vec::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                approvals.push(request.tool_call_id.as_str().to_string());
+                let decision = if request.tool_call_id.as_str() == "call_escape" {
+                    ApprovalDecision::Deny
+                } else {
+                    ApprovalDecision::AllowOnce
+                };
+                handle
+                    .send(Command::ResolveApproval {
+                        tool_call_id: request.tool_call_id,
+                        decision,
+                        feedback: None,
+                    })
+                    .await
+                    .expect("resolve approval");
+            }
+            Event::ToolCallCompleted {
+                tool_call_id, ok, ..
+            } => {
+                completed_ids.push((tool_call_id.as_str().to_string(), ok));
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert_eq!(
+        approvals,
+        vec![
+            "call_solo_read",
+            "call_mid_glob",
+            "call_tail_sub",
+            "call_escape"
+        ]
+    );
+    assert_eq!(
+        completed_ids,
+        vec![
+            ("call_solo_read".to_string(), true),
+            ("call_ok_read".to_string(), true),
+            ("call_mid_glob".to_string(), true),
+            ("call_tail_sub".to_string(), true),
+            ("call_escape".to_string(), false),
+        ]
+    );
+    // Exactly 5 tool calls ran through admission -> PreToolUse must have executed exactly 5 times.
+    let hits = fs::read_to_string(&pre_log)
+        .expect("read pre log")
+        .lines()
+        .count();
+    assert_eq!(
+        hits, 5,
+        "PreToolUse must execute exactly once per tool call (got {hits})"
+    );
+}

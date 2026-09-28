@@ -50,26 +50,6 @@ struct SubagentInput {
     worktree: bool,
 }
 
-/// Returns true if a `subagent` tool call is safe to execute concurrently in a read-only/isolated
-/// batch (either read-only `explore` role, or isolated `general` with `worktree: true`).
-#[must_use]
-pub(crate) fn is_isolated_or_readonly_subagent(arguments_json: &str) -> bool {
-    #[derive(Deserialize)]
-    struct BatchProbe {
-        role: Option<String>,
-        #[serde(default)]
-        worktree: bool,
-    }
-    let Ok(probe) = serde_json::from_str::<BatchProbe>(arguments_json) else {
-        return false;
-    };
-    let is_explore = probe
-        .role
-        .as_deref()
-        .is_some_and(|r| r.trim().eq_ignore_ascii_case("explore"));
-    is_explore || probe.worktree
-}
-
 pub(crate) fn prepare(arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<SubagentInput>(arguments_json) {
         Ok(parsed) => parsed,

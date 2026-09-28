@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionActor;
 use crate::llm::ToolCallRequest;
-use crate::tools::{self, PreparedRead, PreparedSearch, ToolOutcome};
+use crate::tools::{self, PendingAction, PreparedRead, PreparedSearch, ToolOutcome};
 
 const MAX_CONCURRENT_READONLY_TOOLS: usize = 8;
 
@@ -21,9 +21,23 @@ pub(super) struct BatchSlotResult {
     pub(super) executed: bool,
 }
 
+/// Action already prepared (and optionally admitted) that must run immediately after a
+/// read-only batch completes without being re-prepared or re-checked by `PreToolUse` hooks.
+pub(super) enum DeferredBatchFollowup {
+    NeedsApproval {
+        call: ToolCallRequest,
+        action: PendingAction,
+    },
+    Prepared {
+        call: ToolCallRequest,
+        action: PendingAction,
+    },
+}
+
 pub(super) struct RunningToolBatch {
     pub(super) cancel: CancellationToken,
     pub(super) task: JoinHandle<Vec<BatchSlotResult>>,
+    pub(super) deferred: Option<DeferredBatchFollowup>,
     pub(super) remaining_calls: VecDeque<ToolCallRequest>,
 }
 
@@ -47,10 +61,40 @@ pub(super) enum ReadOnlySlot {
     },
 }
 
+pub(super) enum BatchSlotConversion {
+    Slot(ReadOnlySlot),
+    NonBatchable {
+        call: ToolCallRequest,
+        action: PendingAction,
+    },
+}
+
+impl ReadOnlySlot {
+    pub(super) fn from_batchable(
+        call: ToolCallRequest,
+        action: PendingAction,
+    ) -> BatchSlotConversion {
+        match action {
+            PendingAction::Read(task) => BatchSlotConversion::Slot(Self::Read { call, task }),
+            PendingAction::Search(task) => BatchSlotConversion::Slot(Self::Search { call, task }),
+            PendingAction::Subagent(task)
+                if task.role == crate::subagent::SubagentRole::Explore || task.worktree =>
+            {
+                BatchSlotConversion::Slot(Self::Subagent { call, task })
+            }
+            other => BatchSlotConversion::NonBatchable {
+                call,
+                action: other,
+            },
+        }
+    }
+}
+
 impl SessionActor {
     pub(super) fn spawn_readonly_batch(
         &self,
         slots: Vec<ReadOnlySlot>,
+        deferred: Option<DeferredBatchFollowup>,
         remaining_calls: VecDeque<ToolCallRequest>,
     ) -> RunningToolBatch {
         let batch_cancel = self.cancel.child_token();
@@ -203,6 +247,7 @@ impl SessionActor {
         RunningToolBatch {
             cancel: batch_cancel,
             task,
+            deferred,
             remaining_calls,
         }
     }

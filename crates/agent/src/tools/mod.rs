@@ -292,6 +292,22 @@ impl PendingAction {
             | Self::Mcp { .. } => None,
         }
     }
+
+    #[must_use]
+    pub(crate) fn is_batchable(&self) -> bool {
+        match self {
+            Self::Read(_) | Self::Search(_) => true,
+            Self::Subagent(sub) => {
+                sub.role == crate::subagent::SubagentRole::Explore || sub.worktree
+            }
+            Self::Mutation(_)
+            | Self::Command(_)
+            | Self::Web(_)
+            | Self::TodoUpdate { .. }
+            | Self::BackgroundTaskOp { .. }
+            | Self::Mcp { .. } => false,
+        }
+    }
 }
 
 pub(crate) enum PreparedCall {

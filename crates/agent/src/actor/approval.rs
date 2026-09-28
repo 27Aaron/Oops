@@ -16,6 +16,14 @@ use crate::tools::{self, PendingAction, ToolOutcome};
 
 const MAX_DENIAL_FEEDBACK_BYTES: usize = 1024;
 
+pub(super) enum AdmissionResult {
+    Allowed,
+    NeedsApproval,
+    BlockedOrDenied(ToolOutcome),
+    Cancelled,
+    StopActor,
+}
+
 pub(super) struct ApprovalResolution {
     pub(super) tool_call_id: ToolCallId,
     pub(super) decision: ApprovalDecision,
@@ -212,6 +220,7 @@ impl SessionActor {
             PendingAction::Subagent(sub) => {
                 let running = self.spawn_readonly_batch(
                     vec![ReadOnlySlot::Subagent { call, task: sub }],
+                    None,
                     remaining,
                 );
                 AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
@@ -307,45 +316,31 @@ impl SessionActor {
         }
     }
 
-    pub(super) async fn admit_action(
+    /// Runs `PreToolUse` hooks once followed by `PermissionGate` evaluation (including
+    /// unsandboxed `bash` escalation while sandbox is enabled).
+    pub(super) async fn evaluate_admission(
         &mut self,
-        ctx: TurnContext,
-        call: ToolCallRequest,
-        action: PendingAction,
-        remaining: VecDeque<ToolCallRequest>,
-    ) -> AdmitOutcome {
+        call: &ToolCallRequest,
+        action: &PendingAction,
+    ) -> AdmissionResult {
         let tool = action.tool();
         let target = action.target();
-        match self.run_pre_tool_hooks(&call, Some(target)).await {
+        match self.run_pre_tool_hooks(call, Some(target)).await {
             PreHookStatus::Blocked(reason) => {
-                let outcome = ToolOutcome {
+                return AdmissionResult::BlockedOrDenied(ToolOutcome {
                     ok: false,
                     output: format!(
                         "blocked by PreToolUse hook ({}): {reason}",
                         action.summary()
                     ),
-                };
-                return self
-                    .record_outcome_or_return(ctx, &call, tool, outcome, false, remaining)
-                    .await;
+                });
             }
             PreHookStatus::Proceed => {}
-            PreHookStatus::Cancelled => {
-                return AdmitOutcome::Return(
-                    if self
-                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
-                        .await
-                    {
-                        TurnStepOutcome::Finished
-                    } else {
-                        TurnStepOutcome::StopActor
-                    },
-                );
-            }
-            PreHookStatus::StopActor => return AdmitOutcome::Return(TurnStepOutcome::StopActor),
+            PreHookStatus::Cancelled => return AdmissionResult::Cancelled,
+            PreHookStatus::StopActor => return AdmissionResult::StopActor,
         }
         let unsandboxed_escape = matches!(
-            &action,
+            action,
             PendingAction::Command(cmd) if cmd.unsandboxed && cmd.sandbox.enabled
         );
         let check = match self.permissions.check(tool, Some(target)) {
@@ -358,44 +353,79 @@ impl SessionActor {
             other => other,
         };
         match check {
-            PermissionCheck::Allowed => {
+            PermissionCheck::Allowed => AdmissionResult::Allowed,
+            PermissionCheck::NeedsApproval => AdmissionResult::NeedsApproval,
+            PermissionCheck::Denied(reason) => AdmissionResult::BlockedOrDenied(ToolOutcome {
+                ok: false,
+                output: format!("blocked {}: {reason}", action.summary()),
+            }),
+        }
+    }
+
+    pub(super) async fn request_approval(
+        &mut self,
+        ctx: TurnContext,
+        call: ToolCallRequest,
+        action: PendingAction,
+        remaining: VecDeque<ToolCallRequest>,
+    ) -> TurnStepOutcome {
+        let request = ApprovalRequest {
+            tool_call_id: call.id.clone(),
+            tool: action.tool(),
+            summary: action.summary().to_string(),
+            diff_preview: action.diff_preview(),
+            command: action.command(),
+        };
+        if !self
+            .emit(Event::ApprovalRequested {
+                turn_id: ctx.turn_id.clone(),
+                request,
+            })
+            .await
+        {
+            return TurnStepOutcome::StopActor;
+        }
+        TurnStepOutcome::Continue(Box::new(ActiveTurn {
+            ctx,
+            phase: TurnPhase::AwaitingApproval(PendingApproval {
+                tool_call: call,
+                action,
+                remaining_calls: remaining,
+            }),
+        }))
+    }
+
+    pub(super) async fn admit_action(
+        &mut self,
+        ctx: TurnContext,
+        call: ToolCallRequest,
+        action: PendingAction,
+        remaining: VecDeque<ToolCallRequest>,
+    ) -> AdmitOutcome {
+        let tool = action.tool();
+        match self.evaluate_admission(&call, &action).await {
+            AdmissionResult::Allowed => {
                 self.run_permitted_action(ctx, call, action, remaining)
                     .await
             }
-            PermissionCheck::NeedsApproval => {
-                let request = ApprovalRequest {
-                    tool_call_id: call.id.clone(),
-                    tool,
-                    summary: action.summary().to_string(),
-                    diff_preview: action.diff_preview(),
-                    command: action.command(),
-                };
-                if !self
-                    .emit(Event::ApprovalRequested {
-                        turn_id: ctx.turn_id.clone(),
-                        request,
-                    })
-                    .await
-                {
-                    return AdmitOutcome::Return(TurnStepOutcome::StopActor);
-                }
-                AdmitOutcome::Return(TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                    ctx,
-                    phase: TurnPhase::AwaitingApproval(PendingApproval {
-                        tool_call: call,
-                        action,
-                        remaining_calls: remaining,
-                    }),
-                })))
+            AdmissionResult::NeedsApproval => {
+                AdmitOutcome::Return(self.request_approval(ctx, call, action, remaining).await)
             }
-            PermissionCheck::Denied(reason) => {
-                let outcome = ToolOutcome {
-                    ok: false,
-                    output: format!("blocked {}: {reason}", action.summary()),
-                };
+            AdmissionResult::BlockedOrDenied(outcome) => {
                 self.record_outcome_or_return(ctx, &call, tool, outcome, false, remaining)
                     .await
             }
+            AdmissionResult::Cancelled => AdmitOutcome::Return(
+                if self
+                    .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                    .await
+                {
+                    TurnStepOutcome::Finished
+                } else {
+                    TurnStepOutcome::StopActor
+                },
+            ),
+            AdmissionResult::StopActor => AdmitOutcome::Return(TurnStepOutcome::StopActor),
         }
     }
 }
