@@ -110,6 +110,22 @@ pub(crate) fn strip_provider_specific_signatures(turns: &mut [CompletedTurn]) {
     }
 }
 
+pub(crate) fn rebuild_history_items(
+    compaction_summary: &Option<String>,
+    turns: &[CompletedTurn],
+) -> Vec<HistoryItem> {
+    let mut items = Vec::new();
+    if let Some(summary) = compaction_summary {
+        items.push(HistoryItem::Compacted {
+            summary: summary.clone(),
+        });
+    }
+    for turn in turns {
+        items.extend(turn.history_items.iter().cloned());
+    }
+    items
+}
+
 pub(crate) struct JournalReplay {
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
@@ -685,8 +701,7 @@ fn parse_and_replay(
                     active_turns.truncate(pos + 1);
                     let retained: Vec<CompletedTurn> =
                         active_turns.iter().map(|(t, _)| t.clone()).collect();
-                    transcript =
-                        crate::actor::rewind::rebuild_history_items(&compaction_summary, &retained);
+                    transcript = rebuild_history_items(&compaction_summary, &retained);
                 }
             }
             JournalPayload::TodoListUpdated { items } => {

@@ -7,6 +7,13 @@ use crate::journal::strip_provider_specific_signatures;
 use crate::llm::ToolCallRequest;
 use crate::tools::ToolOutcome;
 
+#[derive(Clone, Copy)]
+pub(super) enum BusyKind {
+    Turn,
+    Compacting,
+    LocalShell,
+}
+
 impl SessionActor {
     pub(super) async fn apply_config_switch(&mut self, next_cfg: Config) -> TurnStepOutcome {
         let next_provider_client = match self.provider_factory {
@@ -131,72 +138,42 @@ impl SessionActor {
         }
     }
 
-    pub(super) async fn reject_busy_turn_command(&self, command: &Command) -> bool {
-        let reason = match command {
-            Command::SwitchModel { .. } => "cannot switch model while a turn is in progress",
-            Command::SwitchProvider { .. } => "cannot switch provider while a turn is in progress",
-            Command::SwitchReasoningEffort { .. } => {
-                "cannot change reasoning effort while a turn is in progress"
-            }
-            Command::SwitchPermissionMode { .. } => {
-                "cannot change permission mode while a turn is in progress"
-            }
-            Command::Compact { .. } => "cannot compact context while a turn is in progress",
-            Command::Rewind { .. } => "cannot rewind session while a turn is in progress",
-            Command::BackgroundTaskAction { .. } => {
-                "cannot run background task action while a turn is in progress"
-            }
-            Command::McpAction { .. } => "cannot run MCP action while a turn is in progress",
-            Command::RunLocalShell { .. } => {
-                "cannot run local shell command while a turn is in progress"
-            }
-            Command::SubmitPrompt { .. }
-            | Command::ResolveApproval { .. }
-            | Command::CancelTurn => "another turn is already in progress",
-        };
-        self.emit(Event::CommandRejected {
-            reason: reason.to_string(),
-        })
-        .await
-    }
-
-    pub(super) async fn reject_compacting_command(&self, command: &Command) -> bool {
-        let reason = match command {
-            Command::SubmitPrompt { .. } => {
-                "cannot submit prompt while context compaction is in progress"
-            }
-            Command::RunLocalShell { .. } => {
-                "cannot run local shell command while context compaction is in progress"
-            }
-            Command::SwitchModel { .. } => {
-                "cannot switch model while context compaction is in progress"
-            }
-            Command::SwitchProvider { .. } => {
-                "cannot switch provider while context compaction is in progress"
-            }
-            Command::SwitchReasoningEffort { .. } => {
-                "cannot change reasoning effort while context compaction is in progress"
-            }
-            Command::SwitchPermissionMode { .. } => {
-                "cannot change permission mode while context compaction is in progress"
-            }
-            Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn => {
-                "context compaction is already in progress"
-            }
-            Command::Rewind { .. } => {
-                "cannot rewind session while context compaction is in progress"
-            }
-            Command::BackgroundTaskAction { .. } => {
-                "cannot run background task action while context compaction is in progress"
-            }
-            Command::McpAction { .. } => {
-                "cannot run MCP action while context compaction is in progress"
+    pub(super) async fn reject_busy_command(&self, kind: BusyKind, command: &Command) -> bool {
+        let reason = match (kind, command) {
+            (BusyKind::LocalShell, _) => "a local shell command is already running".to_string(),
+            (
+                BusyKind::Turn,
+                Command::SubmitPrompt { .. }
+                | Command::ResolveApproval { .. }
+                | Command::CancelTurn,
+            ) => "another turn is already in progress".to_string(),
+            (
+                BusyKind::Compacting,
+                Command::Compact { .. } | Command::ResolveApproval { .. } | Command::CancelTurn,
+            ) => "context compaction is already in progress".to_string(),
+            (kind, cmd) => {
+                let action = match cmd {
+                    Command::SubmitPrompt { .. } => "submit prompt",
+                    Command::RunLocalShell { .. } => "run local shell command",
+                    Command::SwitchModel { .. } => "switch model",
+                    Command::SwitchProvider { .. } => "switch provider",
+                    Command::SwitchReasoningEffort { .. } => "change reasoning effort",
+                    Command::SwitchPermissionMode { .. } => "change permission mode",
+                    Command::Compact { .. } => "compact context",
+                    Command::Rewind { .. } => "rewind session",
+                    Command::BackgroundTaskAction { .. } => "run background task action",
+                    Command::McpAction { .. } => "run MCP action",
+                    Command::ResolveApproval { .. } | Command::CancelTurn => "process command",
+                };
+                let phase = match kind {
+                    BusyKind::Turn => "a turn",
+                    BusyKind::Compacting => "context compaction",
+                    BusyKind::LocalShell => "a local shell command",
+                };
+                format!("cannot {action} while {phase} is in progress")
             }
         };
-        self.emit(Event::CommandRejected {
-            reason: reason.to_string(),
-        })
-        .await
+        self.emit(Event::CommandRejected { reason }).await
     }
 
     pub(super) async fn abort_stream(mut step: StreamingStep) {
@@ -404,7 +381,7 @@ impl SessionActor {
                         }
                         Some(Command::ResolveApproval { .. }) => {}
                         Some(other) => {
-                            if !self.reject_busy_turn_command(&other).await {
+                            if !self.reject_busy_command(BusyKind::Turn, &other).await {
                                 hook_cancel.cancel();
                                 let _ = hook_fut.await;
                                 return CancellableHookResult::StopActor;

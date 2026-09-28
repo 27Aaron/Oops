@@ -1,7 +1,7 @@
-use oops_proto::{Event, HistoryItem, JournalPayload, RewindScope, TurnId};
+use oops_proto::{Event, JournalPayload, RewindScope, TurnId};
 
 use super::{SessionActor, TurnContext, TurnStepOutcome};
-use crate::journal::CompletedTurn;
+use crate::journal::rebuild_history_items;
 use crate::tools::{self, PreparedMutation, ToolOutcome};
 
 impl SessionActor {
@@ -129,20 +129,4 @@ impl SessionActor {
             TurnStepOutcome::StopActor
         }
     }
-}
-
-pub(crate) fn rebuild_history_items(
-    compaction_summary: &Option<String>,
-    turns: &[CompletedTurn],
-) -> Vec<HistoryItem> {
-    let mut items = Vec::new();
-    if let Some(summary) = compaction_summary {
-        items.push(HistoryItem::Compacted {
-            summary: summary.clone(),
-        });
-    }
-    for turn in turns {
-        items.extend(turn.history_items.iter().cloned());
-    }
-    items
 }

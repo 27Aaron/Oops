@@ -3,8 +3,10 @@ mod batch;
 mod compact;
 mod helpers;
 mod local_shell;
-pub(crate) mod rewind;
+mod rewind;
 mod turn;
+
+use helpers::BusyKind;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -253,26 +255,18 @@ impl SessionActor {
                                             break;
                                         }
                                     }
-                                    Some(
-                                        cmd @ (Command::SubmitPrompt { .. }
-                                        | Command::RunLocalShell { .. }
-                                        | Command::SwitchModel { .. }
-                                        | Command::SwitchProvider { .. }
-                                        | Command::SwitchReasoningEffort { .. }
-                                        | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
-                                    ) => {
+                                    Some(Command::ResolveApproval { .. }) => {
                                         turn.phase = TurnPhase::Streaming(step);
-                                        if !self.reject_busy_turn_command(&cmd).await {
+                                        active_work = Some(ActiveWork::Turn(turn));
+                                    }
+                                    Some(cmd) => {
+                                        turn.phase = TurnPhase::Streaming(step);
+                                        if !self.reject_busy_command(BusyKind::Turn, &cmd).await {
                                             if let TurnPhase::Streaming(s) = turn.phase {
                                                 Self::abort_stream(s).await;
                                             }
                                             break;
                                         }
-                                        active_work = Some(ActiveWork::Turn(turn));
-                                    }
-                                    Some(Command::ResolveApproval { .. }) => {
-                                        turn.phase = TurnPhase::Streaming(step);
                                         active_work = Some(ActiveWork::Turn(turn));
                                     }
                                 }
@@ -363,12 +357,9 @@ impl SessionActor {
                                         active_work = Some(ActiveWork::Turn(turn));
                                     }
                                     None => {
-                                        match self.finish_streaming_step(turn.ctx, step).await {
-                                            TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
-                                            TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
-                                            TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
-                                            TurnStepOutcome::Finished => {}
-                                            TurnStepOutcome::StopActor => break,
+                                        let outcome = self.finish_streaming_step(turn.ctx, step).await;
+                                        if !apply_step_outcome(&mut active_work, outcome) {
+                                            break;
                                         }
                                     }
                                 }
@@ -386,21 +377,6 @@ impl SessionActor {
                                             break;
                                         }
                                     }
-                                    Some(
-                                        cmd @ (Command::SubmitPrompt { .. }
-                                        | Command::RunLocalShell { .. }
-                                        | Command::SwitchModel { .. }
-                                        | Command::SwitchProvider { .. }
-                                        | Command::SwitchReasoningEffort { .. }
-                                        | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
-                                    ) => {
-                                        turn.phase = TurnPhase::AwaitingApproval(pending);
-                                        if !self.reject_busy_turn_command(&cmd).await {
-                                            break;
-                                        }
-                                        active_work = Some(ActiveWork::Turn(turn));
-                                    }
                                     Some(Command::ResolveApproval {
                                         tool_call_id,
                                         decision,
@@ -411,16 +387,19 @@ impl SessionActor {
                                             decision,
                                             feedback,
                                         };
-                                        match self
+                                        let outcome = self
                                             .handle_approval(turn.ctx, pending, resolution)
-                                            .await
-                                        {
-                                            TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
-                                            TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
-                                            TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
-                                            TurnStepOutcome::Finished => {}
-                                            TurnStepOutcome::StopActor => break,
+                                            .await;
+                                        if !apply_step_outcome(&mut active_work, outcome) {
+                                            break;
                                         }
+                                    }
+                                    Some(cmd) => {
+                                        turn.phase = TurnPhase::AwaitingApproval(pending);
+                                        if !self.reject_busy_command(BusyKind::Turn, &cmd).await {
+                                            break;
+                                        }
+                                        active_work = Some(ActiveWork::Turn(turn));
                                     }
                                 }
                             }
@@ -475,26 +454,18 @@ impl SessionActor {
                                             ToolRecordOutcome::ChannelClosed => break,
                                         }
                                     }
-                                    Some(
-                                        cmd @ (Command::SubmitPrompt { .. }
-                                        | Command::RunLocalShell { .. }
-                                        | Command::SwitchModel { .. }
-                                        | Command::SwitchProvider { .. }
-                                        | Command::SwitchReasoningEffort { .. }
-                                        | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
-                                    ) => {
+                                    Some(Command::ResolveApproval { .. }) => {
                                         turn.phase = TurnPhase::RunningTool(running);
-                                        if !self.reject_busy_turn_command(&cmd).await {
+                                        active_work = Some(ActiveWork::Turn(turn));
+                                    }
+                                    Some(cmd) => {
+                                        turn.phase = TurnPhase::RunningTool(running);
+                                        if !self.reject_busy_command(BusyKind::Turn, &cmd).await {
                                             if let TurnPhase::RunningTool(r) = turn.phase {
                                                 Self::abort_running_tool(r).await;
                                             }
                                             break;
                                         }
-                                        active_work = Some(ActiveWork::Turn(turn));
-                                    }
-                                    Some(Command::ResolveApproval { .. }) => {
-                                        turn.phase = TurnPhase::RunningTool(running);
                                         active_work = Some(ActiveWork::Turn(turn));
                                     }
                                 }
@@ -577,15 +548,11 @@ impl SessionActor {
                                     }
                                     ToolRecordOutcome::ChannelClosed => break,
                                 }
-                                match self
+                                let outcome = self
                                     .process_tool_queue(turn.ctx, running.remaining_calls)
-                                    .await
-                                {
-                                    TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
-                                    TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
-                                    TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
-                                    TurnStepOutcome::Finished => {}
-                                    TurnStepOutcome::StopActor => break,
+                                    .await;
+                                if !apply_step_outcome(&mut active_work, outcome) {
+                                    break;
                                 }
                             }
                         }
@@ -607,17 +574,13 @@ impl SessionActor {
                                             break;
                                         }
                                     }
-                                    Some(
-                                        cmd @ (Command::SubmitPrompt { .. }
-                                        | Command::RunLocalShell { .. }
-                                        | Command::SwitchModel { .. }
-                                        | Command::SwitchProvider { .. }
-                                        | Command::SwitchReasoningEffort { .. }
-                                        | Command::SwitchPermissionMode { .. }
-                                        | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
-                                    ) => {
+                                    Some(Command::ResolveApproval { .. }) => {
                                         turn.phase = TurnPhase::RunningToolBatch(batch);
-                                        if !self.reject_busy_turn_command(&cmd).await {
+                                        active_work = Some(ActiveWork::Turn(turn));
+                                    }
+                                    Some(cmd) => {
+                                        turn.phase = TurnPhase::RunningToolBatch(batch);
+                                        if !self.reject_busy_command(BusyKind::Turn, &cmd).await {
                                             if let TurnPhase::RunningToolBatch(b) = turn.phase {
                                                 let _ = Self::abort_readonly_batch(b).await;
                                             }
@@ -625,28 +588,20 @@ impl SessionActor {
                                         }
                                         active_work = Some(ActiveWork::Turn(turn));
                                     }
-                                    Some(Command::ResolveApproval { .. }) => {
-                                        turn.phase = TurnPhase::RunningToolBatch(batch);
-                                        active_work = Some(ActiveWork::Turn(turn));
-                                    }
                                 }
                             }
                             join_res = &mut batch.task => {
                                 let results = join_res.unwrap_or_default();
-                                match self
+                                let outcome = self
                                     .finish_readonly_batch(
                                         turn.ctx,
                                         results,
                                         batch.deferred,
                                         batch.remaining_calls,
                                     )
-                                    .await
-                                {
-                                    TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
-                                    TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
-                                    TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
-                                    TurnStepOutcome::Finished => {}
-                                    TurnStepOutcome::StopActor => break,
+                                    .await;
+                                if !apply_step_outcome(&mut active_work, outcome) {
+                                    break;
                                 }
                             }
                         }
@@ -677,22 +632,14 @@ impl SessionActor {
                                         break;
                                     }
                                 }
-                                Some(
-                                    cmd @ (Command::SubmitPrompt { .. }
-                                    | Command::RunLocalShell { .. }
-                                    | Command::SwitchModel { .. }
-                                    | Command::SwitchProvider { .. }
-                                    | Command::SwitchReasoningEffort { .. }
-                                    | Command::SwitchPermissionMode { .. }
-                                    | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. }),
-                                ) => {
-                                    if !self.reject_compacting_command(&cmd).await {
+                                Some(Command::ResolveApproval { .. }) => {
+                                    active_work = Some(ActiveWork::Compacting(step));
+                                }
+                                Some(cmd) => {
+                                    if !self.reject_busy_command(BusyKind::Compacting, &cmd).await {
                                         Self::abort_compaction(step).await;
                                         break;
                                     }
-                                    active_work = Some(ActiveWork::Compacting(step));
-                                }
-                                Some(Command::ResolveApproval { .. }) => {
                                     active_work = Some(ActiveWork::Compacting(step));
                                 }
                             }
@@ -738,28 +685,14 @@ impl SessionActor {
                                         break;
                                     }
                                 }
-                                Some(
-                                    Command::SubmitPrompt { .. }
-                                    | Command::RunLocalShell { .. }
-                                    | Command::SwitchModel { .. }
-                                    | Command::SwitchProvider { .. }
-                                    | Command::SwitchReasoningEffort { .. }
-                                    | Command::SwitchPermissionMode { .. }
-                                    | Command::Compact { .. } | Command::Rewind { .. } | Command::BackgroundTaskAction { .. } | Command::McpAction { .. },
-                                ) => {
-                                    if !self
-                                        .emit(Event::CommandRejected {
-                                            reason: "a local shell command is already running"
-                                                .to_string(),
-                                        })
-                                        .await
-                                    {
+                                Some(Command::ResolveApproval { .. }) => {
+                                    active_work = Some(ActiveWork::LocalShell(running));
+                                }
+                                Some(cmd) => {
+                                    if !self.reject_busy_command(BusyKind::LocalShell, &cmd).await {
                                         let _ = Self::abort_local_shell(running).await;
                                         break;
                                     }
-                                    active_work = Some(ActiveWork::LocalShell(running));
-                                }
-                                Some(Command::ResolveApproval { .. }) => {
                                     active_work = Some(ActiveWork::LocalShell(running));
                                 }
                             }
@@ -823,12 +756,9 @@ impl SessionActor {
                             let Some(cmd) = maybe_cmd else {
                                 break;
                             };
-                            match self.handle_idle_command(cmd).await {
-                                TurnStepOutcome::Continue(turn) => active_work = Some(ActiveWork::Turn(turn)),
-                                TurnStepOutcome::StartCompaction(step) => active_work = Some(ActiveWork::Compacting(*step)),
-                                TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
-                                TurnStepOutcome::Finished => {}
-                                TurnStepOutcome::StopActor => break,
+                            let outcome = self.handle_idle_command(cmd).await;
+                            if !apply_step_outcome(&mut active_work, outcome) {
+                                break;
                             }
                         }
                     }
@@ -959,6 +889,25 @@ impl SessionActor {
             Command::McpAction { action } => self.handle_mcp_action(action).await,
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
         }
+    }
+}
+
+fn apply_step_outcome(active_work: &mut Option<ActiveWork>, outcome: TurnStepOutcome) -> bool {
+    match outcome {
+        TurnStepOutcome::Continue(turn) => {
+            *active_work = Some(ActiveWork::Turn(turn));
+            true
+        }
+        TurnStepOutcome::StartCompaction(step) => {
+            *active_work = Some(ActiveWork::Compacting(*step));
+            true
+        }
+        TurnStepOutcome::StartLocalShell(shell) => {
+            *active_work = Some(ActiveWork::LocalShell(shell));
+            true
+        }
+        TurnStepOutcome::Finished => true,
+        TurnStepOutcome::StopActor => false,
     }
 }
 
