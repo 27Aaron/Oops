@@ -153,7 +153,7 @@ impl AppState {
 
         Self {
             provider,
-            provider_label: provider_display_name(provider).to_string(),
+            provider_label: provider.as_str().to_string(),
             model,
             reasoning_effort: None,
             workspace_label,
@@ -697,7 +697,7 @@ impl AppState {
                 reasoning_effort,
             } => {
                 self.provider = provider;
-                self.provider_label = provider_display_name(provider).to_string();
+                self.provider_label = provider.as_str().to_string();
                 self.model = model.clone();
                 self.reasoning_effort = reasoning_effort;
                 self.record_recent_model(&model);
@@ -954,13 +954,5 @@ impl AppState {
             .position(|(id, _, _)| id == tool_call_id)?;
         let (_, summary, diff) = self.pending_approvals.remove(pos);
         Some((summary, diff))
-    }
-}
-
-fn provider_display_name(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::OpenaiChat => "openai_chat",
-        ProviderKind::OpenaiResponses => "openai_responses",
-        ProviderKind::Anthropic => "anthropic",
     }
 }

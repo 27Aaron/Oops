@@ -7,7 +7,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use oops_proto::{Config, ProviderKind, ReasoningEffort, ThinkingBlock, TokenUsage, ToolCallId};
+use oops_proto::{
+    Config, ProviderKind, ReasoningEffort, RecordedToolCall, ThinkingBlock, TokenUsage, ToolCallId,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -18,12 +20,8 @@ pub use anthropic::AnthropicProvider;
 pub use openai_chat::OpenAiChatProvider;
 pub use openai_responses::OpenAiResponsesProvider;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolCallRequest {
-    pub id: ToolCallId,
-    pub name: String,
-    pub arguments_json: String,
-}
+/// Normalized tool-call request shared across providers, actor execution, and session journals.
+pub type ToolCallRequest = RecordedToolCall;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {

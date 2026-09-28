@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use oops_proto::{Event, HistoryItem, JournalPayload, RecordedToolCall, ThinkingBlock, ToolKind};
+use oops_proto::{Event, HistoryItem, JournalPayload, ThinkingBlock, ToolKind};
 use tokio::sync::mpsc;
 
 use super::approval::AdmissionResult;
@@ -41,16 +41,6 @@ impl SessionActor {
     ) -> TurnStepOutcome {
         match step.task.await {
             Ok(Ok(())) => {
-                let recorded_calls: Vec<RecordedToolCall> = step
-                    .tool_calls
-                    .iter()
-                    .map(|tc| RecordedToolCall {
-                        id: tc.id.clone(),
-                        name: tc.name.clone(),
-                        arguments_json: tc.arguments_json.clone(),
-                    })
-                    .collect();
-
                 let thinking_blocks = if !step.thinking_blocks.is_empty() {
                     step.thinking_blocks
                 } else if !step.thinking_buf.is_empty() {
@@ -68,7 +58,7 @@ impl SessionActor {
                         turn_id: ctx.turn_id.clone(),
                         content: step.text_buf.clone(),
                         thinking_blocks: thinking_blocks.clone(),
-                        tool_calls: recorded_calls,
+                        tool_calls: step.tool_calls.clone(),
                     })
                     .await
                 {

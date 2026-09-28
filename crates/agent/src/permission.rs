@@ -62,29 +62,17 @@ impl CompiledRule {
         };
 
         let tool_lower = tool_str.to_ascii_lowercase();
-        let tool = match tool_lower.as_str() {
-            "*" => ToolMatcher::Any,
-            "read" => ToolMatcher::Specific(ToolKind::Read),
-            "ls" => ToolMatcher::Specific(ToolKind::Ls),
-            "glob" => ToolMatcher::Specific(ToolKind::Glob),
-            "grep" => ToolMatcher::Specific(ToolKind::Grep),
-            "write" => ToolMatcher::Specific(ToolKind::Write),
-            "edit" => ToolMatcher::Specific(ToolKind::Edit),
-            "bash" => ToolMatcher::Specific(ToolKind::Bash),
-            "todo_write" => ToolMatcher::Specific(ToolKind::TodoWrite),
-            "web_fetch" => ToolMatcher::Specific(ToolKind::WebFetch),
-            "web_search" => ToolMatcher::Specific(ToolKind::WebSearch),
-            "subagent" => ToolMatcher::Specific(ToolKind::Subagent),
-            "mcp" => ToolMatcher::Specific(ToolKind::Mcp),
-            other if other.starts_with("mcp__") => {
-                let matcher = GlobBuilder::new(other)
-                    .literal_separator(false)
-                    .build()
-                    .ok()?
-                    .compile_matcher();
-                ToolMatcher::McpGlob(matcher)
-            }
-            _ => return None,
+        let tool = if tool_lower == "*" {
+            ToolMatcher::Any
+        } else if tool_lower.starts_with("mcp__") {
+            let matcher = GlobBuilder::new(&tool_lower)
+                .literal_separator(false)
+                .build()
+                .ok()?
+                .compile_matcher();
+            ToolMatcher::McpGlob(matcher)
+        } else {
+            ToolMatcher::Specific(ToolKind::parse_name(&tool_lower)?)
         };
 
         let pattern = match (&tool, pat_opt) {
@@ -397,22 +385,10 @@ pub(crate) fn build_project_allow_rules(
                     .to_string()
             });
     }
-    let tool_name = match tool {
-        ToolKind::Read => "read",
-        ToolKind::Ls => "ls",
-        ToolKind::Glob => "glob",
-        ToolKind::Grep => "grep",
-        ToolKind::Write => "write",
-        ToolKind::Edit => "edit",
-        ToolKind::Bash => "bash",
-        ToolKind::TodoWrite => "todo_write",
-        ToolKind::WebFetch => "web_fetch",
-        ToolKind::WebSearch => "web_search",
-        ToolKind::Subagent => "subagent",
-        ToolKind::Mcp | ToolKind::Unknown => {
-            return Err("cannot persist project allow rule for unknown tool".to_string());
-        }
-    };
+    if matches!(tool, ToolKind::Mcp | ToolKind::Unknown) {
+        return Err("cannot persist project allow rule for unknown tool".to_string());
+    }
+    let tool_name = tool.as_str();
     let Some(value) = target.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(format!(
             "cannot persist unscoped project allow rule for `{tool_name}`; allowing once instead"

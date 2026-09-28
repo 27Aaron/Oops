@@ -127,21 +127,10 @@ fn validate_permission_rule_syntax(raw: &str) -> Result<(), ProtoError> {
         }
         None => trimmed,
     };
-    let valid_tool = matches!(
-        tool_part.to_ascii_lowercase().as_str(),
-        "*" | "read"
-            | "ls"
-            | "glob"
-            | "grep"
-            | "write"
-            | "edit"
-            | "bash"
-            | "todo_write"
-            | "web_fetch"
-            | "web_search"
-            | "subagent"
-            | "mcp"
-    ) || tool_part.starts_with("mcp__");
+    let tool_lower = tool_part.to_ascii_lowercase();
+    let valid_tool = tool_lower == "*"
+        || crate::ToolKind::parse_name(&tool_lower).is_some()
+        || tool_lower.starts_with("mcp__");
     if !valid_tool {
         return Err(ProtoError::InvalidConfig {
             field: "permissions",

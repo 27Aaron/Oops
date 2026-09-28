@@ -117,6 +117,15 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenaiChat => "openai_chat",
+            Self::OpenaiResponses => "openai_responses",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self, ProtoError> {
         match value.trim() {
             "openai_chat" => Ok(Self::OpenaiChat),

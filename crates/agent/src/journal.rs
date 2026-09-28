@@ -9,6 +9,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use oops_proto::SessionSummary;
 use oops_proto::{
     EntryId, HistoryItem, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalPayload, ProviderKind,
     ReasoningEffort, SessionId, ThinkingBlock, TokenUsage, ToolKind, TurnId,
@@ -17,7 +18,7 @@ use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
 use crate::AgentError;
-use crate::llm::{Message, ToolCallRequest, strip_thinking_signatures};
+use crate::llm::{Message, strip_thinking_signatures};
 
 const MAX_LOCAL_SHELL_CONTEXT_BYTES: usize = 8 * 1024;
 
@@ -39,19 +40,6 @@ pub(crate) fn format_local_shell_context(command: &str, ok: bool, output: &str) 
             "[Local shell command executed by user]\n$ {command}\nStatus: {status}\n{bounded_output}"
         ),
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionSummary {
-    pub session_id: SessionId,
-    pub provider: Option<ProviderKind>,
-    pub model: String,
-    pub workspace_root: Option<String>,
-    pub created_at_epoch_secs: Option<u64>,
-    pub updated_at_epoch_secs: u64,
-    pub completed_turns: usize,
-    /// Sanitized single-line preview of the first user prompt.
-    pub first_prompt: Option<String>,
 }
 
 /// Returns `$XDG_DATA_HOME/oops/sessions` when set, otherwise `$HOME/.oops/sessions`.
@@ -529,14 +517,6 @@ fn parse_and_replay(
                 thinking_blocks,
                 tool_calls,
             } => {
-                let calls = tool_calls
-                    .into_iter()
-                    .map(|tc| ToolCallRequest {
-                        id: tc.id,
-                        name: tc.name,
-                        arguments_json: tc.arguments_json,
-                    })
-                    .collect();
                 let entry = pending.entry(turn_id).or_default();
                 for block in &thinking_blocks {
                     if let ThinkingBlock::Thinking { text, .. } = block
@@ -555,7 +535,7 @@ fn parse_and_replay(
                 entry.messages.push(Message::Assistant {
                     content,
                     thinking_blocks,
-                    tool_calls: calls,
+                    tool_calls,
                 });
             }
             JournalPayload::ToolResult {
@@ -571,20 +551,12 @@ fn parse_and_replay(
                     ok,
                     content: output.clone(),
                 });
-                let tool = match tool_name.as_str() {
-                    "read" => ToolKind::Read,
-                    "ls" => ToolKind::Ls,
-                    "glob" => ToolKind::Glob,
-                    "grep" => ToolKind::Grep,
-                    "write" => ToolKind::Write,
-                    "edit" => ToolKind::Edit,
-                    "bash" => ToolKind::Bash,
-                    "todo_write" => ToolKind::TodoWrite,
-                    "web_fetch" => ToolKind::WebFetch,
-                    "web_search" => ToolKind::WebSearch,
-                    "subagent" => ToolKind::Subagent,
-                    other if other.starts_with("mcp__") => ToolKind::Mcp,
-                    _ => ToolKind::Unknown,
+                let tool = if tool_name.starts_with("mcp__") {
+                    ToolKind::Mcp
+                } else {
+                    ToolKind::parse_name(&tool_name)
+                        .filter(|kind| *kind != ToolKind::Mcp)
+                        .unwrap_or(ToolKind::Unknown)
                 };
                 entry.items.push(HistoryItem::Tool {
                     tool_call_id,

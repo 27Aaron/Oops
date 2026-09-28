@@ -82,6 +82,47 @@ pub enum ToolKind {
     Unknown,
 }
 
+impl ToolKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Ls => "ls",
+            Self::Glob => "glob",
+            Self::Grep => "grep",
+            Self::Write => "write",
+            Self::Edit => "edit",
+            Self::Bash => "bash",
+            Self::TodoWrite => "todo_write",
+            Self::WebFetch => "web_fetch",
+            Self::WebSearch => "web_search",
+            Self::Subagent => "subagent",
+            Self::Mcp => "mcp",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses a canonical built-in or `"mcp"` tool name (case-insensitive).
+    #[must_use]
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "ls" => Some(Self::Ls),
+            "glob" => Some(Self::Glob),
+            "grep" => Some(Self::Grep),
+            "write" => Some(Self::Write),
+            "edit" => Some(Self::Edit),
+            "bash" => Some(Self::Bash),
+            "todo_write" => Some(Self::TodoWrite),
+            "web_fetch" => Some(Self::WebFetch),
+            "web_search" => Some(Self::WebSearch),
+            "subagent" => Some(Self::Subagent),
+            "mcp" => Some(Self::Mcp),
+            _ => None,
+        }
+    }
+}
+
 /// Summary of a single turn checkpoint available for `/rewind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -518,15 +518,16 @@ fn build_provider_arg_completion(
     }
 
     let kinds = [
-        (ProviderKind::OpenaiChat, "openai_chat"),
-        (ProviderKind::OpenaiResponses, "openai_responses"),
-        (ProviderKind::Anthropic, "anthropic"),
+        ProviderKind::OpenaiChat,
+        ProviderKind::OpenaiResponses,
+        ProviderKind::Anthropic,
     ];
     let q = arg_region.trim().to_ascii_lowercase();
     let q_chars: Vec<char> = q.chars().collect();
 
     let mut items = Vec::new();
-    for (kind, name) in kinds {
+    for kind in kinds {
+        let name = kind.as_str();
         if !q.is_empty() && !name.starts_with(&q) && fuzzy_score(name, &q_chars).is_none() {
             continue;
         }

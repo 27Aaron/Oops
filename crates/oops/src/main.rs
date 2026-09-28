@@ -448,7 +448,7 @@ async fn run_sessions_command_in(
                 "provider: {}",
                 summary
                     .provider
-                    .map(provider_label)
+                    .map(ProviderKind::as_str)
                     .unwrap_or("unknown (v0.1)")
             )?;
             writeln!(out, "model: {}", summary.model)?;
@@ -476,21 +476,13 @@ async fn run_sessions_command_in(
 }
 
 fn format_session_row(item: &SessionSummary, now_secs: u64) -> String {
-    let provider = item.provider.map(provider_label).unwrap_or("v0.1");
+    let provider = item.provider.map(ProviderKind::as_str).unwrap_or("v0.1");
     let age = format_age(now_secs, item.updated_at_epoch_secs);
     let preview = item.first_prompt.as_deref().unwrap_or("(no turns yet)");
     format!(
         "{}  {:>7}  {}t  {}:{}  {}",
         item.session_id, age, item.completed_turns, provider, item.model, preview
     )
-}
-
-fn provider_label(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::OpenaiChat => "openai_chat",
-        ProviderKind::OpenaiResponses => "openai_responses",
-        ProviderKind::Anthropic => "anthropic",
-    }
 }
 
 fn format_age(now_secs: u64, then_secs: u64) -> String {

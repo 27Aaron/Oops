@@ -163,7 +163,7 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
             let hit = cache_hit_pct(usage.cache_read_tokens, usage.input_tokens);
             lines.push(format!(
                 "  {}:{} — {} in / {} out (cache read: {}, write: {}, {}% hit) | est. {cost_str}",
-                provider_name(*provider),
+                provider.as_str(),
                 model,
                 usage.input_tokens,
                 usage.output_tokens,
@@ -289,12 +289,4 @@ fn cache_hit_pct(cache_read: u64, input_tokens: u64) -> u64 {
         .checked_div(input_tokens)
         .unwrap_or(0)
         .min(100)
-}
-
-fn provider_name(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::OpenaiChat => "openai_chat",
-        ProviderKind::OpenaiResponses => "openai_responses",
-        ProviderKind::Anthropic => "anthropic",
-    }
 }
