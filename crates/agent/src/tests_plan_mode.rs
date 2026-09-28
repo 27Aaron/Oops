@@ -97,7 +97,6 @@ async fn plan_mode_blocks_mutations_preserves_cache_prefix_and_executes_after_ap
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),

@@ -118,7 +118,6 @@ async fn skills_index_injected_in_dynamic_tail_keeps_static_system_prompt_identi
     let session_cfg = SessionConfig {
         workspace_root: ws.clone(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.clone()),

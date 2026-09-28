@@ -62,8 +62,10 @@ async fn mentions_inline_small_files_enforce_24k_budget_summarize_dirs_and_block
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -156,8 +158,10 @@ async fn mentions_inline_small_files_enforce_24k_budget_summarize_dirs_and_block
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: Some(session_id),

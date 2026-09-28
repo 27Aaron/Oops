@@ -96,7 +96,6 @@ fn test_session_config(workspace_root: &Path, sessions_dir: &Path) -> SessionCon
     SessionConfig {
         workspace_root: workspace_root.to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions_dir.to_path_buf()),
@@ -122,7 +121,6 @@ async fn start_session_rejects_missing_workspace_root() {
         SessionConfig {
             workspace_root: missing.clone(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(dir.path().to_path_buf()),
@@ -627,8 +625,10 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,

@@ -113,7 +113,6 @@ async fn composes_three_tier_instructions_in_order_and_keeps_prefix_immutable() 
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: config.clone(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -166,7 +165,6 @@ async fn composes_three_tier_instructions_in_order_and_keeps_prefix_immutable() 
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -196,7 +194,6 @@ async fn skips_missing_instructions_and_truncates_oversized_utf8_cleanly() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -222,7 +219,6 @@ async fn skips_missing_instructions_and_truncates_oversized_utf8_cleanly() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -253,7 +249,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -279,7 +274,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -312,7 +306,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
             SessionConfig {
                 workspace_root: ws.path().to_path_buf(),
                 additional_dirs: Vec::new(),
-                yolo: false,
                 config: Config::default(),
                 cli_overrides: Default::default(),
                 sessions_dir: Some(sessions.path().to_path_buf()),
@@ -345,7 +338,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
             SessionConfig {
                 workspace_root: ws.path().to_path_buf(),
                 additional_dirs: Vec::new(),
-                yolo: false,
                 config: Config::default(),
                 cli_overrides: Default::default(),
                 sessions_dir: Some(sessions.path().to_path_buf()),
@@ -377,7 +369,6 @@ async fn rejects_invalid_utf8_directory_and_workspace_symlink_escape_instruction
             SessionConfig {
                 workspace_root: ws.path().to_path_buf(),
                 additional_dirs: Vec::new(),
-                yolo: false,
                 config: Config::default(),
                 cli_overrides: Default::default(),
                 sessions_dir: Some(sessions.path().to_path_buf()),
@@ -485,7 +476,6 @@ async fn loads_subdir_agents_once_in_dynamic_tail_and_strictly_ignores_claude_md
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),

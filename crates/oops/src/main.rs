@@ -245,7 +245,6 @@ async fn run_cli() -> Result<ExitCode> {
     let session_config = SessionConfig {
         workspace_root,
         additional_dirs: cli.add_dirs,
-        yolo: config.permission_mode == PermissionMode::Bypass,
         config,
         cli_overrides,
         sessions_dir: None,

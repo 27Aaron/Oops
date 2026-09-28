@@ -70,7 +70,7 @@ mod tests_tools;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use oops_proto::{Command, Config, Event, PermissionMode, SessionId, TokenUsage};
+use oops_proto::{Command, Config, Event, SessionId, TokenUsage};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -103,8 +103,6 @@ pub struct SessionConfig {
     pub workspace_root: PathBuf,
     /// Additional whitelisted directories outside `workspace_root` (from `--add-dir`).
     pub additional_dirs: Vec<PathBuf>,
-    /// Skips interactive approval prompts for gated tools.
-    pub yolo: bool,
     pub config: Config,
     /// Tracks explicit CLI `--provider`/`--model` flags so they win over journaled `ConfigChanged` on resume.
     pub cli_overrides: CliOverrides,
@@ -310,13 +308,8 @@ impl AgentRuntime {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
-        let effective_mode = if config.yolo {
-            PermissionMode::Bypass
-        } else {
-            config.config.permission_mode
-        };
-        config.config.permission_mode = effective_mode;
-        let permissions = PermissionGate::new(effective_mode, &config.config.permissions);
+        let permissions =
+            PermissionGate::new(config.config.permission_mode, &config.config.permissions);
 
         let index_ws_root = workspace.root().to_path_buf();
         let use_host_user_dirs = config.sessions_dir.is_none();

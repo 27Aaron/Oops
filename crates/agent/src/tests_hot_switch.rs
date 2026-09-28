@@ -102,7 +102,6 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg.clone(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -203,7 +202,6 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -351,8 +349,10 @@ async fn anthropic_empty_signed_thinking_replays_across_tool_step_and_resume() {
     let mut handle = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws.path().to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: true,
-        config: cfg.clone(),
+        config: Config {
+            permission_mode: oops_proto::PermissionMode::Bypass,
+            ..cfg.clone()
+        },
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: None,
@@ -380,8 +380,10 @@ async fn anthropic_empty_signed_thinking_replays_across_tool_step_and_resume() {
     let mut resumed = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws.path().to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: true,
-        config: cfg,
+        config: Config {
+            permission_mode: oops_proto::PermissionMode::Bypass,
+            ..cfg
+        },
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: Some(session_id),
@@ -450,7 +452,6 @@ async fn cross_provider_resume_without_config_changed_strips_thinking_signatures
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: anthropic_cfg.clone(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -486,7 +487,6 @@ async fn cross_provider_resume_without_config_changed_strips_thinking_signatures
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: anthropic_cfg,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -536,7 +536,6 @@ async fn cross_provider_resume_without_config_changed_strips_thinking_signatures
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: openai_cfg,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -640,8 +639,10 @@ async fn mention_expanded_turn_keeps_raw_journal_and_strips_affected_signatures_
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg.clone(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg.clone()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -713,8 +714,10 @@ async fn mention_expanded_turn_keeps_raw_journal_and_strips_affected_signatures_
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: Some(session_id),

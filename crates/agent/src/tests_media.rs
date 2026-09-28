@@ -86,7 +86,6 @@ async fn read_and_mention_attach_valid_images_and_reject_oversized_images() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),

@@ -83,8 +83,10 @@ async fn compaction_error_empty_summary_and_journal_failure_roll_back_cleanly() 
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,

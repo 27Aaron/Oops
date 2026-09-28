@@ -37,7 +37,6 @@ fn base_session_config(workspace: &std::path::Path, sessions: &std::path::Path) 
     SessionConfig {
         workspace_root: workspace.to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config {
             provider: ProviderKind::OpenaiResponses,
             model: "test-model".to_string(),

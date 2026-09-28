@@ -120,7 +120,6 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: initial_cfg,
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -169,7 +168,6 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: multi_provider_config(ProviderKind::OpenaiResponses, Some("gpt-5-cli")),
             cli_overrides: CliOverrides {
                 provider: true,
@@ -234,7 +232,6 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: multi_provider_config(ProviderKind::OpenaiResponses, None),
             cli_overrides: CliOverrides {
                 provider: true,
@@ -286,7 +283,6 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: multi_provider_config(ProviderKind::Anthropic, None),
             cli_overrides: CliOverrides {
                 provider: true,
@@ -350,7 +346,6 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: multi_provider_config(ProviderKind::OpenaiChat, Some("claude-haiku-cli")),
             cli_overrides: CliOverrides {
                 provider: false,
@@ -408,7 +403,6 @@ async fn resume_propagates_invalid_saved_config_changed_errors_instead_of_swallo
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -444,7 +438,6 @@ async fn resume_propagates_invalid_saved_config_changed_errors_instead_of_swallo
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg,
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -469,7 +462,6 @@ async fn resume_propagates_invalid_saved_config_changed_errors_instead_of_swallo
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: multi_provider_config(ProviderKind::OpenaiResponses, Some("gpt-5-rescue")),
             cli_overrides: CliOverrides {
                 provider: true,
@@ -580,7 +572,6 @@ async fn resume_respects_cli_effort_override_and_emits_restored_session_usage() 
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -625,7 +616,6 @@ async fn resume_respects_cli_effort_override_and_emits_restored_session_usage() 
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg,
             cli_overrides: CliOverrides {
                 provider: false,

@@ -248,7 +248,6 @@ async fn unsandboxed_escape_hatch_forces_explicit_approval_even_when_bash_allow_
         SessionConfig {
             workspace_root: ws.clone(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions),

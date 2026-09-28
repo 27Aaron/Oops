@@ -113,7 +113,6 @@ async fn new_session_perceives_saved_memory_in_dynamic_tail_without_mutating_sta
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -156,7 +155,6 @@ async fn new_session_perceives_saved_memory_in_dynamic_tail_without_mutating_sta
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),

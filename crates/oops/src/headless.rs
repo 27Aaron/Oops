@@ -786,8 +786,10 @@ mod tests {
             SessionConfig {
                 workspace_root: workspace.clone(),
                 additional_dirs: Vec::new(),
-                yolo: true,
-                config: Config::default(),
+                config: Config {
+                    permission_mode: oops_proto::PermissionMode::Bypass,
+                    ..Config::default()
+                },
                 cli_overrides: Default::default(),
                 sessions_dir: Some(sessions_dir.clone()),
                 resume_session: None,
@@ -828,8 +830,10 @@ mod tests {
             SessionConfig {
                 workspace_root: workspace.clone(),
                 additional_dirs: Vec::new(),
-                yolo: true,
-                config: Config::default(),
+                config: Config {
+                    permission_mode: oops_proto::PermissionMode::Bypass,
+                    ..Config::default()
+                },
                 cli_overrides: Default::default(),
                 sessions_dir: Some(sessions_dir.clone()),
                 resume_session: None,
@@ -888,8 +892,10 @@ mod tests {
             SessionConfig {
                 workspace_root: workspace.clone(),
                 additional_dirs: Vec::new(),
-                yolo: true,
-                config: limit_cfg,
+                config: Config {
+                    permission_mode: oops_proto::PermissionMode::Bypass,
+                    ..limit_cfg
+                },
                 cli_overrides: Default::default(),
                 sessions_dir: Some(sessions_dir.clone()),
                 resume_session: None,
@@ -924,8 +930,10 @@ mod tests {
             SessionConfig {
                 workspace_root: workspace,
                 additional_dirs: Vec::new(),
-                yolo: true,
-                config: Config::default(),
+                config: Config {
+                    permission_mode: oops_proto::PermissionMode::Bypass,
+                    ..Config::default()
+                },
                 cli_overrides: Default::default(),
                 sessions_dir: Some(sessions_dir),
                 resume_session: None,

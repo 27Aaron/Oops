@@ -138,8 +138,10 @@ async fn rewind_restores_modified_removes_created_warns_on_bash_and_never_touche
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -283,8 +285,10 @@ async fn rewind_preserves_history_fidelity_resets_scoped_instructions_and_delete
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -409,8 +413,10 @@ async fn rewind_both_does_not_mutate_workspace_files_when_journal_append_fails()
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,

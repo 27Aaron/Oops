@@ -328,7 +328,6 @@ done
     let session_cfg = SessionConfig {
         workspace_root: ws.clone(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: cfg,
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.clone()),
@@ -570,8 +569,10 @@ async fn compaction_preserves_mcp_extra_tools_for_prompt_cache_prefix_reuse() {
         SessionConfig {
             workspace_root: ws,
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions),
             resume_session: None,

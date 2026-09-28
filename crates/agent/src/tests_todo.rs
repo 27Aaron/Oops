@@ -69,7 +69,6 @@ async fn todo_write_persists_to_journal_before_emitting_and_restores_on_resume()
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -132,7 +131,6 @@ async fn todo_write_persists_to_journal_before_emitting_and_restores_on_resume()
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -199,7 +197,6 @@ async fn todo_write_bg_task_ops_and_subagent_ask_rules_obey_permission_gate() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),

@@ -69,8 +69,10 @@ async fn max_tool_steps_fails_before_executing_or_approving_step_32_tools() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -134,7 +136,6 @@ async fn max_tool_steps_fails_before_executing_or_approving_step_32_tools() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -179,7 +180,6 @@ async fn max_tool_steps_fails_before_executing_or_approving_step_32_tools() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -331,8 +331,10 @@ async fn failed_and_cancelled_turns_restore_latest_context_tokens_preventing_spu
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -500,8 +502,10 @@ async fn active_turn_rejects_concurrent_commands_with_command_specific_reasons()
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -653,8 +657,10 @@ async fn readonly_batch_preserves_deterministic_order_and_causal_ordering_around
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -786,8 +792,10 @@ async fn custom_max_tool_steps_stops_cleanly_and_leaves_session_reusable() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -912,7 +920,6 @@ async fn consecutive_turns_preserve_byte_identical_system_prefix_and_tool_schema
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),

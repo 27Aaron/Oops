@@ -258,7 +258,7 @@ pub(crate) async fn run(
         config.config.provider,
         config.config.model.clone(),
         &config.workspace_root,
-        config.yolo,
+        config.config.permission_mode == oops_proto::PermissionMode::Bypass,
     );
     app.reasoning_effort = config.config.reasoning_effort;
     app.permission_mode = config.config.permission_mode;
@@ -910,7 +910,6 @@ fn sync_runtime_config(config: &mut SessionConfig, event: &oops_proto::Event) {
         }
         oops_proto::Event::PermissionModeUpdated { mode } => {
             config.config.permission_mode = *mode;
-            config.yolo = *mode == oops_proto::PermissionMode::Bypass;
         }
         oops_proto::Event::PermissionRulesUpdated { rules } => {
             config.config.permissions = rules.clone();

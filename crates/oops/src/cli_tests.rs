@@ -301,7 +301,6 @@ async fn run_headless_shuts_down_session_when_stdout_write_fails() {
         SessionConfig {
             workspace_root: workspace,
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions_dir),
@@ -378,7 +377,6 @@ async fn persistent_ctrl_c_delivers_buffered_signal_and_disables_on_close() {
         SessionConfig {
             workspace_root: workspace,
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions_dir),
@@ -485,7 +483,6 @@ async fn headless_approval_prints_full_untruncated_multiline_bash_command() {
         SessionConfig {
             workspace_root: workspace.clone(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions_dir),
@@ -647,7 +644,6 @@ async fn run_headless_awaits_auto_compaction_completion_and_failure_with_pure_st
         SessionConfig {
             workspace_root: workspace.clone(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg.clone(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions_dir.clone()),
@@ -693,7 +689,6 @@ async fn run_headless_awaits_auto_compaction_completion_and_failure_with_pure_st
         SessionConfig {
             workspace_root: workspace,
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions_dir),
@@ -820,7 +815,6 @@ async fn headless_non_interactive_denies_write_without_hanging_and_leaves_worksp
         SessionConfig {
             workspace_root: workspace.clone(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions_dir),

@@ -96,8 +96,10 @@ async fn pre_tool_use_hook_blocks_dangerous_command_and_returns_reason_to_model(
         SessionConfig {
             workspace_root: ws.clone(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions),
             resume_session: None,
@@ -187,8 +189,10 @@ async fn post_tool_use_hook_injects_additional_context_into_tool_result() {
         SessionConfig {
             workspace_root: ws.clone(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions),
             resume_session: None,
@@ -282,8 +286,10 @@ async fn infinite_loop_hook_times_out_and_does_not_hang_session() {
         SessionConfig {
             workspace_root: ws.clone(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions),
             resume_session: None,
@@ -451,8 +457,10 @@ async fn cancel_turn_promptly_aborts_inflight_web_search_and_hooks() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: web_cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..web_cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -513,8 +521,10 @@ async fn cancel_turn_promptly_aborts_inflight_web_search_and_hooks() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: hook_cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..hook_cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -634,7 +644,6 @@ async fn post_tool_use_hooks_do_not_run_for_denied_or_blocked_tools() {
         SessionConfig {
             workspace_root: ws,
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions),
@@ -869,7 +878,6 @@ async fn pre_tool_use_runs_once_for_ask_gated_batchable_tools_solo_and_mid_batch
         SessionConfig {
             workspace_root: ws,
             additional_dirs: Vec::new(),
-            yolo: false,
             config: cfg,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions),

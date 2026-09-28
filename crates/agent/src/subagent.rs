@@ -160,7 +160,6 @@ pub(crate) async fn execute_subagent(
 
     let mut child_cfg = ctx.parent_config.clone();
     child_cfg.resume_session = None;
-    child_cfg.yolo = child_cfg.config.permission_mode == PermissionMode::Bypass;
 
     if task.worktree && child_cfg.config.permission_mode == PermissionMode::Plan {
         return ToolOutcome {
@@ -211,7 +210,6 @@ pub(crate) async fn execute_subagent(
     match task.role {
         SubagentRole::Explore => {
             // Explore subagents are strictly read-only and prefer fast_model when configured.
-            child_cfg.yolo = false;
             child_cfg.config.permission_mode = PermissionMode::Plan;
             if let Some(model) = task.model.or_else(|| child_cfg.config.fast_model.clone()) {
                 let _ = child_cfg.config.switch_model(model);

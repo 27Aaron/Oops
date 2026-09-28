@@ -55,11 +55,13 @@ fn bash_call(id: &str, args: &str) -> ProviderEvent {
     })
 }
 
-fn cfg(workspace: &TempDir, sessions: &TempDir, yolo: bool, config: Config) -> SessionConfig {
+fn cfg(workspace: &TempDir, sessions: &TempDir, yolo: bool, mut config: Config) -> SessionConfig {
+    if yolo {
+        config.permission_mode = oops_proto::PermissionMode::Bypass;
+    }
     SessionConfig {
         workspace_root: workspace.path().to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo,
         config,
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),

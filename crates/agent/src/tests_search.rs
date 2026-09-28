@@ -58,7 +58,6 @@ fn cfg(ws: &TempDir, sessions: &TempDir, resume: Option<oops_proto::SessionId>) 
     SessionConfig {
         workspace_root: ws.path().to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
@@ -612,8 +611,10 @@ async fn additional_dirs_allow_file_and_search_tools_while_blocking_siblings() {
         SessionConfig {
             workspace_root: ws_dir,
             additional_dirs: vec![extra_dir.clone()],
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,

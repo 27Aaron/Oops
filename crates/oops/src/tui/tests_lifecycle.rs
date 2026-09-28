@@ -70,7 +70,6 @@ fn test_session_config(workspace: &Path, sessions_dir: &Path) -> SessionConfig {
     SessionConfig {
         workspace_root: workspace.to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions_dir.to_path_buf()),
@@ -84,7 +83,7 @@ fn test_app(config: &SessionConfig) -> AppState {
         config.config.provider,
         config.config.model.clone(),
         &config.workspace_root,
-        config.yolo,
+        config.config.permission_mode == oops_proto::PermissionMode::Bypass,
     )
 }
 

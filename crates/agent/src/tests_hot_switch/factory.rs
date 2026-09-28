@@ -116,8 +116,10 @@ async fn hot_switch_rebuilds_real_provider_client_and_routes_to_switched_protoco
     let mut handle = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws.path().to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: true,
-        config: cfg,
+        config: Config {
+            permission_mode: oops_proto::PermissionMode::Bypass,
+            ..cfg
+        },
         cli_overrides: CliOverrides::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: None,
@@ -214,8 +216,10 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg.clone(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg.clone()
+            },
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -307,8 +311,10 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: CliOverrides::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -487,8 +493,10 @@ async fn cross_provider_switch_reencodes_history_without_incompatible_thinking_s
     let mut handle = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws.path().to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: true,
-        config: cfg,
+        config: Config {
+            permission_mode: oops_proto::PermissionMode::Bypass,
+            ..cfg
+        },
         cli_overrides: CliOverrides::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: None,

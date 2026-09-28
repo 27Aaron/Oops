@@ -62,11 +62,14 @@ fn call(id: &str, name: &str, args: &str) -> ProviderEvent {
 }
 
 fn cfg(workspace: &TempDir, sessions: &TempDir, yolo: bool) -> SessionConfig {
+    let mut config = Config::default();
+    if yolo {
+        config.permission_mode = oops_proto::PermissionMode::Bypass;
+    }
     SessionConfig {
         workspace_root: workspace.path().to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo,
-        config: Config::default(),
+        config,
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: None,

@@ -753,7 +753,6 @@ args = ["server.js"]
             SessionConfig {
                 workspace_root: ws.path().to_path_buf(),
                 additional_dirs: Vec::new(),
-                yolo: false,
                 config: cfg,
                 cli_overrides: Default::default(),
                 sessions_dir: Some(sess.path().to_path_buf()),

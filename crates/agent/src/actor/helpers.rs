@@ -97,7 +97,6 @@ impl SessionActor {
             Command::SwitchPermissionMode { mode } => {
                 self.permissions.set_mode(mode);
                 self.config.config.permission_mode = mode;
-                self.config.yolo = mode == oops_proto::PermissionMode::Bypass;
                 if self.emit(Event::PermissionModeUpdated { mode }).await {
                     TurnStepOutcome::Finished
                 } else {

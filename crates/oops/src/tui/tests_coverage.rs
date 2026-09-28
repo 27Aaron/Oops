@@ -52,7 +52,6 @@ fn sync_runtime_config_updates_provider_and_model_only_on_config_updated() {
     let mut cfg = SessionConfig {
         workspace_root: PathBuf::from("/tmp/ws"),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: None,
@@ -109,7 +108,6 @@ async fn switch_session_rejects_corrupted_journal_without_dropping_live_session(
     let mut config = SessionConfig {
         workspace_root: workspace,
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions_dir),
@@ -123,7 +121,7 @@ async fn switch_session_rejects_corrupted_journal_without_dropping_live_session(
         config.config.provider,
         config.config.model.clone(),
         &config.workspace_root,
-        config.yolo,
+        config.config.permission_mode == oops_proto::PermissionMode::Bypass,
     );
     let live_id = session.session_id().clone();
     if let Some(ev) = session.next_event().await {
@@ -154,7 +152,6 @@ async fn index_task_teardown_cancels_and_joins_real_workspace_indexer() {
     let config = SessionConfig {
         workspace_root: workspace.clone(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions_dir),
@@ -280,7 +277,6 @@ async fn run_headless_keeps_stdout_pure_and_returns_expected_exit_codes() {
     let base_config = SessionConfig {
         workspace_root: workspace.clone(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions_dir.clone()),
@@ -399,7 +395,6 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
     let mut s_a = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws_a.clone(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions_dir.clone()),
@@ -414,7 +409,6 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
     let mut s_b = AgentRuntime::start_session(SessionConfig {
         workspace_root: ws_b.clone(),
         additional_dirs: Vec::new(),
-        yolo: false,
         config: Config::default(),
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions_dir.clone()),

@@ -69,8 +69,10 @@ async fn reasoning_effort_hot_switch_persists_replays_and_supports_turning_off()
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg.clone(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg.clone()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -153,8 +155,10 @@ async fn reasoning_effort_hot_switch_persists_replays_and_supports_turning_off()
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: resume_cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..resume_cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: Some(session_id),
@@ -240,8 +244,10 @@ async fn edit_replace_all_and_grep_context_and_output_modes_work_end_to_end() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: Config::default(),
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..Config::default()
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -400,8 +406,10 @@ async fn max_tool_steps_is_configurable_validated_and_enforced() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: small_cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..small_cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
@@ -485,7 +493,6 @@ async fn allow_project_persists_rule_for_next_session_and_mode_switch_preserves_
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -604,7 +611,6 @@ async fn allow_project_persists_rule_for_next_session_and_mode_switch_preserves_
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: reloaded,
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
@@ -733,7 +739,6 @@ async fn add_permission_rule_command_updates_live_session_and_rejects_when_busy(
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: false,
             config: Config::default(),
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),

@@ -25,8 +25,10 @@ fn test_config(
     SessionConfig {
         workspace_root: ws.to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: true,
-        config,
+        config: Config {
+            permission_mode: oops_proto::PermissionMode::Bypass,
+            ..config
+        },
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.to_path_buf()),
         resume_session: None,
@@ -498,8 +500,10 @@ async fn compaction_strips_pre_compaction_thinking_signatures_live_and_on_resume
     let make_session_cfg = |resume| SessionConfig {
         workspace_root: ws.path().to_path_buf(),
         additional_dirs: Vec::new(),
-        yolo: true,
-        config: ant_cfg.clone(),
+        config: Config {
+            permission_mode: oops_proto::PermissionMode::Bypass,
+            ..ant_cfg.clone()
+        },
         cli_overrides: Default::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: resume,
@@ -801,8 +805,10 @@ async fn compaction_prefers_configured_fast_model_over_primary_model() {
         SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
-            yolo: true,
-            config: cfg,
+            config: Config {
+                permission_mode: oops_proto::PermissionMode::Bypass,
+                ..cfg
+            },
             cli_overrides: Default::default(),
             sessions_dir: Some(sessions.path().to_path_buf()),
             resume_session: None,
