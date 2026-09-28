@@ -294,28 +294,29 @@ impl PendingAction {
     }
 }
 
-pub(crate) enum PreparedTool {
+pub(crate) enum PreparedCall {
     Immediate {
         tool: ToolKind,
         summary: String,
         outcome: ToolOutcome,
     },
-    Read(PreparedRead),
-    Search(PreparedSearch),
-    Mutation(PreparedMutation),
-    Command(PreparedCommand),
-    Web(PreparedWeb),
-    Subagent(crate::subagent::PreparedSubagent),
-    TodoUpdate(Vec<TodoItem>),
-    BackgroundTaskOp(crate::bg_tasks::BgTaskOp),
+    Action(PendingAction),
 }
 
 pub(crate) async fn prepare_tool_call(
     workspace: &Workspace,
     config: &Config,
+    mcp_tool_name: Option<&str>,
     name: &str,
     arguments_json: &str,
-) -> PreparedTool {
+) -> PreparedCall {
+    if let Some(full_name) = mcp_tool_name {
+        return PreparedCall::Action(PendingAction::Mcp {
+            full_name: full_name.to_string(),
+            arguments_json: arguments_json.to_string(),
+            summary: format!("mcp: {full_name}"),
+        });
+    }
     match name {
         "read" => read::prepare(workspace, arguments_json).await,
         "ls" => search::prepare_ls(workspace, arguments_json).await,
@@ -334,7 +335,7 @@ pub(crate) async fn prepare_tool_call(
         "web_fetch" => web::prepare_fetch(arguments_json),
         "web_search" => web::prepare_search(arguments_json, config.web_search.clone()),
         "subagent" => crate::subagent::prepare(arguments_json),
-        other => PreparedTool::Immediate {
+        other => PreparedCall::Immediate {
             tool: ToolKind::Unknown,
             summary: format!("unknown tool `{other}`"),
             outcome: ToolOutcome {

@@ -3,8 +3,8 @@ use serde::Deserialize;
 use tokio::fs;
 
 use crate::tools::{
-    BoundedReadError, ExpectedFileState, MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool,
-    ToolOutcome, read_file_string_bounded, render_unified_diff_async,
+    BoundedReadError, ExpectedFileState, MAX_FILE_READ_BYTES, PendingAction, PreparedCall,
+    PreparedMutation, ToolOutcome, read_file_string_bounded, render_unified_diff_async,
 };
 use crate::workspace::Workspace;
 
@@ -18,11 +18,11 @@ struct EditInput {
     replace_all: bool,
 }
 
-pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> PreparedTool {
+pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<EditInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Edit,
                 summary: "edit (invalid arguments)".to_string(),
                 outcome: ToolOutcome {
@@ -34,7 +34,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     };
 
     if input.old_text.is_empty() {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Edit,
             summary: format!("edit {}", input.path),
             outcome: ToolOutcome {
@@ -47,7 +47,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     let target_path = match workspace.resolve_existing_file(&input.path).await {
         Ok(path) => path,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Edit,
                 summary: format!("edit {}", input.path),
                 outcome: ToolOutcome {
@@ -62,7 +62,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     let meta = match fs::metadata(&target_path).await {
         Ok(meta) => meta,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Edit,
                 summary: format!("edit {rel}"),
                 outcome: ToolOutcome {
@@ -73,7 +73,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         }
     };
     if meta.len() > MAX_FILE_READ_BYTES {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Edit,
             summary: format!("edit {rel}"),
             outcome: ToolOutcome {
@@ -89,7 +89,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     let old_content = match read_file_string_bounded(&target_path, MAX_FILE_READ_BYTES).await {
         Ok(text) => text,
         Err(BoundedReadError::TooLarge) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Edit,
                 summary: format!("edit {rel}"),
                 outcome: ToolOutcome {
@@ -101,7 +101,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
             };
         }
         Err(BoundedReadError::Io(err)) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Edit,
                 summary: format!("edit {rel}"),
                 outcome: ToolOutcome {
@@ -114,7 +114,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
 
     let match_count = count_overlapping_matches(&old_content, &input.old_text);
     if match_count == 0 {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Edit,
             summary: format!("edit {rel}"),
             outcome: ToolOutcome {
@@ -124,7 +124,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         };
     }
     if !input.replace_all && match_count > 1 {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Edit,
             summary: format!("edit {rel}"),
             outcome: ToolOutcome {
@@ -144,7 +144,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     let diff_preview =
         render_unified_diff_async(rel.clone(), old_content.clone(), new_content.clone()).await;
 
-    PreparedTool::Mutation(PreparedMutation {
+    PreparedCall::Action(PendingAction::Mutation(PreparedMutation {
         tool: ToolKind::Edit,
         summary: format!("edit {rel}"),
         diff_preview,
@@ -153,7 +153,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         expected_state: ExpectedFileState::ExactBytes(old_content.into_bytes()),
         new_content,
         relative_display: rel,
-    })
+    }))
 }
 
 fn count_overlapping_matches(haystack: &str, needle: &str) -> usize {

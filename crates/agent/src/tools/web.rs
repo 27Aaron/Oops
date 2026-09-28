@@ -7,7 +7,7 @@ use serde::Deserialize;
 use tokio::net::lookup_host;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::{PreparedTool, ToolOutcome};
+use crate::tools::{PendingAction, PreparedCall, ToolOutcome};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -71,11 +71,11 @@ impl PreparedWeb {
     }
 }
 
-pub(crate) fn prepare_fetch(arguments_json: &str) -> PreparedTool {
+pub(crate) fn prepare_fetch(arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<WebFetchInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::WebFetch,
                 summary: "web_fetch (invalid arguments)".to_string(),
                 outcome: ToolOutcome {
@@ -87,7 +87,7 @@ pub(crate) fn prepare_fetch(arguments_json: &str) -> PreparedTool {
     };
     let url = input.url.trim().to_string();
     if url.is_empty() {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::WebFetch,
             summary: "web_fetch (empty url)".to_string(),
             outcome: ToolOutcome {
@@ -100,21 +100,21 @@ pub(crate) fn prepare_fetch(arguments_json: &str) -> PreparedTool {
         .max_bytes
         .unwrap_or(MAX_FORMATTED_OUTPUT_BYTES)
         .clamp(256, MAX_FORMATTED_OUTPUT_BYTES);
-    PreparedTool::Web(PreparedWeb::Fetch {
+    PreparedCall::Action(PendingAction::Web(PreparedWeb::Fetch {
         summary: format!("web_fetch {url}"),
         url,
         max_bytes,
-    })
+    }))
 }
 
 pub(crate) fn prepare_search(
     arguments_json: &str,
     config: Option<WebSearchConfig>,
-) -> PreparedTool {
+) -> PreparedCall {
     let input = match serde_json::from_str::<WebSearchInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::WebSearch,
                 summary: "web_search (invalid arguments)".to_string(),
                 outcome: ToolOutcome {
@@ -126,7 +126,7 @@ pub(crate) fn prepare_search(
     };
     let query = input.query.trim().to_string();
     if query.is_empty() {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::WebSearch,
             summary: "web_search (empty query)".to_string(),
             outcome: ToolOutcome {
@@ -139,12 +139,12 @@ pub(crate) fn prepare_search(
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
-    PreparedTool::Web(PreparedWeb::Search {
+    PreparedCall::Action(PendingAction::Web(PreparedWeb::Search {
         summary: format!("web_search {query}"),
         query,
         limit,
         config,
-    })
+    }))
 }
 
 pub(crate) async fn execute(task: PreparedWeb, cancel: CancellationToken) -> ToolOutcome {

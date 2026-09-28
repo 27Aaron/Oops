@@ -14,7 +14,7 @@ use super::{
 use crate::journal::CompletedTurn;
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
 use crate::permission::PermissionCheck;
-use crate::tools::{self, PendingAction, PreparedCommand, PreparedTool, ToolOutcome};
+use crate::tools::{self, PendingAction, PreparedCall, PreparedCommand, ToolOutcome};
 
 fn is_batchable_tool(call: &ToolCallRequest) -> bool {
     match call.name.as_str() {
@@ -312,12 +312,13 @@ impl SessionActor {
                     match tools::prepare_tool_call(
                         &self.workspace,
                         &self.config.config,
+                        None,
                         &call.name,
                         &call.arguments_json,
                     )
                     .await
                     {
-                        PreparedTool::Immediate {
+                        PreparedCall::Immediate {
                             tool,
                             summary,
                             outcome,
@@ -339,7 +340,7 @@ impl SessionActor {
                                 outcome,
                             });
                         }
-                        PreparedTool::Read(read) => {
+                        PreparedCall::Action(PendingAction::Read(read)) => {
                             match self
                                 .run_pre_tool_hooks(&call, Some(read.target_display()))
                                 .await
@@ -412,7 +413,7 @@ impl SessionActor {
                                 }
                             }
                         }
-                        PreparedTool::Search(search) => {
+                        PreparedCall::Action(PendingAction::Search(search)) => {
                             let tool = search.tool();
                             match self
                                 .run_pre_tool_hooks(&call, Some(search.target_display()))
@@ -483,7 +484,7 @@ impl SessionActor {
                                 }
                             }
                         }
-                        PreparedTool::Subagent(sub) => {
+                        PreparedCall::Action(PendingAction::Subagent(sub)) => {
                             match self
                                 .run_pre_tool_hooks(&call, Some(sub.role.as_str()))
                                 .await
@@ -556,11 +557,14 @@ impl SessionActor {
                                 }
                             }
                         }
-                        PreparedTool::Mutation(_)
-                        | PreparedTool::Command(_)
-                        | PreparedTool::Web(_)
-                        | PreparedTool::TodoUpdate(_)
-                        | PreparedTool::BackgroundTaskOp(_) => {
+                        PreparedCall::Action(
+                            PendingAction::Mutation(_)
+                            | PendingAction::Command(_)
+                            | PendingAction::Web(_)
+                            | PendingAction::TodoUpdate { .. }
+                            | PendingAction::BackgroundTaskOp { .. }
+                            | PendingAction::Mcp { .. },
+                        ) => {
                             unreachable!(
                                 "read-only tools never prepare mutations, commands, todo updates, or bg ops"
                             )
@@ -631,34 +635,22 @@ impl SessionActor {
             let Some(call) = queue.pop_front() else {
                 break;
             };
-            let mcp_info = self.mcp.lock().await.lookup_tool(&call.name).cloned();
-            if let Some(mcp_info) = mcp_info {
-                let action = PendingAction::Mcp {
-                    full_name: mcp_info.full_name.clone(),
-                    arguments_json: call.arguments_json.clone(),
-                    summary: format!("mcp: {}", mcp_info.full_name),
-                };
-                match self.admit_action(ctx, call, action, queue).await {
-                    AdmitOutcome::ContinueLoop {
-                        ctx: next_ctx,
-                        remaining,
-                    } => {
-                        ctx = next_ctx;
-                        queue = remaining;
-                        continue;
-                    }
-                    AdmitOutcome::Return(outcome) => return outcome,
-                }
-            }
+            let mcp_name = self
+                .mcp
+                .lock()
+                .await
+                .lookup_tool(&call.name)
+                .map(|info| info.full_name.clone());
             match tools::prepare_tool_call(
                 &self.workspace,
                 &self.config.config,
+                mcp_name.as_deref(),
                 &call.name,
                 &call.arguments_json,
             )
             .await
             {
-                PreparedTool::Immediate {
+                PreparedCall::Immediate {
                     tool,
                     summary,
                     outcome,
@@ -697,88 +689,7 @@ impl SessionActor {
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
                 }
-                PreparedTool::Read(_) | PreparedTool::Search(_) => {
-                    unreachable!("non-batchable tools never prepare read or search tasks")
-                }
-                PreparedTool::Subagent(sub) => {
-                    let action = PendingAction::Subagent(sub);
-                    match self.admit_action(ctx, call, action, queue).await {
-                        AdmitOutcome::ContinueLoop {
-                            ctx: next_ctx,
-                            remaining,
-                        } => {
-                            ctx = next_ctx;
-                            queue = remaining;
-                        }
-                        AdmitOutcome::Return(outcome) => return outcome,
-                    }
-                }
-                PreparedTool::Mutation(mutation) => {
-                    let action = PendingAction::Mutation(mutation);
-                    match self.admit_action(ctx, call, action, queue).await {
-                        AdmitOutcome::ContinueLoop {
-                            ctx: next_ctx,
-                            remaining,
-                        } => {
-                            ctx = next_ctx;
-                            queue = remaining;
-                        }
-                        AdmitOutcome::Return(outcome) => return outcome,
-                    }
-                }
-                PreparedTool::Command(command) => {
-                    let action = PendingAction::Command(command);
-                    match self.admit_action(ctx, call, action, queue).await {
-                        AdmitOutcome::ContinueLoop {
-                            ctx: next_ctx,
-                            remaining,
-                        } => {
-                            ctx = next_ctx;
-                            queue = remaining;
-                        }
-                        AdmitOutcome::Return(outcome) => return outcome,
-                    }
-                }
-                PreparedTool::Web(web_task) => {
-                    let action = PendingAction::Web(web_task);
-                    match self.admit_action(ctx, call, action, queue).await {
-                        AdmitOutcome::ContinueLoop {
-                            ctx: next_ctx,
-                            remaining,
-                        } => {
-                            ctx = next_ctx;
-                            queue = remaining;
-                        }
-                        AdmitOutcome::Return(outcome) => return outcome,
-                    }
-                }
-                PreparedTool::TodoUpdate(items) => {
-                    let summary = format!("todo_write ({} items)", items.len());
-                    let action = PendingAction::TodoUpdate { items, summary };
-                    match self.admit_action(ctx, call, action, queue).await {
-                        AdmitOutcome::ContinueLoop {
-                            ctx: next_ctx,
-                            remaining,
-                        } => {
-                            ctx = next_ctx;
-                            queue = remaining;
-                        }
-                        AdmitOutcome::Return(outcome) => return outcome,
-                    }
-                }
-                PreparedTool::BackgroundTaskOp(op) => {
-                    let target = match &op {
-                        crate::bg_tasks::BgTaskOp::List => "task:list".to_string(),
-                        crate::bg_tasks::BgTaskOp::Status(id) => format!("task:status {id}"),
-                        crate::bg_tasks::BgTaskOp::Output(id) => format!("task:output {id}"),
-                        crate::bg_tasks::BgTaskOp::Kill(id) => format!("task:kill {id}"),
-                    };
-                    let summary = format!("bash {target}");
-                    let action = PendingAction::BackgroundTaskOp {
-                        op,
-                        summary,
-                        target,
-                    };
+                PreparedCall::Action(action) => {
                     match self.admit_action(ctx, call, action, queue).await {
                         AdmitOutcome::ContinueLoop {
                             ctx: next_ctx,

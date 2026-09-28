@@ -474,7 +474,7 @@ async fn grep_applies_glob_filter_when_path_is_a_single_file() {
 
 #[tokio::test]
 async fn search_tools_honor_cancellation_for_ls_glob_and_grep() {
-    use crate::tools::{PreparedTool, execute_search, prepare_tool_call};
+    use crate::tools::{PendingAction, PreparedCall, execute_search, prepare_tool_call};
     use crate::workspace::Workspace;
 
     let ws_dir = TempDir::new().expect("ws");
@@ -497,8 +497,10 @@ async fn search_tools_honor_cancellation_for_ls_glob_and_grep() {
     ];
 
     for (name, args, expected_msg) in cases {
-        let PreparedTool::Search(task) = prepare_tool_call(&ws, &config, name, args).await else {
-            panic!("expected PreparedTool::Search for {name}");
+        let PreparedCall::Action(PendingAction::Search(task)) =
+            prepare_tool_call(&ws, &config, None, name, args).await
+        else {
+            panic!("expected PreparedCall::Action(PendingAction::Search) for {name}");
         };
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -511,7 +513,7 @@ async fn search_tools_honor_cancellation_for_ls_glob_and_grep() {
 
 #[tokio::test]
 async fn glob_reports_truncation_even_when_path_contains_truncated_marker() {
-    use crate::tools::{PreparedTool, execute_search, prepare_tool_call};
+    use crate::tools::{PendingAction, PreparedCall, execute_search, prepare_tool_call};
     use crate::workspace::Workspace;
 
     let ws_dir = TempDir::new().expect("ws");
@@ -521,10 +523,16 @@ async fn glob_reports_truncation_even_when_path_contains_truncated_marker() {
     }
 
     let ws = Workspace::new(ws_dir.path()).await.expect("workspace");
-    let PreparedTool::Search(task) =
-        prepare_tool_call(&ws, &Config::default(), "glob", r#"{"pattern":"*.txt"}"#).await
+    let PreparedCall::Action(PendingAction::Search(task)) = prepare_tool_call(
+        &ws,
+        &Config::default(),
+        None,
+        "glob",
+        r#"{"pattern":"*.txt"}"#,
+    )
+    .await
     else {
-        panic!("expected PreparedTool::Search");
+        panic!("expected PreparedCall::Action(PendingAction::Search)");
     };
     let outcome = execute_search(
         ws.root().to_path_buf(),

@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::Provider;
-use crate::tools::{PreparedTool, ToolOutcome};
+use crate::tools::{PendingAction, PreparedCall, ToolOutcome};
 use crate::{AgentRuntime, SessionConfig};
 
 /// Maximum nesting depth allowed for delegated subagents (prevents infinite recursion).
@@ -70,11 +70,11 @@ pub(crate) fn is_isolated_or_readonly_subagent(arguments_json: &str) -> bool {
     is_explore || probe.worktree
 }
 
-pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
+pub(crate) fn prepare(arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<SubagentInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Subagent,
                 summary: "subagent (invalid arguments)".to_string(),
                 outcome: ToolOutcome {
@@ -89,7 +89,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
         "explore" => SubagentRole::Explore,
         "general" => SubagentRole::General,
         other => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Subagent,
                 summary: format!("subagent ({other})"),
                 outcome: ToolOutcome {
@@ -104,7 +104,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
 
     let prompt = input.prompt.trim().to_string();
     if prompt.is_empty() {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Subagent,
             summary: format!("subagent {}", role.as_str()),
             outcome: ToolOutcome {
@@ -115,7 +115,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
     }
 
     if input.worktree && role == SubagentRole::Explore {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Subagent,
             summary: "subagent explore (invalid worktree)".to_string(),
             outcome: ToolOutcome {
@@ -134,7 +134,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
         .take(60)
         .collect();
     let summary = format!("subagent {}: {preview}", role.as_str());
-    PreparedTool::Subagent(PreparedSubagent {
+    PreparedCall::Action(PendingAction::Subagent(PreparedSubagent {
         role,
         prompt,
         model: input
@@ -143,7 +143,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
             .filter(|m| !m.is_empty()),
         worktree: input.worktree,
         summary,
-    })
+    }))
 }
 
 pub(crate) struct SubagentRunContext {

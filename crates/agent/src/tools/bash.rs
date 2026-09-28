@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::bg_tasks::BgTaskOp;
-use crate::tools::{PreparedCommand, PreparedTool, ToolOutcome};
+use crate::tools::{PendingAction, PreparedCall, PreparedCommand, ToolOutcome};
 
 const MAX_BASH_TIMEOUT_MS: u64 = 300_000;
 const MAX_BASH_TIMEOUT: Duration = Duration::from_millis(MAX_BASH_TIMEOUT_MS);
@@ -37,11 +37,11 @@ pub(crate) fn prepare(
     max_output_bytes: usize,
     sandbox: oops_proto::SandboxConfig,
     writable_dirs: Vec<PathBuf>,
-) -> PreparedTool {
+) -> PreparedCall {
     let input = match serde_json::from_str::<BashInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Bash,
                 summary: "bash (invalid arguments)".to_string(),
                 outcome: ToolOutcome {
@@ -80,8 +80,21 @@ pub(crate) fn prepare(
             _ => Err("`task_action` must be one of `list`, `status`, `output`, or `kill`"),
         };
         return match op {
-            Ok(op) => PreparedTool::BackgroundTaskOp(op),
-            Err(msg) => PreparedTool::Immediate {
+            Ok(op) => {
+                let target = match &op {
+                    BgTaskOp::List => "task:list".to_string(),
+                    BgTaskOp::Status(id) => format!("task:status {id}"),
+                    BgTaskOp::Output(id) => format!("task:output {id}"),
+                    BgTaskOp::Kill(id) => format!("task:kill {id}"),
+                };
+                let summary = format!("bash {target}");
+                PreparedCall::Action(PendingAction::BackgroundTaskOp {
+                    op,
+                    summary,
+                    target,
+                })
+            }
+            Err(msg) => PreparedCall::Immediate {
                 tool: ToolKind::Bash,
                 summary: "bash (invalid task_action)".to_string(),
                 outcome: ToolOutcome {
@@ -95,7 +108,7 @@ pub(crate) fn prepare(
     let command = input.command.unwrap_or_default();
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Bash,
             summary: "bash (empty command)".to_string(),
             outcome: ToolOutcome {
@@ -107,7 +120,7 @@ pub(crate) fn prepare(
 
     let timeout = match input.timeout_ms {
         Some(0) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Bash,
                 summary: format!("bash: {}", preview_command(trimmed)),
                 outcome: ToolOutcome {
@@ -130,7 +143,7 @@ pub(crate) fn prepare(
         (false, false) => "bash: ",
     };
 
-    PreparedTool::Command(PreparedCommand {
+    PreparedCall::Action(PendingAction::Command(PreparedCommand {
         summary: format!("{prefix}{}", preview_command(trimmed)),
         command,
         timeout,
@@ -139,7 +152,7 @@ pub(crate) fn prepare(
         unsandboxed: input.unsandboxed,
         sandbox,
         writable_dirs,
-    })
+    }))
 }
 
 pub(crate) fn prepare_local_shell(
@@ -633,8 +646,10 @@ mod tests {
             Vec::new(),
         );
         match prepared {
-            PreparedTool::Command(cmd) => assert_eq!(cmd.timeout, MAX_BASH_TIMEOUT),
-            _ => panic!("expected PreparedTool::Command"),
+            PreparedCall::Action(PendingAction::Command(cmd)) => {
+                assert_eq!(cmd.timeout, MAX_BASH_TIMEOUT)
+            }
+            _ => panic!("expected PreparedCall::Action(PendingAction::Command)"),
         }
 
         let now = tokio::time::Instant::now();
@@ -654,13 +669,13 @@ mod tests {
             Vec::new(),
         );
         match prepared {
-            PreparedTool::Command(cmd) => {
+            PreparedCall::Action(PendingAction::Command(cmd)) => {
                 assert_eq!(cmd.command, full_command);
                 assert!(cmd.summary.starts_with("bash: "));
                 assert!(cmd.summary.ends_with("..."));
                 assert!(!cmd.summary.contains("TAIL_PAST_77_CHARS"));
             }
-            _ => panic!("expected PreparedTool::Command"),
+            _ => panic!("expected PreparedCall::Action(PendingAction::Command)"),
         }
     }
 

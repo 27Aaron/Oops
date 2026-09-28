@@ -9,7 +9,9 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
-use crate::tools::{MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome, read_file_bytes_bounded_sync};
+use crate::tools::{
+    MAX_FILE_READ_BYTES, PendingAction, PreparedCall, ToolOutcome, read_file_bytes_bounded_sync,
+};
 use crate::workspace::{Workspace, display_relative_posix};
 
 const MAX_LS_ENTRIES: usize = 200;
@@ -118,7 +120,7 @@ enum SearchKind {
     Grep(GrepTask),
 }
 
-pub(crate) async fn prepare_ls(workspace: &Workspace, arguments_json: &str) -> PreparedTool {
+pub(crate) async fn prepare_ls(workspace: &Workspace, arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<LsInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -129,7 +131,7 @@ pub(crate) async fn prepare_ls(workspace: &Workspace, arguments_json: &str) -> P
     let dir = match workspace.resolve_existing_dir(input.path.as_deref()).await {
         Ok(path) => path,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Ls,
                 summary: format!("ls {}", input.path.as_deref().unwrap_or(".")),
                 outcome: ToolOutcome {
@@ -141,7 +143,7 @@ pub(crate) async fn prepare_ls(workspace: &Workspace, arguments_json: &str) -> P
     };
 
     let rel = workspace.display_relative(&dir);
-    PreparedTool::Search(PreparedSearch {
+    PreparedCall::Action(PendingAction::Search(PreparedSearch {
         tool: ToolKind::Ls,
         summary: format!("ls {rel}"),
         target_display: rel,
@@ -149,10 +151,10 @@ pub(crate) async fn prepare_ls(workspace: &Workspace, arguments_json: &str) -> P
             dir,
             include_hidden: input.include_hidden,
         },
-    })
+    }))
 }
 
-pub(crate) async fn prepare_glob(workspace: &Workspace, arguments_json: &str) -> PreparedTool {
+pub(crate) async fn prepare_glob(workspace: &Workspace, arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<GlobInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -162,7 +164,7 @@ pub(crate) async fn prepare_glob(workspace: &Workspace, arguments_json: &str) ->
 
     let pattern = input.pattern.trim();
     if pattern.is_empty() {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Glob,
             summary: "glob (empty pattern)".to_string(),
             outcome: ToolOutcome {
@@ -175,7 +177,7 @@ pub(crate) async fn prepare_glob(workspace: &Workspace, arguments_json: &str) ->
     let matcher = match GlobBuilder::new(pattern).literal_separator(true).build() {
         Ok(glob) => glob.compile_matcher(),
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Glob,
                 summary: format!("glob {pattern}"),
                 outcome: ToolOutcome {
@@ -189,7 +191,7 @@ pub(crate) async fn prepare_glob(workspace: &Workspace, arguments_json: &str) ->
     let search_root = match workspace.resolve_existing_dir(input.path.as_deref()).await {
         Ok(path) => path,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Glob,
                 summary: format!("glob {pattern}"),
                 outcome: ToolOutcome {
@@ -207,7 +209,7 @@ pub(crate) async fn prepare_glob(workspace: &Workspace, arguments_json: &str) ->
         format!("glob {pattern} in {rel}")
     };
 
-    PreparedTool::Search(PreparedSearch {
+    PreparedCall::Action(PendingAction::Search(PreparedSearch {
         tool: ToolKind::Glob,
         summary,
         target_display: rel,
@@ -216,10 +218,10 @@ pub(crate) async fn prepare_glob(workspace: &Workspace, arguments_json: &str) ->
             matcher,
             include_ignored: input.include_ignored,
         },
-    })
+    }))
 }
 
-pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) -> PreparedTool {
+pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<GrepInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -228,7 +230,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
     };
 
     if input.pattern.is_empty() {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Grep,
             summary: "grep (empty pattern)".to_string(),
             outcome: ToolOutcome {
@@ -239,7 +241,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
     }
 
     if input.context_lines > MAX_GREP_CONTEXT_LINES {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Grep,
             summary: format!("grep {}", input.pattern),
             outcome: ToolOutcome {
@@ -261,7 +263,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
     {
         Ok(re) => re,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Grep,
                 summary: format!("grep {}", input.pattern),
                 outcome: ToolOutcome {
@@ -281,7 +283,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
         Some(raw) => match GlobBuilder::new(raw).literal_separator(true).build() {
             Ok(g) => Some((g.compile_matcher(), raw.contains('/'))),
             Err(err) => {
-                return PreparedTool::Immediate {
+                return PreparedCall::Immediate {
                     tool: ToolKind::Grep,
                     summary: format!("grep {}", input.pattern),
                     outcome: ToolOutcome {
@@ -300,7 +302,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
     {
         Ok(path) => path,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Grep,
                 summary: format!("grep {}", input.pattern),
                 outcome: ToolOutcome {
@@ -318,7 +320,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
         format!("grep {} in {rel}", input.pattern)
     };
 
-    PreparedTool::Search(PreparedSearch {
+    PreparedCall::Action(PendingAction::Search(PreparedSearch {
         tool: ToolKind::Grep,
         summary,
         target_display: rel,
@@ -330,7 +332,7 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
             context_lines: input.context_lines,
             output_mode: input.output_mode,
         }),
-    })
+    }))
 }
 
 pub(crate) async fn execute(
@@ -424,8 +426,8 @@ async fn walk_workspace_paths(
     Ok(entries)
 }
 
-fn invalid_args(tool: ToolKind, name: &str, err: serde_json::Error) -> PreparedTool {
-    PreparedTool::Immediate {
+fn invalid_args(tool: ToolKind, name: &str, err: serde_json::Error) -> PreparedCall {
+    PreparedCall::Immediate {
         tool,
         summary: format!("{name} (invalid arguments)"),
         outcome: ToolOutcome {

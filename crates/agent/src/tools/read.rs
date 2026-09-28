@@ -6,7 +6,8 @@ use tokio::fs;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::{
-    BoundedReadError, MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome, read_file_bytes_bounded,
+    BoundedReadError, MAX_FILE_READ_BYTES, PendingAction, PreparedCall, ToolOutcome,
+    read_file_bytes_bounded,
 };
 use crate::workspace::Workspace;
 
@@ -43,11 +44,11 @@ impl PreparedRead {
     }
 }
 
-pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> PreparedTool {
+pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<ReadInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Read,
                 summary: "read (invalid arguments)".to_string(),
                 outcome: ToolOutcome {
@@ -61,7 +62,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     let offset = input.offset.unwrap_or(1);
     let limit = input.limit.unwrap_or(DEFAULT_LINE_LIMIT);
     if offset == 0 || limit == 0 {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::Read,
             summary: format!("read {}", input.path),
             outcome: ToolOutcome {
@@ -74,7 +75,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     let resolved = match workspace.resolve_existing_file(&input.path).await {
         Ok(path) => path,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Read,
                 summary: format!("read {}", input.path),
                 outcome: ToolOutcome {
@@ -88,13 +89,13 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     let rel = workspace.display_relative(&resolved);
     let summary = format!("read {rel}");
 
-    PreparedTool::Read(PreparedRead {
+    PreparedCall::Action(PendingAction::Read(PreparedRead {
         summary,
         resolved,
         rel,
         offset,
         limit,
-    })
+    }))
 }
 
 pub(crate) async fn execute(task: PreparedRead, cancel: CancellationToken) -> ToolOutcome {
@@ -311,15 +312,19 @@ mod tests {
 
         let ws = Workspace::new(dir.path()).await.expect("workspace");
 
-        let PreparedTool::Read(nul_task) = prepare(&ws, r#"{"path":"nul.bin"}"#).await else {
-            panic!("expected PreparedTool::Read");
+        let PreparedCall::Action(PendingAction::Read(nul_task)) =
+            prepare(&ws, r#"{"path":"nul.bin"}"#).await
+        else {
+            panic!("expected PreparedCall::Action(PendingAction::Read)");
         };
         let nul_out = execute(nul_task, CancellationToken::new()).await;
         assert!(!nul_out.ok);
         assert!(nul_out.output.contains("binary file"));
 
-        let PreparedTool::Read(utf8_task) = prepare(&ws, r#"{"path":"bad_utf8.bin"}"#).await else {
-            panic!("expected PreparedTool::Read");
+        let PreparedCall::Action(PendingAction::Read(utf8_task)) =
+            prepare(&ws, r#"{"path":"bad_utf8.bin"}"#).await
+        else {
+            panic!("expected PreparedCall::Action(PendingAction::Read)");
         };
         let utf8_out = execute(utf8_task, CancellationToken::new()).await;
         assert!(!utf8_out.ok);

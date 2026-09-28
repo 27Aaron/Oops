@@ -3,8 +3,8 @@ use serde::Deserialize;
 use tokio::fs;
 
 use crate::tools::{
-    BoundedReadError, ExpectedFileState, MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool,
-    ToolOutcome, read_file_bytes_bounded, render_unified_diff_async,
+    BoundedReadError, ExpectedFileState, MAX_FILE_READ_BYTES, PendingAction, PreparedCall,
+    PreparedMutation, ToolOutcome, read_file_bytes_bounded, render_unified_diff_async,
 };
 use crate::workspace::Workspace;
 
@@ -15,11 +15,11 @@ struct WriteInput {
     content: String,
 }
 
-pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> PreparedTool {
+pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> PreparedCall {
     let input = match serde_json::from_str::<WriteInput>(arguments_json) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Write,
                 summary: "write (invalid arguments)".to_string(),
                 outcome: ToolOutcome {
@@ -33,7 +33,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     let target_path = match workspace.resolve_write_target(&input.path).await {
         Ok(path) => path,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Write,
                 summary: format!("write {}", input.path),
                 outcome: ToolOutcome {
@@ -108,7 +108,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
                 )
             }
             Err(BoundedReadError::Io(err)) => {
-                return PreparedTool::Immediate {
+                return PreparedCall::Immediate {
                     tool: ToolKind::Write,
                     summary: format!("write {rel}"),
                     outcome: ToolOutcome {
@@ -119,7 +119,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
             }
         },
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::Write,
                 summary: format!("write {rel}"),
                 outcome: ToolOutcome {
@@ -130,7 +130,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         }
     };
 
-    PreparedTool::Mutation(PreparedMutation {
+    PreparedCall::Action(PendingAction::Mutation(PreparedMutation {
         tool: ToolKind::Write,
         summary: format!("write {rel}"),
         diff_preview,
@@ -139,5 +139,5 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         expected_state,
         new_content: input.content,
         relative_display: rel,
-    })
+    }))
 }

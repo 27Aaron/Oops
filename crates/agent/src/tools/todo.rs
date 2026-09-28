@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use oops_proto::{TodoItem, TodoStatus, ToolKind};
 use serde::Deserialize;
 
-use super::{PreparedTool, ToolOutcome};
+use super::{PendingAction, PreparedCall, ToolOutcome};
 
 const MAX_TODO_ITEMS: usize = 100;
 const MAX_ITEM_CONTENT_BYTES: usize = 512;
@@ -14,11 +14,11 @@ struct TodoWriteArgs {
     items: Vec<TodoItem>,
 }
 
-pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
+pub(crate) fn prepare(arguments_json: &str) -> PreparedCall {
     let parsed: TodoWriteArgs = match serde_json::from_str(arguments_json) {
         Ok(args) => args,
         Err(err) => {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::TodoWrite,
                 summary: "todo_write (invalid arguments)".to_string(),
                 outcome: ToolOutcome {
@@ -30,7 +30,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
     };
 
     if parsed.items.len() > MAX_TODO_ITEMS {
-        return PreparedTool::Immediate {
+        return PreparedCall::Immediate {
             tool: ToolKind::TodoWrite,
             summary: "todo_write (too many items)".to_string(),
             outcome: ToolOutcome {
@@ -46,7 +46,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
         let id = item.id.trim().to_string();
         let content = item.content.trim().to_string();
         if id.is_empty() || content.is_empty() {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::TodoWrite,
                 summary: "todo_write (empty field)".to_string(),
                 outcome: ToolOutcome {
@@ -56,7 +56,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
             };
         }
         if content.len() > MAX_ITEM_CONTENT_BYTES {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::TodoWrite,
                 summary: "todo_write (content too long)".to_string(),
                 outcome: ToolOutcome {
@@ -68,7 +68,7 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
             };
         }
         if !seen_ids.insert(id.clone()) {
-            return PreparedTool::Immediate {
+            return PreparedCall::Immediate {
                 tool: ToolKind::TodoWrite,
                 summary: "todo_write (duplicate id)".to_string(),
                 outcome: ToolOutcome {
@@ -84,7 +84,11 @@ pub(crate) fn prepare(arguments_json: &str) -> PreparedTool {
         });
     }
 
-    PreparedTool::TodoUpdate(normalized)
+    let summary = format!("todo_write ({} items)", normalized.len());
+    PreparedCall::Action(PendingAction::TodoUpdate {
+        items: normalized,
+        summary,
+    })
 }
 
 #[must_use]
