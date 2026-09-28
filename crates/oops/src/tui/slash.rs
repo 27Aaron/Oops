@@ -1,4 +1,6 @@
-use oops_proto::{Command, PermissionMode, ProviderKind, ReasoningEffort};
+use oops_proto::{
+    BackgroundTaskAction, Command, McpAction, PermissionMode, ProviderKind, ReasoningEffort,
+};
 
 use crate::tui::app::{AppEffect, AppState, TranscriptItem};
 use crate::tui::markdown::{ExtractedCodeBlock, extract_code_blocks};
@@ -231,13 +233,10 @@ pub(super) enum SlashAction {
     PasteImage,
     Clear,
     Rewind,
-    Tasks {
-        action: String,
-        task_id: Option<String>,
-    },
+    Tasks(BackgroundTaskAction),
     Memory(String),
     Skills(String),
-    Mcp(String),
+    Mcp(McpAction),
     Sessions,
     SwitchModel {
         target: String,
@@ -277,21 +276,19 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
         "/exit" | "/quit" => SlashAction::Exit,
         "/rewind" => SlashAction::Rewind,
         "/tasks" => match rest.as_slice() {
-            [] => SlashAction::Tasks {
-                action: "list".to_string(),
-                task_id: None,
+            [] => SlashAction::Tasks(BackgroundTaskAction::List),
+            [action, id] => match action.to_ascii_lowercase().as_str() {
+                "status" => SlashAction::Tasks(BackgroundTaskAction::Status {
+                    task_id: (*id).to_string(),
+                }),
+                "output" => SlashAction::Tasks(BackgroundTaskAction::Output {
+                    task_id: (*id).to_string(),
+                }),
+                "kill" => SlashAction::Tasks(BackgroundTaskAction::Kill {
+                    task_id: (*id).to_string(),
+                }),
+                _ => SlashAction::Invalid("Usage: /tasks [status|output|kill <task_id>]".to_string()),
             },
-            [action, id]
-                if matches!(
-                    action.to_ascii_lowercase().as_str(),
-                    "status" | "output" | "kill"
-                ) =>
-            {
-                SlashAction::Tasks {
-                    action: action.to_ascii_lowercase(),
-                    task_id: Some((*id).to_string()),
-                }
-            }
             _ => SlashAction::Invalid("Usage: /tasks [status|output|kill <task_id>]".to_string()),
         },
         "/memory" => SlashAction::Memory(trimmed["/memory".len()..].trim().to_string()),
@@ -299,8 +296,8 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
         "/mcp" => {
             let sub = trimmed["/mcp".len()..].trim().to_ascii_lowercase();
             match sub.as_str() {
-                "" | "status" | "list" => SlashAction::Mcp("status".to_string()),
-                "reload" | "reconnect" => SlashAction::Mcp("reload".to_string()),
+                "" | "status" | "list" => SlashAction::Mcp(McpAction::Status),
+                "reload" | "reconnect" => SlashAction::Mcp(McpAction::Reload),
                 _ => SlashAction::Invalid("Usage: /mcp [status|reload]".to_string()),
             }
         }
@@ -545,10 +542,9 @@ impl AppState {
             SlashAction::PasteImage => vec![AppEffect::PasteClipboardImage],
             SlashAction::Clear => vec![AppEffect::ClearSession],
             SlashAction::Rewind => vec![AppEffect::OpenRewindPicker],
-            SlashAction::Tasks { action, task_id } => {
+            SlashAction::Tasks(action) => {
                 vec![AppEffect::SendCommand(Command::BackgroundTaskAction {
                     action,
-                    task_id,
                 })]
             }
             SlashAction::Memory(args) => vec![AppEffect::MemoryCommand(args)],

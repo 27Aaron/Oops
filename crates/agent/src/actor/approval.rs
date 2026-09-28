@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use oops_proto::{ApprovalDecision, ApprovalRequest, Event, JournalPayload, ToolCallId};
+use oops_proto::{
+    ApprovalDecision, ApprovalRequest, Event, JournalPayload, ToolCallId, TurnFailureKind,
+};
 
 use super::batch::ReadOnlySlot;
 use super::helpers::PreHookStatus;
@@ -237,8 +239,12 @@ impl SessionActor {
                     .await
                 {
                     return AdmitOutcome::Return(
-                        self.emit_turn_failed_only(ctx.turn_id, err.to_string())
-                            .await,
+                        self.emit_turn_failed_only(
+                            ctx.turn_id,
+                            TurnFailureKind::Other,
+                            err.to_string(),
+                        )
+                        .await,
                     );
                 }
                 self.todo_items = items.clone();
@@ -300,7 +306,11 @@ impl SessionActor {
             ToolRecordOutcome::Recorded => AdmitOutcome::ContinueLoop { ctx, remaining },
             ToolRecordOutcome::Cancelled => AdmitOutcome::Return(
                 if self
-                    .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                    .fail_turn(
+                        ctx.turn_id,
+                        TurnFailureKind::Cancelled,
+                        "turn cancelled".to_string(),
+                    )
                     .await
                 {
                     TurnStepOutcome::Finished
@@ -309,7 +319,7 @@ impl SessionActor {
                 },
             ),
             ToolRecordOutcome::JournalFailed(err) => AdmitOutcome::Return(
-                self.emit_turn_failed_only(ctx.turn_id, err.to_string())
+                self.emit_turn_failed_only(ctx.turn_id, TurnFailureKind::Other, err.to_string())
                     .await,
             ),
             ToolRecordOutcome::ChannelClosed => AdmitOutcome::Return(TurnStepOutcome::StopActor),
@@ -417,7 +427,11 @@ impl SessionActor {
             }
             AdmissionResult::Cancelled => AdmitOutcome::Return(
                 if self
-                    .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                    .fail_turn(
+                        ctx.turn_id,
+                        TurnFailureKind::Cancelled,
+                        "turn cancelled".to_string(),
+                    )
                     .await
                 {
                     TurnStepOutcome::Finished

@@ -326,9 +326,11 @@ async fn provider_error_journals_turn_failed_and_does_not_pollute_resumed_histor
     match handle.next_event().await {
         Some(Event::TurnFailed {
             turn_id: failed_id,
+            kind,
             reason,
         }) => {
             assert_eq!(failed_id, turn_id);
+            assert_eq!(kind, oops_proto::TurnFailureKind::Provider);
             assert!(reason.contains("upstream closed"));
         }
         other => panic!("expected TurnFailed, got {other:?}"),
@@ -422,6 +424,7 @@ async fn cancel_turn_aborts_in_flight_provider_and_journals_turn_failed() {
         handle.next_event().await,
         Some(Event::TurnFailed {
             turn_id: turn_id.clone(),
+            kind: oops_proto::TurnFailureKind::Cancelled,
             reason: "turn cancelled".to_string(),
         })
     );
@@ -580,6 +583,7 @@ async fn concurrent_prompt_emits_command_rejected_without_disrupting_active_turn
         handle.next_event().await,
         Some(Event::TurnFailed {
             turn_id: active_turn_id,
+            kind: oops_proto::TurnFailureKind::Cancelled,
             reason: "turn cancelled".to_string(),
         })
     );

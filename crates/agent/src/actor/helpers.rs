@@ -1,6 +1,6 @@
 use oops_proto::{
-    Command, Config, Event, HistoryItem, HookEvent, JournalPayload, ReasoningEffort, TokenUsage,
-    TurnId,
+    BackgroundTaskAction, Command, Config, Event, HistoryItem, HookEvent, JournalPayload,
+    McpAction, ReasoningEffort, TokenUsage, TurnFailureKind, TurnId,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -121,8 +121,8 @@ impl SessionActor {
                 target_turn_id,
                 scope,
             } => self.handle_rewind(target_turn_id, scope).await,
-            Command::BackgroundTaskAction { action, task_id } => {
-                self.handle_background_task_action(action, task_id).await
+            Command::BackgroundTaskAction { action } => {
+                self.handle_background_task_action(action).await
             }
             Command::McpAction { action } => self.handle_mcp_action(action).await,
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
@@ -212,7 +212,12 @@ impl SessionActor {
         }
     }
 
-    pub(super) async fn fail_turn(&mut self, turn_id: TurnId, reason: String) -> bool {
+    pub(super) async fn fail_turn(
+        &mut self,
+        turn_id: TurnId,
+        kind: TurnFailureKind,
+        reason: String,
+    ) -> bool {
         self.restore_pre_turn_context_tokens();
         let emit_reason = match self
             .journal
@@ -227,6 +232,7 @@ impl SessionActor {
         };
         self.emit(Event::TurnFailed {
             turn_id,
+            kind,
             reason: emit_reason,
         })
         .await
@@ -235,10 +241,18 @@ impl SessionActor {
     pub(super) async fn emit_turn_failed_only(
         &mut self,
         turn_id: TurnId,
+        kind: TurnFailureKind,
         reason: String,
     ) -> TurnStepOutcome {
         self.restore_pre_turn_context_tokens();
-        if self.emit(Event::TurnFailed { turn_id, reason }).await {
+        if self
+            .emit(Event::TurnFailed {
+                turn_id,
+                kind,
+                reason,
+            })
+            .await
+        {
             TurnStepOutcome::Finished
         } else {
             TurnStepOutcome::StopActor
@@ -532,24 +546,34 @@ impl SessionActor {
 
     pub(super) async fn handle_background_task_action(
         &mut self,
-        action: String,
-        task_id: Option<String>,
+        action: BackgroundTaskAction,
     ) -> TurnStepOutcome {
-        let op = match action.trim().to_ascii_lowercase().as_str() {
-            "list" => Ok(crate::bg_tasks::BgTaskOp::List),
-            "status" => task_id
-                .filter(|s| !s.trim().is_empty())
-                .map(crate::bg_tasks::BgTaskOp::Status)
-                .ok_or_else(|| "task_id required for status".to_string()),
-            "output" => task_id
-                .filter(|s| !s.trim().is_empty())
-                .map(crate::bg_tasks::BgTaskOp::Output)
-                .ok_or_else(|| "task_id required for output".to_string()),
-            "kill" => task_id
-                .filter(|s| !s.trim().is_empty())
-                .map(crate::bg_tasks::BgTaskOp::Kill)
-                .ok_or_else(|| "task_id required for kill".to_string()),
-            other => Err(format!("unknown background task action `{other}`")),
+        let op = match action {
+            BackgroundTaskAction::List => Ok(crate::bg_tasks::BgTaskOp::List),
+            BackgroundTaskAction::Status { task_id } => {
+                let id = task_id.trim();
+                if id.is_empty() {
+                    Err("task_id required for status".to_string())
+                } else {
+                    Ok(crate::bg_tasks::BgTaskOp::Status(id.to_string()))
+                }
+            }
+            BackgroundTaskAction::Output { task_id } => {
+                let id = task_id.trim();
+                if id.is_empty() {
+                    Err("task_id required for output".to_string())
+                } else {
+                    Ok(crate::bg_tasks::BgTaskOp::Output(id.to_string()))
+                }
+            }
+            BackgroundTaskAction::Kill { task_id } => {
+                let id = task_id.trim();
+                if id.is_empty() {
+                    Err("task_id required for kill".to_string())
+                } else {
+                    Ok(crate::bg_tasks::BgTaskOp::Kill(id.to_string()))
+                }
+            }
         };
         match op {
             Ok(op) => match self.bg_tasks.execute_op(op).await {
@@ -566,22 +590,14 @@ impl SessionActor {
         }
     }
 
-    pub(super) async fn handle_mcp_action(&mut self, action: String) -> TurnStepOutcome {
-        let trimmed = action.trim().to_ascii_lowercase();
-        let message = match trimmed.as_str() {
-            "" | "status" | "list" => self.mcp.lock().await.format_status(),
-            "reload" | "reconnect" => {
+    pub(super) async fn handle_mcp_action(&mut self, action: McpAction) -> TurnStepOutcome {
+        let message = match action {
+            McpAction::Status => self.mcp.lock().await.format_status(),
+            McpAction::Reload => {
                 let mut mcp = self.mcp.lock().await;
                 let report = mcp.reload(self.cancel.child_token()).await;
                 self.mcp_tool_defs = mcp.dynamic_tool_definitions();
                 report
-            }
-            other => {
-                return self
-                    .reject_command(format!(
-                        "unknown MCP action `{other}` (expected `status` or `reload`)"
-                    ))
-                    .await;
             }
         };
         if self.emit(Event::Notice { message }).await {

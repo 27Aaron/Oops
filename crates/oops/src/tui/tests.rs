@@ -60,6 +60,7 @@ fn composer_handles_utf8_multiline_input_submit_and_ctrl_c_semantics() {
 
     app.apply_agent_event(Event::TurnFailed {
         turn_id: TurnId::parse("t1").expect("id"),
+        kind: oops_proto::TurnFailureKind::Cancelled,
         reason: "turn cancelled".to_string(),
     });
     assert!(!app.busy);

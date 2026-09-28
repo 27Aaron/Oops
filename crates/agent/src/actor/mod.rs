@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use oops_proto::{
     Command, Config, Event, HistoryItem, ProviderKind, ReasoningEffort, SessionId, ThinkingBlock,
-    TokenUsage, TurnId,
+    TokenUsage, TurnFailureKind, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -318,7 +318,14 @@ impl SessionActor {
                                     }
                                     Some(Command::CancelTurn) => {
                                         Self::abort_stream(step).await;
-                                        if !self.fail_turn(turn.ctx.turn_id, "turn cancelled".to_string()).await {
+                                        if !self
+                                            .fail_turn(
+                                                turn.ctx.turn_id,
+                                                TurnFailureKind::Cancelled,
+                                                "turn cancelled".to_string(),
+                                            )
+                                            .await
+                                        {
                                             break;
                                         }
                                     }
@@ -440,7 +447,14 @@ impl SessionActor {
                                 match maybe_cmd {
                                     None => break,
                                     Some(Command::CancelTurn) => {
-                                        if !self.fail_turn(turn.ctx.turn_id, "turn cancelled".to_string()).await {
+                                        if !self
+                                            .fail_turn(
+                                                turn.ctx.turn_id,
+                                                TurnFailureKind::Cancelled,
+                                                "turn cancelled".to_string(),
+                                            )
+                                            .await
+                                        {
                                             break;
                                         }
                                     }
@@ -503,6 +517,7 @@ impl SessionActor {
                                                 if !self
                                                     .fail_turn(
                                                         turn.ctx.turn_id,
+                                                        TurnFailureKind::Cancelled,
                                                         "turn cancelled".to_string(),
                                                     )
                                                     .await
@@ -514,7 +529,14 @@ impl SessionActor {
                                                 let reason = format!(
                                                     "turn cancelled (failed to persist tool result: {err})"
                                                 );
-                                                if !self.fail_turn(turn.ctx.turn_id, reason).await {
+                                                if !self
+                                                    .fail_turn(
+                                                        turn.ctx.turn_id,
+                                                        TurnFailureKind::Cancelled,
+                                                        reason,
+                                                    )
+                                                    .await
+                                                {
                                                     break;
                                                 }
                                             }
@@ -597,7 +619,11 @@ impl SessionActor {
                                     ToolRecordOutcome::Recorded => {}
                                     ToolRecordOutcome::Cancelled => {
                                         if !self
-                                            .fail_turn(turn.ctx.turn_id, "turn cancelled".to_string())
+                                            .fail_turn(
+                                                turn.ctx.turn_id,
+                                                TurnFailureKind::Cancelled,
+                                                "turn cancelled".to_string(),
+                                            )
                                             .await
                                         {
                                             break;
@@ -606,7 +632,12 @@ impl SessionActor {
                                     }
                                     ToolRecordOutcome::JournalFailed(err) => {
                                         if matches!(
-                                            self.emit_turn_failed_only(turn.ctx.turn_id, err.to_string()).await,
+                                            self.emit_turn_failed_only(
+                                                turn.ctx.turn_id,
+                                                TurnFailureKind::Other,
+                                                err.to_string(),
+                                            )
+                                            .await,
                                             TurnStepOutcome::StopActor
                                         ) {
                                             break;

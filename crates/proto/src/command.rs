@@ -2,6 +2,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PermissionMode, ProviderKind, ReasoningEffort, ToolCallId, TurnId};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackgroundTaskAction {
+    List,
+    Status { task_id: String },
+    Output { task_id: String },
+    Kill { task_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAction {
+    Status,
+    Reload,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RewindScope {
@@ -74,15 +90,13 @@ pub enum Command {
         target_turn_id: TurnId,
         scope: RewindScope,
     },
-    /// Inspects or terminates session-owned background bash tasks (`list`, `status`, `output`, `kill`).
+    /// Inspects or terminates session-owned background bash tasks.
     BackgroundTaskAction {
-        action: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        task_id: Option<String>,
+        action: BackgroundTaskAction,
     },
-    /// Inspects connected MCP servers/tools (`status`) or reconnects/reloads them (`reload`).
+    /// Inspects connected MCP servers/tools or reconnects/reloads them.
     McpAction {
-        action: String,
+        action: McpAction,
     },
 }
 
@@ -135,5 +149,31 @@ mod tests {
         let decoded_shell: Command =
             serde_json::from_str(&shell_json).expect("deserialize local shell");
         assert_eq!(decoded_shell, local_shell);
+
+        let bg_kill = Command::BackgroundTaskAction {
+            action: BackgroundTaskAction::Kill {
+                task_id: "bg-1".to_string(),
+            },
+        };
+        let bg_json = serde_json::to_string(&bg_kill).expect("serialize bg action");
+        assert_eq!(
+            serde_json::from_str::<Command>(&bg_json).expect("deserialize bg action"),
+            bg_kill
+        );
+        assert!(
+            serde_json::from_str::<Command>(
+                r#"{"type":"background_task_action","action":{"kind":"kill"}}"#
+            )
+            .is_err()
+        );
+
+        let mcp_reload = Command::McpAction {
+            action: McpAction::Reload,
+        };
+        let mcp_json = serde_json::to_string(&mcp_reload).expect("serialize mcp action");
+        assert_eq!(
+            serde_json::from_str::<Command>(&mcp_json).expect("deserialize mcp action"),
+            mcp_reload
+        );
     }
 }

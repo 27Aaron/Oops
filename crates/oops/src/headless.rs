@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::ValueEnum;
 use oops_agent::{AgentRuntime, SessionConfig, SessionHandle};
-use oops_proto::{ApprovalDecision, ApprovalRequest, Command, Event, SessionId, TokenUsage};
+use oops_proto::{
+    ApprovalDecision, ApprovalRequest, Command, Event, SessionId, TokenUsage, TurnFailureKind,
+};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
@@ -128,10 +130,10 @@ pub(crate) async fn run_headless_with_io(
     Ok(status.exit_code())
 }
 
-fn classify_failure(reason: &str, cancel_sent: bool) -> HeadlessStatus {
-    if cancel_sent || reason.starts_with("turn cancelled") {
+fn classify_failure(kind: TurnFailureKind, cancel_sent: bool) -> HeadlessStatus {
+    if cancel_sent || kind == TurnFailureKind::Cancelled {
         HeadlessStatus::Cancelled
-    } else if reason.contains("exceeded maximum tool steps") {
+    } else if kind == TurnFailureKind::MaxStepsExceeded {
         HeadlessStatus::MaxTurns
     } else {
         HeadlessStatus::Failed
@@ -333,7 +335,7 @@ async fn run_headless_loop(
                             break;
                         }
                     }
-                    Event::TurnFailed { reason, .. } | Event::CommandRejected { reason } => {
+                    Event::TurnFailed { kind, reason, .. } => {
                         if format == OutputFormat::Text && wrote_output {
                             writeln!(stdout)?;
                             stdout.flush()?;
@@ -341,7 +343,19 @@ async fn run_headless_loop(
                         if format != OutputFormat::Json {
                             writeln!(stderr, "oops: {reason}")?;
                         }
-                        status = classify_failure(&reason, cancel_sent);
+                        status = classify_failure(kind, cancel_sent);
+                        error_message = Some(reason);
+                        break;
+                    }
+                    Event::CommandRejected { reason } => {
+                        if format == OutputFormat::Text && wrote_output {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                        }
+                        if format != OutputFormat::Json {
+                            writeln!(stderr, "oops: {reason}")?;
+                        }
+                        status = classify_failure(TurnFailureKind::Other, cancel_sent);
                         error_message = Some(reason);
                         break;
                     }

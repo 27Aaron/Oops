@@ -343,9 +343,11 @@ async fn cancel_turn_terminates_running_bash_command_and_journals_failure() {
             }
             Event::TurnFailed {
                 turn_id: fid,
+                kind,
                 reason,
             } => {
                 assert_eq!(fid, turn_id);
+                assert_eq!(kind, oops_proto::TurnFailureKind::Cancelled);
                 assert_eq!(reason, "turn cancelled");
                 saw_turn_failed = true;
                 break;

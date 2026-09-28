@@ -658,7 +658,9 @@ impl AppState {
                     }
                 }
             }
-            Event::TurnFailed { turn_id, reason } => {
+            Event::TurnFailed {
+                turn_id, reason, ..
+            } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
                     self.turn_started_at = None;
                     self.active_turn_id = None;

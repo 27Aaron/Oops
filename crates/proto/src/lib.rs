@@ -9,7 +9,7 @@ mod permission;
 mod pricing;
 mod web;
 
-pub use command::{ApprovalDecision, Command, RewindScope};
+pub use command::{ApprovalDecision, BackgroundTaskAction, Command, McpAction, RewindScope};
 pub use config::{
     Config, ConfigLayer, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_BASH_MAX_OUTPUT_BYTES, DEFAULT_BASH_TIMEOUT_SECS, DEFAULT_MAX_RESPONSE_BYTES,
@@ -21,7 +21,7 @@ pub use config::{
 pub use error::ProtoError;
 pub use event::{
     ApprovalRequest, CheckpointSummary, Event, HistoryItem, TodoItem, TodoStatus, TokenUsage,
-    ToolKind,
+    ToolKind, TurnFailureKind,
 };
 pub use extensions::{
     HookDefinition, HookEvent, McpServerConfig, SandboxConfig, SandboxConfigLayer,

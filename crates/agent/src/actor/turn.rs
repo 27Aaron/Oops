@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use oops_proto::{Event, HistoryItem, JournalPayload, ThinkingBlock, ToolKind};
+use oops_proto::{Event, HistoryItem, JournalPayload, ThinkingBlock, ToolKind, TurnFailureKind};
 use tokio::sync::mpsc;
 
 use super::approval::AdmissionResult;
@@ -63,7 +63,7 @@ impl SessionActor {
                     .await
                 {
                     return self
-                        .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                        .emit_turn_failed_only(ctx.turn_id, TurnFailureKind::Other, err.to_string())
                         .await;
                 }
 
@@ -98,7 +98,11 @@ impl SessionActor {
                         .await
                     {
                         return self
-                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                            .emit_turn_failed_only(
+                                ctx.turn_id,
+                                TurnFailureKind::Other,
+                                err.to_string(),
+                            )
                             .await;
                     }
                     self.register_completed_turn_checkpoint(&ctx.turn_id, &ctx.raw_prompt)
@@ -145,7 +149,10 @@ impl SessionActor {
                 self.process_tool_queue(ctx, queue).await
             }
             Ok(Err(err)) => {
-                if self.fail_turn(ctx.turn_id, err.to_string()).await {
+                if self
+                    .fail_turn(ctx.turn_id, TurnFailureKind::Provider, err.to_string())
+                    .await
+                {
                     TurnStepOutcome::Finished
                 } else {
                     TurnStepOutcome::StopActor
@@ -155,6 +162,7 @@ impl SessionActor {
                 if self
                     .fail_turn(
                         ctx.turn_id,
+                        TurnFailureKind::Provider,
                         "provider task terminated unexpectedly".to_string(),
                     )
                     .await
@@ -226,7 +234,8 @@ impl SessionActor {
             Some(err) => format!("turn cancelled (failed to persist tool result: {err})"),
             None => "turn cancelled".to_string(),
         };
-        self.fail_turn(ctx.turn_id, reason).await
+        self.fail_turn(ctx.turn_id, TurnFailureKind::Cancelled, reason)
+            .await
     }
 
     pub(super) async fn finish_readonly_batch(
@@ -250,7 +259,11 @@ impl SessionActor {
                 ToolRecordOutcome::Recorded => {}
                 ToolRecordOutcome::Cancelled => {
                     return if self
-                        .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                        .fail_turn(
+                            ctx.turn_id,
+                            TurnFailureKind::Cancelled,
+                            "turn cancelled".to_string(),
+                        )
                         .await
                     {
                         TurnStepOutcome::Finished
@@ -260,7 +273,7 @@ impl SessionActor {
                 }
                 ToolRecordOutcome::JournalFailed(err) => {
                     return self
-                        .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                        .emit_turn_failed_only(ctx.turn_id, TurnFailureKind::Other, err.to_string())
                         .await;
                 }
                 ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
@@ -309,7 +322,10 @@ impl SessionActor {
         let max_steps = self.config.config.max_tool_steps;
         if ctx.step_count >= max_steps {
             let reason = format!("exceeded maximum tool steps per turn ({max_steps})");
-            return if self.fail_turn(ctx.turn_id, reason).await {
+            return if self
+                .fail_turn(ctx.turn_id, TurnFailureKind::MaxStepsExceeded, reason)
+                .await
+            {
                 TurnStepOutcome::Finished
             } else {
                 TurnStepOutcome::StopActor
@@ -341,7 +357,11 @@ impl SessionActor {
                         ToolRecordOutcome::Recorded => {}
                         ToolRecordOutcome::Cancelled => {
                             return if self
-                                .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                .fail_turn(
+                                    ctx.turn_id,
+                                    TurnFailureKind::Cancelled,
+                                    "turn cancelled".to_string(),
+                                )
                                 .await
                             {
                                 TurnStepOutcome::Finished
@@ -351,7 +371,11 @@ impl SessionActor {
                         }
                         ToolRecordOutcome::JournalFailed(err) => {
                             return self
-                                .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                .emit_turn_failed_only(
+                                    ctx.turn_id,
+                                    TurnFailureKind::Other,
+                                    err.to_string(),
+                                )
                                 .await;
                         }
                         ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
@@ -454,7 +478,11 @@ impl SessionActor {
                                     }
                                     AdmissionResult::Cancelled => {
                                         return if self
-                                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                            .fail_turn(
+                                                ctx.turn_id,
+                                                TurnFailureKind::Cancelled,
+                                                "turn cancelled".to_string(),
+                                            )
                                             .await
                                         {
                                             TurnStepOutcome::Finished
@@ -496,7 +524,11 @@ impl SessionActor {
                                     ToolRecordOutcome::Recorded => {}
                                     ToolRecordOutcome::Cancelled => {
                                         return if self
-                                            .fail_turn(ctx.turn_id, "turn cancelled".to_string())
+                                            .fail_turn(
+                                                ctx.turn_id,
+                                                TurnFailureKind::Cancelled,
+                                                "turn cancelled".to_string(),
+                                            )
                                             .await
                                         {
                                             TurnStepOutcome::Finished
@@ -506,7 +538,11 @@ impl SessionActor {
                                     }
                                     ToolRecordOutcome::JournalFailed(err) => {
                                         return self
-                                            .emit_turn_failed_only(ctx.turn_id, err.to_string())
+                                            .emit_turn_failed_only(
+                                                ctx.turn_id,
+                                                TurnFailureKind::Other,
+                                                err.to_string(),
+                                            )
                                             .await;
                                     }
                                     ToolRecordOutcome::ChannelClosed => {

@@ -139,6 +139,17 @@ pub struct CheckpointSummary {
     pub had_bash_after: bool,
 }
 
+/// Structured failure category reported by [`Event::TurnFailed`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnFailureKind {
+    Cancelled,
+    MaxStepsExceeded,
+    Provider,
+    #[default]
+    Other,
+}
+
 /// Interactive permission prompt emitted before a gated tool runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,6 +270,8 @@ pub enum Event {
     },
     TurnFailed {
         turn_id: TurnId,
+        #[serde(default)]
+        kind: TurnFailureKind,
         reason: String,
     },
     /// Emitted when a command is rejected without affecting any active turn.

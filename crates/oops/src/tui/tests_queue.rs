@@ -131,6 +131,7 @@ fn failure_and_ctrl_c_pause_queue_and_esc_pops_tail_to_edit() {
     // TurnFailed pauses the queue and preserves all queued items.
     app.apply_agent_event(Event::TurnFailed {
         turn_id: turn1,
+        kind: oops_proto::TurnFailureKind::Provider,
         reason: "provider error".to_string(),
     });
     assert!(!app.busy);
@@ -287,6 +288,7 @@ fn esc_cancels_active_busy_turn_when_no_modal_or_queued_prompt_pops() {
     // After TurnFailed returns to idle, user can immediately submit another prompt.
     app.apply_agent_event(Event::TurnFailed {
         turn_id,
+        kind: oops_proto::TurnFailureKind::Cancelled,
         reason: "turn cancelled".to_string(),
     });
     assert!(!app.busy);

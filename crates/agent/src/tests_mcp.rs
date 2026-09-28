@@ -379,7 +379,7 @@ done
     // Inspect `/mcp status` and `/mcp reload`.
     handle1
         .send(Command::McpAction {
-            action: "status".to_string(),
+            action: oops_proto::McpAction::Status,
         })
         .await
         .expect("mcp status");
