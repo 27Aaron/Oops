@@ -75,7 +75,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use actor::SessionActor;
+use actor::{SessionActor, SessionActorInit};
 use checkpoint::CheckpointStore;
 pub use checkpoint::list_session_checkpoints;
 pub use config::{
@@ -125,7 +125,7 @@ pub struct AgentRuntime;
 
 impl AgentRuntime {
     pub async fn start_session(config: SessionConfig) -> Result<SessionHandle, AgentError> {
-        Self::start_session_internal(config, None, Some(llm::build_provider), None, 0).await
+        Self::start_session_internal(config, None, Some(llm::build_provider), None, 0, None).await
     }
 
     /// Uses `provider` for all completions, keeping it across runtime config switches.
@@ -133,7 +133,7 @@ impl AgentRuntime {
         config: SessionConfig,
         provider: Arc<dyn Provider>,
     ) -> Result<SessionHandle, AgentError> {
-        Self::start_session_internal(config, Some(provider), None, None, 0).await
+        Self::start_session_internal(config, Some(provider), None, None, 0, None).await
     }
 
     pub(crate) async fn start_child_session(
@@ -148,6 +148,25 @@ impl AgentRuntime {
             None,
             Some(parent_session_id),
             nesting_depth,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_session_for_test(
+        config: SessionConfig,
+        provider: Arc<dyn Provider>,
+        provider_factory: Option<actor::ProviderFactory>,
+        journal_fault: Option<journal::JournalFault>,
+    ) -> Result<SessionHandle, AgentError> {
+        Self::start_session_internal(
+            config,
+            Some(provider),
+            provider_factory,
+            None,
+            0,
+            journal_fault,
         )
         .await
     }
@@ -158,6 +177,8 @@ impl AgentRuntime {
         provider_factory: Option<actor::ProviderFactory>,
         parent_session_id: Option<SessionId>,
         nesting_depth: u8,
+        #[cfg(test)] journal_fault: Option<journal::JournalFault>,
+        #[cfg(not(test))] _journal_fault: Option<()>,
     ) -> Result<SessionHandle, AgentError> {
         let workspace =
             Workspace::with_additional_dirs(&config.workspace_root, &config.additional_dirs)
@@ -320,44 +341,36 @@ impl AgentRuntime {
         .await
         .unwrap_or(None);
 
+        #[cfg(test)]
+        let mut journal = journal;
+        #[cfg(test)]
+        if let Some(fault) = journal_fault {
+            journal.set_fault(fault);
+        }
+
         let checkpoints = CheckpointStore::open_sync(&sessions_dir, &session_id);
-        let (bg_done_tx, bg_done_rx) = mpsc::channel(16);
-        let bg_tasks = bg_tasks::BackgroundTaskManager::new(cancel.clone(), bg_done_tx);
-        let mcp = Arc::new(tokio::sync::Mutex::new(mcp::McpManager::new(
-            workspace.root().to_path_buf(),
-            config.config.mcp_servers.clone(),
-        )));
-        let actor = SessionActor {
+        let task = SessionActor::spawn(SessionActorInit {
             session_id: session_id.clone(),
             nesting_depth,
             config,
             system_prompt,
             session_context_index,
-            loaded_instruction_dirs: std::collections::HashSet::new(),
             workspace,
             permissions,
             provider,
             provider_factory,
             journal,
             checkpoints,
-            bg_tasks,
-            bg_done_rx,
-            mcp,
-            mcp_tool_defs: Vec::new(),
             compaction_summary,
             active_turns,
             replayed_items,
             todo_items,
             resumed_config_notice,
             session_usage,
-            latest_context_tokens: 0,
-            turn_baseline_context_tokens: None,
             cmd_rx,
             event_tx,
             cancel: cancel.clone(),
-        };
-
-        let task = tokio::spawn(actor.run());
+        });
 
         Ok(SessionHandle {
             session_id,

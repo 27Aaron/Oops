@@ -77,6 +77,15 @@ pub fn journal_path(sessions_dir: &Path, session_id: &SessionId) -> PathBuf {
     sessions_dir.join(format!("{session_id}.jsonl"))
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JournalFault {
+    ToolResult,
+    ContextCompacted,
+    LocalShell,
+    SessionRewound,
+}
+
 pub(crate) struct SessionJournal {
     path: PathBuf,
     file: fs::File,
@@ -84,13 +93,7 @@ pub(crate) struct SessionJournal {
     needs_leading_newline: bool,
     poisoned: bool,
     #[cfg(test)]
-    fail_on_tool_result: bool,
-    #[cfg(test)]
-    fail_on_context_compacted: bool,
-    #[cfg(test)]
-    fail_on_local_shell: bool,
-    #[cfg(test)]
-    fail_on_session_rewound: bool,
+    fault: Option<JournalFault>,
     #[cfg(test)]
     inject_partial_write: bool,
     #[cfg(test)]
@@ -191,13 +194,7 @@ impl SessionJournal {
             needs_leading_newline: false,
             poisoned: false,
             #[cfg(test)]
-            fail_on_tool_result: false,
-            #[cfg(test)]
-            fail_on_context_compacted: false,
-            #[cfg(test)]
-            fail_on_local_shell: false,
-            #[cfg(test)]
-            fail_on_session_rewound: false,
+            fault: None,
             #[cfg(test)]
             inject_partial_write: false,
             #[cfg(test)]
@@ -219,23 +216,8 @@ impl SessionJournal {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_fail_on_tool_result(&mut self, fail: bool) {
-        self.fail_on_tool_result = fail;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_fail_on_context_compacted(&mut self, fail: bool) {
-        self.fail_on_context_compacted = fail;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_fail_on_local_shell(&mut self, fail: bool) {
-        self.fail_on_local_shell = fail;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_fail_on_session_rewound(&mut self, fail: bool) {
-        self.fail_on_session_rewound = fail;
+    pub(crate) fn set_fault(&mut self, fault: JournalFault) {
+        self.fault = Some(fault);
     }
 
     pub(crate) async fn open_existing(
@@ -276,13 +258,7 @@ impl SessionJournal {
                 needs_leading_newline,
                 poisoned: false,
                 #[cfg(test)]
-                fail_on_tool_result: false,
-                #[cfg(test)]
-                fail_on_context_compacted: false,
-                #[cfg(test)]
-                fail_on_local_shell: false,
-                #[cfg(test)]
-                fail_on_session_rewound: false,
+                fault: None,
                 #[cfg(test)]
                 inject_partial_write: false,
                 #[cfg(test)]
@@ -303,35 +279,28 @@ impl SessionJournal {
         }
 
         #[cfg(test)]
-        if self.fail_on_tool_result && matches!(payload, JournalPayload::ToolResult { .. }) {
-            return Err(AgentError::JournalIo {
-                path: self.path.clone(),
-                source: std::io::Error::other("injected tool_result write failure"),
-            });
-        }
-        #[cfg(test)]
-        if self.fail_on_context_compacted
-            && matches!(payload, JournalPayload::ContextCompacted { .. })
-        {
-            return Err(AgentError::JournalIo {
-                path: self.path.clone(),
-                source: std::io::Error::other("injected context_compacted write failure"),
-            });
-        }
-        #[cfg(test)]
-        if self.fail_on_local_shell && matches!(payload, JournalPayload::LocalShell { .. }) {
-            return Err(AgentError::JournalIo {
-                path: self.path.clone(),
-                source: std::io::Error::other("injected local_shell write failure"),
-            });
-        }
-        #[cfg(test)]
-        if self.fail_on_session_rewound && matches!(payload, JournalPayload::SessionRewound { .. })
-        {
-            return Err(AgentError::JournalIo {
-                path: self.path.clone(),
-                source: std::io::Error::other("injected session_rewound write failure"),
-            });
+        if let Some(fault) = self.fault {
+            let injected = match (fault, &payload) {
+                (JournalFault::ToolResult, JournalPayload::ToolResult { .. }) => {
+                    Some("injected tool_result write failure")
+                }
+                (JournalFault::ContextCompacted, JournalPayload::ContextCompacted { .. }) => {
+                    Some("injected context_compacted write failure")
+                }
+                (JournalFault::LocalShell, JournalPayload::LocalShell { .. }) => {
+                    Some("injected local_shell write failure")
+                }
+                (JournalFault::SessionRewound, JournalPayload::SessionRewound { .. }) => {
+                    Some("injected session_rewound write failure")
+                }
+                _ => None,
+            };
+            if let Some(msg) = injected {
+                return Err(AgentError::JournalIo {
+                    path: self.path.clone(),
+                    source: std::io::Error::other(msg),
+                });
+            }
         }
 
         let id = EntryId::generate();

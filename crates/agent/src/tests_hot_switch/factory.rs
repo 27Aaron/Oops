@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 
 use oops_proto::{
     Command, Config, ConfigLayer, Event, ProviderKind, ProviderProfileLayer, SecretString,
-    SessionId, TokenUsage,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,11 +11,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{CaptureProvider, multi_provider_config};
-use crate::actor::SessionActor;
-use crate::journal::SessionJournal;
 use crate::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture};
-use crate::permission::PermissionGate;
-use crate::workspace::Workspace;
 use crate::{AgentError, AgentRuntime, CliOverrides, SessionConfig, journal_path};
 
 #[tokio::test]
@@ -213,25 +208,10 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
     let ws = TempDir::new().expect("ws");
     let sessions = TempDir::new().expect("sessions");
     let cfg = multi_provider_config();
-    let session_id = SessionId::generate();
-    let journal = SessionJournal::create(
-        sessions.path(),
-        &session_id,
-        cfg.provider,
-        &cfg.model,
-        ws.path(),
-    )
-    .await
-    .expect("create journal");
     let provider = CaptureProvider::new(false);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-    let (event_tx, mut event_rx) = mpsc::channel(16);
-    let cancel = CancellationToken::new();
 
-    let actor = SessionActor {
-        session_id: session_id.clone(),
-        nesting_depth: 0,
-        config: SessionConfig {
+    let mut handle = AgentRuntime::start_session_for_test(
+        SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
             yolo: true,
@@ -241,39 +221,14 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
             resume_session: None,
             global_instructions_path: None,
         },
-        system_prompt: cfg.system_prompt.clone(),
-        session_context_index: None,
-        loaded_instruction_dirs: std::collections::HashSet::new(),
-        workspace: Workspace::new(ws.path()).await.expect("workspace"),
-        permissions: PermissionGate::new(
-            oops_proto::PermissionMode::Bypass,
-            &oops_proto::PermissionRules::default(),
-        ),
-        provider: Arc::clone(&provider) as Arc<dyn Provider>,
-        provider_factory: Some(failing_factory),
-        journal,
-        checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
-        bg_tasks: crate::bg_tasks::BackgroundTaskManager::new(cancel.clone(), mpsc::channel(4).0),
-        bg_done_rx: mpsc::channel(4).1,
-        mcp: Arc::new(tokio::sync::Mutex::new(crate::mcp::McpManager::new(
-            ws.path().to_path_buf(),
-            Default::default(),
-        ))),
-        mcp_tool_defs: Vec::new(),
-        compaction_summary: None,
-        active_turns: Vec::new(),
-        replayed_items: Vec::new(),
-        todo_items: Vec::new(),
-        resumed_config_notice: None,
-        session_usage: TokenUsage::default(),
-        latest_context_tokens: 0,
-        turn_baseline_context_tokens: None,
-        cmd_rx,
-        event_tx,
-        cancel: cancel.clone(),
-    };
-    let task = tokio::spawn(actor.run());
-    let _ = event_rx.recv().await;
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        Some(failing_factory),
+        None,
+    )
+    .await
+    .expect("start session");
+    let session_id = handle.session_id().clone();
+    let _ = handle.next_event().await;
 
     for (cmd, expected) in [
         (
@@ -297,26 +252,25 @@ async fn hot_switch_rejects_factory_error_invalid_inputs_and_busy_turns_without_
             "factory init failed",
         ),
     ] {
-        cmd_tx.send(cmd).await.expect("send switch");
+        handle.send(cmd).await.expect("send switch");
         assert!(matches!(
-            event_rx.recv().await,
+            handle.next_event().await,
             Some(Event::CommandRejected { reason }) if reason.contains(expected)
         ));
     }
 
-    cmd_tx
+    handle
         .send(Command::SubmitPrompt {
             prompt: "still original".to_string(),
         })
         .await
         .expect("send prompt");
-    while let Some(ev) = event_rx.recv().await {
+    while let Some(ev) = handle.next_event().await {
         if matches!(ev, Event::TurnCompleted { .. }) {
             break;
         }
     }
-    cancel.cancel();
-    task.await.expect("join actor");
+    handle.shutdown().await.expect("shutdown");
 
     {
         let seen = provider.seen.lock().expect("lock");

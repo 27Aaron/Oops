@@ -1,15 +1,12 @@
 use std::sync::{Arc, Mutex};
 
-use oops_proto::{Command, Config, Event, HistoryItem, ProviderKind, SessionId, TokenUsage};
+use oops_proto::{Command, Config, Event, HistoryItem, ProviderKind};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::actor::SessionActor;
-use crate::journal::{SessionJournal, journal_path};
+use crate::journal::{JournalFault, journal_path};
 use crate::llm::{CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture};
-use crate::permission::PermissionGate;
-use crate::workspace::Workspace;
 use crate::{AgentRuntime, SessionConfig};
 
 #[derive(Default)]
@@ -291,61 +288,18 @@ async fn local_shell_enforces_empty_rejection_output_cap_and_cancellation() {
 async fn local_shell_journal_failure_rejects_without_emitting_completed() {
     let ws = TempDir::new().expect("ws");
     let sessions = TempDir::new().expect("sessions");
-    let session_id = SessionId::parse("sess-ls-fail").expect("session id");
-    let mut journal = SessionJournal::create(
-        sessions.path(),
-        &session_id,
-        ProviderKind::OpenaiResponses,
-        "test-model",
-        ws.path(),
+
+    let mut handle = AgentRuntime::start_session_for_test(
+        base_session_config(ws.path(), sessions.path()),
+        Arc::new(RecordingProvider::default()),
+        None,
+        Some(JournalFault::LocalShell),
     )
     .await
-    .expect("create journal");
-    journal.set_fail_on_local_shell(true);
+    .expect("start session");
 
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-    let (event_tx, mut event_rx) = mpsc::channel(16);
-    let cancel = CancellationToken::new();
-
-    let actor = SessionActor {
-        session_id: session_id.clone(),
-        nesting_depth: 0,
-        config: base_session_config(ws.path(), sessions.path()),
-        system_prompt: Config::default().system_prompt,
-        session_context_index: None,
-        loaded_instruction_dirs: std::collections::HashSet::new(),
-        workspace: Workspace::new(ws.path()).await.expect("workspace"),
-        permissions: PermissionGate::new(
-            oops_proto::PermissionMode::Default,
-            &oops_proto::PermissionRules::default(),
-        ),
-        provider: Arc::new(RecordingProvider::default()),
-        provider_factory: None,
-        journal,
-        checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
-        bg_tasks: crate::bg_tasks::BackgroundTaskManager::new(cancel.clone(), mpsc::channel(4).0),
-        bg_done_rx: mpsc::channel(4).1,
-        mcp: Arc::new(tokio::sync::Mutex::new(crate::mcp::McpManager::new(
-            ws.path().to_path_buf(),
-            Default::default(),
-        ))),
-        mcp_tool_defs: Vec::new(),
-        compaction_summary: None,
-        active_turns: Vec::new(),
-        replayed_items: Vec::new(),
-        todo_items: Vec::new(),
-        resumed_config_notice: None,
-        session_usage: TokenUsage::default(),
-        latest_context_tokens: 0,
-        turn_baseline_context_tokens: None,
-        cmd_rx,
-        event_tx,
-        cancel: cancel.clone(),
-    };
-    let task = tokio::spawn(actor.run());
-
-    let _ = event_rx.recv().await;
-    cmd_tx
+    let _ = handle.next_event().await;
+    handle
         .send(Command::RunLocalShell {
             command: "echo durable".to_string(),
         })
@@ -354,7 +308,7 @@ async fn local_shell_journal_failure_rejects_without_emitting_completed() {
 
     let mut saw_completed = false;
     let mut saw_rejected = false;
-    while let Some(ev) = event_rx.recv().await {
+    while let Some(ev) = handle.next_event().await {
         match ev {
             Event::LocalShellCompleted { .. } => saw_completed = true,
             Event::CommandRejected { reason } => {
@@ -369,6 +323,5 @@ async fn local_shell_journal_failure_rejects_without_emitting_completed() {
     assert!(!saw_completed);
     assert!(saw_rejected);
 
-    cancel.cancel();
-    task.await.expect("actor exits cleanly");
+    handle.shutdown().await.expect("actor exits cleanly");
 }

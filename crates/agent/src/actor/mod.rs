@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use oops_proto::{
-    Command, Config, Event, HistoryItem, JournalPayload, ProviderKind, ReasoningEffort, SessionId,
-    ThinkingBlock, TokenUsage, TurnId,
+    Command, Config, Event, HistoryItem, ProviderKind, ReasoningEffort, SessionId, ThinkingBlock,
+    TokenUsage, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -65,13 +65,13 @@ enum TurnPhase {
     RunningToolBatch(batch::RunningToolBatch),
 }
 
-pub(super) struct TurnContext {
-    pub(super) turn_id: TurnId,
-    pub(super) step_count: usize,
-    pub(super) raw_prompt: String,
-    pub(super) turn_messages: Vec<Message>,
-    pub(super) history_items: Vec<HistoryItem>,
-    pub(super) turn_usage: TokenUsage,
+struct TurnContext {
+    turn_id: TurnId,
+    step_count: usize,
+    raw_prompt: String,
+    turn_messages: Vec<Message>,
+    history_items: Vec<HistoryItem>,
+    turn_usage: TokenUsage,
 }
 
 struct ActiveTurn {
@@ -110,38 +110,105 @@ enum ToolRecordOutcome {
 
 pub(crate) type ProviderFactory = fn(&Config) -> Result<Arc<dyn Provider>, AgentError>;
 
-pub(crate) struct SessionActor {
+pub(crate) struct SessionActorInit {
     pub(crate) session_id: SessionId,
     pub(crate) nesting_depth: u8,
     pub(crate) config: SessionConfig,
     pub(crate) system_prompt: String,
     pub(crate) session_context_index: Option<String>,
-    pub(crate) loaded_instruction_dirs: HashSet<PathBuf>,
     pub(crate) workspace: Workspace,
     pub(crate) permissions: PermissionGate,
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) provider_factory: Option<ProviderFactory>,
     pub(crate) journal: SessionJournal,
     pub(crate) checkpoints: CheckpointStore,
-    pub(crate) bg_tasks: BackgroundTaskManager,
-    pub(crate) bg_done_rx: mpsc::Receiver<BgTaskDone>,
-    pub(crate) mcp: Arc<tokio::sync::Mutex<McpManager>>,
-    pub(crate) mcp_tool_defs: Vec<DynamicToolDefinition>,
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) replayed_items: Vec<HistoryItem>,
     pub(crate) todo_items: Vec<oops_proto::TodoItem>,
     pub(crate) resumed_config_notice: Option<(ProviderKind, String, Option<ReasoningEffort>)>,
     pub(crate) session_usage: TokenUsage,
-    pub(crate) latest_context_tokens: u64,
-    pub(crate) turn_baseline_context_tokens: Option<u64>,
     pub(crate) cmd_rx: mpsc::Receiver<Command>,
     pub(crate) event_tx: mpsc::Sender<Event>,
     pub(crate) cancel: CancellationToken,
 }
 
+pub(crate) struct SessionActor {
+    session_id: SessionId,
+    nesting_depth: u8,
+    config: SessionConfig,
+    system_prompt: String,
+    session_context_index: Option<String>,
+    loaded_instruction_dirs: HashSet<PathBuf>,
+    workspace: Workspace,
+    permissions: PermissionGate,
+    provider: Arc<dyn Provider>,
+    provider_factory: Option<ProviderFactory>,
+    journal: SessionJournal,
+    checkpoints: CheckpointStore,
+    bg_tasks: BackgroundTaskManager,
+    bg_done_rx: mpsc::Receiver<BgTaskDone>,
+    mcp: Arc<tokio::sync::Mutex<McpManager>>,
+    mcp_tool_defs: Vec<DynamicToolDefinition>,
+    compaction_summary: Option<String>,
+    active_turns: Vec<CompletedTurn>,
+    replayed_items: Vec<HistoryItem>,
+    todo_items: Vec<oops_proto::TodoItem>,
+    resumed_config_notice: Option<(ProviderKind, String, Option<ReasoningEffort>)>,
+    session_usage: TokenUsage,
+    latest_context_tokens: u64,
+    turn_baseline_context_tokens: Option<u64>,
+    cmd_rx: mpsc::Receiver<Command>,
+    event_tx: mpsc::Sender<Event>,
+    cancel: CancellationToken,
+}
+
 impl SessionActor {
-    pub(crate) async fn run(mut self) {
+    pub(crate) fn spawn(init: SessionActorInit) -> JoinHandle<()> {
+        let (bg_done_tx, bg_done_rx) = mpsc::channel(16);
+        let bg_tasks = BackgroundTaskManager::new(init.cancel.clone(), bg_done_tx);
+        let mcp_servers = if init.nesting_depth == 0 {
+            init.config.config.mcp_servers.clone()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let mcp = Arc::new(tokio::sync::Mutex::new(McpManager::new(
+            init.workspace.root().to_path_buf(),
+            mcp_servers,
+        )));
+        let actor = Self {
+            session_id: init.session_id,
+            nesting_depth: init.nesting_depth,
+            config: init.config,
+            system_prompt: init.system_prompt,
+            session_context_index: init.session_context_index,
+            loaded_instruction_dirs: HashSet::new(),
+            workspace: init.workspace,
+            permissions: init.permissions,
+            provider: init.provider,
+            provider_factory: init.provider_factory,
+            journal: init.journal,
+            checkpoints: init.checkpoints,
+            bg_tasks,
+            bg_done_rx,
+            mcp,
+            mcp_tool_defs: Vec::new(),
+            compaction_summary: init.compaction_summary,
+            active_turns: init.active_turns,
+            replayed_items: init.replayed_items,
+            todo_items: init.todo_items,
+            resumed_config_notice: init.resumed_config_notice,
+            session_usage: init.session_usage,
+            latest_context_tokens: 0,
+            turn_baseline_context_tokens: None,
+            cmd_rx: init.cmd_rx,
+            event_tx: init.event_tx,
+            cancel: init.cancel,
+        };
+        tokio::spawn(actor.run())
+    }
+
+    async fn run(mut self) {
         self.run_inner().await;
         if self.nesting_depth == 0 {
             self.run_session_end_hooks().await;
@@ -764,130 +831,6 @@ impl SessionActor {
                     }
                 }
             }
-        }
-    }
-
-    async fn handle_idle_command(&mut self, command: Command) -> TurnStepOutcome {
-        match command {
-            Command::SubmitPrompt { prompt } => {
-                if prompt.trim().is_empty() {
-                    let ok = self
-                        .emit(Event::CommandRejected {
-                            reason: "prompt must not be empty".to_string(),
-                        })
-                        .await;
-                    return if ok {
-                        TurnStepOutcome::Finished
-                    } else {
-                        TurnStepOutcome::StopActor
-                    };
-                }
-
-                let turn_id = TurnId::generate();
-                let outbound_prompt =
-                    crate::mentions::expand_prompt_mentions(&self.workspace, &prompt).await;
-                let mentions_expanded = outbound_prompt != prompt;
-
-                // Persist raw prompt before emitting TurnStarted.
-                if let Err(err) = self
-                    .journal
-                    .append(JournalPayload::UserMessage {
-                        turn_id: turn_id.clone(),
-                        content: prompt.clone(),
-                        mentions_expanded,
-                    })
-                    .await
-                {
-                    let ok = self
-                        .emit(Event::CommandRejected {
-                            reason: err.to_string(),
-                        })
-                        .await;
-                    return if ok {
-                        TurnStepOutcome::Finished
-                    } else {
-                        TurnStepOutcome::StopActor
-                    };
-                }
-
-                if !self
-                    .emit(Event::TurnStarted {
-                        turn_id: turn_id.clone(),
-                    })
-                    .await
-                {
-                    return TurnStepOutcome::StopActor;
-                }
-
-                self.turn_baseline_context_tokens = Some(self.latest_context_tokens);
-                let turn_messages = vec![Message::User {
-                    content: outbound_prompt,
-                }];
-                let history_items = vec![HistoryItem::User {
-                    content: prompt.clone(),
-                }];
-                let step = self.spawn_model_step(&turn_messages);
-                TurnStepOutcome::Continue(Box::new(ActiveTurn {
-                    ctx: TurnContext {
-                        turn_id,
-                        step_count: 1,
-                        raw_prompt: prompt,
-                        turn_messages,
-                        history_items,
-                        turn_usage: TokenUsage::default(),
-                    },
-                    phase: TurnPhase::Streaming(step),
-                }))
-            }
-            Command::SwitchModel { model } => {
-                let mut next_cfg = self.config.config.clone();
-                if let Err(err) = next_cfg.switch_model(model) {
-                    return self.reject_command(err.to_string()).await;
-                }
-                self.apply_config_switch(next_cfg).await
-            }
-            Command::SwitchProvider { provider, model } => {
-                let mut next_cfg = self.config.config.clone();
-                if let Err(err) = next_cfg.switch_provider(provider, model) {
-                    return self.reject_command(err.to_string()).await;
-                }
-                self.apply_config_switch(next_cfg).await
-            }
-            Command::SwitchReasoningEffort { effort } => {
-                self.apply_reasoning_effort_switch(effort).await
-            }
-            Command::SwitchPermissionMode { mode } => {
-                self.permissions.set_mode(mode);
-                self.config.config.permission_mode = mode;
-                self.config.yolo = mode == oops_proto::PermissionMode::Bypass;
-                if self.emit(Event::PermissionModeUpdated { mode }).await {
-                    TurnStepOutcome::Finished
-                } else {
-                    TurnStepOutcome::StopActor
-                }
-            }
-            Command::Compact { focus } => match self.plan_compaction(focus.as_deref(), false) {
-                Ok(plan) => {
-                    if !self
-                        .emit(Event::ContextCompactionStarted { auto: false })
-                        .await
-                    {
-                        return TurnStepOutcome::StopActor;
-                    }
-                    TurnStepOutcome::StartCompaction(Box::new(self.spawn_compaction(plan)))
-                }
-                Err(reason) => self.reject_command(reason).await,
-            },
-            Command::RunLocalShell { command } => self.start_local_shell(command).await,
-            Command::Rewind {
-                target_turn_id,
-                scope,
-            } => self.handle_rewind(target_turn_id, scope).await,
-            Command::BackgroundTaskAction { action, task_id } => {
-                self.handle_background_task_action(action, task_id).await
-            }
-            Command::McpAction { action } => self.handle_mcp_action(action).await,
-            Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
         }
     }
 }

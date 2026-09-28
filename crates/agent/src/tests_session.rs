@@ -591,11 +591,8 @@ async fn concurrent_prompt_emits_command_rejected_without_disrupting_active_turn
 async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed() {
     use oops_proto::ToolCallId;
 
-    use crate::actor::SessionActor;
-    use crate::journal::SessionJournal;
+    use crate::journal::{JournalFault, SessionJournal};
     use crate::llm::ToolCallRequest;
-    use crate::permission::PermissionGate;
-    use crate::workspace::Workspace;
 
     struct SingleToolProvider;
     impl Provider for SingleToolProvider {
@@ -622,26 +619,8 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
     let sessions = TempDir::new().expect("sessions");
     std::fs::write(ws.path().join("hello.txt"), "hi\n").expect("write");
 
-    let session_id = SessionId::generate();
-    let mut journal = SessionJournal::create(
-        sessions.path(),
-        &session_id,
-        oops_proto::ProviderKind::OpenaiChat,
-        "test-model",
-        ws.path(),
-    )
-    .await
-    .expect("create journal");
-    journal.set_fail_on_tool_result(true);
-
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-    let (event_tx, mut event_rx) = mpsc::channel(16);
-    let cancel = CancellationToken::new();
-
-    let actor = SessionActor {
-        session_id: session_id.clone(),
-        nesting_depth: 0,
-        config: SessionConfig {
+    let mut handle = AgentRuntime::start_session_for_test(
+        SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
             yolo: true,
@@ -651,41 +630,16 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
             resume_session: None,
             global_instructions_path: None,
         },
-        system_prompt: Config::default().system_prompt,
-        session_context_index: None,
-        loaded_instruction_dirs: std::collections::HashSet::new(),
-        workspace: Workspace::new(ws.path()).await.expect("workspace"),
-        permissions: PermissionGate::new(
-            oops_proto::PermissionMode::Bypass,
-            &oops_proto::PermissionRules::default(),
-        ),
-        provider: Arc::new(SingleToolProvider),
-        provider_factory: None,
-        journal,
-        checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
-        bg_tasks: crate::bg_tasks::BackgroundTaskManager::new(cancel.clone(), mpsc::channel(4).0),
-        bg_done_rx: mpsc::channel(4).1,
-        mcp: Arc::new(tokio::sync::Mutex::new(crate::mcp::McpManager::new(
-            ws.path().to_path_buf(),
-            Default::default(),
-        ))),
-        mcp_tool_defs: Vec::new(),
-        compaction_summary: None,
-        active_turns: Vec::new(),
-        replayed_items: Vec::new(),
-        todo_items: Vec::new(),
-        resumed_config_notice: None,
-        session_usage: oops_proto::TokenUsage::default(),
-        latest_context_tokens: 0,
-        turn_baseline_context_tokens: None,
-        cmd_rx,
-        event_tx,
-        cancel: cancel.clone(),
-    };
-    let task = tokio::spawn(actor.run());
+        Arc::new(SingleToolProvider),
+        None,
+        Some(JournalFault::ToolResult),
+    )
+    .await
+    .expect("start session");
+    let session_id = handle.session_id().clone();
 
-    let _ = event_rx.recv().await;
-    cmd_tx
+    let _ = handle.next_event().await;
+    handle
         .send(Command::SubmitPrompt {
             prompt: "read file".to_string(),
         })
@@ -694,7 +648,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
 
     let mut saw_tool_completed = false;
     let mut saw_turn_failed = false;
-    while let Some(ev) = event_rx.recv().await {
+    while let Some(ev) = handle.next_event().await {
         match ev {
             Event::ToolCallCompleted { .. } => saw_tool_completed = true,
             Event::TurnFailed { reason, .. } => {
@@ -711,8 +665,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
     );
     assert!(saw_turn_failed);
 
-    cancel.cancel();
-    task.await.expect("join actor");
+    handle.shutdown().await.expect("shutdown");
 
     let (_reopened, replay) = SessionJournal::open_existing(sessions.path(), &session_id)
         .await

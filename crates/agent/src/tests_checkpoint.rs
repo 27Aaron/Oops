@@ -389,27 +389,11 @@ async fn rewind_preserves_history_fidelity_resets_scoped_instructions_and_delete
 
 #[tokio::test]
 async fn rewind_both_does_not_mutate_workspace_files_when_journal_append_fails() {
-    use crate::actor::SessionActor;
-    use crate::journal::SessionJournal;
-    use crate::permission::PermissionGate;
-    use crate::workspace::Workspace;
-    use oops_proto::{SessionId, TokenUsage};
+    use crate::journal::JournalFault;
 
     let ws = TempDir::new().expect("ws");
     let sessions = TempDir::new().expect("sessions");
     std::fs::write(ws.path().join("a.txt"), "v1\n").expect("seed");
-
-    let session_id = SessionId::generate();
-    let mut journal = SessionJournal::create(
-        sessions.path(),
-        &session_id,
-        Config::default().provider,
-        &Config::default().model,
-        ws.path(),
-    )
-    .await
-    .expect("journal");
-    journal.set_fail_on_session_rewound(true);
 
     let provider = ScriptedCheckpointProvider::new(vec![
         vec![ProviderEvent::TextDelta("turn 1".to_string())],
@@ -421,13 +405,8 @@ async fn rewind_both_does_not_mutate_workspace_files_when_journal_append_fails()
         vec![ProviderEvent::TextDelta("turn 2".to_string())],
     ]);
 
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-    let (event_tx, mut event_rx) = mpsc::channel(32);
-    let cancel = CancellationToken::new();
-    let actor = SessionActor {
-        session_id: session_id.clone(),
-        nesting_depth: 0,
-        config: SessionConfig {
+    let mut handle = AgentRuntime::start_session_for_test(
+        SessionConfig {
             workspace_root: ws.path().to_path_buf(),
             additional_dirs: Vec::new(),
             yolo: true,
@@ -437,49 +416,24 @@ async fn rewind_both_does_not_mutate_workspace_files_when_journal_append_fails()
             resume_session: None,
             global_instructions_path: None,
         },
-        system_prompt: Config::default().system_prompt,
-        session_context_index: None,
-        loaded_instruction_dirs: std::collections::HashSet::new(),
-        workspace: Workspace::new(ws.path()).await.expect("workspace"),
-        permissions: PermissionGate::new(
-            oops_proto::PermissionMode::Bypass,
-            &oops_proto::PermissionRules::default(),
-        ),
-        provider: Arc::clone(&provider) as Arc<dyn Provider>,
-        provider_factory: None,
-        journal,
-        checkpoints: crate::checkpoint::CheckpointStore::open_sync(sessions.path(), &session_id),
-        bg_tasks: crate::bg_tasks::BackgroundTaskManager::new(cancel.clone(), mpsc::channel(4).0),
-        bg_done_rx: mpsc::channel(4).1,
-        mcp: Arc::new(tokio::sync::Mutex::new(crate::mcp::McpManager::new(
-            ws.path().to_path_buf(),
-            Default::default(),
-        ))),
-        mcp_tool_defs: Vec::new(),
-        compaction_summary: None,
-        active_turns: Vec::new(),
-        replayed_items: Vec::new(),
-        todo_items: Vec::new(),
-        resumed_config_notice: None,
-        session_usage: TokenUsage::default(),
-        latest_context_tokens: 0,
-        turn_baseline_context_tokens: None,
-        cmd_rx,
-        event_tx,
-        cancel: cancel.clone(),
-    };
-    let task = tokio::spawn(actor.run());
-    let _ = event_rx.recv().await; // SessionStarted
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        None,
+        Some(JournalFault::SessionRewound),
+    )
+    .await
+    .expect("start session");
+    let session_id = handle.session_id().clone();
+    let _ = handle.next_event().await; // SessionStarted
 
     // Turn 1
-    cmd_tx
+    handle
         .send(Command::SubmitPrompt {
             prompt: "one".to_string(),
         })
         .await
         .expect("send 1");
     let mut turn1 = None;
-    while let Some(ev) = event_rx.recv().await {
+    while let Some(ev) = handle.next_event().await {
         match ev {
             Event::TurnStarted { turn_id } => turn1 = Some(turn_id),
             Event::TurnCompleted { .. } => break,
@@ -489,13 +443,13 @@ async fn rewind_both_does_not_mutate_workspace_files_when_journal_append_fails()
     let turn1 = turn1.expect("turn1");
 
     // Turn 2 mutates a.txt -> v2
-    cmd_tx
+    handle
         .send(Command::SubmitPrompt {
             prompt: "two".to_string(),
         })
         .await
         .expect("send 2");
-    while let Some(ev) = event_rx.recv().await {
+    while let Some(ev) = handle.next_event().await {
         if matches!(ev, Event::TurnCompleted { .. }) {
             break;
         }
@@ -506,14 +460,14 @@ async fn rewind_both_does_not_mutate_workspace_files_when_journal_append_fails()
     );
 
     // Attempt Rewind Both -> journal fails -> workspace files & checkpoints MUST remain untouched!
-    cmd_tx
+    handle
         .send(Command::Rewind {
             target_turn_id: turn1,
             scope: RewindScope::Both,
         })
         .await
         .expect("send rewind");
-    match event_rx.recv().await {
+    match handle.next_event().await {
         Some(Event::CommandRejected { reason }) => {
             assert!(
                 reason.contains("failed to persist rewind entry"),
@@ -533,6 +487,5 @@ async fn rewind_both_does_not_mutate_workspace_files_when_journal_append_fails()
         "checkpoint manifest must not be truncated when journal append fails"
     );
 
-    cancel.cancel();
-    let _ = task.await;
+    handle.shutdown().await.expect("shutdown");
 }

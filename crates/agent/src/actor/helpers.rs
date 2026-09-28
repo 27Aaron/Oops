@@ -1,10 +1,16 @@
-use oops_proto::{Command, Config, Event, HookEvent, JournalPayload, ReasoningEffort, TurnId};
+use oops_proto::{
+    Command, Config, Event, HistoryItem, HookEvent, JournalPayload, ReasoningEffort, TokenUsage,
+    TurnId,
+};
 use tokio_util::sync::CancellationToken;
 
-use super::{RunningToolStep, SessionActor, StreamingStep, TurnStepOutcome};
+use super::{
+    ActiveTurn, RunningToolStep, SessionActor, StreamingStep, TurnContext, TurnPhase,
+    TurnStepOutcome,
+};
 use crate::hooks::{HookPayload, HookRunOutcome};
 use crate::journal::strip_provider_specific_signatures;
-use crate::llm::ToolCallRequest;
+use crate::llm::{Message, ToolCallRequest};
 use crate::tools::ToolOutcome;
 
 #[derive(Clone, Copy)]
@@ -15,6 +21,114 @@ pub(super) enum BusyKind {
 }
 
 impl SessionActor {
+    pub(super) async fn handle_idle_command(&mut self, command: Command) -> TurnStepOutcome {
+        match command {
+            Command::SubmitPrompt { prompt } => {
+                if prompt.trim().is_empty() {
+                    return self
+                        .reject_command("prompt must not be empty".to_string())
+                        .await;
+                }
+
+                let turn_id = TurnId::generate();
+                let outbound_prompt =
+                    crate::mentions::expand_prompt_mentions(&self.workspace, &prompt).await;
+                let mentions_expanded = outbound_prompt != prompt;
+
+                // Persist raw prompt before emitting TurnStarted.
+                if let Err(err) = self
+                    .journal
+                    .append(JournalPayload::UserMessage {
+                        turn_id: turn_id.clone(),
+                        content: prompt.clone(),
+                        mentions_expanded,
+                    })
+                    .await
+                {
+                    return self.reject_command(err.to_string()).await;
+                }
+
+                if !self
+                    .emit(Event::TurnStarted {
+                        turn_id: turn_id.clone(),
+                    })
+                    .await
+                {
+                    return TurnStepOutcome::StopActor;
+                }
+
+                self.turn_baseline_context_tokens = Some(self.latest_context_tokens);
+                let turn_messages = vec![Message::User {
+                    content: outbound_prompt,
+                }];
+                let history_items = vec![HistoryItem::User {
+                    content: prompt.clone(),
+                }];
+                let step = self.spawn_model_step(&turn_messages);
+                TurnStepOutcome::Continue(Box::new(ActiveTurn {
+                    ctx: TurnContext {
+                        turn_id,
+                        step_count: 1,
+                        raw_prompt: prompt,
+                        turn_messages,
+                        history_items,
+                        turn_usage: TokenUsage::default(),
+                    },
+                    phase: TurnPhase::Streaming(step),
+                }))
+            }
+            Command::SwitchModel { model } => {
+                let mut next_cfg = self.config.config.clone();
+                if let Err(err) = next_cfg.switch_model(model) {
+                    return self.reject_command(err.to_string()).await;
+                }
+                self.apply_config_switch(next_cfg).await
+            }
+            Command::SwitchProvider { provider, model } => {
+                let mut next_cfg = self.config.config.clone();
+                if let Err(err) = next_cfg.switch_provider(provider, model) {
+                    return self.reject_command(err.to_string()).await;
+                }
+                self.apply_config_switch(next_cfg).await
+            }
+            Command::SwitchReasoningEffort { effort } => {
+                self.apply_reasoning_effort_switch(effort).await
+            }
+            Command::SwitchPermissionMode { mode } => {
+                self.permissions.set_mode(mode);
+                self.config.config.permission_mode = mode;
+                self.config.yolo = mode == oops_proto::PermissionMode::Bypass;
+                if self.emit(Event::PermissionModeUpdated { mode }).await {
+                    TurnStepOutcome::Finished
+                } else {
+                    TurnStepOutcome::StopActor
+                }
+            }
+            Command::Compact { focus } => match self.plan_compaction(focus.as_deref(), false) {
+                Ok(plan) => {
+                    if !self
+                        .emit(Event::ContextCompactionStarted { auto: false })
+                        .await
+                    {
+                        return TurnStepOutcome::StopActor;
+                    }
+                    TurnStepOutcome::StartCompaction(Box::new(self.spawn_compaction(plan)))
+                }
+                Err(reason) => self.reject_command(reason).await,
+            },
+            Command::RunLocalShell { command } => self.start_local_shell(command).await,
+            Command::Rewind {
+                target_turn_id,
+                scope,
+            } => self.handle_rewind(target_turn_id, scope).await,
+            Command::BackgroundTaskAction { action, task_id } => {
+                self.handle_background_task_action(action, task_id).await
+            }
+            Command::McpAction { action } => self.handle_mcp_action(action).await,
+            Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
+        }
+    }
+
     pub(super) async fn apply_config_switch(&mut self, next_cfg: Config) -> TurnStepOutcome {
         let next_provider_client = match self.provider_factory {
             Some(factory) => match factory(&next_cfg) {
