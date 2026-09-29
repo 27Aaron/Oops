@@ -747,11 +747,14 @@ fn plan_command_and_plan_approval_modal_approve_and_revise_flows() {
         turn_id: turn1,
         auto_compacting: false,
     });
-    assert!(app.plan_modal.is_some());
+    assert_eq!(
+        app.modals.active_kind(),
+        Some(crate::tui::modals::ModalKind::PlanApproval)
+    );
 
     // `[e]` approves and switches to accept-edits, dispatching execution prompt.
     let exec_effects = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
-    assert!(app.plan_modal.is_none());
+    assert!(!app.modals.is_open());
     assert_eq!(exec_effects.len(), 2);
     assert_eq!(
         exec_effects[0],
@@ -779,14 +782,17 @@ fn plan_command_and_plan_approval_modal_approve_and_revise_flows() {
         turn_id: turn2,
         auto_compacting: false,
     });
-    assert!(app.plan_modal.is_some());
+    assert_eq!(
+        app.modals.active_kind(),
+        Some(crate::tui::modals::ModalKind::PlanApproval)
+    );
     assert!(
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
             .is_empty()
     );
     app.handle_paste("add unit tests");
     let revise_effects = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(app.plan_modal.is_none());
+    assert!(!app.modals.is_open());
     assert_eq!(
         revise_effects,
         vec![AppEffect::SendCommand(Command::SubmitPrompt {

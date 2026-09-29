@@ -8,7 +8,6 @@ use crate::tui::editor::{
     EditorCommand, TempDraftFile, edit_draft_with_editor, parse_editor_command,
     resolve_editor_command_from,
 };
-use crate::tui::modals::HelpModal;
 
 fn ctrl(ch: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
@@ -165,9 +164,9 @@ fn ctrl_g_dispatches_only_when_idle_and_no_modals_open() {
     );
 
     // Ignored when a modal is open.
-    app.help_modal = Some(HelpModal::default());
+    app.modals.open_help();
     assert!(app.handle_key(ctrl('g')).is_empty());
-    app.help_modal = None;
+    app.modals.clear();
 
     // Ignored while busy.
     app.apply_agent_event(Event::TurnStarted {

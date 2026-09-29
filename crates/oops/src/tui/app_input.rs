@@ -1,15 +1,13 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use oops_proto::{ApprovalDecision, Command, PermissionMode, RewindScope};
+use crossterm::event::KeyEvent;
+use oops_proto::Command;
 
 use crate::tui::app::{AppEffect, AppState, MAX_QUEUED_PROMPTS, TranscriptItem};
 use crate::tui::composer::ManualStashOutcome;
 use crate::tui::keymap::{
-    ApprovalAction, ApprovalFeedbackAction, CompletionPopupAction, ComposerAction, GlobalAction,
-    HelpModalAction, PlanApprovalAction, SessionsModalAction, resolve_approval_feedback_key,
-    resolve_approval_key, resolve_completion_popup_key, resolve_composer_key, resolve_global_key,
-    resolve_help_modal_key, resolve_plan_approval_key, resolve_sessions_modal_key,
+    CompletionPopupAction, ComposerAction, GlobalAction, resolve_completion_popup_key,
+    resolve_composer_key, resolve_global_key,
 };
-use crate::tui::modals::HelpModal;
+use crate::tui::modals::{ModalCtrlC, ModalOutcome};
 
 impl AppState {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
@@ -22,29 +20,8 @@ impl AppState {
             };
         }
 
-        if self.help_modal.is_some() {
-            self.handle_help_modal_key(key);
-            return Vec::new();
-        }
-
-        if self.copy_modal.is_some() {
-            return self.handle_copy_modal_key(key);
-        }
-
-        if self.sessions_modal.is_some() {
-            return self.handle_sessions_modal_key(key);
-        }
-
-        if self.rewind_modal.is_some() {
-            return self.handle_rewind_modal_key(key);
-        }
-
-        if self.approval_modal.is_some() {
-            return self.handle_approval_modal_key(key);
-        }
-
-        if self.plan_modal.is_some() {
-            return self.handle_plan_modal_key(key);
+        if let Some(outcome) = self.modals.handle_key(key) {
+            return self.apply_modal_outcome(outcome);
         }
 
         if self.completion_popup.is_some()
@@ -58,23 +35,7 @@ impl AppState {
 
     pub(super) fn handle_paste(&mut self, text: &str) {
         self.footer_notice = None;
-        if self.help_modal.is_some()
-            || self.copy_modal.is_some()
-            || self.sessions_modal.is_some()
-            || self.rewind_modal.is_some()
-        {
-            return;
-        }
-        if let Some(modal) = &mut self.approval_modal {
-            if modal.feedback_mode {
-                modal.feedback_input.insert_sanitized_paste(text);
-            }
-            return;
-        }
-        if let Some(modal) = &mut self.plan_modal {
-            if modal.feedback_mode {
-                modal.feedback_input.insert_sanitized_paste(text);
-            }
+        if self.modals.handle_paste(text) {
             return;
         }
         if self.composer.insert_paste(text) {
@@ -86,37 +47,7 @@ impl AppState {
 
     pub(super) fn handle_mouse_scroll(&mut self, up: bool) {
         const MOUSE_SCROLL_LINES: usize = 3;
-        if let Some(modal) = self.help_modal.as_mut() {
-            if up {
-                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
-            } else {
-                modal.scroll = modal
-                    .scroll
-                    .saturating_add(MOUSE_SCROLL_LINES)
-                    .min(modal.max_scroll);
-            }
-            return;
-        }
-        if let Some(modal) = self.plan_modal.as_mut() {
-            if up {
-                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
-            } else {
-                modal.scroll = modal
-                    .scroll
-                    .saturating_add(MOUSE_SCROLL_LINES)
-                    .min(modal.max_scroll);
-            }
-            return;
-        }
-        if let Some(modal) = self.approval_modal.as_mut() {
-            if up {
-                modal.scroll = modal.scroll.saturating_sub(MOUSE_SCROLL_LINES);
-            } else {
-                modal.scroll = modal
-                    .scroll
-                    .saturating_add(MOUSE_SCROLL_LINES)
-                    .min(modal.max_scroll);
-            }
+        if self.modals.handle_mouse_scroll(up) {
             return;
         }
         if up {
@@ -174,28 +105,15 @@ impl AppState {
     }
 
     fn handle_ctrl_c(&mut self) -> Vec<AppEffect> {
-        if self.help_modal.is_some() {
-            self.help_modal = None;
-            return Vec::new();
+        match self.modals.handle_ctrl_c() {
+            ModalCtrlC::Dismissed => return Vec::new(),
+            ModalCtrlC::CancelApproval => {
+                self.pause_queue_on_interruption();
+                return vec![AppEffect::SendCommand(Command::CancelTurn)];
+            }
+            ModalCtrlC::NotOpen => {}
         }
-        if self.copy_modal.is_some() {
-            self.copy_modal = None;
-            return Vec::new();
-        }
-        if self.sessions_modal.is_some() {
-            self.sessions_modal = None;
-            return Vec::new();
-        }
-        if self.rewind_modal.is_some() {
-            self.rewind_modal = None;
-            return Vec::new();
-        }
-        if self.plan_modal.is_some() {
-            self.plan_modal = None;
-            return Vec::new();
-        }
-        if self.busy || self.approval_modal.is_some() {
-            self.approval_modal = None;
+        if self.busy {
             self.pause_queue_on_interruption();
             return vec![AppEffect::SendCommand(Command::CancelTurn)];
         }
@@ -217,316 +135,27 @@ impl AppState {
         vec![AppEffect::Quit]
     }
 
-    fn handle_help_modal_key(&mut self, key: KeyEvent) {
-        let Some(modal) = &mut self.help_modal else {
-            return;
-        };
-        let Some(action) = resolve_help_modal_key(key) else {
-            return;
-        };
-        match action {
-            HelpModalAction::Close => self.help_modal = None,
-            HelpModalAction::ScrollUp => modal.scroll = modal.scroll.saturating_sub(1),
-            HelpModalAction::ScrollDown => {
-                modal.scroll = modal.scroll.saturating_add(1).min(modal.max_scroll);
+    fn apply_modal_outcome(&mut self, outcome: ModalOutcome) -> Vec<AppEffect> {
+        match outcome {
+            ModalOutcome::Consumed => Vec::new(),
+            ModalOutcome::SendCommand(command) => vec![AppEffect::SendCommand(command)],
+            ModalOutcome::SwitchSession(session_id) => vec![AppEffect::SwitchSession(session_id)],
+            ModalOutcome::CopyToClipboard { label, content } => {
+                vec![AppEffect::CopyToClipboard { label, content }]
             }
-            HelpModalAction::PageUp => modal.scroll = modal.scroll.saturating_sub(8),
-            HelpModalAction::PageDown => {
-                modal.scroll = modal.scroll.saturating_add(8).min(modal.max_scroll);
-            }
-            HelpModalAction::ScrollTop => modal.scroll = 0,
-            HelpModalAction::ScrollBottom => modal.scroll = modal.max_scroll,
-        }
-    }
-
-    fn handle_copy_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        let Some(modal) = &mut self.copy_modal else {
-            return Vec::new();
-        };
-        let Some(action) = resolve_sessions_modal_key(key) else {
-            return Vec::new();
-        };
-        match action {
-            SessionsModalAction::Close => {
-                self.copy_modal = None;
-            }
-            SessionsModalAction::SelectPrev => {
-                modal.selected = modal.selected.saturating_sub(1);
-            }
-            SessionsModalAction::SelectNext => {
-                if modal.selected + 1 < modal.entries.len() {
-                    modal.selected += 1;
-                }
-            }
-            SessionsModalAction::Confirm => {
-                if let Some(chosen) = modal.entries.get(modal.selected).cloned() {
-                    self.copy_modal = None;
-                    return vec![AppEffect::CopyToClipboard {
-                        label: chosen.label,
-                        content: chosen.content,
-                    }];
-                }
-                self.copy_modal = None;
-            }
-        }
-        Vec::new()
-    }
-
-    fn handle_rewind_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        let Some(modal) = &mut self.rewind_modal else {
-            return Vec::new();
-        };
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q' | 'Q') if plain => {
-                self.rewind_modal = None;
-            }
-            KeyCode::Up | KeyCode::Char('k') if plain => {
-                modal.selected = modal.selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') if plain => {
-                if modal.selected + 1 < modal.checkpoints.len() {
-                    modal.selected += 1;
-                }
-            }
-            KeyCode::Char('b' | 'B') | KeyCode::Enter if plain => {
-                if let Some(cp) = modal.checkpoints.get(modal.selected) {
-                    let target_turn_id = cp.turn_id.clone();
-                    self.rewind_modal = None;
-                    return vec![AppEffect::SendCommand(Command::Rewind {
-                        target_turn_id,
-                        scope: RewindScope::Both,
-                    })];
-                }
-            }
-            KeyCode::Char('f' | 'F') if plain => {
-                if let Some(cp) = modal.checkpoints.get(modal.selected) {
-                    let target_turn_id = cp.turn_id.clone();
-                    self.rewind_modal = None;
-                    return vec![AppEffect::SendCommand(Command::Rewind {
-                        target_turn_id,
-                        scope: RewindScope::FilesOnly,
-                    })];
-                }
-            }
-            KeyCode::Char('c' | 'C') if plain => {
-                if let Some(cp) = modal.checkpoints.get(modal.selected) {
-                    let target_turn_id = cp.turn_id.clone();
-                    self.rewind_modal = None;
-                    return vec![AppEffect::SendCommand(Command::Rewind {
-                        target_turn_id,
-                        scope: RewindScope::ConversationOnly,
-                    })];
-                }
-            }
-            _ => {}
-        }
-        Vec::new()
-    }
-
-    fn handle_sessions_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        let Some(modal) = &mut self.sessions_modal else {
-            return Vec::new();
-        };
-        let Some(action) = resolve_sessions_modal_key(key) else {
-            return Vec::new();
-        };
-        match action {
-            SessionsModalAction::Close => {
-                self.sessions_modal = None;
-            }
-            SessionsModalAction::SelectPrev => {
-                modal.selected = modal.selected.saturating_sub(1);
-            }
-            SessionsModalAction::SelectNext => {
-                if modal.selected + 1 < modal.sessions.len() {
-                    modal.selected += 1;
-                }
-            }
-            SessionsModalAction::Confirm => {
-                if let Some(chosen) = modal.sessions.get(modal.selected) {
-                    let target_id = chosen.session_id.clone();
-                    self.sessions_modal = None;
-                    return vec![AppEffect::SwitchSession(target_id)];
-                }
-                self.sessions_modal = None;
-            }
-        }
-        Vec::new()
-    }
-
-    fn handle_plan_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        let Some(modal) = &mut self.plan_modal else {
-            return Vec::new();
-        };
-        if modal.feedback_mode {
-            let Some(action) = resolve_approval_feedback_key(key) else {
-                return Vec::new();
-            };
-            match action {
-                ApprovalFeedbackAction::Cancel => modal.feedback_mode = false,
-                ApprovalFeedbackAction::Submit => {
-                    let trimmed = modal.feedback_input.text().trim().to_string();
-                    self.plan_modal = None;
-                    if trimmed.is_empty() {
-                        return Vec::new();
-                    }
-                    return self.dispatch_prompt(format!("Please revise the plan: {trimmed}"));
-                }
-                ApprovalFeedbackAction::MoveLeft => modal.feedback_input.move_left(),
-                ApprovalFeedbackAction::MoveRight => modal.feedback_input.move_right(),
-                ApprovalFeedbackAction::MoveWordLeft => modal.feedback_input.move_word_left(),
-                ApprovalFeedbackAction::MoveWordRight => modal.feedback_input.move_word_right(),
-                ApprovalFeedbackAction::MoveLineStart => modal.feedback_input.move_start(),
-                ApprovalFeedbackAction::MoveLineEnd => modal.feedback_input.move_end(),
-                ApprovalFeedbackAction::Backspace => modal.feedback_input.backspace(),
-                ApprovalFeedbackAction::Delete => modal.feedback_input.delete(),
-                ApprovalFeedbackAction::DeleteWordBack => modal.feedback_input.delete_word_back(),
-                ApprovalFeedbackAction::DeleteWordForward => {
-                    modal.feedback_input.delete_word_forward();
-                }
-                ApprovalFeedbackAction::DeleteToLineStart => modal.feedback_input.delete_to_start(),
-                ApprovalFeedbackAction::DeleteToLineEnd => modal.feedback_input.delete_to_end(),
-                ApprovalFeedbackAction::InsertChar(ch) => modal.feedback_input.insert_char(ch),
-            }
-            return Vec::new();
-        }
-
-        let Some(action) = resolve_plan_approval_key(key) else {
-            return Vec::new();
-        };
-        match action {
-            PlanApprovalAction::ApproveDefault => {
-                self.plan_modal = None;
+            ModalOutcome::ApprovePlan { mode } => {
                 let mut effects = vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
-                    mode: PermissionMode::Default,
+                    mode,
                 })];
                 effects.extend(self.dispatch_prompt(
                     "Plan approved. Proceed with implementing the confirmed plan.".to_string(),
                 ));
-                return effects;
+                effects
             }
-            PlanApprovalAction::ApproveAcceptEdits => {
-                self.plan_modal = None;
-                let mut effects = vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
-                    mode: PermissionMode::AcceptEdits,
-                })];
-                effects.extend(self.dispatch_prompt(
-                    "Plan approved. Proceed with implementing the confirmed plan.".to_string(),
-                ));
-                return effects;
+            ModalOutcome::RevisePlan { feedback } => {
+                self.dispatch_prompt(format!("Please revise the plan: {feedback}"))
             }
-            PlanApprovalAction::EnterRevise => modal.feedback_mode = true,
-            PlanApprovalAction::Close => self.plan_modal = None,
-            PlanApprovalAction::ScrollUp => modal.scroll = modal.scroll.saturating_sub(1),
-            PlanApprovalAction::ScrollDown => {
-                modal.scroll = modal.scroll.saturating_add(1).min(modal.max_scroll);
-            }
-            PlanApprovalAction::PageUp => modal.scroll = modal.scroll.saturating_sub(8),
-            PlanApprovalAction::PageDown => {
-                modal.scroll = modal.scroll.saturating_add(8).min(modal.max_scroll);
-            }
-            PlanApprovalAction::ScrollTop => modal.scroll = 0,
-            PlanApprovalAction::ScrollBottom => modal.scroll = modal.max_scroll,
         }
-        Vec::new()
-    }
-
-    fn handle_approval_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        let Some(modal) = &mut self.approval_modal else {
-            return Vec::new();
-        };
-        if modal.feedback_mode {
-            let Some(action) = resolve_approval_feedback_key(key) else {
-                return Vec::new();
-            };
-            match action {
-                ApprovalFeedbackAction::Cancel => modal.feedback_mode = false,
-                ApprovalFeedbackAction::Submit => {
-                    let id = modal.request.tool_call_id.clone();
-                    let trimmed = modal.feedback_input.text().trim();
-                    let feedback = (!trimmed.is_empty()).then(|| trimmed.to_string());
-                    self.approval_modal = None;
-                    return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                        tool_call_id: id,
-                        decision: ApprovalDecision::Deny,
-                        feedback,
-                    })];
-                }
-                ApprovalFeedbackAction::MoveLeft => modal.feedback_input.move_left(),
-                ApprovalFeedbackAction::MoveRight => modal.feedback_input.move_right(),
-                ApprovalFeedbackAction::MoveWordLeft => modal.feedback_input.move_word_left(),
-                ApprovalFeedbackAction::MoveWordRight => modal.feedback_input.move_word_right(),
-                ApprovalFeedbackAction::MoveLineStart => modal.feedback_input.move_start(),
-                ApprovalFeedbackAction::MoveLineEnd => modal.feedback_input.move_end(),
-                ApprovalFeedbackAction::Backspace => modal.feedback_input.backspace(),
-                ApprovalFeedbackAction::Delete => modal.feedback_input.delete(),
-                ApprovalFeedbackAction::DeleteWordBack => modal.feedback_input.delete_word_back(),
-                ApprovalFeedbackAction::DeleteWordForward => {
-                    modal.feedback_input.delete_word_forward();
-                }
-                ApprovalFeedbackAction::DeleteToLineStart => modal.feedback_input.delete_to_start(),
-                ApprovalFeedbackAction::DeleteToLineEnd => modal.feedback_input.delete_to_end(),
-                ApprovalFeedbackAction::InsertChar(ch) => modal.feedback_input.insert_char(ch),
-            }
-            return Vec::new();
-        }
-
-        let Some(action) = resolve_approval_key(key) else {
-            return Vec::new();
-        };
-        match action {
-            ApprovalAction::AllowOnce => {
-                let id = modal.request.tool_call_id.clone();
-                self.approval_modal = None;
-                return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                    tool_call_id: id,
-                    decision: ApprovalDecision::AllowOnce,
-                    feedback: None,
-                })];
-            }
-            ApprovalAction::AllowSession => {
-                let id = modal.request.tool_call_id.clone();
-                self.approval_modal = None;
-                return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                    tool_call_id: id,
-                    decision: ApprovalDecision::AllowSession,
-                    feedback: None,
-                })];
-            }
-            ApprovalAction::AllowProject => {
-                let id = modal.request.tool_call_id.clone();
-                self.approval_modal = None;
-                return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                    tool_call_id: id,
-                    decision: ApprovalDecision::AllowProject,
-                    feedback: None,
-                })];
-            }
-            ApprovalAction::Deny => {
-                let id = modal.request.tool_call_id.clone();
-                self.approval_modal = None;
-                return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                    tool_call_id: id,
-                    decision: ApprovalDecision::Deny,
-                    feedback: None,
-                })];
-            }
-            ApprovalAction::EnterFeedback => modal.feedback_mode = true,
-            ApprovalAction::ScrollUp => modal.scroll = modal.scroll.saturating_sub(1),
-            ApprovalAction::ScrollDown => {
-                modal.scroll = modal.scroll.saturating_add(1).min(modal.max_scroll);
-            }
-            ApprovalAction::PageUp => modal.scroll = modal.scroll.saturating_sub(8),
-            ApprovalAction::PageDown => {
-                modal.scroll = modal.scroll.saturating_add(8).min(modal.max_scroll);
-            }
-            ApprovalAction::ScrollTop => modal.scroll = 0,
-            ApprovalAction::ScrollBottom => modal.scroll = modal.max_scroll,
-        }
-        Vec::new()
     }
 
     fn try_handle_completion_popup_key(&mut self, key: KeyEvent) -> Option<Vec<AppEffect>> {
@@ -810,7 +439,7 @@ impl AppState {
             ComposerAction::InsertChar('?')
                 if self.composer.is_empty() && !self.composer.is_shell_mode() =>
             {
-                self.help_modal = Some(HelpModal::default());
+                self.modals.open_help();
             }
             ComposerAction::InsertChar('!')
                 if self.composer.is_empty() && !self.composer.is_shell_mode() =>

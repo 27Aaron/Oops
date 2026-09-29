@@ -31,6 +31,8 @@ mod tests_local_shell;
 #[cfg(test)]
 mod tests_markdown;
 #[cfg(test)]
+mod tests_modals;
+#[cfg(test)]
 mod tests_queue;
 
 use std::future::Future;

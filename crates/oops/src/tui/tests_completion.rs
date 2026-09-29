@@ -195,7 +195,10 @@ fn question_mark_on_empty_composer_toggles_scrollable_help_overlay_without_pollu
 
     // `?` on empty composer opens help modal instead of inserting `?`.
     assert!(app.handle_key(key(KeyCode::Char('?'))).is_empty());
-    assert!(app.help_modal.is_some());
+    assert_eq!(
+        app.modals.active_kind(),
+        Some(crate::tui::modals::ModalKind::Help)
+    );
     assert!(app.composer.is_empty());
     assert!(app.transcript.is_empty());
 
@@ -207,19 +210,19 @@ fn question_mark_on_empty_composer_toggles_scrollable_help_overlay_without_pollu
     assert!(screen.contains("Oops Help"));
     assert!(screen.contains("/provider"));
 
-    let max_scroll = app.help_modal.as_ref().expect("help").max_scroll;
+    let (_, max_scroll) = app.modals.scroll_state().expect("help");
     assert!(max_scroll > 0);
     app.handle_key(key(KeyCode::Down));
-    assert_eq!(app.help_modal.as_ref().expect("help").scroll, 1);
+    assert_eq!(app.modals.scroll_state().expect("help").0, 1);
     app.handle_key(key(KeyCode::End));
-    assert_eq!(app.help_modal.as_ref().expect("help").scroll, max_scroll);
+    assert_eq!(app.modals.scroll_state().expect("help").0, max_scroll);
 
     // Pressing `?` again closes help modal; typing `?` when non-empty inserts literal `?`.
     app.handle_key(key(KeyCode::Char('?')));
-    assert!(app.help_modal.is_none());
+    assert!(!app.modals.is_open());
     app.handle_paste("why");
     app.handle_key(key(KeyCode::Char('?')));
-    assert!(app.help_modal.is_none());
+    assert!(!app.modals.is_open());
     assert_eq!(app.composer.text(), "why?");
     assert!(app.transcript.is_empty());
 }

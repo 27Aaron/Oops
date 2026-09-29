@@ -183,14 +183,7 @@ fn approval_feedback_supports_cursor_motion_word_editing_and_windowed_render() {
     app.handle_key(alt('b'));
     app.handle_key(ctrl('w'));
     app.handle_paste("fmt ");
-    assert_eq!(
-        app.approval_modal
-            .as_ref()
-            .expect("modal")
-            .feedback_input
-            .text(),
-        "run fmt check"
-    );
+    assert_eq!(app.modals.active_feedback_text(), Some("run fmt check"));
 
     // Move to line start, verify mid-line rendering doesn't panic on narrow terminal.
     app.handle_key(ctrl('a'));

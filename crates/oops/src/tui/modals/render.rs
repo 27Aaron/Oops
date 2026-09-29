@@ -1,5 +1,4 @@
-use oops_agent::SessionSummary;
-use oops_proto::{ApprovalRequest, CheckpointSummary};
+use oops_proto::SessionId;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,55 +12,81 @@ use crate::terminal_text::{
 };
 use crate::tui::completion::CompletionPopup;
 use crate::tui::composer::LineInput;
-use crate::tui::markdown::{ExtractedCodeBlock, render_markdown_lines};
+use crate::tui::markdown::render_markdown_lines;
 use crate::tui::slash::{SHORTCUT_HELP_ROWS, SLASH_COMMANDS};
 use crate::tui::transcript::style_diff_line;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RewindModal {
-    pub(super) checkpoints: Vec<CheckpointSummary>,
-    pub(super) selected: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SessionsModal {
-    pub(super) sessions: Vec<SessionSummary>,
-    pub(super) selected: usize,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct HelpModal {
-    pub(super) scroll: usize,
-    pub(super) max_scroll: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CopyModal {
-    pub(super) entries: Vec<ExtractedCodeBlock>,
-    pub(super) selected: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ApprovalModal {
-    pub(super) request: ApprovalRequest,
-    pub(super) scroll: usize,
-    pub(super) max_scroll: usize,
-    pub(super) feedback_mode: bool,
-    pub(super) feedback_input: LineInput,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PlanApprovalModal {
-    pub(super) plan_text: String,
-    pub(super) scroll: usize,
-    pub(super) max_scroll: usize,
-    pub(super) feedback_mode: bool,
-    pub(super) feedback_input: LineInput,
-}
+use super::{
+    ActiveModal, ApprovalModal, CopyModal, HelpModal, PlanApprovalModal, RewindModal, SessionsModal,
+};
 
 const MAX_COMPLETION_POPUP_ROWS: u16 = 8;
 
-pub(super) fn render_approval_modal(
+pub(super) fn render_active_modal(
+    frame: &mut Frame,
+    area: Rect,
+    active: &mut ActiveModal,
+    workspace_label: &str,
+    active_session_id: Option<&SessionId>,
+) {
+    match active {
+        ActiveModal::Approval(modal) => render_approval_modal(frame, area, modal, workspace_label),
+        ActiveModal::PlanApproval(modal) => render_plan_approval_modal(frame, area, modal),
+        ActiveModal::Rewind(modal) => render_rewind_modal(frame, area, modal),
+        ActiveModal::Sessions(modal) => {
+            render_sessions_modal(frame, area, modal, active_session_id);
+        }
+        ActiveModal::Help(modal) => render_help_modal(frame, area, modal),
+        ActiveModal::Copy(modal) => render_copy_modal(frame, area, modal),
+    }
+}
+
+fn centered_popup_rect(area: Rect, popup_w: u16, popup_h: u16) -> Rect {
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    Rect::new(x, y, popup_w, popup_h)
+}
+
+fn render_feedback_bar(
+    frame: &mut Frame,
+    area: Rect,
+    prefix: &str,
+    prefix_color: Color,
+    input: &LineInput,
+) {
+    let hint = " (Enter send / Esc back)";
+    let total_w = area.width as usize;
+    let show_hint = total_w >= prefix.len() + hint.len() + 6;
+    let reserved = prefix.len() + if show_hint { hint.len() } else { 0 };
+    let avail = total_w.saturating_sub(reserved);
+    let raw_text = input.text();
+    let cursor_byte = input.cursor_byte().min(raw_text.len());
+    let (before_cursor, after_cursor) =
+        slice_line_input_window(raw_text, cursor_byte, avail.saturating_sub(1));
+
+    let mut spans = vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(prefix_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(before_cursor, Style::default().fg(Color::White)),
+        Span::styled(
+            "▏",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(after_cursor, Style::default().fg(Color::White)),
+    ];
+    if show_hint {
+        spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_approval_modal(
     frame: &mut Frame,
     area: Rect,
     modal: &mut ApprovalModal,
@@ -73,9 +98,7 @@ pub(super) fn render_approval_modal(
     let popup_h = (area.height.saturating_mul(75) / 100)
         .max(7)
         .min(area.height.saturating_sub(2).max(1));
-    let x = area.x + area.width.saturating_sub(popup_w) / 2;
-    let y = area.y + area.height.saturating_sub(popup_h) / 2;
-    let popup_area = Rect::new(x, y, popup_w, popup_h);
+    let popup_area = centered_popup_rect(area, popup_w, popup_h);
 
     frame.render_widget(Clear, popup_area);
 
@@ -106,7 +129,7 @@ pub(super) fn render_approval_modal(
     };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
-            format!("[{:?}] ", modal.request.tool).to_ascii_lowercase(),
+            format!("[{}] ", modal.request.tool.as_str()),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -140,18 +163,15 @@ pub(super) fn render_approval_modal(
     let wrapped_body = wrap_styled_lines(body_lines, sections[1].width as usize);
     let total_rows = wrapped_body.len();
     let visible_rows = sections[1].height as usize;
-    modal.max_scroll = total_rows.saturating_sub(visible_rows);
-    if modal.scroll > modal.max_scroll {
-        modal.scroll = modal.max_scroll;
-    }
+    modal.pane.sync_bounds(total_rows, visible_rows);
 
-    let title = if modal.max_scroll > 0 && visible_rows > 0 {
-        let start = modal.scroll.saturating_add(1).min(total_rows);
-        let end = modal.scroll.saturating_add(visible_rows).min(total_rows);
-        format!(" Approval Required ({start}-{end}/{total_rows} ↑/↓) ")
-    } else {
-        " Approval Required ".to_string()
-    };
+    let title = modal.pane.title_with_range(
+        "Approval Required",
+        " ↑/↓",
+        " Approval Required ",
+        total_rows,
+        visible_rows,
+    );
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -161,45 +181,21 @@ pub(super) fn render_approval_modal(
 
     let visible_body: Vec<Line<'_>> = wrapped_body
         .into_iter()
-        .skip(modal.scroll)
+        .skip(modal.pane.scroll)
         .take(visible_rows)
         .collect();
     frame.render_widget(Paragraph::new(visible_body), sections[1]);
 
-    let actions = if modal.feedback_mode {
-        let prefix = "Deny reason: ";
-        let hint = " (Enter send / Esc back)";
-        let total_w = sections[2].width as usize;
-        let show_hint = total_w >= prefix.len() + hint.len() + 6;
-        let reserved = prefix.len() + if show_hint { hint.len() } else { 0 };
-        let avail = total_w.saturating_sub(reserved);
-        let raw_text = modal.feedback_input.text();
-        let cursor_byte = modal.feedback_input.cursor_byte().min(raw_text.len());
-        let (before_cursor, after_cursor) =
-            slice_line_input_window(raw_text, cursor_byte, avail.saturating_sub(1));
-
-        let mut spans = vec![
-            Span::styled(
-                prefix,
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(before_cursor, Style::default().fg(Color::White)),
-            Span::styled(
-                "▏",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(after_cursor, Style::default().fg(Color::White)),
-        ];
-        if show_hint {
-            spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
-        }
-        Paragraph::new(Line::from(spans))
+    if modal.feedback.is_active() {
+        render_feedback_bar(
+            frame,
+            sections[2],
+            "Deny reason: ",
+            Color::Yellow,
+            &modal.feedback.input,
+        );
     } else {
-        Paragraph::new(Line::from(vec![
+        let actions = Paragraph::new(Line::from(vec![
             Span::styled(
                 "[a]",
                 Style::default()
@@ -233,25 +229,19 @@ pub(super) fn render_approval_modal(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" Deny+reason"),
-        ]))
-    };
-    frame.render_widget(actions, sections[2]);
+        ]));
+        frame.render_widget(actions, sections[2]);
+    }
 }
 
-pub(super) fn render_plan_approval_modal(
-    frame: &mut Frame,
-    area: Rect,
-    modal: &mut PlanApprovalModal,
-) {
+fn render_plan_approval_modal(frame: &mut Frame, area: Rect, modal: &mut PlanApprovalModal) {
     let popup_w = (area.width.saturating_mul(85) / 100)
         .max(30)
         .min(area.width.saturating_sub(2).max(1));
     let popup_h = (area.height.saturating_mul(75) / 100)
         .max(8)
         .min(area.height.saturating_sub(2).max(1));
-    let x = area.x + area.width.saturating_sub(popup_w) / 2;
-    let y = area.y + area.height.saturating_sub(popup_h) / 2;
-    let popup_area = Rect::new(x, y, popup_w, popup_h);
+    let popup_area = centered_popup_rect(area, popup_w, popup_h);
 
     frame.render_widget(Clear, popup_area);
 
@@ -275,18 +265,15 @@ pub(super) fn render_plan_approval_modal(
     let wrapped_body = wrap_styled_lines(body_lines, sections[0].width as usize);
     let total_rows = wrapped_body.len();
     let visible_rows = sections[0].height as usize;
-    modal.max_scroll = total_rows.saturating_sub(visible_rows);
-    if modal.scroll > modal.max_scroll {
-        modal.scroll = modal.max_scroll;
-    }
+    modal.pane.sync_bounds(total_rows, visible_rows);
 
-    let title = if modal.max_scroll > 0 && visible_rows > 0 {
-        let start = modal.scroll.saturating_add(1).min(total_rows);
-        let end = modal.scroll.saturating_add(visible_rows).min(total_rows);
-        format!(" Plan Ready ({start}-{end}/{total_rows} ↑/↓) ")
-    } else {
-        " Plan Ready — Review & Approve ".to_string()
-    };
+    let title = modal.pane.title_with_range(
+        "Plan Ready",
+        " ↑/↓",
+        " Plan Ready — Review & Approve ",
+        total_rows,
+        visible_rows,
+    );
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -295,45 +282,21 @@ pub(super) fn render_plan_approval_modal(
 
     let visible_body: Vec<Line<'_>> = wrapped_body
         .into_iter()
-        .skip(modal.scroll)
+        .skip(modal.pane.scroll)
         .take(visible_rows)
         .collect();
     frame.render_widget(Paragraph::new(visible_body), sections[0]);
 
-    let actions = if modal.feedback_mode {
-        let prefix = "Revise plan: ";
-        let hint = " (Enter send / Esc back)";
-        let total_w = sections[1].width as usize;
-        let show_hint = total_w >= prefix.len() + hint.len() + 6;
-        let reserved = prefix.len() + if show_hint { hint.len() } else { 0 };
-        let avail = total_w.saturating_sub(reserved);
-        let raw_text = modal.feedback_input.text();
-        let cursor_byte = modal.feedback_input.cursor_byte().min(raw_text.len());
-        let (before_cursor, after_cursor) =
-            slice_line_input_window(raw_text, cursor_byte, avail.saturating_sub(1));
-
-        let mut spans = vec![
-            Span::styled(
-                prefix,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(before_cursor, Style::default().fg(Color::White)),
-            Span::styled(
-                "▏",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(after_cursor, Style::default().fg(Color::White)),
-        ];
-        if show_hint {
-            spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
-        }
-        Paragraph::new(Line::from(spans))
+    if modal.feedback.is_active() {
+        render_feedback_bar(
+            frame,
+            sections[1],
+            "Revise plan: ",
+            Color::Cyan,
+            &modal.feedback.input,
+        );
     } else {
-        Paragraph::new(Line::from(vec![
+        let actions = Paragraph::new(Line::from(vec![
             Span::styled(
                 "[a]",
                 Style::default()
@@ -357,21 +320,19 @@ pub(super) fn render_plan_approval_modal(
             Span::raw(" Revise  "),
             Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
             Span::raw(" Stay in plan"),
-        ]))
-    };
-    frame.render_widget(actions, sections[1]);
+        ]));
+        frame.render_widget(actions, sections[1]);
+    }
 }
 
-pub(super) fn render_rewind_modal(frame: &mut Frame, area: Rect, modal: &RewindModal) {
+fn render_rewind_modal(frame: &mut Frame, area: Rect, modal: &RewindModal) {
     let popup_w = (area.width.saturating_mul(85) / 100)
         .max(32)
         .min(area.width.saturating_sub(2).max(1));
     let popup_h = (area.height.saturating_mul(70) / 100)
         .max(8)
         .min(area.height.saturating_sub(2).max(1));
-    let x = area.x + area.width.saturating_sub(popup_w) / 2;
-    let y = area.y + area.height.saturating_sub(popup_h) / 2;
-    let popup_area = Rect::new(x, y, popup_w, popup_h);
+    let popup_area = centered_popup_rect(area, popup_w, popup_h);
 
     frame.render_widget(Clear, popup_area);
 
@@ -449,17 +410,15 @@ pub(super) fn render_rewind_modal(frame: &mut Frame, area: Rect, modal: &RewindM
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-pub(super) fn render_sessions_modal(
+fn render_sessions_modal(
     frame: &mut Frame,
     area: Rect,
     modal: &SessionsModal,
-    active_session_id: Option<&oops_proto::SessionId>,
+    active_session_id: Option<&SessionId>,
 ) {
     let popup_w = area.width.saturating_sub(6).clamp(24, 92).min(area.width);
     let popup_h = area.height.saturating_sub(4).clamp(6, 18).min(area.height);
-    let popup_x = area.x + (area.width.saturating_sub(popup_w)) / 2;
-    let popup_y = area.y + (area.height.saturating_sub(popup_h)) / 2;
-    let popup_area = Rect::new(popup_x, popup_y, popup_w, popup_h);
+    let popup_area = centered_popup_rect(area, popup_w, popup_h);
 
     frame.render_widget(Clear, popup_area);
     let block = Block::default()
@@ -510,14 +469,12 @@ pub(super) fn render_sessions_modal(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-pub(super) fn render_copy_modal(frame: &mut Frame, area: Rect, modal: &CopyModal) {
+fn render_copy_modal(frame: &mut Frame, area: Rect, modal: &CopyModal) {
     let popup_w = area.width.saturating_sub(6).clamp(26, 88).min(area.width);
     let popup_h = (modal.entries.len().min(12) as u16 + 2)
         .clamp(4, 16)
         .min(area.height.saturating_sub(2).max(3));
-    let popup_x = area.x + area.width.saturating_sub(popup_w) / 2;
-    let popup_y = area.y + area.height.saturating_sub(popup_h) / 2;
-    let popup_area = Rect::new(popup_x, popup_y, popup_w, popup_h);
+    let popup_area = centered_popup_rect(area, popup_w, popup_h);
 
     frame.render_widget(Clear, popup_area);
     let block = Block::default()
@@ -559,16 +516,14 @@ pub(super) fn render_copy_modal(frame: &mut Frame, area: Rect, modal: &CopyModal
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-pub(super) fn render_help_modal(frame: &mut Frame, area: Rect, modal: &mut HelpModal) {
+fn render_help_modal(frame: &mut Frame, area: Rect, modal: &mut HelpModal) {
     let popup_w = (area.width.saturating_mul(88) / 100)
         .clamp(30, 96)
         .min(area.width.saturating_sub(2).max(1));
     let popup_h = (area.height.saturating_mul(82) / 100)
         .clamp(8, 28)
         .min(area.height.saturating_sub(2).max(1));
-    let x = area.x + area.width.saturating_sub(popup_w) / 2;
-    let y = area.y + area.height.saturating_sub(popup_h) / 2;
-    let popup_area = Rect::new(x, y, popup_w, popup_h);
+    let popup_area = centered_popup_rect(area, popup_w, popup_h);
 
     frame.render_widget(Clear, popup_area);
     let inner = Block::default().borders(Borders::ALL).inner(popup_area);
@@ -621,18 +576,15 @@ pub(super) fn render_help_modal(frame: &mut Frame, area: Rect, modal: &mut HelpM
     let wrapped = wrap_styled_lines(logical_lines, inner.width as usize);
     let total = wrapped.len();
     let visible_rows = inner.height as usize;
-    modal.max_scroll = total.saturating_sub(visible_rows);
-    if modal.scroll > modal.max_scroll {
-        modal.scroll = modal.max_scroll;
-    }
+    modal.pane.sync_bounds(total, visible_rows);
 
-    let title = if modal.max_scroll > 0 && visible_rows > 0 {
-        let start = modal.scroll.saturating_add(1).min(total);
-        let end = modal.scroll.saturating_add(visible_rows).min(total);
-        format!(" Oops Help ({start}-{end}/{total} ↑/↓, ?/Esc: close) ")
-    } else {
-        " Oops Help (?/Esc/q: close) ".to_string()
-    };
+    let title = modal.pane.title_with_range(
+        "Oops Help",
+        " ↑/↓, ?/Esc: close",
+        " Oops Help (?/Esc/q: close) ",
+        total,
+        visible_rows,
+    );
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -641,13 +593,13 @@ pub(super) fn render_help_modal(frame: &mut Frame, area: Rect, modal: &mut HelpM
 
     let visible: Vec<Line<'_>> = wrapped
         .into_iter()
-        .skip(modal.scroll)
+        .skip(modal.pane.scroll)
         .take(visible_rows)
         .collect();
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
-pub(super) fn render_completion_popup(
+pub(in crate::tui) fn render_completion_popup(
     frame: &mut Frame,
     composer_area: Rect,
     popup: &CompletionPopup,

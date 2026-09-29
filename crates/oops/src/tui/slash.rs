@@ -5,7 +5,6 @@ use oops_proto::{
 
 use crate::tui::app::{AppEffect, AppState, TranscriptItem};
 use crate::tui::markdown::{ExtractedCodeBlock, extract_code_blocks};
-use crate::tui::modals::CopyModal;
 use crate::tui::status::{format_cost_summary, format_permissions_summary, format_status_summary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,10 +633,7 @@ impl AppState {
             content: latest_reply,
         });
         entries.extend(blocks);
-        self.copy_modal = Some(CopyModal {
-            entries,
-            selected: 0,
-        });
+        self.modals.open_copy(entries);
         Vec::new()
     }
 

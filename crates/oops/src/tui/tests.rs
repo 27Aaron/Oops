@@ -135,13 +135,13 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
             command: None,
         },
     });
-    assert!(app.approval_modal.is_some());
+    assert!(app.modals.is_approval());
 
     app.apply_agent_event(Event::CommandRejected {
         reason: "another turn is already in progress".to_string(),
     });
     assert!(app.busy);
-    assert!(app.approval_modal.is_some());
+    assert!(app.modals.is_approval());
 
     let effects = app.handle_key(key(KeyCode::Char('s')));
     assert_eq!(
@@ -152,7 +152,7 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
             feedback: None,
         })]
     );
-    assert!(app.approval_modal.is_none());
+    assert!(!app.modals.is_open());
 
     let fb_id = ToolCallId::parse("call-fb").expect("id");
     app.apply_agent_event(Event::ApprovalRequested {
@@ -166,10 +166,10 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
         },
     });
     assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
-    assert!(app.approval_modal.as_ref().expect("modal").feedback_mode);
+    assert!(app.modals.active_feedback_text().is_some());
     app.handle_paste("use cargo test\ninstead");
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
-    assert!(!app.approval_modal.as_ref().expect("modal").feedback_mode);
+    assert!(app.modals.active_feedback_text().is_none());
     assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
     let fb_effects = app.handle_key(key(KeyCode::Enter));
     assert_eq!(
@@ -180,7 +180,7 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
             feedback: Some("use cargo test instead".to_string()),
         })]
     );
-    assert!(app.approval_modal.is_none());
+    assert!(!app.modals.is_open());
 
     app.apply_agent_event(Event::TurnCompleted {
         turn_id,
@@ -348,8 +348,8 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
     for _ in 0..10 {
         app.handle_key(key(KeyCode::PageDown));
     }
-    let modal = app.approval_modal.as_ref().expect("modal open");
-    assert_eq!(modal.scroll, modal.max_scroll);
+    let (scroll, max_scroll) = app.modals.scroll_state().expect("modal open");
+    assert_eq!(scroll, max_scroll);
 
     app.handle_key(key(KeyCode::Char('d')));
     app.apply_agent_event(Event::ToolCallCompleted {
@@ -579,7 +579,10 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
             first_prompt: Some("second task".to_string()),
         },
     ]);
-    assert!(app.sessions_modal.is_some());
+    assert_eq!(
+        app.modals.active_kind(),
+        Some(crate::tui::modals::ModalKind::Sessions)
+    );
 
     let mut term = Terminal::new(TestBackend::new(90, 20)).expect("term");
     term.draw(|frame| ui::render(frame, &mut app))
@@ -593,7 +596,7 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
         app.handle_key(key(KeyCode::Enter)),
         vec![AppEffect::SwitchSession(s2)]
     );
-    assert!(app.sessions_modal.is_none());
+    assert!(!app.modals.is_open());
 }
 
 #[test]
@@ -774,7 +777,6 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
 
 #[test]
 fn rewind_and_plan_modals_sanitize_scroll_show_footer_hints_and_hide_composer_cursor() {
-    use crate::tui::modals::{PlanApprovalModal, RewindModal};
     use oops_proto::{CheckpointSummary, TurnId};
     use ratatui::layout::Position;
 
@@ -799,10 +801,8 @@ fn rewind_and_plan_modals_sanitize_scroll_show_footer_hints_and_hide_composer_cu
         })
         .collect();
 
-    app.rewind_modal = Some(RewindModal {
-        checkpoints,
-        selected: 14, // Last item must scroll into view inside small terminal!
-    });
+    // Opening rewind selects the newest checkpoint (index 14), which must scroll into view.
+    app.open_rewind_modal(checkpoints);
 
     let mut term = Terminal::new(TestBackend::new(90, 14)).expect("term");
     term.set_cursor_position(Position::new(0, 0))
@@ -833,14 +833,7 @@ fn rewind_and_plan_modals_sanitize_scroll_show_footer_hints_and_hide_composer_cu
     );
 
     // PlanApprovalModal must also hide composer cursor and show plan footer hints.
-    app.rewind_modal = None;
-    app.plan_modal = Some(PlanApprovalModal {
-        plan_text: "## Plan\n1. Step one".to_string(),
-        scroll: 0,
-        max_scroll: 0,
-        feedback_mode: false,
-        feedback_input: crate::tui::composer::LineInput::new(512),
-    });
+    app.modals.open_plan("## Plan\n1. Step one".to_string());
     term.set_cursor_position(Position::new(0, 0))
         .expect("reset cursor");
     term.draw(|frame| ui::render(frame, &mut app))
@@ -857,7 +850,7 @@ fn rewind_and_plan_modals_sanitize_scroll_show_footer_hints_and_hide_composer_cu
     );
 
     // Closing modals restores composer cursor placement (proving the cursor check above is non-trivial).
-    app.plan_modal = None;
+    app.modals.clear();
     term.draw(|frame| ui::render(frame, &mut app))
         .expect("draw idle");
     assert_ne!(

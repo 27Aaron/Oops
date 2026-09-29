@@ -14,12 +14,9 @@ use crate::tui::completion::{
     build_completion_popup,
 };
 use crate::tui::composer::Composer;
-use crate::tui::modals::{
-    ApprovalModal, CopyModal, HelpModal, PlanApprovalModal, RewindModal, SessionsModal,
-};
+use crate::tui::modals::ModalOverlay;
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_APPROVAL_FEEDBACK_BYTES: usize = 1024;
 const COMPLETION_BELL_THRESHOLD: Duration = Duration::from_secs(5);
 pub(super) const MAX_QUEUED_PROMPTS: usize = 8;
 
@@ -104,12 +101,7 @@ pub(super) struct AppState {
     pub(super) transcript: Vec<TranscriptItem>,
     pub(super) todo_items: Vec<oops_proto::TodoItem>,
     pub(super) composer: Composer,
-    pub(super) approval_modal: Option<ApprovalModal>,
-    pub(super) plan_modal: Option<PlanApprovalModal>,
-    pub(super) rewind_modal: Option<RewindModal>,
-    pub(super) sessions_modal: Option<SessionsModal>,
-    pub(super) help_modal: Option<HelpModal>,
-    pub(super) copy_modal: Option<CopyModal>,
+    pub(super) modals: ModalOverlay,
     pub(super) completion_popup: Option<CompletionPopup>,
     pub(super) scroll_offset: usize,
     pub(super) max_scroll: usize,
@@ -179,12 +171,7 @@ impl AppState {
             transcript: Vec::new(),
             todo_items: Vec::new(),
             composer: Composer::default(),
-            approval_modal: None,
-            plan_modal: None,
-            rewind_modal: None,
-            sessions_modal: None,
-            help_modal: None,
-            copy_modal: None,
+            modals: ModalOverlay::default(),
             completion_popup: None,
             scroll_offset: 0,
             max_scroll: 0,
@@ -251,12 +238,7 @@ impl AppState {
         self.per_model_usage.clear();
         self.transcript.clear();
         self.todo_items.clear();
-        self.approval_modal = None;
-        self.plan_modal = None;
-        self.rewind_modal = None;
-        self.sessions_modal = None;
-        self.help_modal = None;
-        self.copy_modal = None;
+        self.modals.clear();
         self.completion_popup = None;
         self.dismissed_completion = None;
         self.pending_approvals.clear();
@@ -279,11 +261,7 @@ impl AppState {
             self.push_notice("No checkpoints recorded in this session yet.".to_string());
             return;
         }
-        let last = checkpoints.len().saturating_sub(1);
-        self.rewind_modal = Some(RewindModal {
-            checkpoints,
-            selected: last,
-        });
+        self.modals.open_rewind(checkpoints);
     }
 
     pub(super) fn open_sessions_modal(&mut self, sessions: Vec<SessionSummary>) {
@@ -291,10 +269,7 @@ impl AppState {
             self.push_notice("No saved sessions found for this workspace.".to_string());
             return;
         }
-        self.sessions_modal = Some(SessionsModal {
-            sessions,
-            selected: 0,
-        });
+        self.modals.open_sessions(sessions);
     }
 
     pub(super) fn push_notice(&mut self, notice: String) {
@@ -596,15 +571,7 @@ impl AppState {
                     request.summary.clone(),
                     request.diff_preview.clone(),
                 ));
-                self.approval_modal = Some(ApprovalModal {
-                    request,
-                    scroll: 0,
-                    max_scroll: 0,
-                    feedback_mode: false,
-                    feedback_input: crate::tui::composer::LineInput::new(
-                        MAX_APPROVAL_FEEDBACK_BYTES,
-                    ),
-                });
+                self.modals.open_approval(request);
                 self.pending_bell = true;
             }
             Event::UsageUpdated {
@@ -635,22 +602,14 @@ impl AppState {
                     self.compacting = auto_compacting;
                     self.busy = auto_compacting;
                     self.retry_status = None;
-                    self.approval_modal = None;
+                    self.modals.clear_turn_overlays();
                     self.pending_approvals.clear();
                     if !auto_compacting
                         && self.permission_mode == PermissionMode::Plan
                         && let Some(TranscriptItem::Assistant(plan_text)) = self.transcript.last()
                         && !plan_text.trim().is_empty()
                     {
-                        self.plan_modal = Some(PlanApprovalModal {
-                            plan_text: plan_text.clone(),
-                            scroll: 0,
-                            max_scroll: 0,
-                            feedback_mode: false,
-                            feedback_input: crate::tui::composer::LineInput::new(
-                                MAX_APPROVAL_FEEDBACK_BYTES,
-                            ),
-                        });
+                        self.modals.open_plan(plan_text.clone());
                     }
                     if !auto_compacting && !self.queue_paused && !self.queued_prompts.is_empty() {
                         self.pending_queue_dispatch = true;
@@ -666,7 +625,7 @@ impl AppState {
                     self.compacting = false;
                     self.busy = false;
                     self.retry_status = None;
-                    self.approval_modal = None;
+                    self.modals.clear_turn_overlays();
                     self.pending_approvals.clear();
                     self.pause_queue_on_interruption();
                 }

@@ -71,18 +71,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
     render_footer(frame, chunks[5], app);
     render_transcript(frame, chunks[1], app);
 
-    if let Some(modal) = app.help_modal.as_mut() {
-        modals::render_help_modal(frame, area, modal);
-    } else if let Some(modal) = app.copy_modal.as_ref() {
-        modals::render_copy_modal(frame, area, modal);
-    } else if let Some(modal) = app.approval_modal.as_mut() {
-        modals::render_approval_modal(frame, area, modal, &app.workspace_label);
-    } else if let Some(modal) = app.plan_modal.as_mut() {
-        modals::render_plan_approval_modal(frame, area, modal);
-    } else if let Some(modal) = app.rewind_modal.as_ref() {
-        modals::render_rewind_modal(frame, area, modal);
-    } else if let Some(modal) = app.sessions_modal.as_ref() {
-        modals::render_sessions_modal(frame, area, modal, app.session_id.as_ref());
+    if app.modals.is_open() {
+        app.modals
+            .render(frame, area, &app.workspace_label, app.session_id.as_ref());
     } else if let Some(popup) = app.completion_popup.as_ref() {
         modals::render_completion_popup(frame, chunks[4], popup);
     }
@@ -135,7 +126,7 @@ fn render_todo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
-    let (state_label, state_color) = if app.approval_modal.is_some() {
+    let (state_label, state_color) = if app.modals.is_approval() {
         (Cow::Borrowed("APPROVAL"), Color::Yellow)
     } else if let Some(retry) = &app.retry_status {
         (Cow::Borrowed(retry.as_str()), Color::Yellow)
@@ -449,7 +440,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
     } else {
         " Prompt ".to_string()
     };
-    let border_color = if app.approval_modal.is_some() {
+    let border_color = if app.modals.is_approval() {
         Color::DarkGray
     } else if shell_mode {
         Color::Magenta
@@ -498,13 +489,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         frame.render_widget(Paragraph::new(visible_lines), inner);
     }
 
-    if app.help_modal.is_none()
-        && app.copy_modal.is_none()
-        && app.approval_modal.is_none()
-        && app.plan_modal.is_none()
-        && app.rewind_modal.is_none()
-        && app.sessions_modal.is_none()
-    {
+    if !app.modals.is_open() {
         let vis_row = layout.cursor_row.saturating_sub(scroll_y);
         let cx = inner.x + (layout.cursor_col as u16).min(inner.width.saturating_sub(1));
         let cy = inner.y + (vis_row as u16).min(inner.height.saturating_sub(1));
@@ -522,18 +507,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
         return;
     }
 
-    let hint = if app.help_modal.is_some() {
-        " [↑/↓/j/k/PgUp/PgDn] Scroll help · [?/Esc/q] Close "
-    } else if app.copy_modal.is_some() {
-        " [↑/↓/j/k] Select block · [Enter] Copy via OSC 52 · [Esc/q] Close "
-    } else if app.approval_modal.is_some() {
-        " [a] Allow once · [s] Session · [p] Project · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll "
-    } else if app.plan_modal.is_some() {
-        " [a] Approve (default) · [e] Approve (accept-edits) · [r] Revise · [↑/↓] Scroll · [Esc] Stay in plan "
-    } else if app.rewind_modal.is_some() {
-        " [↑/↓/j/k] Select checkpoint · [b] Both · [f] Files · [c] Chat · [Esc/q] Cancel "
-    } else if app.sessions_modal.is_some() {
-        " [↑/↓/j/k] Select session · [Enter] Switch · [Esc/q/Ctrl+C] Close "
+    let hint = if let Some(modal_hint) = app.modals.footer_hint() {
+        modal_hint
     } else if app.completion_popup.is_some() {
         " [↑/↓/Ctrl+P/N] Select · [Tab/Enter] Complete · [Esc] Dismiss "
     } else if app.composer.is_shell_mode() {

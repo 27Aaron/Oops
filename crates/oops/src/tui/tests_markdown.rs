@@ -285,7 +285,7 @@ fn copy_command_direct_and_picker_modal_flows() {
             content: "Plain reply without fences.".to_string(),
         }]
     );
-    assert!(app.copy_modal.is_none());
+    assert!(!app.modals.is_open());
 
     // Assistant reply with fenced blocks -> opens CopyModal picker
     app.transcript.push(TranscriptItem::Assistant(
@@ -294,9 +294,11 @@ fn copy_command_direct_and_picker_modal_flows() {
     type_str(&mut app, "/copy");
     let effects = app.handle_key(key(KeyCode::Enter));
     assert!(effects.is_empty());
-    let modal = app.copy_modal.as_ref().expect("copy modal should open");
-    assert_eq!(modal.entries.len(), 3); // full reply + 2 code blocks
-    assert_eq!(modal.selected, 0);
+    assert_eq!(
+        app.modals.active_kind(),
+        Some(crate::tui::modals::ModalKind::Copy)
+    );
+    assert_eq!(app.modals.list_selection(), Some((0, 3))); // full reply + 2 code blocks
 
     // Render copy modal cleanly on a terminal backend
     let backend = TestBackend::new(80, 24);
@@ -307,7 +309,7 @@ fn copy_command_direct_and_picker_modal_flows() {
     let _ = app.handle_key(key(KeyCode::Down));
     let _ = app.handle_key(key(KeyCode::Down));
     let effects = app.handle_key(key(KeyCode::Enter));
-    assert!(app.copy_modal.is_none());
+    assert!(!app.modals.is_open());
     assert_eq!(
         effects,
         vec![AppEffect::CopyToClipboard {

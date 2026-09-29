@@ -286,17 +286,14 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
                 effects.is_empty(),
                 "modified key {modifiers:?}+{ch} must not resolve approval"
             );
-            let modal = app
-                .approval_modal
-                .as_ref()
-                .expect("approval modal must remain open");
-            assert!(!modal.feedback_mode);
+            assert!(app.modals.is_approval(), "approval modal must remain open");
+            assert!(app.modals.active_feedback_text().is_none());
         }
         assert!(
             app.handle_key(KeyEvent::new(KeyCode::Esc, modifiers))
                 .is_empty()
         );
-        assert!(app.approval_modal.is_some());
+        assert!(app.modals.is_approval());
     }
 
     // Shift+A (uppercase) still resolves AllowOnce.
@@ -309,7 +306,7 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
             feedback: None,
         })]
     );
-    assert!(app.approval_modal.is_none());
+    assert!(!app.modals.is_open());
 
     // Plain 's' still resolves AllowSession.
     let call_id_2 = ToolCallId::parse("call-mod-2").expect("call id 2");
@@ -332,7 +329,7 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
             feedback: None,
         })]
     );
-    assert!(app.approval_modal.is_none());
+    assert!(!app.modals.is_open());
 }
 
 struct CancelObservingProvider {
@@ -528,7 +525,10 @@ fn bracketed_paste_is_ignored_while_sessions_modal_is_open() {
         completed_turns: 1,
         first_prompt: Some("hello".to_string()),
     }]);
-    assert!(app.sessions_modal.is_some());
+    assert_eq!(
+        app.modals.active_kind(),
+        Some(crate::tui::modals::ModalKind::Sessions)
+    );
 
     app.handle_paste("@Cargo.toml leaked paste");
     assert!(app.composer.text().is_empty());
@@ -762,7 +762,7 @@ fn bash_approval_modal_renders_full_multiline_command_wraps_scrolls_and_sanitize
     assert!(top.contains("LINE_01_START"), "top missing:\n{top}");
     assert!(top.contains("↑/↓"), "scroll range hint missing:\n{top}");
     assert!(!top.contains("LINE_25_SCROLL_TAIL_MARKER"));
-    assert!(app.approval_modal.as_ref().expect("modal").max_scroll > 0);
+    assert!(app.modals.scroll_state().expect("modal").1 > 0);
 
     app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     let bottom = render_to_string(&mut app, 64, 14);
