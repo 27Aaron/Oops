@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use oops_agent::llm::{
     CompletionRequest, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
 };
-use oops_agent::{AgentError, AgentRuntime, SessionConfig, journal_path, list_workspace_files};
+use oops_agent::{AgentError, AgentRuntime, SessionConfig, journal_path};
 use oops_proto::{
     Config, Event, ProviderKind, SessionId, TokenUsage, ToolCallId, ToolKind, TurnId,
 };
@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::headless::{CtrlCListener, OutputFormat, run_headless_with_session};
 use crate::tui::app::{AppState, TranscriptItem};
-use crate::tui::{run_with_cleanup, switch_session, sync_runtime_config};
+use crate::tui::runtime::{switch_session, sync_runtime_config};
 use crate::{SessionsCommand, run_sessions_command_in};
 
 static COVERAGE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -137,50 +137,6 @@ async fn switch_session_rejects_corrupted_journal_without_dropping_live_session(
     ));
 
     session.shutdown().await.expect("shutdown live session");
-}
-
-#[tokio::test]
-async fn index_task_teardown_cancels_and_joins_real_workspace_indexer() {
-    let dir = CoverageTempDir::new("index-teardown");
-    let workspace = dir.path().join("ws");
-    let sessions_dir = dir.path().join("sessions");
-    fs::create_dir_all(workspace.join("src")).expect("mkdir src");
-    fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
-    fs::write(workspace.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
-
-    let config = SessionConfig {
-        workspace_root: workspace.clone(),
-        additional_dirs: Vec::new(),
-        config: Config::default(),
-        cli_overrides: Default::default(),
-        sessions_dir: Some(sessions_dir),
-        resume_session: None,
-        global_instructions_path: None,
-    };
-    let mut session = AgentRuntime::start_session(config)
-        .await
-        .expect("start session");
-
-    let index_cancel = CancellationToken::new();
-    let task_cancel = index_cancel.clone();
-    let index_root = workspace.clone();
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let index_task = tokio::spawn(async move {
-        if let Ok(files) = list_workspace_files(&index_root, 100, task_cancel).await {
-            let _ = tx.send(files);
-        }
-    });
-
-    run_with_cleanup(&mut session, &index_cancel, index_task, async |_| {
-        if let Ok(files) = (&mut rx).await {
-            assert_eq!(files, vec!["src/lib.rs".to_string()]);
-        }
-        Ok(())
-    })
-    .await
-    .expect("clean teardown succeeds");
-
-    assert!(index_cancel.is_cancelled());
 }
 
 struct ScriptedHeadlessProvider {

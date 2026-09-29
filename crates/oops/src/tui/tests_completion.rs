@@ -265,7 +265,7 @@ async fn workspace_indexer_refreshes_newly_created_files_and_shuts_down_cleanly(
     std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
     std::fs::write(dir.join("src/first.rs"), "pub fn a() {}\n").expect("write first");
 
-    let mut indexer = crate::tui::WorkspaceIndexer::new(dir.clone());
+    let mut indexer = crate::tui::runtime::WorkspaceIndexer::new(dir.clone());
     let initial = indexer.rx.recv().await.expect("initial scan");
     assert!(initial.contains(&"src/".to_string()));
     assert!(initial.contains(&"src/first.rs".to_string()));
