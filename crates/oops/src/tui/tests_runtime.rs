@@ -142,9 +142,11 @@ async fn runtime_teardown_cancels_indexer_and_shuts_down_session_on_terminal_dra
         .await
         .expect("start session");
 
-    // Allow initial draw + first event draw, then fail on the next draw while a turn is in flight.
-    let mut terminal =
-        TestTerminal::new(80, 20).fail_on_draw_after(2, "simulated terminal draw failure");
+    // Arm the draw fault only once the provider stream is guaranteed to be in flight,
+    // avoiding any race with asynchronous WorkspaceIndexer draws.
+    let fail_draw = Arc::new(AtomicBool::new(false));
+    let mut terminal = TestTerminal::new(80, 20)
+        .fail_draw_when(Arc::clone(&fail_draw), "simulated terminal draw failure");
     let (input_tx, input_rx) = mpsc::channel(8);
     let mut input = InputDriver::Scripted(input_rx);
 
@@ -152,6 +154,7 @@ async fn runtime_teardown_cancels_indexer_and_shuts_down_session_on_terminal_dra
         let provider_started = Arc::clone(&provider_started);
         async move {
             provider_started.notified().await;
+            fail_draw.store(true, Ordering::SeqCst);
             // Sending Resize forces another draw while the provider stream is active.
             let _ = input_tx.send(CrosstermEvent::Resize(90, 22)).await;
             input_tx

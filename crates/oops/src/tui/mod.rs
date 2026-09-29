@@ -191,7 +191,7 @@ struct TestTerminal {
     clear_count: usize,
     suspend_count: usize,
     resume_count: usize,
-    fail_draw_after: Option<(usize, String)>,
+    fail_draw_when: Option<(std::sync::Arc<AtomicBool>, String)>,
 }
 
 #[cfg(test)]
@@ -205,12 +205,16 @@ impl TestTerminal {
             clear_count: 0,
             suspend_count: 0,
             resume_count: 0,
-            fail_draw_after: None,
+            fail_draw_when: None,
         }
     }
 
-    fn fail_on_draw_after(mut self, ok_draws: usize, message: impl Into<String>) -> Self {
-        self.fail_draw_after = Some((ok_draws, message.into()));
+    fn fail_draw_when(
+        mut self,
+        armed: std::sync::Arc<AtomicBool>,
+        message: impl Into<String>,
+    ) -> Self {
+        self.fail_draw_when = Some((armed, message.into()));
         self
     }
 
@@ -242,8 +246,8 @@ impl TestTerminal {
 #[cfg(test)]
 impl TerminalPort for TestTerminal {
     fn draw(&mut self, app: &mut AppState) -> Result<()> {
-        if let Some((ok_draws, ref msg)) = self.fail_draw_after
-            && self.draw_count >= ok_draws
+        if let Some((ref armed, ref msg)) = self.fail_draw_when
+            && armed.load(Ordering::SeqCst)
         {
             anyhow::bail!("{msg}");
         }
