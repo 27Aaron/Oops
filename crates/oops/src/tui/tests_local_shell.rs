@@ -49,33 +49,33 @@ fn bang_mode_enters_exits_renders_distinct_title_and_dispatches_run_local_shell(
     // Typing `!` mid-prompt stays in normal prompt mode.
     let _ = app.handle_key(key(KeyCode::Char('h')));
     let _ = app.handle_key(key(KeyCode::Char('!')));
-    assert!(!app.composer.is_shell_mode());
-    assert_eq!(app.composer.text(), "h!");
-    app.composer.clear();
+    assert!(!app.composer().is_shell_mode());
+    assert_eq!(app.composer().text(), "h!");
+    app.clear_composer();
 
     // Typing `!` on empty composer enters Shell mode.
     assert!(app.handle_key(key(KeyCode::Char('!'))).is_empty());
-    assert!(app.composer.is_shell_mode());
-    assert!(app.composer.is_empty());
+    assert!(app.composer().is_shell_mode());
+    assert!(app.composer().is_empty());
     let rendered = render_to_string(&mut app, 80, 16);
     assert!(rendered.contains("Shell (!command)"));
 
     // Backspace on empty shell mode exits back to Prompt mode.
     let _ = app.handle_key(key(KeyCode::Backspace));
-    assert!(!app.composer.is_shell_mode());
+    assert!(!app.composer().is_shell_mode());
 
     // Esc on empty shell mode exits back to Prompt mode.
     let _ = app.handle_key(key(KeyCode::Char('!')));
-    assert!(app.composer.is_shell_mode());
+    assert!(app.composer().is_shell_mode());
     let _ = app.handle_key(key(KeyCode::Esc));
-    assert!(!app.composer.is_shell_mode());
+    assert!(!app.composer().is_shell_mode());
 
     // Ctrl+C while idle in shell mode exits shell mode instead of quitting.
     let _ = app.handle_key(key(KeyCode::Char('!')));
     app.handle_paste("rm -rf nope");
     assert!(app.handle_key(ctrl('c')).is_empty());
-    assert!(!app.composer.is_shell_mode());
-    assert!(app.composer.is_empty());
+    assert!(!app.composer().is_shell_mode());
+    assert!(app.composer().is_empty());
 
     // Submitting a command in shell mode dispatches Command::RunLocalShell and exits shell mode.
     let _ = app.handle_key(key(KeyCode::Char('!')));
@@ -87,23 +87,22 @@ fn bang_mode_enters_exits_renders_distinct_title_and_dispatches_run_local_shell(
             command: "git status --short".to_string(),
         })]
     );
-    assert!(!app.composer.is_shell_mode());
-    assert!(app.busy);
-    assert_eq!(app.composer.shell_history(), &["git status --short"]);
+    assert!(!app.composer().is_shell_mode());
+    assert!(app.is_busy());
+    assert_eq!(app.composer().shell_history(), &["git status --short"]);
 }
 
 #[test]
 fn shell_history_completion_is_isolated_from_prompt_history_and_safe_on_enter() {
     let mut app = new_app();
-    app.composer.seed_history("explain auth flow");
-    app.composer.seed_shell_history("cargo check");
-    app.composer.seed_shell_history("cargo test --locked");
+    app.seed_prompt_history("explain auth flow");
+    app.seed_shell_history("cargo check");
+    app.seed_shell_history("cargo test --locked");
 
     // Enter `!` mode -> unified CompletionPopup opens with ShellHistory only.
     let _ = app.handle_key(key(KeyCode::Char('!')));
     let popup = app
-        .completion_popup
-        .as_ref()
+        .completion_popup()
         .expect("shell history completion popup should open");
     assert_eq!(popup.kind, CompletionKind::ShellHistory);
     assert_eq!(popup.items.len(), 2);
@@ -113,14 +112,14 @@ fn shell_history_completion_is_isolated_from_prompt_history_and_safe_on_enter() 
     // Tab inserts selected shell history command without blind execution.
     let effects = app.handle_key(key(KeyCode::Tab));
     assert!(effects.is_empty());
-    assert!(app.completion_popup.is_none());
-    assert_eq!(app.composer.text(), "cargo test --locked");
-    assert!(app.composer.is_shell_mode());
+    assert!(app.completion_popup().is_none());
+    assert_eq!(app.composer().text(), "cargo test --locked");
+    assert!(app.composer().is_shell_mode());
 
     // Typing a shorter command prefix (`cargo`) and pressing Enter without navigating runs what was typed.
-    app.composer.clear();
+    app.clear_composer();
     app.handle_paste("cargo");
-    assert!(app.completion_popup.is_some());
+    assert!(app.completion_popup().is_some());
     let effects = app.handle_key(key(KeyCode::Enter));
     assert_eq!(
         effects,
@@ -139,13 +138,13 @@ fn shell_history_completion_is_isolated_from_prompt_history_and_safe_on_enter() 
     let _ = app.handle_key(key(KeyCode::Down));
     let effects = app.handle_key(key(KeyCode::Enter));
     assert!(effects.is_empty());
-    assert_eq!(app.composer.text(), "cargo test --locked");
+    assert_eq!(app.composer().text(), "cargo test --locked");
 
     // Normal prompt Up-arrow history does NOT contain shell commands.
-    app.composer.clear();
-    app.composer.exit_shell_mode();
+    app.clear_composer();
+    app.exit_shell_mode();
     let _ = app.handle_key(key(KeyCode::Up));
-    assert_eq!(app.composer.text(), "explain auth flow");
+    assert_eq!(app.composer().text(), "explain auth flow");
 }
 
 #[test]
@@ -154,7 +153,7 @@ fn local_shell_transcript_sanitizes_control_bytes_streams_tail_toggles_and_repla
     app.apply_agent_event(Event::LocalShellStarted {
         command: "echo \x1b]0;evil\x07safe\roverwrite".to_string(),
     });
-    assert!(app.busy);
+    assert!(app.is_busy());
 
     let mut streamed = String::new();
     for i in 1..=12 {
@@ -175,9 +174,9 @@ fn local_shell_transcript_sanitizes_control_bytes_streams_tail_toggles_and_repla
         ok: true,
         output: "exit_code: 0\n--- stdout ---\nfinal-marker\n".to_string(),
     });
-    assert!(!app.busy);
+    assert!(!app.is_busy());
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::LocalShell {
             status: ToolStatus::Succeeded,
             expanded: false,
@@ -191,7 +190,7 @@ fn local_shell_transcript_sanitizes_control_bytes_streams_tail_toggles_and_repla
     assert!(expanded.contains("final-marker"));
     let _ = app.handle_key(ctrl('t'));
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::LocalShell {
             expanded: false,
             ..
@@ -207,9 +206,12 @@ fn local_shell_transcript_sanitizes_control_bytes_streams_tail_toggles_and_repla
             output: "exit_code: 0".to_string(),
         }],
     });
-    assert_eq!(resumed.composer.shell_history(), &["git log -1 --oneline"]);
+    assert_eq!(
+        resumed.composer().shell_history(),
+        &["git log -1 --oneline"]
+    );
     assert!(matches!(
-        resumed.transcript.last(),
+        resumed.transcript().last(),
         Some(TranscriptItem::LocalShell {
             status: ToolStatus::Succeeded,
             ..

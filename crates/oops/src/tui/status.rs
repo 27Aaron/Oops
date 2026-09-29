@@ -42,37 +42,44 @@ pub(super) fn format_usd(amount: f64) -> String {
 
 #[must_use]
 pub(super) fn format_status_summary(app: &AppState) -> String {
-    let effort = app.reasoning_effort.map_or("off", ReasoningEffort::as_str);
-    let session_str = app
-        .session_id
-        .as_ref()
-        .map_or("starting", SessionId::as_str);
-    let yolo_str = if app.yolo { "enabled" } else { "disabled" };
+    let effort = app
+        .reasoning_effort()
+        .map_or("off", ReasoningEffort::as_str);
+    let session_str = app.session_id().map_or("starting", SessionId::as_str);
+    let yolo_str = if app.is_bypass_mode() {
+        "enabled"
+    } else {
+        "disabled"
+    };
 
     let mut lines = vec![
-        format!("Provider / Model : {}:{}", app.provider_label, app.model),
+        format!(
+            "Provider / Model : {}:{}",
+            app.provider().as_str(),
+            app.model()
+        ),
         format!("Reasoning Effort : {effort}"),
-        format!("Permission Mode  : {}", app.permission_mode.as_str()),
-        format!("Workspace        : {}", app.workspace_label),
+        format!("Permission Mode  : {}", app.permission_mode().as_str()),
+        format!("Workspace        : {}", app.workspace_label()),
         format!("Session          : {session_str}"),
         format!("Approval Bypass  : {yolo_str}"),
     ];
 
-    let cfg_list = if app.config_sources.is_empty() {
+    let cfg_list = if app.config_sources().is_empty() {
         "none (using defaults/env)".to_string()
     } else {
-        app.config_sources.join(", ")
+        app.config_sources().join(", ")
     };
     lines.push(format!("Config Files     : {cfg_list}"));
 
-    let inst_list = if app.loaded_instructions.is_empty() {
+    let inst_list = if app.loaded_instructions().is_empty() {
         "none".to_string()
     } else {
-        app.loaded_instructions.join(", ")
+        app.loaded_instructions().join(", ")
     };
     lines.push(format!("Instructions     : {inst_list}"));
 
-    if let Some(step) = app.latest_step_usage
+    if let Some(step) = app.latest_step_usage()
         && !step.is_empty()
     {
         let step_hit = cache_hit_pct(step.cache_read_tokens, step.input_tokens);
@@ -85,13 +92,13 @@ pub(super) fn format_status_summary(app: &AppState) -> String {
         ));
     }
 
-    if app.session_usage.is_empty() {
+    let u = app.session_usage();
+    if u.is_empty() {
         lines.push("Session Usage    : no model usage recorded yet".to_string());
     } else {
-        let u = app.session_usage;
         let hit = cache_hit_pct(u.cache_read_tokens, u.input_tokens);
-        let (usd, has_unpriced) = estimate_session_cost(&app.per_model_usage, &app.model_pricing);
-        let cost_note = if app.per_model_usage.is_empty() {
+        let (usd, has_unpriced) = estimate_session_cost(app.per_model_usage(), app.model_pricing());
+        let cost_note = if app.per_model_usage().is_empty() {
             String::new()
         } else if has_unpriced {
             format!(", est. {}+", format_usd(usd))
@@ -109,7 +116,10 @@ pub(super) fn format_status_summary(app: &AppState) -> String {
 
 #[must_use]
 pub(super) fn format_cost_summary(app: &AppState) -> String {
-    if app.per_model_usage.is_empty() && app.session_usage.is_empty() {
+    let session_usage = app.session_usage();
+    let per_model = app.per_model_usage();
+    let pricing = app.model_pricing();
+    if per_model.is_empty() && session_usage.is_empty() {
         return "Session Cost: no model usage recorded yet.".to_string();
     }
 
@@ -117,9 +127,9 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
     let mut total_usd = 0.0;
     let mut any_unpriced = false;
 
-    if app.per_model_usage.is_empty() {
-        let u = app.session_usage;
-        let cost_str = match lookup_model_pricing(&app.model, &app.model_pricing) {
+    if per_model.is_empty() {
+        let u = session_usage;
+        let cost_str = match lookup_model_pricing(app.model(), pricing) {
             Some(p) => {
                 let usd = p.estimate_cost_usd(u);
                 total_usd += usd;
@@ -132,8 +142,8 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
         };
         lines.push(format!(
             "  {}:{} — {} in / {} out (cache read: {}, write: {}) | est. {cost_str}",
-            app.provider_label,
-            app.model,
+            app.provider().as_str(),
+            app.model(),
             u.input_tokens,
             u.output_tokens,
             u.cache_read_tokens,
@@ -144,12 +154,12 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
         let mut accounted_out = 0u64;
         let mut accounted_cache_read = 0u64;
         let mut accounted_cache_write = 0u64;
-        for ((provider, model), usage) in &app.per_model_usage {
+        for ((provider, model), usage) in per_model {
             accounted_in = accounted_in.saturating_add(usage.input_tokens);
             accounted_out = accounted_out.saturating_add(usage.output_tokens);
             accounted_cache_read = accounted_cache_read.saturating_add(usage.cache_read_tokens);
             accounted_cache_write = accounted_cache_write.saturating_add(usage.cache_write_tokens);
-            let cost_str = match lookup_model_pricing(model, &app.model_pricing) {
+            let cost_str = match lookup_model_pricing(model, pricing) {
                 Some(p) => {
                     let usd = p.estimate_cost_usd(*usage);
                     total_usd += usd;
@@ -173,17 +183,12 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
             ));
         }
         let prior = oops_proto::TokenUsage {
-            input_tokens: app.session_usage.input_tokens.saturating_sub(accounted_in),
-            output_tokens: app
-                .session_usage
-                .output_tokens
-                .saturating_sub(accounted_out),
-            cache_read_tokens: app
-                .session_usage
+            input_tokens: session_usage.input_tokens.saturating_sub(accounted_in),
+            output_tokens: session_usage.output_tokens.saturating_sub(accounted_out),
+            cache_read_tokens: session_usage
                 .cache_read_tokens
                 .saturating_sub(accounted_cache_read),
-            cache_write_tokens: app
-                .session_usage
+            cache_write_tokens: session_usage
                 .cache_write_tokens
                 .saturating_sub(accounted_cache_write),
         };
@@ -199,7 +204,7 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
         }
     }
 
-    let u = app.session_usage;
+    let u = session_usage;
     let total_label = if any_unpriced {
         format!(
             "{}+ (some models unpriced; configure [model_pricing.<name>])",
@@ -217,25 +222,17 @@ pub(super) fn format_cost_summary(app: &AppState) -> String {
 
 #[must_use]
 pub(super) fn format_permissions_summary(app: &AppState) -> String {
+    let rules = app.permission_rules();
     let mut lines = vec![
-        format!("Permission Mode  : {}", app.permission_mode.as_str()),
-        format!(
-            "Allow Rules      : {}",
-            format_rule_list(&app.permission_rules.allow)
-        ),
-        format!(
-            "Ask Rules        : {}",
-            format_rule_list(&app.permission_rules.ask)
-        ),
-        format!(
-            "Deny Rules       : {}",
-            format_rule_list(&app.permission_rules.deny)
-        ),
+        format!("Permission Mode  : {}", app.permission_mode().as_str()),
+        format!("Allow Rules      : {}", format_rule_list(&rules.allow)),
+        format!("Ask Rules        : {}", format_rule_list(&rules.ask)),
+        format!("Deny Rules       : {}", format_rule_list(&rules.deny)),
         "Precedence       : deny > ask > allow > mode default".to_string(),
         "Manage           : /permissions <allow|ask|deny> <rule>  (persists to .oops/config.toml)"
             .to_string(),
     ];
-    if app.yolo {
+    if app.is_bypass_mode() {
         lines.push("Note             : --yolo / bypass mode is active".to_string());
     }
     lines.join("\n")

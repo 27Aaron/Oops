@@ -1,18 +1,19 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::Command;
 
-use crate::tui::app::{AppEffect, AppState, MAX_QUEUED_PROMPTS, TranscriptItem};
 use crate::tui::completion::CompletionKeyAction;
 use crate::tui::composer::ManualStashOutcome;
 use crate::tui::modals::{ModalCtrlC, ModalOutcome};
+
+use super::{AppEffect, AppState, MAX_QUEUED_PROMPTS, TranscriptItem};
 
 fn is_plain(modifiers: KeyModifiers) -> bool {
     !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
 impl AppState {
-    pub(super) fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        self.footer_notice = None;
+    pub(in crate::tui) fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
+        self.view.footer_notice = None;
 
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && !key
@@ -37,19 +38,19 @@ impl AppState {
         self.handle_composer_key(key)
     }
 
-    pub(super) fn handle_paste(&mut self, text: &str) {
-        self.footer_notice = None;
+    pub(in crate::tui) fn handle_paste(&mut self, text: &str) {
+        self.view.footer_notice = None;
         if self.modals.handle_paste(text) {
             return;
         }
         if self.composer.insert_paste(text) {
-            self.footer_notice =
+            self.view.footer_notice =
                 Some("Collapsed large paste into badge (expands on send).".to_string());
         }
         self.sync_completion_popup();
     }
 
-    pub(super) fn handle_mouse_scroll(&mut self, up: bool) {
+    pub(in crate::tui) fn handle_mouse_scroll(&mut self, up: bool) {
         const MOUSE_SCROLL_LINES: usize = 3;
         if self.modals.handle_mouse_scroll(up) {
             return;
@@ -61,8 +62,8 @@ impl AppState {
         }
     }
 
-    pub(super) fn toggle_collapsible_items(&mut self) {
-        let any_collapsed = self.transcript.iter().any(|item| {
+    pub(in crate::tui) fn toggle_collapsible_items(&mut self) {
+        let any_collapsed = self.view.transcript.iter().any(|item| {
             matches!(
                 item,
                 TranscriptItem::Tool {
@@ -80,7 +81,7 @@ impl AppState {
                 }
             )
         });
-        for item in &mut self.transcript {
+        for item in &mut self.view.transcript {
             match item {
                 TranscriptItem::Tool { expanded, .. }
                 | TranscriptItem::LocalShell { expanded, .. }
@@ -93,18 +94,18 @@ impl AppState {
         }
     }
 
-    pub(super) fn scroll_up(&mut self, lines: usize) {
-        self.follow_tail = false;
-        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+    pub(in crate::tui) fn scroll_up(&mut self, lines: usize) {
+        self.view.follow_tail = false;
+        self.view.scroll_offset = self.view.scroll_offset.saturating_sub(lines);
     }
 
-    pub(super) fn scroll_down(&mut self, lines: usize) {
-        let next = self.scroll_offset.saturating_add(lines);
-        if next >= self.max_scroll {
-            self.scroll_offset = self.max_scroll;
-            self.follow_tail = true;
+    pub(in crate::tui) fn scroll_down(&mut self, lines: usize) {
+        let next = self.view.scroll_offset.saturating_add(lines);
+        if next >= self.view.max_scroll {
+            self.view.scroll_offset = self.view.max_scroll;
+            self.view.follow_tail = true;
         } else {
-            self.scroll_offset = next;
+            self.view.scroll_offset = next;
         }
     }
 
@@ -117,23 +118,25 @@ impl AppState {
             }
             ModalCtrlC::NotOpen => {}
         }
-        if self.busy {
+        if self.turn.busy {
             self.pause_queue_on_interruption();
             return vec![AppEffect::SendCommand(Command::CancelTurn)];
         }
         if self.composer.is_shell_mode() {
             self.composer.clear();
             self.composer.exit_shell_mode();
-            self.completion_popup = None;
-            self.dismissed_completion = None;
-            self.footer_notice = Some("Exited shell mode. Press Ctrl+C again to quit.".to_string());
+            self.completion.popup = None;
+            self.completion.dismissed = None;
+            self.view.footer_notice =
+                Some("Exited shell mode. Press Ctrl+C again to quit.".to_string());
             return Vec::new();
         }
         if !self.composer.is_empty() {
             self.composer.clear();
-            self.completion_popup = None;
-            self.dismissed_completion = None;
-            self.footer_notice = Some("Input cleared. Press Ctrl+C again to quit.".to_string());
+            self.completion.popup = None;
+            self.completion.dismissed = None;
+            self.view.footer_notice =
+                Some("Input cleared. Press Ctrl+C again to quit.".to_string());
             return Vec::new();
         }
         vec![AppEffect::Quit]
@@ -164,20 +167,21 @@ impl AppState {
 
     fn try_handle_completion_popup_key(&mut self, key: KeyEvent) -> Option<Vec<AppEffect>> {
         let action = self
-            .completion_popup
+            .completion
+            .popup
             .as_mut()?
             .handle_key(key, &mut self.composer);
         match action {
             CompletionKeyAction::Ignored => None,
             CompletionKeyAction::KeepOpen => Some(Vec::new()),
             CompletionKeyAction::Dismissed(kind, replace_start) => {
-                self.dismissed_completion = Some((kind, replace_start));
-                self.completion_popup = None;
+                self.completion.dismissed = Some((kind, replace_start));
+                self.completion.popup = None;
                 Some(Vec::new())
             }
             CompletionKeyAction::Accepted { reopen, submit } => {
-                self.completion_popup = None;
-                self.dismissed_completion = None;
+                self.completion.popup = None;
+                self.completion.dismissed = None;
                 if submit {
                     return Some(self.submit_composer_prompt());
                 }
@@ -187,11 +191,11 @@ impl AppState {
                 Some(Vec::new())
             }
             CompletionKeyAction::CloseAndFallThrough => {
-                self.completion_popup = None;
+                self.completion.popup = None;
                 None
             }
             CompletionKeyAction::CloseConsumed => {
-                self.completion_popup = None;
+                self.completion.popup = None;
                 Some(Vec::new())
             }
         }
@@ -199,27 +203,27 @@ impl AppState {
 
     fn submit_composer_prompt(&mut self) -> Vec<AppEffect> {
         if self.composer.is_shell_mode() {
-            if self.busy {
-                self.footer_notice = Some(
+            if self.turn.busy {
+                self.view.footer_notice = Some(
                     "Wait for the active turn to finish before running ! commands.".to_string(),
                 );
                 return Vec::new();
             }
             if let Some(command) = self.composer.take_shell_command() {
-                self.completion_popup = None;
-                self.dismissed_completion = None;
-                self.busy = true;
-                self.follow_tail = true;
+                self.completion.popup = None;
+                self.completion.dismissed = None;
+                self.turn.busy = true;
+                self.view.follow_tail = true;
                 return vec![AppEffect::SendCommand(Command::RunLocalShell { command })];
             }
             return Vec::new();
         }
-        if self.busy {
+        if self.turn.busy {
             if self.composer.text().trim().is_empty() {
                 return Vec::new();
             }
-            if self.queued_prompts.len() >= MAX_QUEUED_PROMPTS {
-                self.footer_notice = Some(format!(
+            if self.queue.prompts.len() >= MAX_QUEUED_PROMPTS {
+                self.view.footer_notice = Some(format!(
                     "Prompt queue full (max {MAX_QUEUED_PROMPTS}). Press Esc on empty input to edit."
                 ));
                 return Vec::new();
@@ -227,19 +231,19 @@ impl AppState {
             let Some(prompt) = self.composer.take_prompt() else {
                 return Vec::new();
             };
-            self.completion_popup = None;
-            self.dismissed_completion = None;
-            self.queued_prompts.push_back(prompt);
-            self.footer_notice = Some(format!(
+            self.completion.popup = None;
+            self.completion.dismissed = None;
+            self.queue.prompts.push_back(prompt);
+            self.view.footer_notice = Some(format!(
                 "Queued prompt ({}/{}). Press Esc on empty input to edit.",
-                self.queued_prompts.len(),
+                self.queue.prompts.len(),
                 MAX_QUEUED_PROMPTS
             ));
             return Vec::new();
         }
         if let Some(prompt) = self.composer.take_prompt() {
-            self.completion_popup = None;
-            self.dismissed_completion = None;
+            self.completion.popup = None;
+            self.completion.dismissed = None;
             return self.dispatch_prompt(prompt);
         }
         Vec::new()
@@ -262,19 +266,19 @@ impl AppState {
                     return Vec::new();
                 }
                 KeyCode::Char('g' | 'G') => {
-                    if self.busy {
-                        self.footer_notice = Some(
+                    if self.turn.busy {
+                        self.view.footer_notice = Some(
                             "Wait for the active turn to finish before opening external editor."
                                 .to_string(),
                         );
                         return Vec::new();
                     }
-                    self.completion_popup = None;
-                    self.dismissed_completion = None;
+                    self.completion.popup = None;
+                    self.completion.dismissed = None;
                     return vec![AppEffect::OpenExternalEditor];
                 }
                 KeyCode::Char('d' | 'D') if self.composer.is_empty() => {
-                    return if self.busy {
+                    return if self.turn.busy {
                         Vec::new()
                     } else {
                         vec![AppEffect::Quit]
@@ -295,13 +299,13 @@ impl AppState {
                     return Vec::new();
                 }
                 KeyCode::Home => {
-                    self.follow_tail = false;
-                    self.scroll_offset = 0;
+                    self.view.follow_tail = false;
+                    self.view.scroll_offset = 0;
                     return Vec::new();
                 }
                 KeyCode::End => {
-                    self.scroll_offset = self.max_scroll;
-                    self.follow_tail = true;
+                    self.view.scroll_offset = self.view.max_scroll;
+                    self.view.follow_tail = true;
                     return Vec::new();
                 }
                 _ => {}
@@ -354,29 +358,29 @@ impl AppState {
     fn handle_draft_stash_toggle(&mut self) {
         match self.composer.toggle_manual_stash() {
             ManualStashOutcome::Stashed => {
-                self.completion_popup = None;
-                self.dismissed_completion = None;
-                self.footer_notice =
+                self.completion.popup = None;
+                self.completion.dismissed = None;
+                self.view.footer_notice =
                     Some("Draft stashed. Press Ctrl+S on empty input to restore.".to_string());
             }
             ManualStashOutcome::Restored => {
                 self.sync_completion_popup();
-                self.footer_notice = Some("Restored stashed draft.".to_string());
+                self.view.footer_notice = Some("Restored stashed draft.".to_string());
             }
             ManualStashOutcome::Empty => {
-                self.footer_notice = Some("Nothing to stash or restore.".to_string());
+                self.view.footer_notice = Some("Nothing to stash or restore.".to_string());
             }
         }
     }
 
     fn handle_cycle_permission_mode(&mut self) -> Vec<AppEffect> {
-        if self.busy {
-            self.footer_notice = Some(
+        if self.turn.busy {
+            self.view.footer_notice = Some(
                 "Wait for the active turn to finish before switching permission mode.".to_string(),
             );
             return Vec::new();
         }
-        let next_mode = self.permission_mode.cycle_next();
+        let next_mode = self.runtime.permission_mode.cycle_next();
         vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
             mode: next_mode,
         })]
@@ -387,15 +391,15 @@ impl AppState {
             self.composer.exit_shell_mode();
             self.sync_completion_popup();
         } else if self.composer.is_empty()
-            && let Some(prompt) = self.queued_prompts.pop_back()
+            && let Some(prompt) = self.queue.prompts.pop_back()
         {
             self.composer.set_text(prompt);
-            if self.queued_prompts.is_empty() {
-                self.queue_paused = false;
+            if self.queue.prompts.is_empty() {
+                self.queue.paused = false;
             }
             self.sync_completion_popup();
-            self.footer_notice = Some("Popped queued prompt back into composer.".to_string());
-        } else if self.busy {
+            self.view.footer_notice = Some("Popped queued prompt back into composer.".to_string());
+        } else if self.turn.busy {
             self.pause_queue_on_interruption();
             return vec![AppEffect::SendCommand(Command::CancelTurn)];
         }

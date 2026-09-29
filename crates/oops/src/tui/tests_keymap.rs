@@ -7,7 +7,7 @@ use oops_proto::{
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
-use crate::tui::app::{AppEffect, AppState, TranscriptItem};
+use crate::tui::app::{AppEffect, AppState};
 use crate::tui::ui;
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -49,45 +49,48 @@ fn readline_word_and_line_editing_handles_paths_multiline_and_multibyte_utf8() {
     app.handle_paste("crates/oops/src/app.rs\n你好 世界🚀");
     // Cursor is at end of line 2. Ctrl+A moves to line 2 start, not doc start.
     app.handle_key(ctrl('a'));
-    assert_eq!(app.composer.cursor_byte(), "crates/oops/src/app.rs\n".len());
+    assert_eq!(
+        app.composer().cursor_byte(),
+        "crates/oops/src/app.rs\n".len()
+    );
 
     // Ctrl+Home jumps to document start; Ctrl+End jumps to document end.
     app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
-    assert_eq!(app.composer.cursor_byte(), 0);
+    assert_eq!(app.composer().cursor_byte(), 0);
     app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
-    assert_eq!(app.composer.cursor_byte(), app.composer.text().len());
+    assert_eq!(app.composer().cursor_byte(), app.composer().text().len());
 
     // Ctrl+W deletes emoji punctuation, then CJK word, preserving UTF-8 boundaries.
     app.handle_key(ctrl('w'));
-    assert_eq!(app.composer.text(), "crates/oops/src/app.rs\n你好 世界");
+    assert_eq!(app.composer().text(), "crates/oops/src/app.rs\n你好 世界");
     app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
-    assert_eq!(app.composer.text(), "crates/oops/src/app.rs\n你好 ");
+    assert_eq!(app.composer().text(), "crates/oops/src/app.rs\n你好 ");
 
     // Ctrl+U clears the remainder of line 2; a second Ctrl+U deletes the newline.
     app.handle_key(ctrl('u'));
-    assert_eq!(app.composer.text(), "crates/oops/src/app.rs\n");
+    assert_eq!(app.composer().text(), "crates/oops/src/app.rs\n");
     app.handle_key(ctrl('u'));
-    assert_eq!(app.composer.text(), "crates/oops/src/app.rs");
+    assert_eq!(app.composer().text(), "crates/oops/src/app.rs");
 
     // Word motion & forward deletion on path segments.
     app.handle_key(key(KeyCode::Home));
-    assert_eq!(app.composer.cursor_byte(), 0);
+    assert_eq!(app.composer().cursor_byte(), 0);
     app.handle_key(alt('f'));
-    assert_eq!(app.composer.cursor_byte(), "crates".len());
+    assert_eq!(app.composer().cursor_byte(), "crates".len());
     app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
-    assert_eq!(app.composer.cursor_byte(), "crates/".len());
+    assert_eq!(app.composer().cursor_byte(), "crates/".len());
     app.handle_key(alt('d'));
-    assert_eq!(app.composer.text(), "crates//src/app.rs");
+    assert_eq!(app.composer().text(), "crates//src/app.rs");
 
     // Ctrl+K kills to end of line.
     app.handle_key(ctrl('k'));
-    assert_eq!(app.composer.text(), "crates/");
+    assert_eq!(app.composer().text(), "crates/");
 
     // Alt+B moves back across slash then word.
     app.handle_key(alt('b'));
-    assert_eq!(app.composer.cursor_byte(), "crates".len());
+    assert_eq!(app.composer().cursor_byte(), "crates".len());
     app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
-    assert_eq!(app.composer.cursor_byte(), 0);
+    assert_eq!(app.composer().cursor_byte(), 0);
 }
 
 #[test]
@@ -97,24 +100,23 @@ fn trailing_backslash_enter_ctrl_d_ctrl_l_and_two_stage_ctrl_c_behave_safely() {
     // Trailing backslash + Enter inserts a newline rather than submitting.
     app.handle_paste("line one\\");
     assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
-    assert_eq!(app.composer.text(), "line one\n");
-    assert!(!app.busy);
+    assert_eq!(app.composer().text(), "line one\n");
+    assert!(!app.is_busy());
 
     // Ctrl+L requests full terminal redraw without disturbing draft.
     assert_eq!(app.handle_key(ctrl('l')), vec![AppEffect::Redraw]);
-    assert_eq!(app.composer.text(), "line one\n");
+    assert_eq!(app.composer().text(), "line one\n");
 
     // Ctrl+D on non-empty draft performs forward delete instead of quitting.
     app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
     assert!(app.handle_key(ctrl('d')).is_empty());
-    assert_eq!(app.composer.text(), "ine one\n");
+    assert_eq!(app.composer().text(), "ine one\n");
 
     // First Ctrl+C while idle with non-empty draft clears input and shows footer hint.
     assert!(app.handle_key(ctrl('c')).is_empty());
-    assert!(app.composer.is_empty());
+    assert!(app.composer().is_empty());
     assert!(
-        app.footer_notice
-            .as_deref()
+        app.footer_notice()
             .is_some_and(|n| n.contains("Press Ctrl+C again to quit"))
     );
 
@@ -129,7 +131,9 @@ fn trailing_backslash_enter_ctrl_d_ctrl_l_and_two_stage_ctrl_c_behave_safely() {
 
     // Ctrl+D on empty idle composer exits; while busy it does not quit.
     assert_eq!(app.handle_key(ctrl('d')), vec![AppEffect::Quit]);
-    app.busy = true;
+    app.apply_agent_event(Event::TurnStarted {
+        turn_id: TurnId::parse("t-ctrl-d-busy").expect("turn"),
+    });
     assert!(app.handle_key(ctrl('d')).is_empty());
 }
 
@@ -137,29 +141,28 @@ fn trailing_backslash_enter_ctrl_d_ctrl_l_and_two_stage_ctrl_c_behave_safely() {
 fn alt_home_end_and_proportional_page_scroll_track_viewport_height() {
     let mut app = sample_app();
     for i in 0..60 {
-        app.transcript
-            .push(TranscriptItem::Assistant(format!("entry {i}")));
+        app.push_notice(format!("entry {i}"));
     }
 
     let mut tall = Terminal::new(TestBackend::new(60, 26)).expect("tall term");
     tall.draw(|frame| ui::render(frame, &mut app))
         .expect("draw tall");
-    assert!(app.transcript_viewport_height >= 15);
-    let tall_step = app.page_scroll_step();
+    assert!(app.transcript_viewport_height() >= 15);
+    let tall_step = app.page_scroll_step_for_test();
     assert!(tall_step > 10);
 
-    let bottom = app.scroll_offset;
+    let bottom = app.scroll_offset();
     app.handle_key(key(KeyCode::PageUp));
-    assert_eq!(app.scroll_offset, bottom - tall_step);
-    assert!(!app.follow_tail);
+    assert_eq!(app.scroll_offset(), bottom - tall_step);
+    assert!(!app.is_following_tail());
 
     app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::ALT));
-    assert_eq!(app.scroll_offset, 0);
-    assert!(!app.follow_tail);
+    assert_eq!(app.scroll_offset(), 0);
+    assert!(!app.is_following_tail());
 
     app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::ALT));
-    assert_eq!(app.scroll_offset, app.max_scroll);
-    assert!(app.follow_tail);
+    assert_eq!(app.scroll_offset(), app.max_scroll());
+    assert!(app.is_following_tail());
 }
 
 #[test]
@@ -183,7 +186,7 @@ fn approval_feedback_supports_cursor_motion_word_editing_and_windowed_render() {
     app.handle_key(alt('b'));
     app.handle_key(ctrl('w'));
     app.handle_paste("fmt ");
-    assert_eq!(app.modals.active_feedback_text(), Some("run fmt check"));
+    assert_eq!(app.modals().active_feedback_text(), Some("run fmt check"));
 
     // Move to line start, verify mid-line rendering doesn't panic on narrow terminal.
     app.handle_key(ctrl('a'));

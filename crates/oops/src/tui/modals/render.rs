@@ -10,10 +10,10 @@ use crate::terminal_text::{
     head_to_display_width, sanitize_command_line, strip_ansi_escapes, tail_to_display_width,
     wrap_styled_lines,
 };
+use crate::tui::app::slash::{SHORTCUT_HELP_ROWS, SLASH_COMMANDS};
 use crate::tui::completion::CompletionPopup;
 use crate::tui::composer::LineInput;
 use crate::tui::markdown::render_markdown_lines;
-use crate::tui::slash::{SHORTCUT_HELP_ROWS, SLASH_COMMANDS};
 use crate::tui::transcript::style_diff_line;
 
 use super::{

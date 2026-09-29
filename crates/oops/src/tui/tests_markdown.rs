@@ -174,7 +174,7 @@ fn status_and_cost_commands_report_config_and_cumulative_usage() {
     let effects = app.handle_key(key(KeyCode::Enter));
     assert!(effects.is_empty());
 
-    let Some(TranscriptItem::Notice(status_text)) = app.transcript.last().cloned() else {
+    let Some(TranscriptItem::Notice(status_text)) = app.transcript().last().cloned() else {
         panic!("expected /status notice");
     };
     assert!(status_text.contains("anthropic:claude-sonnet-4"));
@@ -207,7 +207,7 @@ fn status_and_cost_commands_report_config_and_cumulative_usage() {
 
     type_str(&mut app, "/cost");
     let _ = app.handle_key(key(KeyCode::Enter));
-    let Some(TranscriptItem::Notice(cost_text)) = app.transcript.last() else {
+    let Some(TranscriptItem::Notice(cost_text)) = app.transcript().last() else {
         panic!("expected /cost notice");
     };
     assert!(cost_text.contains("Session Cost Breakdown:"));
@@ -268,14 +268,15 @@ fn copy_command_direct_and_picker_modal_flows() {
     let effects = app.handle_key(key(KeyCode::Enter));
     assert!(effects.is_empty());
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Notice(msg)) if msg.contains("Nothing to copy")
     ));
 
     // Plain assistant reply without code blocks -> direct CopyToClipboard
-    app.transcript.push(TranscriptItem::Assistant(
-        "Plain reply without fences.".to_string(),
-    ));
+    app.apply_agent_event(Event::TextDelta {
+        turn_id: TurnId::parse("t-copy-1").unwrap(),
+        delta: "Plain reply without fences.".to_string(),
+    });
     type_str(&mut app, "/copy");
     let effects = app.handle_key(key(KeyCode::Enter));
     assert_eq!(
@@ -285,20 +286,22 @@ fn copy_command_direct_and_picker_modal_flows() {
             content: "Plain reply without fences.".to_string(),
         }]
     );
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
 
     // Assistant reply with fenced blocks -> opens CopyModal picker
-    app.transcript.push(TranscriptItem::Assistant(
-        "Summary:\n```rust\nfn main() {}\n```\n```sh\necho hi\n```".to_string(),
-    ));
+    app.push_notice("next turn".to_string());
+    app.apply_agent_event(Event::TextDelta {
+        turn_id: TurnId::parse("t-copy-2").unwrap(),
+        delta: "Summary:\n```rust\nfn main() {}\n```\n```sh\necho hi\n```".to_string(),
+    });
     type_str(&mut app, "/copy");
     let effects = app.handle_key(key(KeyCode::Enter));
     assert!(effects.is_empty());
     assert_eq!(
-        app.modals.active_kind(),
+        app.modals().active_kind(),
         Some(crate::tui::modals::ModalKind::Copy)
     );
-    assert_eq!(app.modals.list_selection(), Some((0, 3))); // full reply + 2 code blocks
+    assert_eq!(app.modals().list_selection(), Some((0, 3))); // full reply + 2 code blocks
 
     // Render copy modal cleanly on a terminal backend
     let backend = TestBackend::new(80, 24);
@@ -309,7 +312,7 @@ fn copy_command_direct_and_picker_modal_flows() {
     let _ = app.handle_key(key(KeyCode::Down));
     let _ = app.handle_key(key(KeyCode::Down));
     let effects = app.handle_key(key(KeyCode::Enter));
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
     assert_eq!(
         effects,
         vec![AppEffect::CopyToClipboard {
@@ -452,7 +455,7 @@ fn tool_completion_records_elapsed_duration_and_mouse_scroll_toggles_follow_tail
         output: "fn main() {}".to_string(),
     });
 
-    let rendered = crate::tui::transcript::build_transcript_lines(&app.transcript);
+    let rendered = crate::tui::transcript::build_transcript_lines(app.transcript());
     let header_text: String = rendered
         .first()
         .expect("tool header")
@@ -463,14 +466,12 @@ fn tool_completion_records_elapsed_duration_and_mouse_scroll_toggles_follow_tail
     assert!(header_text.contains("[ok] read src/main.rs"));
     assert!(header_text.contains("ms)"));
 
-    app.max_scroll = 20;
-    app.scroll_offset = 20;
-    app.follow_tail = true;
+    let _ = app.sync_transcript_viewport(10, 30);
     app.handle_mouse_scroll(true);
-    assert!(!app.follow_tail);
-    assert_eq!(app.scroll_offset, 17);
+    assert!(!app.is_following_tail());
+    assert_eq!(app.scroll_offset(), 17);
 
     app.handle_mouse_scroll(false);
-    assert!(app.follow_tail);
-    assert_eq!(app.scroll_offset, 20);
+    assert!(app.is_following_tail());
+    assert_eq!(app.scroll_offset(), 20);
 }

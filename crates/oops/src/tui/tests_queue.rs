@@ -54,21 +54,20 @@ fn busy_turn_prompt_queue_enqueues_fifo_enforces_cap_and_auto_dispatches_after_c
         app.handle_paste(&format!("queued prompt {idx}"));
         let effects = app.handle_key(key(KeyCode::Enter));
         assert!(effects.is_empty());
-        assert!(app.composer.is_empty());
+        assert!(app.composer().is_empty());
     }
-    assert_eq!(app.queued_prompts.len(), MAX_QUEUED_PROMPTS);
+    assert_eq!(app.queued_prompts().len(), MAX_QUEUED_PROMPTS);
 
     // Next enqueue beyond cap is rejected without losing the draft in the composer.
     app.handle_paste("overflow draft");
     assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
-    assert_eq!(app.composer.text(), "overflow draft");
-    assert_eq!(app.queued_prompts.len(), MAX_QUEUED_PROMPTS);
+    assert_eq!(app.composer().text(), "overflow draft");
+    assert_eq!(app.queued_prompts().len(), MAX_QUEUED_PROMPTS);
     assert!(
-        app.footer_notice
-            .as_deref()
+        app.footer_notice()
             .is_some_and(|n| n.contains("queue full"))
     );
-    app.composer.clear();
+    app.clear_composer();
 
     let rendered = render_to_string(&mut app, 90, 16);
     assert!(rendered.contains(&format!("[queued: {MAX_QUEUED_PROMPTS}]")));
@@ -79,7 +78,7 @@ fn busy_turn_prompt_queue_enqueues_fifo_enforces_cap_and_auto_dispatches_after_c
         turn_id: turn1,
         auto_compacting: true,
     });
-    assert!(app.busy && app.compacting);
+    assert!(app.is_busy() && app.is_compacting());
     assert!(app.take_queued_dispatch_effects().is_empty());
 
     // Once compaction finishes, FIFO item #1 dispatches automatically.
@@ -93,8 +92,8 @@ fn busy_turn_prompt_queue_enqueues_fifo_enforces_cap_and_auto_dispatches_after_c
             prompt: "queued prompt 1".to_string(),
         })]
     );
-    assert!(app.busy);
-    assert_eq!(app.queued_prompts.len(), MAX_QUEUED_PROMPTS - 1);
+    assert!(app.is_busy());
+    assert_eq!(app.queued_prompts().len(), MAX_QUEUED_PROMPTS - 1);
 
     // Completing turn 2 cleanly dispatches FIFO item #2.
     let turn2 = TurnId::parse("turn-q-2").unwrap();
@@ -126,7 +125,7 @@ fn failure_and_ctrl_c_pause_queue_and_esc_pops_tail_to_edit() {
     let _ = app.handle_key(key(KeyCode::Enter));
     app.handle_paste("second waiting");
     let _ = app.handle_key(key(KeyCode::Enter));
-    assert_eq!(app.queued_prompts.len(), 2);
+    assert_eq!(app.queued_prompts().len(), 2);
 
     // TurnFailed pauses the queue and preserves all queued items.
     app.apply_agent_event(Event::TurnFailed {
@@ -134,36 +133,36 @@ fn failure_and_ctrl_c_pause_queue_and_esc_pops_tail_to_edit() {
         kind: oops_proto::TurnFailureKind::Provider,
         reason: "provider error".to_string(),
     });
-    assert!(!app.busy);
-    assert!(app.queue_paused);
+    assert!(!app.is_busy());
+    assert!(app.is_queue_paused());
     assert!(app.take_queued_dispatch_effects().is_empty());
-    assert_eq!(app.queued_prompts.len(), 2);
+    assert_eq!(app.queued_prompts().len(), 2);
 
     let rendered = render_to_string(&mut app, 90, 16);
     assert!(rendered.contains("[queued: 2 · paused]"));
 
     // Esc on empty composer pops the tail ("second waiting").
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
-    assert_eq!(app.composer.text(), "second waiting");
-    assert_eq!(app.queued_prompts.len(), 1);
+    assert_eq!(app.composer().text(), "second waiting");
+    assert_eq!(app.queued_prompts().len(), 1);
 
     // Esc on non-empty composer does NOT overwrite the active draft.
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
-    assert_eq!(app.composer.text(), "second waiting");
-    assert_eq!(app.queued_prompts.len(), 1);
+    assert_eq!(app.composer().text(), "second waiting");
+    assert_eq!(app.queued_prompts().len(), 1);
 
     // Clearing composer and pressing Esc pops the last remaining prompt and clears paused flag.
-    app.composer.clear();
+    app.clear_composer();
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
-    assert_eq!(app.composer.text(), "first waiting");
-    assert!(app.queued_prompts.is_empty());
-    assert!(!app.queue_paused);
+    assert_eq!(app.composer().text(), "first waiting");
+    assert!(app.queued_prompts().is_empty());
+    assert!(!app.is_queue_paused());
 }
 
 #[test]
 fn ctrl_s_manual_stash_is_independent_of_history_recall_and_preserves_badges() {
     let mut app = new_app();
-    app.composer.seed_history("previous command");
+    app.seed_prompt_history("previous command");
 
     // Draft with a large paste badge + surrounding text.
     app.handle_paste("check this: ");
@@ -172,27 +171,27 @@ fn ctrl_s_manual_stash_is_independent_of_history_recall_and_preserves_badges() {
         .collect::<Vec<_>>()
         .join("\n");
     app.handle_paste(&big_log);
-    assert!(app.composer.text().contains("[Pasted #1 · 14 lines]"));
+    assert!(app.composer().text().contains("[Pasted #1 · 14 lines]"));
 
     // Ctrl+S stashes the draft and displays `[stashed]` in the composer border.
     assert!(app.handle_key(ctrl('s')).is_empty());
-    assert!(app.composer.is_empty());
-    assert!(app.composer.has_manual_stash());
+    assert!(app.composer().is_empty());
+    assert!(app.composer().has_manual_stash());
     let rendered = render_to_string(&mut app, 80, 16);
     assert!(rendered.contains("[stashed]"));
 
     // Up/Down history recall does NOT disturb manual_stash.
     let _ = app.handle_key(key(KeyCode::Up));
-    assert_eq!(app.composer.text(), "previous command");
-    assert!(app.composer.has_manual_stash());
+    assert_eq!(app.composer().text(), "previous command");
+    assert!(app.composer().has_manual_stash());
     let _ = app.handle_key(key(KeyCode::Down));
-    assert!(app.composer.is_empty());
-    assert!(app.composer.has_manual_stash());
+    assert!(app.composer().is_empty());
+    assert!(app.composer().has_manual_stash());
 
     // Ctrl+S on empty composer restores the stashed draft including its paste badge payload.
     assert!(app.handle_key(ctrl('s')).is_empty());
-    assert!(!app.composer.has_manual_stash());
-    assert!(app.composer.text().contains("[Pasted #1 · 14 lines]"));
+    assert!(!app.composer().has_manual_stash());
+    assert!(app.composer().text().contains("[Pasted #1 · 14 lines]"));
 
     let effects = app.handle_key(key(KeyCode::Enter));
     assert_eq!(
@@ -215,38 +214,38 @@ fn large_paste_badges_behave_atomically_on_cursor_motion_and_deletion_and_expand
     app.handle_paste(&block_one);
     app.handle_paste(" after");
 
-    assert_eq!(app.composer.text(), "before [Pasted #1 · 12 lines] after");
+    assert_eq!(app.composer().text(), "before [Pasted #1 · 12 lines] after");
 
     // Move cursor to end of badge (" after" is 6 bytes).
     for _ in 0..6 {
         let _ = app.handle_key(key(KeyCode::Left));
     }
     let badge_end = "before [Pasted #1 · 12 lines]".len();
-    assert_eq!(app.composer.cursor_byte(), badge_end);
+    assert_eq!(app.composer().cursor_byte(), badge_end);
 
     // One Left jumps across the entire badge atomically.
     let _ = app.handle_key(key(KeyCode::Left));
-    assert_eq!(app.composer.cursor_byte(), "before ".len());
+    assert_eq!(app.composer().cursor_byte(), "before ".len());
 
     // One Right jumps back to badge end atomically.
     let _ = app.handle_key(key(KeyCode::Right));
-    assert_eq!(app.composer.cursor_byte(), badge_end);
+    assert_eq!(app.composer().cursor_byte(), badge_end);
 
     // One Backspace at badge end deletes the entire badge atomically.
     let _ = app.handle_key(key(KeyCode::Backspace));
-    assert_eq!(app.composer.text(), "before  after");
-    assert!(app.composer.active_paste_tokens().is_empty());
+    assert_eq!(app.composer().text(), "before  after");
+    assert!(app.composer().active_paste_tokens().is_empty());
 
     // Oversized single-line paste (> 1 KiB) also collapses and deletes cleanly with Delete key.
-    app.composer.clear();
+    app.clear_composer();
     let long_single_line = "a".repeat(1200);
     app.handle_paste(&long_single_line);
-    assert_eq!(app.composer.text(), "[Pasted #2 · 1200 bytes]");
+    assert_eq!(app.composer().text(), "[Pasted #2 · 1200 bytes]");
     let _ = app.handle_key(key(KeyCode::Home));
-    assert_eq!(app.composer.cursor_byte(), 0);
+    assert_eq!(app.composer().cursor_byte(), 0);
     let _ = app.handle_key(key(KeyCode::Delete));
-    assert!(app.composer.is_empty());
-    assert!(app.composer.active_paste_tokens().is_empty());
+    assert!(app.composer().is_empty());
+    assert!(app.composer().active_paste_tokens().is_empty());
 
     // Single-pass expansion prevents recursive expansion when paste #1 mentions paste #2's token.
     let tricky_one = format!(
@@ -279,7 +278,7 @@ fn esc_cancels_active_busy_turn_when_no_modal_or_queued_prompt_pops() {
     app.apply_agent_event(Event::TurnStarted {
         turn_id: turn_id.clone(),
     });
-    assert!(app.busy);
+    assert!(app.is_busy());
 
     // Pressing Esc while busy with no queued prompts dispatches CancelTurn immediately.
     let effects = app.handle_key(key(KeyCode::Esc));
@@ -291,7 +290,7 @@ fn esc_cancels_active_busy_turn_when_no_modal_or_queued_prompt_pops() {
         kind: oops_proto::TurnFailureKind::Cancelled,
         reason: "turn cancelled".to_string(),
     });
-    assert!(!app.busy);
+    assert!(!app.is_busy());
     app.handle_paste("next prompt");
     let next_effects = app.handle_key(key(KeyCode::Enter));
     assert_eq!(

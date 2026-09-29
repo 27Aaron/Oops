@@ -127,9 +127,9 @@ async fn edit_draft_with_editor_round_trips_edits_and_handles_failures() {
 
     // Composer normalizes CRLF and strips single EOF newline without auto-submitting.
     let mut app = new_app();
-    app.composer.apply_external_editor_text(&edited);
-    assert_eq!(app.composer.text(), "first line\nsecond line");
-    assert_eq!(app.composer.cursor_byte(), app.composer.text().len());
+    app.apply_external_editor_draft(&edited);
+    assert_eq!(app.composer().text(), "first line\nsecond line");
+    assert_eq!(app.composer().cursor_byte(), app.composer().text().len());
 
     // Non-zero exit aborts cleanly and reports status.
     let fail_cmd = EditorCommand {
@@ -164,9 +164,9 @@ fn ctrl_g_dispatches_only_when_idle_and_no_modals_open() {
     );
 
     // Ignored when a modal is open.
-    app.modals.open_help();
+    app.open_help_modal();
     assert!(app.handle_key(ctrl('g')).is_empty());
-    app.modals.clear();
+    app.clear_modals();
 
     // Ignored while busy.
     app.apply_agent_event(Event::TurnStarted {
@@ -174,8 +174,7 @@ fn ctrl_g_dispatches_only_when_idle_and_no_modals_open() {
     });
     assert!(app.handle_key(ctrl('g')).is_empty());
     assert!(
-        app.footer_notice
-            .as_deref()
+        app.footer_notice()
             .is_some_and(|n| n.contains("external editor"))
     );
 }

@@ -1,5 +1,4 @@
 mod app;
-mod app_input;
 mod clipboard;
 mod completion;
 mod composer;
@@ -8,7 +7,6 @@ mod editor;
 mod history;
 mod markdown;
 mod modals;
-mod slash;
 mod status;
 mod transcript;
 mod ui;
@@ -65,8 +63,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use app::{AppEffect, AppState};
-use completion::ProviderProfileSummary;
+use app::{AppEffect, AppState, MemoryAction, SkillsAction, TuiBootstrap};
 
 const MAX_INDEXED_WORKSPACE_FILES: usize = 5_000;
 const INDEX_REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -255,60 +252,43 @@ pub(crate) async fn run(
     initial_prompt: Option<String>,
     open_sessions_picker: bool,
 ) -> Result<()> {
-    let mut app = AppState::new(
-        config.config.provider,
-        config.config.model.clone(),
-        &config.workspace_root,
-        config.config.permission_mode == oops_proto::PermissionMode::Bypass,
-    );
-    app.reasoning_effort = config.config.reasoning_effort;
-    app.permission_mode = config.config.permission_mode;
-    app.permission_rules = config.config.permissions.clone();
-    app.auto_compact_tokens = config.config.auto_compact_tokens;
-    app.config_sources = active_config_paths(&config.workspace_root)
+    let config_sources = active_config_paths(&config.workspace_root)
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
-    app.loaded_instructions = active_instruction_paths(
+    let loaded_instructions = active_instruction_paths(
         &config.workspace_root,
         config.global_instructions_path.as_deref(),
     )
     .into_iter()
     .map(|p| p.display().to_string())
     .collect();
-    app.set_model_profiles(config.config.model_profiles.clone());
-    app.set_model_pricing(config.config.model_pricing.clone());
-    if let Some(history_path) = history::default_history_path() {
-        let entries = tokio::task::spawn_blocking(move || {
+    let persisted_history = if let Some(history_path) = history::default_history_path() {
+        tokio::task::spawn_blocking(move || {
             history::load_history(&history_path, history::MAX_PERSISTED_HISTORY)
         })
         .await
-        .unwrap_or_default();
-        for entry in entries {
-            app.composer.seed_history(&entry);
-        }
-    }
-    {
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let custom_commands = {
         let root = config.workspace_root.clone();
         let user_dir = custom_commands::default_user_commands_dir();
-        let loaded = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             custom_commands::load_custom_commands(&root, user_dir.as_deref())
         })
         .await
-        .unwrap_or_default();
-        app.set_custom_commands(loaded);
-    }
-    app.set_provider_profiles(
-        config
-            .config
-            .provider_profiles
-            .iter()
-            .map(|(&provider, profile)| ProviderProfileSummary {
-                provider,
-                model: profile.model.clone(),
-                has_api_key: profile.api_key.is_some(),
-            })
-            .collect(),
+        .unwrap_or_default()
+    };
+    let mut app = AppState::from_session_config(
+        &config,
+        TuiBootstrap {
+            config_sources,
+            loaded_instructions,
+            persisted_history,
+            custom_commands,
+        },
     );
 
     if open_sessions_picker {
@@ -397,7 +377,7 @@ enum SkillsCommandOutcome {
 
 fn handle_skills_command(
     workspace_root: &std::path::Path,
-    args: &str,
+    action: &SkillsAction,
 ) -> Result<SkillsCommandOutcome, String> {
     use oops_agent::skills::{
         default_user_home, discover_skills, format_loaded_skill_prompt, format_skills_listing,
@@ -405,79 +385,64 @@ fn handle_skills_command(
     };
 
     let home = default_user_home();
-    let trimmed = args.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
-        let skills = discover_skills(workspace_root, home.as_deref());
-        return Ok(SkillsCommandOutcome::Notice(format_skills_listing(&skills)));
-    }
-
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let first = parts.next().unwrap_or("").trim();
-    let rest = parts.next().unwrap_or("").trim();
-
-    if first.eq_ignore_ascii_case("show") || first.eq_ignore_ascii_case("read") {
-        if rest.is_empty() {
-            return Err("Usage: /skills show <name>".to_string());
+    match action {
+        SkillsAction::List => {
+            let skills = discover_skills(workspace_root, home.as_deref());
+            Ok(SkillsCommandOutcome::Notice(format_skills_listing(&skills)))
         }
-        let loaded = load_skill(workspace_root, home.as_deref(), rest)?;
-        return Ok(SkillsCommandOutcome::Notice(format!(
-            "Skill `{}` [{}] ({}):\n{}",
-            loaded.summary.name,
-            loaded.summary.source.label(),
-            loaded.summary.display_path,
-            loaded.body
-        )));
+        SkillsAction::Show { name } => {
+            let loaded = load_skill(workspace_root, home.as_deref(), name)?;
+            Ok(SkillsCommandOutcome::Notice(format!(
+                "Skill `{}` [{}] ({}):\n{}",
+                loaded.summary.name,
+                loaded.summary.source.label(),
+                loaded.summary.display_path,
+                loaded.body
+            )))
+        }
+        SkillsAction::Run { name, task } => {
+            let loaded = load_skill(workspace_root, home.as_deref(), name)?;
+            let prompt = format_loaded_skill_prompt(&loaded, task.as_deref());
+            Ok(SkillsCommandOutcome::DispatchPrompt {
+                skill_name: loaded.summary.name,
+                source_label: loaded.summary.source.label(),
+                prompt,
+            })
+        }
     }
-
-    let loaded = load_skill(workspace_root, home.as_deref(), first)?;
-    let task = (!rest.is_empty()).then_some(rest);
-    let prompt = format_loaded_skill_prompt(&loaded, task);
-    Ok(SkillsCommandOutcome::DispatchPrompt {
-        skill_name: loaded.summary.name,
-        source_label: loaded.summary.source.label(),
-        prompt,
-    })
 }
 
-fn handle_memory_command(workspace_root: &std::path::Path, args: &str) -> Result<String, String> {
+fn handle_memory_command(
+    workspace_root: &std::path::Path,
+    action: &MemoryAction,
+) -> Result<String, String> {
     use oops_agent::memory::{
         MemoryScope, clear_memories, default_user_memory_dir, delete_memory, list_memories,
         read_memory, save_memory,
     };
 
     let user_dir = default_user_memory_dir();
-    let trimmed = args.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
-        let items = list_memories(workspace_root, user_dir.as_deref());
-        if items.is_empty() {
-            return Ok(
-                "No memories saved yet. Use `/memory add <name> <text>` to save one.".to_string(),
-            );
-        }
-        let mut lines = vec!["Saved memories:".to_string()];
-        for item in items {
-            lines.push(format!(
-                "  [{}] {} — {}",
-                item.scope.as_str(),
-                item.name,
-                item.summary
-            ));
-        }
-        return Ok(lines.join("\n"));
-    }
-
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let sub = parts.next().unwrap_or("").to_ascii_lowercase();
-    let rest = parts.next().unwrap_or("").trim();
-
-    match sub.as_str() {
-        "add" | "save" => {
-            let mut add_parts = rest.splitn(2, char::is_whitespace);
-            let name = add_parts.next().unwrap_or("").trim();
-            let content = add_parts.next().unwrap_or("").trim();
-            if name.is_empty() || content.is_empty() {
-                return Err("Usage: /memory add <name> <content>".to_string());
+    match action {
+        MemoryAction::List => {
+            let items = list_memories(workspace_root, user_dir.as_deref());
+            if items.is_empty() {
+                return Ok(
+                    "No memories saved yet. Use `/memory add <name> <text>` to save one."
+                        .to_string(),
+                );
             }
+            let mut lines = vec!["Saved memories:".to_string()];
+            for item in items {
+                lines.push(format!(
+                    "  [{}] {} — {}",
+                    item.scope.as_str(),
+                    item.name,
+                    item.summary
+                ));
+            }
+            Ok(lines.join("\n"))
+        }
+        MemoryAction::Add { name, content } => {
             let path = save_memory(
                 workspace_root,
                 user_dir.as_deref(),
@@ -490,41 +455,31 @@ fn handle_memory_command(workspace_root: &std::path::Path, args: &str) -> Result
                 path.display()
             ))
         }
-        "show" | "read" => {
-            if rest.is_empty() {
-                return Err("Usage: /memory show <name>".to_string());
-            }
+        MemoryAction::Show { name } => {
             let text = read_memory(
                 workspace_root,
                 user_dir.as_deref(),
                 MemoryScope::Project,
-                rest,
+                name,
             )
             .or_else(|_| {
-                read_memory(workspace_root, user_dir.as_deref(), MemoryScope::User, rest)
+                read_memory(workspace_root, user_dir.as_deref(), MemoryScope::User, name)
             })?;
-            Ok(format!("Memory `{rest}`:\n{text}"))
+            Ok(format!("Memory `{name}`:\n{text}"))
         }
-        "delete" | "rm" => {
-            if rest.is_empty() {
-                return Err("Usage: /memory delete <name>".to_string());
-            }
+        MemoryAction::Delete { name } => {
             delete_memory(
                 workspace_root,
                 user_dir.as_deref(),
                 MemoryScope::Project,
-                rest,
+                name,
             )?;
-            Ok(format!("Deleted project memory `{rest}`."))
+            Ok(format!("Deleted project memory `{name}`."))
         }
-        "clear" => {
+        MemoryAction::Clear => {
             let count = clear_memories(workspace_root, user_dir.as_deref(), MemoryScope::Project)?;
             Ok(format!("Cleared {count} project memory entries."))
         }
-        _ => Err(
-            "Usage: /memory [list | add <name> <content> | show <name> | delete <name> | clear]"
-                .to_string(),
-        ),
     }
 }
 
@@ -574,7 +529,7 @@ async fn run_tui_loop(
                     sync_runtime_config(config, &queued);
                     app.apply_agent_event(queued);
                 }
-                if app.session_id.is_some()
+                if app.session_id().is_some()
                     && let Some(prompt) = pending_initial_prompt.take()
                     && let Some(cmd) = app.submit_initial_prompt(prompt)
                     && session.send(cmd).await.is_err()
@@ -686,7 +641,7 @@ async fn execute_app_effects(
                 clear_session(session, config, app).await?;
             }
             AppEffect::OpenRewindPicker => {
-                let Some(session_id) = app.session_id.clone() else {
+                let Some(session_id) = app.session_id().cloned() else {
                     app.push_notice("Session is still starting.".to_string());
                     continue;
                 };
@@ -742,29 +697,27 @@ async fn execute_app_effects(
                         .await
                         .unwrap_or_else(|err| Err(format!("clipboard task failed: {err}")));
                 match res {
-                    Ok(rel) => {
-                        app.composer.insert_paste(&format!("@{rel} "));
-                        app.sync_completion_popup();
-                        app.push_notice(format!("Attached clipboard image: @{rel}"));
-                    }
+                    Ok(rel) => app.attach_clipboard_image(&rel),
                     Err(reason) => app.push_error(reason),
                 }
             }
-            AppEffect::MemoryCommand(args) => {
+            AppEffect::MemoryCommand(action) => {
                 let root = config.workspace_root.clone();
-                let res = tokio::task::spawn_blocking(move || handle_memory_command(&root, &args))
-                    .await
-                    .unwrap_or_else(|err| Err(format!("memory task failed: {err}")));
+                let res =
+                    tokio::task::spawn_blocking(move || handle_memory_command(&root, &action))
+                        .await
+                        .unwrap_or_else(|err| Err(format!("memory task failed: {err}")));
                 match res {
                     Ok(msg) => app.push_notice(msg),
                     Err(err) => app.push_error(err),
                 }
             }
-            AppEffect::SkillsCommand(args) => {
+            AppEffect::SkillsCommand(action) => {
                 let root = config.workspace_root.clone();
-                let res = tokio::task::spawn_blocking(move || handle_skills_command(&root, &args))
-                    .await
-                    .unwrap_or_else(|err| Err(format!("skills task failed: {err}")));
+                let res =
+                    tokio::task::spawn_blocking(move || handle_skills_command(&root, &action))
+                        .await
+                        .unwrap_or_else(|err| Err(format!("skills task failed: {err}")));
                 match res {
                     Ok(SkillsCommandOutcome::Notice(msg)) => app.push_notice(msg),
                     Ok(SkillsCommandOutcome::DispatchPrompt {
@@ -787,7 +740,7 @@ async fn execute_app_effects(
             }
             AppEffect::OpenExternalEditor => match editor::resolve_editor_command() {
                 Ok(cmd) => {
-                    let initial_draft = app.composer.expanded_text();
+                    let initial_draft = app.expanded_composer_text();
                     *input_events = None;
                     guard.suspend()?;
                     let outcome = editor::edit_draft_with_editor(&cmd, &initial_draft).await;
@@ -795,14 +748,7 @@ async fn execute_app_effects(
                     *input_events = Some(EventStream::new());
                     resume_res?;
                     match outcome {
-                        Ok(edited) => {
-                            app.composer.apply_external_editor_text(&edited);
-                            app.sync_completion_popup();
-                            app.footer_notice = Some(
-                                "Loaded draft from external editor (press Enter to send)."
-                                    .to_string(),
-                            );
-                        }
+                        Ok(edited) => app.apply_external_editor_draft(&edited),
                         Err(err) => {
                             app.push_error(format!("external editor failed: {err}"));
                         }
@@ -846,7 +792,7 @@ async fn switch_session(
     app: &mut AppState,
     target_id: SessionId,
 ) -> Result<()> {
-    if session.session_id() == &target_id || app.session_id.as_ref() == Some(&target_id) {
+    if session.session_id() == &target_id || app.session_id() == Some(&target_id) {
         app.push_notice(format!("Already viewing session {target_id}."));
         return Ok(());
     }

@@ -27,18 +27,18 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
 
     let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
     let composer_layout = layout_composer(
-        app.composer.text(),
-        app.composer.cursor_byte(),
+        app.composer().text(),
+        app.composer().cursor_byte(),
         composer_inner_w,
     );
     let composer_lines = composer_layout
         .lines
         .len()
         .clamp(1, MAX_COMPOSER_VISIBLE_LINES) as u16;
-    let show_queue = !app.queued_prompts.is_empty() && area.height >= 8;
+    let show_queue = !app.queued_prompts().is_empty() && area.height >= 8;
     let queue_height = u16::from(show_queue);
-    let todo_visible_rows = if !app.todo_items.is_empty() && area.height >= 10 {
-        app.todo_items.len().min(4) as u16 + 1
+    let todo_visible_rows = if !app.todo_items().is_empty() && area.height >= 10 {
+        app.todo_items().len().min(4) as u16 + 1
     } else {
         0
     };
@@ -71,18 +71,17 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
     render_footer(frame, chunks[5], app);
     render_transcript(frame, chunks[1], app);
 
-    if app.modals.is_open() {
-        app.modals
-            .render(frame, area, &app.workspace_label, app.session_id.as_ref());
-    } else if let Some(popup) = app.completion_popup.as_ref() {
+    if app.modals().is_open() {
+        app.render_modal(frame, area);
+    } else if let Some(popup) = app.completion_popup() {
         modals::render_completion_popup(frame, chunks[4], popup);
     }
 }
 
 fn render_todo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
-    let total = app.todo_items.len();
-    let done = app
-        .todo_items
+    let todo_items = app.todo_items();
+    let total = todo_items.len();
+    let done = todo_items
         .iter()
         .filter(|t| t.status == oops_proto::TodoStatus::Completed)
         .count();
@@ -104,7 +103,7 @@ fn render_todo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
     ]));
     let max_items = area.height.saturating_sub(1) as usize;
-    for item in app.todo_items.iter().take(max_items) {
+    for item in todo_items.iter().take(max_items) {
         let (icon, style) = match item.status {
             oops_proto::TodoStatus::Pending => ("○ ", Style::default().fg(Color::Gray)),
             oops_proto::TodoStatus::InProgress => (
@@ -126,21 +125,20 @@ fn render_todo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
-    let (state_label, state_color) = if app.modals.is_approval() {
+    let (state_label, state_color) = if app.modals().is_approval() {
         (Cow::Borrowed("APPROVAL"), Color::Yellow)
-    } else if let Some(retry) = &app.retry_status {
-        (Cow::Borrowed(retry.as_str()), Color::Yellow)
-    } else if app.compacting {
+    } else if let Some(retry) = app.retry_status() {
+        (Cow::Borrowed(retry), Color::Yellow)
+    } else if app.is_compacting() {
         (Cow::Borrowed("COMPACTING"), Color::Yellow)
-    } else if app.busy {
+    } else if app.is_busy() {
         (Cow::Borrowed("WORKING"), Color::Cyan)
     } else {
         (Cow::Borrowed("IDLE"), Color::Green)
     };
 
     let session_short = app
-        .session_id
-        .as_ref()
+        .session_id()
         .map(|id| id.as_str().chars().take(8).collect::<String>())
         .unwrap_or_else(|| "starting".to_string());
 
@@ -161,35 +159,35 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            format!("{}:{}", app.provider_label, app.model),
+            format!("{}:{}", app.provider().as_str(), app.model()),
             Style::default().fg(Color::White),
         ),
     ];
 
-    if let Some(effort) = app.reasoning_effort {
+    if let Some(effort) = app.reasoning_effort() {
         spans.push(Span::styled(
             format!(" [{}]", effort.as_str()),
             Style::default().fg(Color::Magenta),
         ));
     }
 
-    let mode_color = match app.permission_mode {
+    let mode_color = match app.permission_mode() {
         oops_proto::PermissionMode::Plan => Color::Cyan,
         oops_proto::PermissionMode::Default => Color::Gray,
         oops_proto::PermissionMode::AcceptEdits => Color::Green,
         oops_proto::PermissionMode::Bypass => Color::Magenta,
     };
     spans.push(Span::styled(
-        format!(" [{}]", app.permission_mode.as_str()),
+        format!(" [{}]", app.permission_mode().as_str()),
         Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
     ));
 
-    if let Some(step) = app.latest_step_usage
+    if let Some(step) = app.latest_step_usage()
         && !step.is_empty()
     {
         spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
         let ctx = step.context_tokens();
-        if let Some(limit) = app.auto_compact_tokens
+        if let Some(limit) = app.auto_compact_tokens()
             && limit > 0
         {
             let pct = ctx.saturating_mul(100) / limit;
@@ -224,11 +222,12 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     }
 
-    if !app.session_usage.is_empty() {
+    let session_usage = app.session_usage();
+    if !session_usage.is_empty() {
         spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
-        let total_tokens = app.session_usage.context_tokens();
-        let (usd, has_unpriced) = estimate_session_cost(&app.per_model_usage, &app.model_pricing);
-        let summary = if usd > 0.0 || (!app.per_model_usage.is_empty() && !has_unpriced) {
+        let total_tokens = session_usage.context_tokens();
+        let (usd, has_unpriced) = estimate_session_cost(app.per_model_usage(), app.model_pricing());
+        let summary = if usd > 0.0 || (!app.per_model_usage().is_empty() && !has_unpriced) {
             let suffix = if has_unpriced { "+" } else { "" };
             format!(
                 "{} tok {}{suffix}",
@@ -243,10 +242,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
 
     spans.extend([
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            app.workspace_label.as_str(),
-            Style::default().fg(Color::Blue),
-        ),
+        Span::styled(app.workspace_label(), Style::default().fg(Color::Blue)),
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
         Span::styled(session_short, Style::default().fg(Color::DarkGray)),
     ]);
@@ -273,27 +269,25 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut AppState) {
     frame.render_widget(block, area);
 
     if inner.width == 0 || inner.height == 0 {
-        app.transcript_viewport_height = 0;
+        let _ = app.sync_transcript_viewport(0, 0);
         return;
     }
 
-    app.transcript_viewport_height = inner.height as usize;
-    let logical_lines = build_transcript_lines(&app.transcript);
-    let wrapped = wrap_styled_lines(logical_lines, inner.width as usize);
-    let total_visual_lines = wrapped.len();
-
-    let max_scroll = total_visual_lines.saturating_sub(inner.height as usize);
-    app.max_scroll = max_scroll;
-    if app.follow_tail || app.scroll_offset > max_scroll {
-        app.scroll_offset = max_scroll;
-    }
-
-    let visible: Vec<Line<'_>> = wrapped
-        .into_iter()
-        .skip(app.scroll_offset)
-        .take(inner.height as usize)
-        .collect();
-    frame.render_widget(Paragraph::new(visible), inner);
+    let viewport_height = inner.height as usize;
+    let total_visual_lines = {
+        let logical_lines = build_transcript_lines(app.transcript());
+        let wrapped = wrap_styled_lines(logical_lines, inner.width as usize);
+        let total = wrapped.len();
+        let scroll_offset = app.resolve_transcript_scroll_offset(viewport_height, total);
+        let visible: Vec<Line<'_>> = wrapped
+            .into_iter()
+            .skip(scroll_offset)
+            .take(viewport_height)
+            .collect();
+        frame.render_widget(Paragraph::new(visible), inner);
+        total
+    };
+    let _ = app.sync_transcript_viewport(viewport_height, total_visual_lines);
 }
 
 pub(super) struct ComposerLayout<'a> {
@@ -351,22 +345,22 @@ pub(super) fn layout_composer(text: &str, cursor_byte: usize, width: usize) -> C
 }
 
 fn render_queue_banner(frame: &mut Frame, area: Rect, app: &AppState) {
-    if area.width == 0 || area.height == 0 || app.queued_prompts.is_empty() {
+    if area.width == 0 || area.height == 0 || app.queued_prompts().is_empty() {
         return;
     }
-    let count = app.queued_prompts.len();
-    let badge = if app.queue_paused {
+    let count = app.queued_prompts().len();
+    let badge = if app.is_queue_paused() {
         format!(" [queued: {count} · paused] ")
     } else {
         format!(" [queued: {count}] ")
     };
-    let badge_color = if app.queue_paused {
+    let badge_color = if app.is_queue_paused() {
         Color::Yellow
     } else {
         Color::Cyan
     };
     let next_preview = app
-        .queued_prompts
+        .queued_prompts()
         .front()
         .map(|s| {
             let clean = strip_ansi_escapes(s);
@@ -423,28 +417,29 @@ fn style_composer_segment<'a>(seg: &'a str, tokens: &[&'a str]) -> Line<'a> {
 }
 
 fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &ComposerLayout<'_>) {
-    let stash_tag = if app.composer.has_manual_stash() {
+    let composer = app.composer();
+    let stash_tag = if composer.has_manual_stash() {
         "[stashed] "
     } else {
         ""
     };
-    let shell_mode = app.composer.is_shell_mode();
+    let shell_mode = composer.is_shell_mode();
     let title = if shell_mode {
         format!(" Shell (!command) {stash_tag}(Esc/Backspace exits) ")
-    } else if app.compacting {
+    } else if app.is_compacting() {
         format!(" Prompt {stash_tag}(compacting — Ctrl+C to cancel) ")
-    } else if app.busy {
+    } else if app.is_busy() {
         format!(" Prompt {stash_tag}(working — Enter queues · Ctrl+C to cancel) ")
-    } else if app.composer.has_manual_stash() {
+    } else if composer.has_manual_stash() {
         " Prompt [stashed] ".to_string()
     } else {
         " Prompt ".to_string()
     };
-    let border_color = if app.modals.is_approval() {
+    let border_color = if app.modals().is_approval() {
         Color::DarkGray
     } else if shell_mode {
         Color::Magenta
-    } else if app.busy {
+    } else if app.is_busy() {
         Color::Yellow
     } else {
         Color::Cyan
@@ -466,7 +461,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         .cursor_row
         .saturating_sub(visible_height.saturating_sub(1));
 
-    if app.composer.text().is_empty() && !app.busy {
+    if composer.text().is_empty() && !app.is_busy() {
         let placeholder_text = if shell_mode {
             "Run local shell command in workspace (Tab for history)..."
         } else {
@@ -478,7 +473,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         ));
         frame.render_widget(placeholder, inner);
     } else {
-        let tokens = app.composer.active_paste_tokens();
+        let tokens = composer.active_paste_tokens();
         let visible_lines: Vec<Line<'_>> = layout
             .lines
             .iter()
@@ -489,7 +484,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         frame.render_widget(Paragraph::new(visible_lines), inner);
     }
 
-    if !app.modals.is_open() {
+    if !app.modals().is_open() {
         let vis_row = layout.cursor_row.saturating_sub(scroll_y);
         let cx = inner.x + (layout.cursor_col as u16).min(inner.width.saturating_sub(1));
         let cy = inner.y + (vis_row as u16).min(inner.height.saturating_sub(1));
@@ -498,7 +493,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
-    if let Some(notice) = &app.footer_notice {
+    if let Some(notice) = app.footer_notice() {
         let footer = Paragraph::new(Span::styled(
             format!(" {notice} "),
             Style::default().fg(Color::Yellow),
@@ -507,11 +502,11 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
         return;
     }
 
-    let hint = if let Some(modal_hint) = app.modals.footer_hint() {
+    let hint = if let Some(modal_hint) = app.modals().footer_hint() {
         modal_hint
-    } else if app.completion_popup.is_some() {
+    } else if app.completion_popup().is_some() {
         " [↑/↓/Ctrl+P/N] Select · [Tab/Enter] Complete · [Esc] Dismiss "
-    } else if app.composer.is_shell_mode() {
+    } else if app.composer().is_shell_mode() {
         " [Enter] Run in workspace · [Tab] Shell history · [Esc/Backspace] Exit shell mode "
     } else {
         " Enter send · / cmd · ! shell · @path · ? help · Ctrl+T toggle · Ctrl+C cancel/quit "

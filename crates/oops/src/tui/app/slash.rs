@@ -3,27 +3,28 @@ use oops_proto::{
     ReasoningEffort,
 };
 
-use crate::tui::app::{AppEffect, AppState, TranscriptItem};
 use crate::tui::markdown::{ExtractedCodeBlock, extract_code_blocks};
 use crate::tui::status::{format_cost_summary, format_permissions_summary, format_status_summary};
 
+use super::{AppEffect, AppState, TranscriptItem};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SlashArgMode {
+pub(in crate::tui) enum SlashArgMode {
     None,
     Optional,
     Required,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SlashCommandSpec {
-    pub(super) name: &'static str,
-    pub(super) aliases: &'static [&'static str],
-    pub(super) arg_hint: Option<&'static str>,
-    pub(super) description: &'static str,
-    pub(super) arg_mode: SlashArgMode,
+pub(in crate::tui) struct SlashCommandSpec {
+    pub(in crate::tui) name: &'static str,
+    pub(in crate::tui) aliases: &'static [&'static str],
+    pub(in crate::tui) arg_hint: Option<&'static str>,
+    pub(in crate::tui) description: &'static str,
+    pub(in crate::tui) arg_mode: SlashArgMode,
 }
 
-pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
+pub(in crate::tui) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/help",
         aliases: &[],
@@ -166,7 +167,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
 ];
 
-pub(super) const SHORTCUT_HELP_ROWS: &[(&str, &str)] = &[
+pub(in crate::tui) const SHORTCUT_HELP_ROWS: &[(&str, &str)] = &[
     ("Enter", "Send prompt or accept completion"),
     (
         "Shift+Enter / Alt+Enter / Ctrl+J / \\+Enter",
@@ -216,8 +217,26 @@ pub(super) const SHORTCUT_HELP_ROWS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Strongly typed `/memory` subcommand parsed from user input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum MemoryAction {
+    List,
+    Add { name: String, content: String },
+    Show { name: String },
+    Delete { name: String },
+    Clear,
+}
+
+/// Strongly typed `/skills` subcommand parsed from user input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum SkillsAction {
+    List,
+    Show { name: String },
+    Run { name: String, task: Option<String> },
+}
+
 #[must_use]
-pub(super) fn find_command_spec(cmd: &str) -> Option<&'static SlashCommandSpec> {
+pub(in crate::tui) fn find_command_spec(cmd: &str) -> Option<&'static SlashCommandSpec> {
     let lower = cmd.to_ascii_lowercase();
     SLASH_COMMANDS
         .iter()
@@ -225,7 +244,7 @@ pub(super) fn find_command_spec(cmd: &str) -> Option<&'static SlashCommandSpec> 
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SlashAction {
+pub(in crate::tui) enum SlashAction {
     Help,
     Status,
     Cost,
@@ -234,8 +253,8 @@ pub(super) enum SlashAction {
     Clear,
     Rewind,
     Tasks(BackgroundTaskAction),
-    Memory(String),
-    Skills(String),
+    Memory(MemoryAction),
+    Skills(SkillsAction),
     Mcp(McpAction),
     Sessions,
     SwitchModel {
@@ -256,7 +275,7 @@ pub(super) enum SlashAction {
 }
 
 #[must_use]
-pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
+pub(in crate::tui) fn parse_slash_command(input: &str) -> Option<SlashAction> {
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
         return None;
@@ -291,8 +310,8 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
             },
             _ => SlashAction::Invalid("Usage: /tasks [status|output|kill <task_id>]".to_string()),
         },
-        "/memory" => SlashAction::Memory(trimmed["/memory".len()..].trim().to_string()),
-        "/skills" => SlashAction::Skills(trimmed["/skills".len()..].trim().to_string()),
+        "/memory" => parse_memory_action(trimmed["/memory".len()..].trim()),
+        "/skills" => parse_skills_action(trimmed["/skills".len()..].trim()),
         "/mcp" => {
             let sub = trimmed["/mcp".len()..].trim().to_ascii_lowercase();
             match sub.as_str() {
@@ -413,6 +432,76 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
     })
 }
 
+fn parse_memory_action(args: &str) -> SlashAction {
+    if args.is_empty() || args.eq_ignore_ascii_case("list") {
+        return SlashAction::Memory(MemoryAction::List);
+    }
+
+    let mut parts = args.splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+    let rest = parts.next().unwrap_or("").trim();
+
+    match sub.as_str() {
+        "add" | "save" => {
+            let mut add_parts = rest.splitn(2, char::is_whitespace);
+            let name = add_parts.next().unwrap_or("").trim();
+            let content = add_parts.next().unwrap_or("").trim();
+            if name.is_empty() || content.is_empty() {
+                return SlashAction::Invalid("Usage: /memory add <name> <content>".to_string());
+            }
+            SlashAction::Memory(MemoryAction::Add {
+                name: name.to_string(),
+                content: content.to_string(),
+            })
+        }
+        "show" | "read" => {
+            if rest.is_empty() {
+                return SlashAction::Invalid("Usage: /memory show <name>".to_string());
+            }
+            SlashAction::Memory(MemoryAction::Show {
+                name: rest.to_string(),
+            })
+        }
+        "delete" | "rm" => {
+            if rest.is_empty() {
+                return SlashAction::Invalid("Usage: /memory delete <name>".to_string());
+            }
+            SlashAction::Memory(MemoryAction::Delete {
+                name: rest.to_string(),
+            })
+        }
+        "clear" => SlashAction::Memory(MemoryAction::Clear),
+        _ => SlashAction::Invalid(
+            "Usage: /memory [list | add <name> <content> | show <name> | delete <name> | clear]"
+                .to_string(),
+        ),
+    }
+}
+
+fn parse_skills_action(args: &str) -> SlashAction {
+    if args.is_empty() || args.eq_ignore_ascii_case("list") {
+        return SlashAction::Skills(SkillsAction::List);
+    }
+
+    let mut parts = args.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("").trim();
+    let rest = parts.next().unwrap_or("").trim();
+
+    if first.eq_ignore_ascii_case("show") || first.eq_ignore_ascii_case("read") {
+        if rest.is_empty() {
+            return SlashAction::Invalid("Usage: /skills show <name>".to_string());
+        }
+        return SlashAction::Skills(SkillsAction::Show {
+            name: rest.to_string(),
+        });
+    }
+
+    SlashAction::Skills(SkillsAction::Run {
+        name: first.to_string(),
+        task: (!rest.is_empty()).then(|| rest.to_string()),
+    })
+}
+
 fn suggest_closest_command(input: &str) -> Option<&'static str> {
     let query = input.trim().to_ascii_lowercase();
     let query_bare = query.strip_prefix('/').unwrap_or(&query);
@@ -458,7 +547,7 @@ fn parse_effort_arg(raw: &str) -> Result<Option<ReasoningEffort>, ()> {
 }
 
 #[must_use]
-pub(super) fn help_text() -> String {
+pub(in crate::tui) fn help_text() -> String {
     let mut out = String::from("Slash commands:\n");
     for spec in SLASH_COMMANDS {
         let mut left = spec.name.to_string();
@@ -495,6 +584,7 @@ impl AppState {
             return None;
         }
         let custom = self
+            .runtime
             .custom_commands
             .iter()
             .find(|c| c.slash_name == cmd_lower)?;
@@ -507,6 +597,7 @@ impl AppState {
             SlashAction::Help => {
                 let mut text = help_text();
                 let custom_rows: Vec<&crate::tui::custom_commands::CustomSlashCommand> = self
+                    .runtime
                     .custom_commands
                     .iter()
                     .filter(|c| find_command_spec(&c.slash_name).is_none())
@@ -545,8 +636,8 @@ impl AppState {
                     action,
                 })]
             }
-            SlashAction::Memory(args) => vec![AppEffect::MemoryCommand(args)],
-            SlashAction::Skills(args) => vec![AppEffect::SkillsCommand(args)],
+            SlashAction::Memory(action) => vec![AppEffect::MemoryCommand(action)],
+            SlashAction::Skills(action) => vec![AppEffect::SkillsCommand(action)],
             SlashAction::Mcp(action) => vec![AppEffect::SendCommand(Command::McpAction { action })],
             SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
             SlashAction::SwitchModel { target, effort } => {
@@ -580,7 +671,7 @@ impl AppState {
             SlashAction::SwitchMode(None) => {
                 self.push_notice(format!(
                     "Current permission mode: {} (options: plan | default | accept-edits | bypass)",
-                    self.permission_mode.as_str()
+                    self.runtime.permission_mode.as_str()
                 ));
                 Vec::new()
             }
@@ -595,8 +686,8 @@ impl AppState {
                 })]
             }
             SlashAction::Compact(focus) => {
-                self.busy = true;
-                self.follow_tail = true;
+                self.turn.busy = true;
+                self.view.follow_tail = true;
                 vec![AppEffect::SendCommand(Command::Compact { focus })]
             }
             SlashAction::Exit => vec![AppEffect::Quit],
@@ -608,10 +699,16 @@ impl AppState {
     }
 
     fn handle_copy_slash(&mut self) -> Vec<AppEffect> {
-        let Some(latest_reply) = self.transcript.iter().rev().find_map(|item| match item {
-            TranscriptItem::Assistant(text) if !text.trim().is_empty() => Some(text.clone()),
-            _ => None,
-        }) else {
+        let Some(latest_reply) = self
+            .view
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TranscriptItem::Assistant(text) if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            })
+        else {
             self.push_notice(
                 "Nothing to copy yet (no assistant reply in this session).".to_string(),
             );
@@ -645,7 +742,7 @@ impl AppState {
         let mut effects = Vec::new();
         let mut profile_effort: Option<Option<ReasoningEffort>> = None;
 
-        if let Some(profile) = self.model_profiles.get(target).cloned() {
+        if let Some(profile) = self.runtime.model_profiles.get(target).cloned() {
             if let Some(provider) = profile.provider {
                 effects.push(AppEffect::SendCommand(Command::SwitchProvider {
                     provider,
@@ -687,5 +784,128 @@ impl AppState {
         }
 
         effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slash_parser_covers_invalid_commands_aliases_and_case_insensitivity() {
+        assert_eq!(parse_slash_command("plain prompt"), None);
+        assert_eq!(parse_slash_command("/HELP"), Some(SlashAction::Help));
+        assert_eq!(parse_slash_command("/resume"), Some(SlashAction::Sessions));
+        assert_eq!(
+            parse_slash_command("/compact"),
+            Some(SlashAction::Compact(None))
+        );
+        assert_eq!(
+            parse_slash_command("/COMPACT   keep API paths  "),
+            Some(SlashAction::Compact(Some("keep API paths".to_string())))
+        );
+        assert_eq!(
+            parse_slash_command("/provider openai_responses"),
+            Some(SlashAction::SwitchProvider {
+                provider: ProviderKind::OpenaiResponses,
+                model: None,
+            })
+        );
+        assert!(matches!(
+            parse_slash_command("/model"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /model")
+        ));
+        assert!(matches!(
+            parse_slash_command("/model a b"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /model")
+        ));
+        assert!(matches!(
+            parse_slash_command("/provider unknown_backend"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Unknown provider")
+        ));
+        assert!(matches!(
+            parse_slash_command("/provider unknown_backend gpt-5"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Unknown provider")
+        ));
+        assert!(matches!(
+            parse_slash_command("/provider"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /provider")
+        ));
+        assert!(matches!(
+            parse_slash_command("/provider anthropic m1 extra"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /provider")
+        ));
+        assert_eq!(
+            parse_slash_command("/effort high"),
+            Some(SlashAction::SwitchEffort(Some(ReasoningEffort::High)))
+        );
+        assert_eq!(
+            parse_slash_command("/effort off"),
+            Some(SlashAction::SwitchEffort(None))
+        );
+        assert!(matches!(
+            parse_slash_command("/effort"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /effort")
+        ));
+        assert!(matches!(
+            parse_slash_command("/effort turbo"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Unknown reasoning effort")
+        ));
+        assert_eq!(
+            parse_slash_command("/memory"),
+            Some(SlashAction::Memory(MemoryAction::List))
+        );
+        assert_eq!(
+            parse_slash_command("/memory add prefs always run clippy"),
+            Some(SlashAction::Memory(MemoryAction::Add {
+                name: "prefs".to_string(),
+                content: "always run clippy".to_string(),
+            }))
+        );
+        assert_eq!(
+            parse_slash_command("/memory show prefs"),
+            Some(SlashAction::Memory(MemoryAction::Show {
+                name: "prefs".to_string(),
+            }))
+        );
+        assert_eq!(
+            parse_slash_command("/memory delete prefs"),
+            Some(SlashAction::Memory(MemoryAction::Delete {
+                name: "prefs".to_string(),
+            }))
+        );
+        assert_eq!(
+            parse_slash_command("/memory clear"),
+            Some(SlashAction::Memory(MemoryAction::Clear))
+        );
+        assert!(matches!(
+            parse_slash_command("/memory add onlyname"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /memory add")
+        ));
+        assert_eq!(
+            parse_slash_command("/skills"),
+            Some(SlashAction::Skills(SkillsAction::List))
+        );
+        assert_eq!(
+            parse_slash_command("/skills show release"),
+            Some(SlashAction::Skills(SkillsAction::Show {
+                name: "release".to_string(),
+            }))
+        );
+        assert_eq!(
+            parse_slash_command("/skills release cut 0.2.0"),
+            Some(SlashAction::Skills(SkillsAction::Run {
+                name: "release".to_string(),
+                task: Some("cut 0.2.0".to_string()),
+            }))
+        );
+        assert!(matches!(
+            parse_slash_command("/skills show"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /skills show")
+        ));
+        assert!(matches!(
+            parse_slash_command("/unknown"),
+            Some(SlashAction::Invalid(msg)) if msg.contains("Unknown command `/unknown`")
+        ));
     }
 }

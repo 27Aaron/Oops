@@ -41,7 +41,7 @@ fn composer_handles_utf8_multiline_input_submit_and_ctrl_c_semantics() {
     }
     assert!(app.handle_key(key(KeyCode::Backspace)).is_empty());
     assert!(app.handle_key(key(KeyCode::Char('s'))).is_empty());
-    assert_eq!(app.composer.text(), "你好\nOops");
+    assert_eq!(app.composer().text(), "你好\nOops");
 
     let effects = app.handle_key(key(KeyCode::Enter));
     assert_eq!(
@@ -50,8 +50,8 @@ fn composer_handles_utf8_multiline_input_submit_and_ctrl_c_semantics() {
             prompt: "你好\nOops".to_string(),
         })]
     );
-    assert!(app.busy);
-    assert!(app.composer.text().is_empty());
+    assert!(app.is_busy());
+    assert!(app.composer().text().is_empty());
 
     assert_eq!(
         app.handle_key(ctrl('c')),
@@ -63,7 +63,7 @@ fn composer_handles_utf8_multiline_input_submit_and_ctrl_c_semantics() {
         kind: oops_proto::TurnFailureKind::Cancelled,
         reason: "turn cancelled".to_string(),
     });
-    assert!(!app.busy);
+    assert!(!app.is_busy());
     assert_eq!(app.handle_key(ctrl('c')), vec![AppEffect::Quit]);
 }
 
@@ -104,7 +104,7 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
     });
 
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Tool {
             status: ToolStatus::Succeeded,
             expanded: false,
@@ -113,12 +113,12 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
     ));
     app.handle_key(ctrl('t'));
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Tool { expanded: true, .. })
     ));
     app.handle_key(ctrl('t'));
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Tool {
             expanded: false,
             ..
@@ -135,13 +135,13 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
             command: None,
         },
     });
-    assert!(app.modals.is_approval());
+    assert!(app.modals().is_approval());
 
     app.apply_agent_event(Event::CommandRejected {
         reason: "another turn is already in progress".to_string(),
     });
-    assert!(app.busy);
-    assert!(app.modals.is_approval());
+    assert!(app.is_busy());
+    assert!(app.modals().is_approval());
 
     let effects = app.handle_key(key(KeyCode::Char('s')));
     assert_eq!(
@@ -152,7 +152,7 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
             feedback: None,
         })]
     );
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
 
     let fb_id = ToolCallId::parse("call-fb").expect("id");
     app.apply_agent_event(Event::ApprovalRequested {
@@ -166,10 +166,10 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
         },
     });
     assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
-    assert!(app.modals.active_feedback_text().is_some());
+    assert!(app.modals().active_feedback_text().is_some());
     app.handle_paste("use cargo test\ninstead");
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
-    assert!(app.modals.active_feedback_text().is_none());
+    assert!(app.modals().active_feedback_text().is_none());
     assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
     let fb_effects = app.handle_key(key(KeyCode::Enter));
     assert_eq!(
@@ -180,13 +180,13 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
             feedback: Some("use cargo test instead".to_string()),
         })]
     );
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
 
     app.apply_agent_event(Event::TurnCompleted {
         turn_id,
         auto_compacting: false,
     });
-    assert!(!app.busy);
+    assert!(!app.is_busy());
 }
 
 #[test]
@@ -213,8 +213,7 @@ fn renders_cleanly_on_standard_and_narrow_terminals_including_approval_modal() {
             },
         ],
     });
-    app.transcript
-        .push(TranscriptItem::User("hello".to_string()));
+    let _ = app.dispatch_prompt("hello".to_string());
     app.apply_agent_event(Event::TextDelta {
         turn_id: turn_id.clone(),
         delta: "Streaming reply".to_string(),
@@ -313,13 +312,13 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
     let mut app = sample_app();
 
     app.handle_paste("hello\r\n");
-    assert_eq!(app.composer.text(), "hello\n");
-    let layout = ui::layout_composer(app.composer.text(), app.composer.cursor_byte(), 20);
+    assert_eq!(app.composer().text(), "hello\n");
+    let layout = ui::layout_composer(app.composer().text(), app.composer().cursor_byte(), 20);
     assert_eq!(layout.lines.len(), 2);
     assert_eq!((layout.cursor_row, layout.cursor_col), (1, 0));
 
     app.handle_paste("line2\nline3\nline4\nline5\nLAST_COMPOSER_LINE");
-    assert!(!app.busy);
+    assert!(!app.is_busy());
     let mut term = Terminal::new(TestBackend::new(60, 20)).expect("terminal");
     term.draw(|frame| ui::render(frame, &mut app))
         .expect("draw scrolled composer");
@@ -348,7 +347,7 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
     for _ in 0..10 {
         app.handle_key(key(KeyCode::PageDown));
     }
-    let (scroll, max_scroll) = app.modals.scroll_state().expect("modal open");
+    let (scroll, max_scroll) = app.modals().scroll_state().expect("modal open");
     assert_eq!(scroll, max_scroll);
 
     app.handle_key(key(KeyCode::Char('d')));
@@ -360,7 +359,7 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
         output: "user denied edit src/important.rs".to_string(),
     });
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Tool { summary, .. }) if summary == "edit src/important.rs"
     ));
 
@@ -384,7 +383,7 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
         turn_id: retry_turn,
         delta: "ok".to_string(),
     });
-    assert_eq!(app.retry_status, None);
+    assert_eq!(app.retry_status(), None);
 }
 
 #[test]
@@ -500,9 +499,9 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
 
     app.handle_paste("/help");
     assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
-    assert!(!app.busy);
+    assert!(!app.is_busy());
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Notice(msg)) if msg.contains("/sessions") && msg.contains("/clear")
     ));
 
@@ -528,10 +527,10 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
         model: "claude-sonnet-4".to_string(),
         reasoning_effort: Some(oops_proto::ReasoningEffort::High),
     });
-    assert_eq!(app.provider_label, "anthropic");
-    assert_eq!(app.model, "claude-sonnet-4");
+    assert_eq!(app.provider().as_str(), "anthropic");
+    assert_eq!(app.model(), "claude-sonnet-4");
     assert_eq!(
-        app.reasoning_effort,
+        app.reasoning_effort(),
         Some(oops_proto::ReasoningEffort::High)
     );
 
@@ -580,7 +579,7 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
         },
     ]);
     assert_eq!(
-        app.modals.active_kind(),
+        app.modals().active_kind(),
         Some(crate::tui::modals::ModalKind::Sessions)
     );
 
@@ -596,7 +595,7 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
         app.handle_key(key(KeyCode::Enter)),
         vec![AppEffect::SwitchSession(s2)]
     );
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
 }
 
 #[test]
@@ -629,7 +628,7 @@ fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_h
             focus: Some("keep API paths".to_string()),
         })]
     );
-    assert!(app.busy);
+    assert!(app.is_busy());
 
     assert_eq!(
         app.handle_key(ctrl('c')),
@@ -639,7 +638,7 @@ fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_h
     app.apply_agent_event(Event::ContextCompacted {
         summary: "Fresh compacted summary".to_string(),
     });
-    assert!(!app.busy);
+    assert!(!app.is_busy());
 
     let mut term = Terminal::new(TestBackend::new(90, 20)).expect("term");
     term.draw(|frame| ui::render(frame, &mut app))
@@ -675,52 +674,51 @@ fn multiline_cursor_navigation_draft_preserving_history_and_alt_scrolling() {
     });
 
     app.handle_paste("你好世界\nabcd");
-    assert_eq!(app.composer.text(), "你好世界\nabcd");
-    assert_eq!(app.composer.cursor_byte(), "你好世界\nabcd".len());
+    assert_eq!(app.composer().text(), "你好世界\nabcd");
+    assert_eq!(app.composer().cursor_byte(), "你好世界\nabcd".len());
 
     app.handle_key(key(KeyCode::Up));
-    assert_eq!(app.composer.text(), "你好世界\nabcd");
-    assert_eq!(app.composer.cursor_byte(), "你好世界".len());
+    assert_eq!(app.composer().text(), "你好世界\nabcd");
+    assert_eq!(app.composer().cursor_byte(), "你好世界".len());
 
     app.handle_key(key(KeyCode::Up));
-    assert_eq!(app.composer.text(), "second row1\nsecond row2");
+    assert_eq!(app.composer().text(), "second row1\nsecond row2");
 
     app.handle_key(key(KeyCode::Up));
-    assert_eq!(app.composer.text(), "first prompt");
+    assert_eq!(app.composer().text(), "first prompt");
 
     app.handle_key(key(KeyCode::Down));
-    assert_eq!(app.composer.text(), "second row1\nsecond row2");
+    assert_eq!(app.composer().text(), "second row1\nsecond row2");
     app.handle_key(key(KeyCode::Down));
-    assert_eq!(app.composer.text(), "你好世界\nabcd");
+    assert_eq!(app.composer().text(), "你好世界\nabcd");
 
     for i in 0..30 {
-        app.transcript
-            .push(TranscriptItem::Assistant(format!("transcript line {i}")));
+        app.push_notice(format!("transcript line {i}"));
     }
     let mut term = Terminal::new(TestBackend::new(60, 14)).expect("term");
     term.draw(|frame| ui::render(frame, &mut app))
         .expect("initial draw");
-    let bottom_scroll = app.scroll_offset;
+    let bottom_scroll = app.scroll_offset();
     assert!(bottom_scroll > 5);
 
     app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-    assert_eq!(app.scroll_offset, bottom_scroll - 1);
-    assert!(!app.follow_tail);
+    assert_eq!(app.scroll_offset(), bottom_scroll - 1);
+    assert!(!app.is_following_tail());
 
-    let expected_page = app.page_scroll_step();
+    let expected_page = app.page_scroll_step_for_test();
     assert!((1..10).contains(&expected_page));
     app.handle_key(key(KeyCode::PageUp));
     assert_eq!(
-        app.scroll_offset,
+        app.scroll_offset(),
         bottom_scroll.saturating_sub(1 + expected_page)
     );
 
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
     assert_eq!(
-        app.scroll_offset,
+        app.scroll_offset(),
         bottom_scroll.saturating_sub(expected_page)
     );
-    assert_eq!(app.composer.text(), "你好世界\nabcd");
+    assert_eq!(app.composer().text(), "你好世界\nabcd");
 }
 
 #[test]
@@ -733,10 +731,10 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
     ]);
 
     app.handle_paste("email dev@example.com ");
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion_popup().is_none());
 
     app.handle_paste("@main");
-    let popup = app.completion_popup.as_ref().expect("popup open");
+    let popup = app.completion_popup().expect("popup open");
     assert_eq!(
         popup.selected_item().map(|i| i.label.as_str()),
         Some("@crates/oops/src/main.rs")
@@ -749,30 +747,27 @@ fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
     assert!(screen.contains("@crates/oops/src/main.rs"));
 
     assert!(app.handle_key(key(KeyCode::Tab)).is_empty());
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion_popup().is_none());
     assert_eq!(
-        app.composer.text(),
+        app.composer().text(),
         "email dev@example.com @crates/oops/src/main.rs "
     );
 
     app.handle_paste("@crates");
-    let popup = app
-        .completion_popup
-        .as_ref()
-        .expect("popup open for crates");
+    let popup = app.completion_popup().expect("popup open for crates");
     assert_eq!(popup.items.len(), 2);
     let second = popup.items[1].label.clone();
     assert!(app.handle_key(key(KeyCode::Down)).is_empty());
     assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
-    assert!(!app.busy);
-    assert!(app.completion_popup.is_none());
-    assert!(app.composer.text().ends_with(&format!("{second} ")));
+    assert!(!app.is_busy());
+    assert!(app.completion_popup().is_none());
+    assert!(app.composer().text().ends_with(&format!("{second} ")));
 
     app.handle_paste("@Cargo");
-    assert!(app.completion_popup.is_some());
+    assert!(app.completion_popup().is_some());
     assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
-    assert!(app.completion_popup.is_none());
-    assert!(app.composer.text().ends_with("@Cargo"));
+    assert!(app.completion_popup().is_none());
+    assert!(app.composer().text().ends_with("@Cargo"));
 }
 
 #[test]
@@ -833,7 +828,7 @@ fn rewind_and_plan_modals_sanitize_scroll_show_footer_hints_and_hide_composer_cu
     );
 
     // PlanApprovalModal must also hide composer cursor and show plan footer hints.
-    app.modals.open_plan("## Plan\n1. Step one".to_string());
+    app.open_plan_modal("## Plan\n1. Step one".to_string());
     term.set_cursor_position(Position::new(0, 0))
         .expect("reset cursor");
     term.draw(|frame| ui::render(frame, &mut app))
@@ -850,7 +845,7 @@ fn rewind_and_plan_modals_sanitize_scroll_show_footer_hints_and_hide_composer_cu
     );
 
     // Closing modals restores composer cursor placement (proving the cursor check above is non-trivial).
-    app.modals.clear();
+    app.clear_modals();
     term.draw(|frame| ui::render(frame, &mut app))
         .expect("draw idle");
     assert_ne!(

@@ -114,7 +114,7 @@ async fn switch_session_failure_preserves_live_session_and_records_error() {
     assert_eq!(session.session_id(), &original_id);
     assert_eq!(config.resume_session, None);
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Error(msg)) if msg.contains("failed to switch to session missing-session")
     ));
 
@@ -166,7 +166,7 @@ async fn clear_session_failure_preserves_live_session_and_records_error() {
 
     assert_eq!(session.session_id(), &original_id);
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Error(msg)) if msg.contains("failed to start new session")
     ));
     session
@@ -204,7 +204,7 @@ async fn clear_and_switch_session_replace_session_cleanly_on_success() {
     assert_ne!(id1, id2);
     assert_eq!(config.resume_session, None);
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Notice(msg)) if msg.contains("Started a fresh session")
     ));
 
@@ -214,7 +214,7 @@ async fn clear_and_switch_session_replace_session_cleanly_on_success() {
         .expect("same-session switch is a no-op");
     assert_eq!(session.session_id(), &id2);
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Notice(msg)) if msg.contains("Already viewing session")
     ));
 
@@ -244,10 +244,10 @@ async fn clear_and_switch_session_replace_session_cleanly_on_success() {
     .expect("injected start error stays inside TUI");
     assert_eq!(session.session_id(), &before);
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Error(msg)) if msg.contains("simulated failure")
     ));
-    assert_eq!(app.provider_label, "openai_chat");
+    assert_eq!(app.provider().as_str(), "openai_chat");
     assert_eq!(config.config.provider, ProviderKind::OpenaiChat);
 
     session.shutdown().await.expect("shutdown final session");
@@ -286,14 +286,17 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
                 effects.is_empty(),
                 "modified key {modifiers:?}+{ch} must not resolve approval"
             );
-            assert!(app.modals.is_approval(), "approval modal must remain open");
-            assert!(app.modals.active_feedback_text().is_none());
+            assert!(
+                app.modals().is_approval(),
+                "approval modal must remain open"
+            );
+            assert!(app.modals().active_feedback_text().is_none());
         }
         assert!(
             app.handle_key(KeyEvent::new(KeyCode::Esc, modifiers))
                 .is_empty()
         );
-        assert!(app.modals.is_approval());
+        assert!(app.modals().is_approval());
     }
 
     // Shift+A (uppercase) still resolves AllowOnce.
@@ -306,7 +309,7 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
             feedback: None,
         })]
     );
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
 
     // Plain 's' still resolves AllowSession.
     let call_id_2 = ToolCallId::parse("call-mod-2").expect("call id 2");
@@ -329,7 +332,7 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
             feedback: None,
         })]
     );
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
 }
 
 struct CancelObservingProvider {
@@ -526,13 +529,13 @@ fn bracketed_paste_is_ignored_while_sessions_modal_is_open() {
         first_prompt: Some("hello".to_string()),
     }]);
     assert_eq!(
-        app.modals.active_kind(),
+        app.modals().active_kind(),
         Some(crate::tui::modals::ModalKind::Sessions)
     );
 
     app.handle_paste("@Cargo.toml leaked paste");
-    assert!(app.composer.text().is_empty());
-    assert!(app.completion_popup.is_none());
+    assert!(app.composer().text().is_empty());
+    assert!(app.completion_popup().is_none());
 }
 
 #[test]
@@ -559,7 +562,7 @@ fn context_compacted_clears_stale_step_usage_from_status_bar() {
     app.apply_agent_event(Event::ContextCompacted {
         summary: "compacted summary".to_string(),
     });
-    assert!(app.latest_step_usage.is_none());
+    assert!(app.latest_step_usage().is_none());
     let after = render_to_string(&mut app, 100, 12);
     assert!(
         !after.contains("ctx 120.5k"),
@@ -582,8 +585,7 @@ fn mention_popup_scans_backward_for_active_boundary_at_in_same_token() {
 
     app.handle_paste("(@Cargo.toml,@main");
     let popup = app
-        .completion_popup
-        .as_ref()
+        .completion_popup()
         .expect("second @ after comma opens popup");
     assert_eq!(popup.query, "main");
     assert_eq!(
@@ -596,16 +598,15 @@ fn mention_popup_scans_backward_for_active_boundary_at_in_same_token() {
             .is_empty()
     );
     assert_eq!(
-        app.composer.text(),
+        app.composer().text(),
         "(@Cargo.toml,@crates/oops/src/main.rs "
     );
 
     // Email address followed by comma and boundary @ also triggers completion.
-    app.composer.take_prompt();
+    app.clear_composer();
     app.handle_paste("dev@example.com,(@Cargo");
     let popup = app
-        .completion_popup
-        .as_ref()
+        .completion_popup()
         .expect("boundary @ after email in same token opens popup");
     assert_eq!(popup.query, "Cargo");
     assert_eq!(
@@ -614,9 +615,9 @@ fn mention_popup_scans_backward_for_active_boundary_at_in_same_token() {
     );
 
     // Non-boundary @ nearest cursor (email after a valid @) does not open popup.
-    app.composer.take_prompt();
+    app.clear_composer();
     app.handle_paste("(@Cargo.toml,dev@example");
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion_popup().is_none());
 }
 
 #[test]
@@ -669,7 +670,7 @@ fn footer_shows_sessions_modal_hints_when_sessions_modal_is_open() {
     );
     app.set_workspace_files(vec!["Cargo.toml".to_string()]);
     app.handle_paste("@Cargo");
-    assert!(app.completion_popup.is_some());
+    assert!(app.completion_popup().is_some());
 
     app.open_sessions_modal(vec![oops_agent::SessionSummary {
         session_id: SessionId::parse("sess-footer").expect("id"),
@@ -762,7 +763,7 @@ fn bash_approval_modal_renders_full_multiline_command_wraps_scrolls_and_sanitize
     assert!(top.contains("LINE_01_START"), "top missing:\n{top}");
     assert!(top.contains("↑/↓"), "scroll range hint missing:\n{top}");
     assert!(!top.contains("LINE_25_SCROLL_TAIL_MARKER"));
-    assert!(app.modals.scroll_state().expect("modal").1 > 0);
+    assert!(app.modals().scroll_state().expect("modal").1 > 0);
 
     app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     let bottom = render_to_string(&mut app, 64, 14);
@@ -814,17 +815,17 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
     app.apply_agent_event(Event::TurnStarted {
         turn_id: turn_id.clone(),
     });
-    assert!(app.busy);
-    assert!(!app.compacting);
+    assert!(app.is_busy());
+    assert!(!app.is_compacting());
 
     // Even before ContextCompactionStarted arrives, TurnCompleted { auto_compacting: true } keeps busy=true.
     app.apply_agent_event(Event::TurnCompleted {
         turn_id,
         auto_compacting: true,
     });
-    assert!(app.active_turn_id.is_none());
-    assert!(app.busy);
-    assert!(app.compacting);
+    assert!(app.active_turn_id().is_none());
+    assert!(app.is_busy());
+    assert!(app.is_compacting());
 
     let rendered = render_to_string(&mut app, 90, 12);
     assert!(
@@ -838,15 +839,15 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
 
     // Pressing Enter while auto-compacting queues the prompt instead of stranding it in the transcript or sending SubmitPrompt.
     app.handle_paste("next prompt while compacting");
-    let transcript_len_before = app.transcript.len();
+    let transcript_len_before = app.transcript().len();
     assert!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .is_empty()
     );
-    assert_eq!(app.transcript.len(), transcript_len_before);
-    assert!(app.composer.is_empty());
+    assert_eq!(app.transcript().len(), transcript_len_before);
+    assert!(app.composer().is_empty());
     assert_eq!(
-        app.queued_prompts.front().map(String::as_str),
+        app.queued_prompts().front().map(String::as_str),
         Some("next prompt while compacting")
     );
 
@@ -856,23 +857,23 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         vec![AppEffect::SendCommand(Command::CancelTurn)]
     );
-    assert!(app.queue_paused);
+    assert!(app.is_queue_paused());
 
     // A stray CommandRejected while compacting does not prematurely clear busy/compacting.
     app.apply_agent_event(Event::CommandRejected {
         reason: "context compaction is already in progress".to_string(),
     });
-    assert!(app.busy && app.compacting);
+    assert!(app.is_busy() && app.is_compacting());
 
     // ContextCompactionFailed clears busy/compacting, keeps the queue paused, and displays the error.
     app.apply_agent_event(Event::ContextCompactionFailed {
         reason: "context compaction cancelled".to_string(),
         auto: true,
     });
-    assert!(!app.busy && !app.compacting);
+    assert!(!app.is_busy() && !app.is_compacting());
     assert!(app.take_queued_dispatch_effects().is_empty());
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Error(msg)) if msg.contains("context compaction cancelled")
     ));
 
@@ -881,12 +882,12 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .is_empty()
     );
-    assert_eq!(app.composer.text(), "next prompt while compacting");
+    assert_eq!(app.composer().text(), "next prompt while compacting");
     assert!(
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
             .is_empty()
     );
-    assert!(app.composer.is_empty());
+    assert!(app.composer().is_empty());
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         vec![AppEffect::Quit]
@@ -901,7 +902,7 @@ fn status_bar_shows_mode_context_pct_cost_and_shift_tab_cycles_permission_mode()
         Path::new("/tmp/my-repo"),
         false,
     );
-    app.auto_compact_tokens = Some(100_000);
+    app.set_auto_compact_tokens(Some(100_000));
 
     // Shift+Tab cycles default -> accept-edits -> plan -> default.
     let eff1 = app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));

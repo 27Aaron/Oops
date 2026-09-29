@@ -1,8 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{PermissionMode, ProviderKind, ReasoningEffort};
 
+use crate::tui::app::slash::{SLASH_COMMANDS, SlashArgMode, SlashCommandSpec, find_command_spec};
 use crate::tui::composer::Composer;
-use crate::tui::slash::{SLASH_COMMANDS, SlashArgMode, SlashCommandSpec, find_command_spec};
 
 const MAX_COMPLETION_RESULTS: usize = 40;
 

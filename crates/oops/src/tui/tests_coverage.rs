@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::headless::{CtrlCListener, OutputFormat, run_headless_with_session};
 use crate::tui::app::{AppState, TranscriptItem};
-use crate::tui::slash::{SlashAction, parse_slash_command};
 use crate::tui::{run_with_cleanup, switch_session, sync_runtime_config};
 use crate::{SessionsCommand, run_sessions_command_in};
 
@@ -133,7 +132,7 @@ async fn switch_session_rejects_corrupted_journal_without_dropping_live_session(
         .expect("corrupted journal error stays in TUI");
     assert_eq!(session.session_id(), &live_id);
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Error(msg)) if msg.contains("corrupt-sess")
     ));
 
@@ -493,75 +492,6 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
 }
 
 #[test]
-fn slash_parser_covers_invalid_commands_aliases_and_case_insensitivity() {
-    assert_eq!(parse_slash_command("plain prompt"), None);
-    assert_eq!(parse_slash_command("/HELP"), Some(SlashAction::Help));
-    assert_eq!(parse_slash_command("/resume"), Some(SlashAction::Sessions));
-    assert_eq!(
-        parse_slash_command("/compact"),
-        Some(SlashAction::Compact(None))
-    );
-    assert_eq!(
-        parse_slash_command("/COMPACT   keep API paths  "),
-        Some(SlashAction::Compact(Some("keep API paths".to_string())))
-    );
-    assert_eq!(
-        parse_slash_command("/provider openai_responses"),
-        Some(SlashAction::SwitchProvider {
-            provider: ProviderKind::OpenaiResponses,
-            model: None,
-        })
-    );
-
-    assert!(matches!(
-        parse_slash_command("/model"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /model")
-    ));
-    assert!(matches!(
-        parse_slash_command("/model a b"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /model")
-    ));
-    assert!(matches!(
-        parse_slash_command("/provider unknown_backend"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Unknown provider")
-    ));
-    assert!(matches!(
-        parse_slash_command("/provider unknown_backend gpt-5"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Unknown provider")
-    ));
-    assert!(matches!(
-        parse_slash_command("/provider"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /provider")
-    ));
-    assert!(matches!(
-        parse_slash_command("/provider anthropic m1 extra"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /provider")
-    ));
-    assert_eq!(
-        parse_slash_command("/effort high"),
-        Some(SlashAction::SwitchEffort(Some(
-            oops_proto::ReasoningEffort::High
-        )))
-    );
-    assert_eq!(
-        parse_slash_command("/effort off"),
-        Some(SlashAction::SwitchEffort(None))
-    );
-    assert!(matches!(
-        parse_slash_command("/effort"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /effort")
-    ));
-    assert!(matches!(
-        parse_slash_command("/effort turbo"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Unknown reasoning effort")
-    ));
-    assert!(matches!(
-        parse_slash_command("/unknown"),
-        Some(SlashAction::Invalid(msg)) if msg.contains("Unknown command `/unknown`")
-    ));
-}
-
-#[test]
 fn tool_output_delta_rolling_tail_evicts_multibyte_utf8_cleanly() {
     let mut app = AppState::new(
         ProviderKind::OpenaiChat,
@@ -594,7 +524,7 @@ fn tool_output_delta_rolling_tail_evicts_multibyte_utf8_cleanly() {
         delta: "FINAL_UTF8_TAIL_🚀".to_string(),
     });
 
-    match app.transcript.last() {
+    match app.transcript().last() {
         Some(TranscriptItem::Tool { output, .. }) => {
             assert!(output.len() <= 64 * 1024);
             assert!(output.len() > 60 * 1024);
@@ -626,9 +556,9 @@ fn tui_initial_prompt_submits_raw_text_and_seeds_history() {
             prompt: "/etc/hosts check".to_string(),
         })
     );
-    assert!(app.busy);
+    assert!(app.is_busy());
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::User(p)) if p == "/etc/hosts check"
     ));
     assert_eq!(app.submit_initial_prompt("second".to_string()), None);
@@ -645,20 +575,23 @@ fn m1_slash_commands_cover_mode_permissions_exit_status_sources_and_typo_suggest
         Path::new("/tmp/oops-m1-slash"),
         false,
     );
-    app.config_sources = vec![
+    app.set_config_sources(vec![
         "/home/user/.oops/config.toml".to_string(),
         "/tmp/oops-m1-slash/.oops/config.toml".to_string(),
-    ];
-    app.loaded_instructions = vec!["/tmp/oops-m1-slash/AGENTS.md".to_string()];
-    app.permission_rules
-        .allow
-        .push("bash(git status)".to_string());
-    app.permission_rules.deny.push("bash(rm -rf *)".to_string());
+    ]);
+    app.set_loaded_instructions(vec!["/tmp/oops-m1-slash/AGENTS.md".to_string()]);
+    app.apply_agent_event(Event::PermissionRulesUpdated {
+        rules: oops_proto::PermissionRules {
+            allow: vec!["bash(git status)".to_string()],
+            ask: Vec::new(),
+            deny: vec!["bash(rm -rf *)".to_string()],
+        },
+    });
 
     // `/status` includes active config files and loaded AGENTS.md paths.
     let effects = app.dispatch_prompt("/status".to_string());
     assert!(effects.is_empty());
-    let Some(TranscriptItem::Notice(status)) = app.transcript.last() else {
+    let Some(TranscriptItem::Notice(status)) = app.transcript().last() else {
         panic!("expected status notice");
     };
     assert!(status.contains("Config Files     :"));
@@ -676,7 +609,7 @@ fn m1_slash_commands_cover_mode_permissions_exit_status_sources_and_typo_suggest
 
     // `/permissions` displays active rules; `/permissions deny ...` emits persist effect.
     assert!(app.dispatch_prompt("/permissions".to_string()).is_empty());
-    let Some(TranscriptItem::Notice(perms)) = app.transcript.last() else {
+    let Some(TranscriptItem::Notice(perms)) = app.transcript().last() else {
         panic!("expected permissions notice");
     };
     assert!(perms.contains("bash(git status)"));
@@ -699,9 +632,9 @@ fn m1_slash_commands_cover_mode_permissions_exit_status_sources_and_typo_suggest
     // Unknown `/statu` suggests `/status` and does NOT dispatch a prompt to the LLM.
     let bad_effects = app.dispatch_prompt("/statu".to_string());
     assert!(bad_effects.is_empty());
-    assert!(!app.busy);
+    assert!(!app.is_busy());
     assert!(matches!(
-        app.transcript.last(),
+        app.transcript().last(),
         Some(TranscriptItem::Error(msg)) if msg.contains("Did you mean `/status`")
     ));
 }
@@ -748,13 +681,13 @@ fn plan_command_and_plan_approval_modal_approve_and_revise_flows() {
         auto_compacting: false,
     });
     assert_eq!(
-        app.modals.active_kind(),
+        app.modals().active_kind(),
         Some(crate::tui::modals::ModalKind::PlanApproval)
     );
 
     // `[e]` approves and switches to accept-edits, dispatching execution prompt.
     let exec_effects = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
     assert_eq!(exec_effects.len(), 2);
     assert_eq!(
         exec_effects[0],
@@ -768,8 +701,13 @@ fn plan_command_and_plan_approval_modal_approve_and_revise_flows() {
     ));
 
     // Revise flow: pressing `r`, typing feedback, and pressing Enter stays in plan mode.
-    app.permission_mode = PermissionMode::Plan;
-    app.busy = false;
+    app.apply_agent_event(Event::TurnCompleted {
+        turn_id: TurnId::parse("turn-plan-1").unwrap(),
+        auto_compacting: false,
+    });
+    app.apply_agent_event(Event::PermissionModeUpdated {
+        mode: PermissionMode::Plan,
+    });
     let turn2 = TurnId::parse("turn-plan-2").unwrap();
     app.apply_agent_event(Event::TurnStarted {
         turn_id: turn2.clone(),
@@ -783,7 +721,7 @@ fn plan_command_and_plan_approval_modal_approve_and_revise_flows() {
         auto_compacting: false,
     });
     assert_eq!(
-        app.modals.active_kind(),
+        app.modals().active_kind(),
         Some(crate::tui::modals::ModalKind::PlanApproval)
     );
     assert!(
@@ -792,7 +730,7 @@ fn plan_command_and_plan_approval_modal_approve_and_revise_flows() {
     );
     app.handle_paste("add unit tests");
     let revise_effects = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(!app.modals.is_open());
+    assert!(!app.modals().is_open());
     assert_eq!(
         revise_effects,
         vec![AppEffect::SendCommand(Command::SubmitPrompt {
@@ -871,14 +809,14 @@ fn custom_slash_command_expands_arguments_completes_and_shows_source_in_help() {
 
     // Typing `/rev` surfaces `/review` in slash completion with `[project]` badge.
     app.handle_paste("/rev");
-    let popup = app.completion_popup.as_ref().expect("completion popup");
+    let popup = app.completion_popup().expect("completion popup");
     assert!(popup.items.iter().any(|i| i.label.starts_with("/review")
         && i.detail.as_deref().is_some_and(|d| d.contains("[project]"))));
-    app.composer.clear();
+    app.clear_composer();
 
     // `/help` lists custom command with source badge.
     assert!(app.dispatch_prompt("/help".to_string()).is_empty());
-    let Some(TranscriptItem::Notice(help)) = app.transcript.last() else {
+    let Some(TranscriptItem::Notice(help)) = app.transcript().last() else {
         panic!("expected help notice");
     };
     assert!(help.contains("Custom commands:"));
@@ -913,10 +851,10 @@ fn resumed_session_usage_populates_status_and_cost_before_and_after_new_turns() 
             cache_write_tokens: 200,
         },
     });
-    assert_eq!(app.session_usage.input_tokens, 2_000);
+    assert_eq!(app.session_usage().input_tokens, 2_000);
 
     assert!(app.dispatch_prompt("/cost".to_string()).is_empty());
-    let Some(TranscriptItem::Notice(cost_before)) = app.transcript.last() else {
+    let Some(TranscriptItem::Notice(cost_before)) = app.transcript().last() else {
         panic!("expected cost notice");
     };
     assert!(
@@ -942,7 +880,7 @@ fn resumed_session_usage_populates_status_and_cost_before_and_after_new_turns() 
         },
     });
     assert!(app.dispatch_prompt("/cost".to_string()).is_empty());
-    let Some(TranscriptItem::Notice(cost_after)) = app.transcript.last() else {
+    let Some(TranscriptItem::Notice(cost_after)) = app.transcript().last() else {
         panic!("expected cost notice");
     };
     assert!(
