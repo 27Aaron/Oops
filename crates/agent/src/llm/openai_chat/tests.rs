@@ -194,33 +194,6 @@ async fn handles_explicit_null_fields_omitted_index_and_repeated_tool_metadata()
 }
 
 #[tokio::test]
-async fn rejects_http_error_without_leaking_api_key() {
-    let raw_key = "sk-never-leak-this-secret-key";
-    let resp = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"invalid auth\"}}".to_vec();
-    let (endpoint, _, server) = spawn_single_response_server(vec![resp], false, None).await;
-
-    let provider = OpenAiChatProvider::with_timeout(
-        endpoint,
-        Some(SecretString::new(raw_key).expect("secret")),
-        Duration::from_secs(5),
-        64 * 1024,
-    )
-    .expect("build provider");
-
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-
-    let msg = err.to_string();
-    assert!(msg.contains("401"));
-    assert!(msg.contains("invalid auth"));
-    assert!(!msg.contains(raw_key));
-    server.await.expect("server join");
-}
-
-#[tokio::test]
 async fn fails_on_malformed_sse_json_payload() {
     let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {bad-json\n\n".to_vec();
     let (endpoint, _, server) = spawn_single_response_server(vec![resp], false, None).await;
@@ -258,77 +231,6 @@ async fn fails_on_unexpected_eof_before_done_marker() {
         Some(ProviderEvent::TextDelta("cut".to_string()))
     );
     server.await.expect("server join");
-}
-
-#[tokio::test]
-async fn enforces_max_response_bytes_limit() {
-    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"12345678901234567890\"}}]}\n\ndata: [DONE]\n\n".to_vec();
-    let (endpoint, _, server) = spawn_single_response_server(vec![resp], false, None).await;
-
-    let provider = OpenAiChatProvider::with_timeout(endpoint, None, Duration::from_secs(5), 32)
-        .expect("build provider");
-
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("maximum size limit"));
-    server.await.expect("server join");
-}
-
-#[tokio::test]
-async fn enforces_timeout_and_mid_stream_cancellation() {
-    let release_timeout = Arc::new(Notify::new());
-    let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
-    let (endpoint, _, server_timeout) = spawn_single_response_server(
-        vec![header.clone()],
-        true,
-        Some(Arc::clone(&release_timeout)),
-    )
-    .await;
-
-    let provider =
-        OpenAiChatProvider::with_timeout(endpoint, None, Duration::from_millis(80), 64 * 1024)
-            .expect("build provider");
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("timed out"));
-    release_timeout.notify_one();
-    server_timeout.await.expect("server join");
-
-    let release_cancel = Arc::new(Notify::new());
-    let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_vec();
-    let (endpoint, _, server_cancel) =
-        spawn_single_response_server(vec![header, first], true, Some(Arc::clone(&release_cancel)))
-            .await;
-
-    let provider =
-        OpenAiChatProvider::with_timeout(endpoint, None, Duration::from_secs(10), 64 * 1024)
-            .expect("build provider");
-    let (tx, mut rx) = mpsc::channel(4);
-    let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
-
-    let stream_task = tokio::spawn(async move {
-        provider
-            .stream_completion(sample_request(), tx, cancel_clone)
-            .await
-    });
-
-    assert_eq!(
-        rx.recv().await,
-        Some(ProviderEvent::TextDelta("hi".to_string()))
-    );
-    cancel.cancel();
-
-    let err = stream_task.await.expect("join").unwrap_err();
-    assert!(err.to_string().contains("cancelled"));
-    release_cancel.notify_one();
-    server_cancel.await.expect("server join");
 }
 
 #[tokio::test]

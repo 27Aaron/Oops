@@ -1,8 +1,6 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use oops_proto::{SecretString, ToolCallId};
-use tokio::sync::Notify;
 
 use super::*;
 use crate::llm::ToolCallRequest;
@@ -195,7 +193,7 @@ async fn decodes_streamed_function_calls_in_output_index_order() {
 }
 
 #[tokio::test]
-async fn handles_response_failed_http_error_eof_size_cap_timeout_and_cancel() {
+async fn handles_response_failed_and_unexpected_eof() {
     let failed = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
         "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"rate limited\"}}}\n\n"
@@ -215,25 +213,6 @@ async fn handles_response_failed_http_error_eof_size_cap_timeout_and_cancel() {
     assert!(err.to_string().contains("rate limited"));
     srv.await.expect("join");
 
-    let secret = "sk-responses-never-leak";
-    let unauth = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"bad key\"}}".to_vec();
-    let (ep, _, srv) =
-        spawn_single_response_server("/v1/responses", vec![unauth], false, None).await;
-    let provider = OpenAiResponsesProvider::with_timeout(
-        ep,
-        Some(SecretString::new(secret).expect("secret")),
-        Duration::from_secs(5),
-        64 * 1024,
-    )
-    .expect("build");
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("401") && !err.to_string().contains(secret));
-    srv.await.expect("join");
-
     let eof = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n\n".to_vec();
     let (ep, _, srv) = spawn_single_response_server("/v1/responses", vec![eof], false, None).await;
     let provider =
@@ -244,70 +223,10 @@ async fn handles_response_failed_http_error_eof_size_cap_timeout_and_cancel() {
         .stream_completion(sample_request(), tx, CancellationToken::new())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("unexpected EOF"));
-    srv.await.expect("join");
-
-    let big = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"12345678901234567890\"}\n\n".to_vec();
-    let (ep, _, srv) = spawn_single_response_server("/v1/responses", vec![big], false, None).await;
-    let provider =
-        OpenAiResponsesProvider::with_timeout(ep, None, Duration::from_secs(5), 32).expect("build");
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("maximum size limit"));
-    srv.await.expect("join");
-
-    let release_timeout = Arc::new(Notify::new());
-    let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
-    let (ep, _, srv) = spawn_single_response_server(
-        "/v1/responses",
-        vec![header.clone()],
-        true,
-        Some(Arc::clone(&release_timeout)),
-    )
-    .await;
-    let provider =
-        OpenAiResponsesProvider::with_timeout(ep, None, Duration::from_millis(80), 64 * 1024)
-            .expect("build");
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("timed out"));
-    release_timeout.notify_one();
-    srv.await.expect("join");
-
-    let release_cancel = Arc::new(Notify::new());
-    let first = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n".to_vec();
-    let (ep, _, srv) = spawn_single_response_server(
-        "/v1/responses",
-        vec![header, first],
-        true,
-        Some(Arc::clone(&release_cancel)),
-    )
-    .await;
-    let provider =
-        OpenAiResponsesProvider::with_timeout(ep, None, Duration::from_secs(10), 64 * 1024)
-            .expect("build");
-    let (tx, mut rx) = mpsc::channel(4);
-    let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
-    let task = tokio::spawn(async move {
-        provider
-            .stream_completion(sample_request(), tx, cancel_clone)
-            .await
-    });
-    assert_eq!(
-        rx.recv().await,
-        Some(ProviderEvent::TextDelta("hi".to_string()))
+    assert!(
+        err.to_string()
+            .contains("unexpected EOF before response completion")
     );
-    cancel.cancel();
-    let err = task.await.expect("join").unwrap_err();
-    assert!(err.to_string().contains("cancelled"));
-    release_cancel.notify_one();
     srv.await.expect("join");
 }
 

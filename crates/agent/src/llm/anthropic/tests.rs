@@ -1,11 +1,6 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use oops_proto::{SecretString, ToolCallId};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
 use super::*;
 use crate::llm::ToolCallRequest;
@@ -283,7 +278,7 @@ async fn reassembles_fragmented_tool_use_input_json_deltas_in_block_index_order(
 }
 
 #[tokio::test]
-async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
+async fn handles_stream_error_and_unexpected_eof() {
     let sse_err = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
         "event: error\n",
@@ -303,25 +298,6 @@ async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
     assert!(err.to_string().contains("overloaded"));
     srv.await.expect("join");
 
-    let secret = "sk-ant-never-leak-key";
-    let unauth = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"invalid x-api-key\"}}".to_vec();
-    let (ep, _, srv) =
-        spawn_single_response_server("/v1/messages", vec![unauth], false, None).await;
-    let provider = AnthropicProvider::with_timeout(
-        ep,
-        Some(SecretString::new(secret).expect("secret")),
-        Duration::from_secs(5),
-        64 * 1024,
-    )
-    .expect("build");
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("401") && !err.to_string().contains(secret));
-    srv.await.expect("join");
-
     let eof = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cut\"}}\n\n".to_vec();
     let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![eof], false, None).await;
     let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
@@ -331,68 +307,10 @@ async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
         .stream_completion(sample_request(), tx, CancellationToken::new())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("unexpected EOF"));
-    srv.await.expect("join");
-
-    let big = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"12345678901234567890\"}}\n\n".to_vec();
-    let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![big], false, None).await;
-    let provider =
-        AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 32).expect("build");
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("maximum size limit"));
-    srv.await.expect("join");
-
-    let release_timeout = Arc::new(Notify::new());
-    let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
-    let (ep, _, srv) = spawn_single_response_server(
-        "/v1/messages",
-        vec![header.clone()],
-        true,
-        Some(Arc::clone(&release_timeout)),
-    )
-    .await;
-    let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_millis(80), 64 * 1024)
-        .expect("build");
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("timed out"));
-    release_timeout.notify_one();
-    srv.await.expect("join");
-
-    let release_cancel = Arc::new(Notify::new());
-    let first = b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n".to_vec();
-    let (ep, _, srv) = spawn_single_response_server(
-        "/v1/messages",
-        vec![header, first],
-        true,
-        Some(Arc::clone(&release_cancel)),
-    )
-    .await;
-    let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_secs(10), 64 * 1024)
-        .expect("build");
-    let (tx, mut rx) = mpsc::channel(4);
-    let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
-    let task = tokio::spawn(async move {
-        provider
-            .stream_completion(sample_request(), tx, cancel_clone)
-            .await
-    });
-    assert_eq!(
-        rx.recv().await,
-        Some(ProviderEvent::TextDelta("hi".to_string()))
+    assert!(
+        err.to_string()
+            .contains("unexpected EOF before message_stop")
     );
-    cancel.cancel();
-    let err = task.await.expect("join").unwrap_err();
-    assert!(err.to_string().contains("cancelled"));
-    release_cancel.notify_one();
     srv.await.expect("join");
 }
 
@@ -814,62 +732,6 @@ async fn redacts_api_key_echoed_in_in_band_sse_error() {
     assert!(msg.contains("[REDACTED]"));
     assert!(!msg.contains(raw_key));
     srv.await.expect("join");
-}
-
-#[tokio::test]
-async fn does_not_follow_http_redirects_or_forward_api_key() {
-    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let target_addr = target_listener.local_addr().expect("target addr");
-    let target_hits = Arc::new(AtomicUsize::new(0));
-    let target_hits_clone = Arc::clone(&target_hits);
-    let stop_target = Arc::new(Notify::new());
-    let stop_target_clone = Arc::clone(&stop_target);
-
-    let target_server = tokio::spawn(async move {
-        tokio::select! {
-            () = stop_target_clone.notified() => {}
-            accepted = target_listener.accept() => {
-                if let Ok((mut socket, _)) = accepted {
-                    target_hits_clone.fetch_add(1, Ordering::SeqCst);
-                    let mut buf = [0u8; 4096];
-                    let _ = socket.read(&mut buf).await;
-                    let _ = socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
-                }
-            }
-        }
-    });
-
-    let redirect_resp = format!(
-        "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    )
-    .into_bytes();
-    let (ep, _, redirect_server) =
-        spawn_single_response_server("/v1/messages", vec![redirect_resp], false, None).await;
-
-    let raw_key = "sk-ant-redirect-secret";
-    let provider = AnthropicProvider::with_timeout(
-        ep,
-        Some(SecretString::new(raw_key).expect("secret")),
-        Duration::from_secs(5),
-        64 * 1024,
-    )
-    .expect("build");
-
-    let (tx, _rx) = mpsc::channel(4);
-    let err = provider
-        .stream_completion(sample_request(), tx, CancellationToken::new())
-        .await
-        .unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("302"), "expected 302 error, got: {msg}");
-    assert!(!msg.contains(raw_key));
-    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
-
-    stop_target.notify_one();
-    target_server.await.expect("join target");
-    redirect_server.await.expect("join redirect");
 }
 
 #[tokio::test]
