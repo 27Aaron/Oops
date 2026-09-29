@@ -1,3 +1,9 @@
+mod readline;
+
+pub(super) use readline::{LineInput, LineInputOutcome};
+
+use readline::{current_line_end, current_line_start, next_word_boundary, prev_word_boundary};
+
 const MAX_HISTORY_ENTRIES: usize = 200;
 pub(super) const LARGE_PASTE_LINE_THRESHOLD: usize = 10;
 pub(super) const LARGE_PASTE_BYTE_THRESHOLD: usize = 1024;
@@ -20,127 +26,6 @@ pub(super) enum ManualStashOutcome {
     Stashed,
     Restored,
     Empty,
-}
-
-/// Bounded single-line UTF-8 text input with cursor navigation and word/line editing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LineInput {
-    text: String,
-    cursor: usize,
-    max_bytes: usize,
-}
-
-impl LineInput {
-    #[must_use]
-    pub(super) fn new(max_bytes: usize) -> Self {
-        Self {
-            text: String::new(),
-            cursor: 0,
-            max_bytes,
-        }
-    }
-
-    #[must_use]
-    pub(super) fn text(&self) -> &str {
-        &self.text
-    }
-
-    #[must_use]
-    pub(super) fn cursor_byte(&self) -> usize {
-        self.cursor
-    }
-
-    pub(super) fn insert_char(&mut self, ch: char) {
-        if ch.is_control() || self.text.len() + ch.len_utf8() > self.max_bytes {
-            return;
-        }
-        self.text.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
-    }
-
-    pub(super) fn insert_sanitized_paste(&mut self, raw: &str) {
-        for ch in raw.chars() {
-            let mapped = match ch {
-                '\r' | '\n' | '\t' => ' ',
-                c if c.is_control() => continue,
-                c => c,
-            };
-            if self.text.len() + mapped.len_utf8() > self.max_bytes {
-                break;
-            }
-            self.text.insert(self.cursor, mapped);
-            self.cursor += mapped.len_utf8();
-        }
-    }
-
-    pub(super) fn move_left(&mut self) {
-        if let Some((prev, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.cursor = prev;
-        }
-    }
-
-    pub(super) fn move_right(&mut self) {
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
-            self.cursor += ch.len_utf8();
-        }
-    }
-
-    pub(super) fn move_word_left(&mut self) {
-        self.cursor = prev_word_boundary(&self.text, self.cursor);
-    }
-
-    pub(super) fn move_word_right(&mut self) {
-        self.cursor = next_word_boundary(&self.text, self.cursor);
-    }
-
-    pub(super) fn move_start(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub(super) fn move_end(&mut self) {
-        self.cursor = self.text.len();
-    }
-
-    pub(super) fn backspace(&mut self) {
-        if let Some((prev, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.text.drain(prev..self.cursor);
-            self.cursor = prev;
-        }
-    }
-
-    pub(super) fn delete(&mut self) {
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
-            self.text.drain(self.cursor..self.cursor + ch.len_utf8());
-        }
-    }
-
-    pub(super) fn delete_word_back(&mut self) {
-        let start = prev_word_boundary(&self.text, self.cursor);
-        if start < self.cursor {
-            self.text.drain(start..self.cursor);
-            self.cursor = start;
-        }
-    }
-
-    pub(super) fn delete_word_forward(&mut self) {
-        let end = next_word_boundary(&self.text, self.cursor);
-        if end > self.cursor {
-            self.text.drain(self.cursor..end);
-        }
-    }
-
-    pub(super) fn delete_to_start(&mut self) {
-        if self.cursor > 0 {
-            self.text.drain(..self.cursor);
-            self.cursor = 0;
-        }
-    }
-
-    pub(super) fn delete_to_end(&mut self) {
-        if self.cursor < self.text.len() {
-            self.text.truncate(self.cursor);
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -352,7 +237,7 @@ impl Composer {
         }
     }
 
-    pub(super) fn insert_newline(&mut self) {
+    fn insert_newline(&mut self) {
         self.insert_char('\n');
     }
 
@@ -368,7 +253,7 @@ impl Composer {
         true
     }
 
-    pub(super) fn backspace(&mut self) {
+    fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
         }
@@ -388,7 +273,7 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub(super) fn delete(&mut self) {
+    fn delete(&mut self) {
         if self.cursor >= self.text.len() {
             return;
         }
@@ -406,7 +291,7 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub(super) fn delete_word_back(&mut self) {
+    fn delete_word_back(&mut self) {
         if let Some((start, end)) = self.badge_ending_at(self.cursor) {
             self.detach_history();
             self.text.drain(start..end);
@@ -428,7 +313,7 @@ impl Composer {
         }
     }
 
-    pub(super) fn delete_word_forward(&mut self) {
+    fn delete_word_forward(&mut self) {
         if let Some((start, end)) = self.badge_starting_at(self.cursor) {
             self.detach_history();
             self.text.drain(start..end);
@@ -448,7 +333,7 @@ impl Composer {
         }
     }
 
-    pub(super) fn delete_to_line_start(&mut self) {
+    fn delete_to_line_start(&mut self) {
         if self.cursor == 0 {
             return;
         }
@@ -467,7 +352,7 @@ impl Composer {
         }
     }
 
-    pub(super) fn delete_to_line_end(&mut self) {
+    fn delete_to_line_end(&mut self) {
         if self.cursor >= self.text.len() {
             return;
         }
@@ -485,7 +370,7 @@ impl Composer {
         }
     }
 
-    pub(super) fn move_left(&mut self) {
+    fn move_left(&mut self) {
         if let Some((start, _)) = self.badge_ending_at(self.cursor) {
             self.cursor = start;
             self.preferred_col = None;
@@ -500,7 +385,7 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub(super) fn move_right(&mut self) {
+    fn move_right(&mut self) {
         if let Some((_, end)) = self.badge_starting_at(self.cursor) {
             self.cursor = end;
             self.preferred_col = None;
@@ -515,7 +400,7 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub(super) fn move_word_left(&mut self) {
+    fn move_word_left(&mut self) {
         if let Some((start, _)) = self.badge_ending_at(self.cursor) {
             self.cursor = start;
         } else {
@@ -527,7 +412,7 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub(super) fn move_word_right(&mut self) {
+    fn move_word_right(&mut self) {
         if let Some((_, end)) = self.badge_starting_at(self.cursor) {
             self.cursor = end;
         } else {
@@ -539,27 +424,27 @@ impl Composer {
         self.preferred_col = None;
     }
 
-    pub(super) fn move_line_start(&mut self) {
+    fn move_line_start(&mut self) {
         self.cursor = current_line_start(&self.text, self.cursor);
         self.preferred_col = None;
     }
 
-    pub(super) fn move_line_end(&mut self) {
+    fn move_line_end(&mut self) {
         self.cursor = current_line_end(&self.text, self.cursor);
         self.preferred_col = None;
     }
 
-    pub(super) fn move_doc_start(&mut self) {
+    fn move_doc_start(&mut self) {
         self.cursor = 0;
         self.preferred_col = None;
     }
 
-    pub(super) fn move_doc_end(&mut self) {
+    fn move_doc_end(&mut self) {
         self.cursor = self.text.len();
         self.preferred_col = None;
     }
 
-    pub(super) fn move_up_or_history(&mut self) -> bool {
+    fn move_up_or_history(&mut self) -> bool {
         let lines = line_byte_ranges(&self.text);
         let (row, col_chars) = cursor_row_and_col(&self.text, self.cursor, &lines);
         if row > 0 {
@@ -601,7 +486,7 @@ impl Composer {
         true
     }
 
-    pub(super) fn move_down_or_history(&mut self) -> bool {
+    fn move_down_or_history(&mut self) -> bool {
         let lines = line_byte_ranges(&self.text);
         let (row, col_chars) = cursor_row_and_col(&self.text, self.cursor, &lines);
         if row + 1 < lines.len() {
@@ -796,89 +681,6 @@ fn normalize_paste(raw: &str) -> String {
         }
     }
     normalized
-}
-
-fn current_line_start(text: &str, cursor: usize) -> usize {
-    text[..cursor].rfind('\n').map_or(0, |idx| idx + 1)
-}
-
-fn current_line_end(text: &str, cursor: usize) -> usize {
-    text[cursor..]
-        .find('\n')
-        .map_or(text.len(), |rel| cursor + rel)
-}
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric()
-}
-
-fn prev_word_boundary(text: &str, cursor: usize) -> usize {
-    if cursor == 0 {
-        return 0;
-    }
-    let before = &text[..cursor];
-    if let Some((idx, '\n')) = before.char_indices().next_back() {
-        return idx;
-    }
-
-    let line_start = current_line_start(text, cursor);
-    let line_slice = &text[line_start..cursor];
-    let mut iter = line_slice.char_indices().rev().peekable();
-
-    while let Some(&(_, ch)) = iter.peek() {
-        if ch.is_whitespace() {
-            iter.next();
-        } else {
-            break;
-        }
-    }
-
-    let Some((last_idx, first_ch)) = iter.next() else {
-        return line_start;
-    };
-    let mut start = line_start + last_idx;
-    let target_word = is_word_char(first_ch);
-
-    for (idx, ch) in iter {
-        if ch.is_whitespace() || is_word_char(ch) != target_word {
-            break;
-        }
-        start = line_start + idx;
-    }
-    start
-}
-
-fn next_word_boundary(text: &str, cursor: usize) -> usize {
-    if cursor >= text.len() {
-        return text.len();
-    }
-    if text[cursor..].starts_with('\n') {
-        return cursor + 1;
-    }
-
-    let line_end = current_line_end(text, cursor);
-    let line_slice = &text[cursor..line_end];
-    let mut iter = line_slice.char_indices().peekable();
-
-    while let Some(&(_, ch)) = iter.peek() {
-        if ch.is_whitespace() {
-            iter.next();
-        } else {
-            break;
-        }
-    }
-
-    let Some(&(_, first_ch)) = iter.peek() else {
-        return line_end;
-    };
-    let target_word = is_word_char(first_ch);
-
-    for (idx, ch) in iter {
-        if ch.is_whitespace() || is_word_char(ch) != target_word {
-            return cursor + idx;
-        }
-    }
-    line_end
 }
 
 fn line_byte_ranges(text: &str) -> Vec<(usize, usize)> {

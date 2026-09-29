@@ -6,7 +6,6 @@ mod composer;
 mod custom_commands;
 mod editor;
 mod history;
-mod keymap;
 mod markdown;
 mod modals;
 mod slash;

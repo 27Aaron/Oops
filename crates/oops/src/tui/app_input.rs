@@ -1,32 +1,36 @@
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::Command;
 
 use crate::tui::app::{AppEffect, AppState, MAX_QUEUED_PROMPTS, TranscriptItem};
+use crate::tui::completion::CompletionKeyAction;
 use crate::tui::composer::ManualStashOutcome;
-use crate::tui::keymap::{
-    CompletionPopupAction, ComposerAction, GlobalAction, resolve_completion_popup_key,
-    resolve_composer_key, resolve_global_key,
-};
 use crate::tui::modals::{ModalCtrlC, ModalOutcome};
+
+fn is_plain(modifiers: KeyModifiers) -> bool {
+    !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+}
 
 impl AppState {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
         self.footer_notice = None;
 
-        if let Some(action) = resolve_global_key(key) {
-            return match action {
-                GlobalAction::CtrlC => self.handle_ctrl_c(),
-                GlobalAction::Redraw => vec![AppEffect::Redraw],
-            };
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            match key.code {
+                KeyCode::Char('c' | 'C') => return self.handle_ctrl_c(),
+                KeyCode::Char('l' | 'L') => return vec![AppEffect::Redraw],
+                _ => {}
+            }
         }
 
         if let Some(outcome) = self.modals.handle_key(key) {
             return self.apply_modal_outcome(outcome);
         }
 
-        if self.completion_popup.is_some()
-            && let Some(effects) = self.try_handle_completion_popup_key(key)
-        {
+        if let Some(effects) = self.try_handle_completion_popup_key(key) {
             return effects;
         }
 
@@ -159,65 +163,36 @@ impl AppState {
     }
 
     fn try_handle_completion_popup_key(&mut self, key: KeyEvent) -> Option<Vec<AppEffect>> {
-        let action = resolve_completion_popup_key(key)?;
-        let popup = self.completion_popup.as_mut()?;
+        let action = self
+            .completion_popup
+            .as_mut()?
+            .handle_key(key, &mut self.composer);
         match action {
-            CompletionPopupAction::Dismiss => {
-                self.dismissed_completion = Some((popup.kind.clone(), popup.replace_start));
+            CompletionKeyAction::Ignored => None,
+            CompletionKeyAction::KeepOpen => Some(Vec::new()),
+            CompletionKeyAction::Dismissed(kind, replace_start) => {
+                self.dismissed_completion = Some((kind, replace_start));
                 self.completion_popup = None;
                 Some(Vec::new())
             }
-            CompletionPopupAction::SelectPrev => {
-                popup.select_prev();
-                Some(Vec::new())
-            }
-            CompletionPopupAction::SelectNext => {
-                popup.select_next();
-                Some(Vec::new())
-            }
-            CompletionPopupAction::AcceptTab | CompletionPopupAction::AcceptEnter => {
-                let is_enter = matches!(action, CompletionPopupAction::AcceptEnter);
-                let is_mention = matches!(
-                    popup.kind,
-                    crate::tui::completion::CompletionKind::FileMention
-                );
-                let is_shell_history = matches!(
-                    popup.kind,
-                    crate::tui::completion::CompletionKind::ShellHistory
-                );
-                if is_shell_history && is_enter && !self.composer.is_empty() && !popup.navigated {
-                    self.completion_popup = None;
-                    return None;
-                }
-                if let Some(selected) = popup.selected_item().cloned() {
-                    let start = popup.replace_start;
-                    let end = popup.replace_end.min(self.composer.cursor_byte());
-                    let is_dir_mention = is_mention && selected.insert_text.ends_with('/');
-                    let replacement = if is_enter && is_dir_mention {
-                        format!("{} ", selected.insert_text)
-                    } else if is_enter && selected.submit_on_enter {
-                        selected.insert_text.trim_end().to_string()
-                    } else {
-                        selected.insert_text
-                    };
-                    self.composer.replace_range(start, end, &replacement);
-                    self.completion_popup = None;
-                    self.dismissed_completion = None;
-
-                    if is_enter && selected.submit_on_enter {
-                        return Some(self.submit_composer_prompt());
-                    }
-                    if selected.reopen_after_insert && !(is_enter && is_dir_mention) {
-                        self.sync_completion_popup();
-                    }
-                    return Some(Vec::new());
-                }
+            CompletionKeyAction::Accepted { reopen, submit } => {
                 self.completion_popup = None;
-                if !is_enter {
-                    return Some(Vec::new());
+                self.dismissed_completion = None;
+                if submit {
+                    return Some(self.submit_composer_prompt());
                 }
-                // Fall through on Enter so unmatched `/typo`, custom `/model`, or raw `@` submits normally.
+                if reopen {
+                    self.sync_completion_popup();
+                }
+                Some(Vec::new())
+            }
+            CompletionKeyAction::CloseAndFallThrough => {
+                self.completion_popup = None;
                 None
+            }
+            CompletionKeyAction::CloseConsumed => {
+                self.completion_popup = None;
+                Some(Vec::new())
             }
         }
     }
@@ -271,186 +246,158 @@ impl AppState {
     }
 
     fn handle_composer_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        let Some(action) = resolve_composer_key(key) else {
-            return Vec::new();
-        };
-        match action {
-            ComposerAction::ToggleCollapsible => self.toggle_collapsible_items(),
-            ComposerAction::ToggleDraftStash => match self.composer.toggle_manual_stash() {
-                ManualStashOutcome::Stashed => {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+
+        if ctrl && !alt && !super_key {
+            match key.code {
+                KeyCode::Char('t' | 'T') => {
+                    self.toggle_collapsible_items();
+                    return Vec::new();
+                }
+                KeyCode::Char('s' | 'S') => {
+                    self.handle_draft_stash_toggle();
+                    return Vec::new();
+                }
+                KeyCode::Char('g' | 'G') => {
+                    if self.busy {
+                        self.footer_notice = Some(
+                            "Wait for the active turn to finish before opening external editor."
+                                .to_string(),
+                        );
+                        return Vec::new();
+                    }
                     self.completion_popup = None;
                     self.dismissed_completion = None;
-                    self.footer_notice =
-                        Some("Draft stashed. Press Ctrl+S on empty input to restore.".to_string());
+                    return vec![AppEffect::OpenExternalEditor];
                 }
-                ManualStashOutcome::Restored => {
-                    self.sync_completion_popup();
-                    self.footer_notice = Some("Restored stashed draft.".to_string());
+                KeyCode::Char('d' | 'D') if self.composer.is_empty() => {
+                    return if self.busy {
+                        Vec::new()
+                    } else {
+                        vec![AppEffect::Quit]
+                    };
                 }
-                ManualStashOutcome::Empty => {
-                    self.footer_notice = Some("Nothing to stash or restore.".to_string());
-                }
-            },
-            ComposerAction::OpenExternalEditor => {
-                if self.busy {
-                    self.footer_notice = Some(
-                        "Wait for the active turn to finish before opening external editor."
-                            .to_string(),
-                    );
+                _ => {}
+            }
+        }
+
+        if alt && !ctrl && !super_key {
+            match key.code {
+                KeyCode::Up => {
+                    self.scroll_up(1);
                     return Vec::new();
                 }
+                KeyCode::Down => {
+                    self.scroll_down(1);
+                    return Vec::new();
+                }
+                KeyCode::Home => {
+                    self.follow_tail = false;
+                    self.scroll_offset = 0;
+                    return Vec::new();
+                }
+                KeyCode::End => {
+                    self.scroll_offset = self.max_scroll;
+                    self.follow_tail = true;
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+
+        if is_plain(key.modifiers) {
+            match key.code {
+                KeyCode::BackTab => return self.handle_cycle_permission_mode(),
+                KeyCode::Tab if shift => return self.handle_cycle_permission_mode(),
+                KeyCode::Esc => return self.handle_escape_key(),
+                KeyCode::Enter if !shift => {
+                    if self.composer.convert_trailing_backslash_to_newline() {
+                        self.sync_completion_popup();
+                        return Vec::new();
+                    }
+                    return self.submit_composer_prompt();
+                }
+                KeyCode::PageUp => {
+                    self.scroll_up(self.page_scroll_step());
+                    return Vec::new();
+                }
+                KeyCode::PageDown => {
+                    self.scroll_down(self.page_scroll_step());
+                    return Vec::new();
+                }
+                KeyCode::Char('?')
+                    if self.composer.is_empty() && !self.composer.is_shell_mode() =>
+                {
+                    self.modals.open_help();
+                    return Vec::new();
+                }
+                KeyCode::Char('!')
+                    if self.composer.is_empty() && !self.composer.is_shell_mode() =>
+                {
+                    self.composer.enter_shell_mode();
+                    self.sync_completion_popup();
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+
+        if self.composer.handle_edit_key(key) {
+            self.sync_completion_popup();
+        }
+        Vec::new()
+    }
+
+    fn handle_draft_stash_toggle(&mut self) {
+        match self.composer.toggle_manual_stash() {
+            ManualStashOutcome::Stashed => {
                 self.completion_popup = None;
                 self.dismissed_completion = None;
-                return vec![AppEffect::OpenExternalEditor];
+                self.footer_notice =
+                    Some("Draft stashed. Press Ctrl+S on empty input to restore.".to_string());
             }
-            ComposerAction::CyclePermissionMode => {
-                if self.busy {
-                    self.footer_notice = Some(
-                        "Wait for the active turn to finish before switching permission mode."
-                            .to_string(),
-                    );
-                    return Vec::new();
-                }
-                let next_mode = self.permission_mode.cycle_next();
-                return vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
-                    mode: next_mode,
-                })];
-            }
-            ComposerAction::PopQueuedPrompt => {
-                if self.composer.is_shell_mode() && self.composer.is_empty() {
-                    self.composer.exit_shell_mode();
-                    self.sync_completion_popup();
-                } else if self.composer.is_empty()
-                    && let Some(prompt) = self.queued_prompts.pop_back()
-                {
-                    self.composer.set_text(prompt);
-                    if self.queued_prompts.is_empty() {
-                        self.queue_paused = false;
-                    }
-                    self.sync_completion_popup();
-                    self.footer_notice =
-                        Some("Popped queued prompt back into composer.".to_string());
-                } else if self.busy {
-                    self.pause_queue_on_interruption();
-                    return vec![AppEffect::SendCommand(Command::CancelTurn)];
-                }
-            }
-            ComposerAction::InsertNewline => {
-                self.composer.insert_newline();
+            ManualStashOutcome::Restored => {
                 self.sync_completion_popup();
+                self.footer_notice = Some("Restored stashed draft.".to_string());
             }
-            ComposerAction::Submit => {
-                if self.composer.convert_trailing_backslash_to_newline() {
-                    self.sync_completion_popup();
-                    return Vec::new();
-                }
-                return self.submit_composer_prompt();
+            ManualStashOutcome::Empty => {
+                self.footer_notice = Some("Nothing to stash or restore.".to_string());
             }
-            ComposerAction::Backspace => {
-                if self.composer.is_shell_mode() && self.composer.is_empty() {
-                    self.composer.exit_shell_mode();
-                } else {
-                    self.composer.backspace();
-                }
-                self.sync_completion_popup();
+        }
+    }
+
+    fn handle_cycle_permission_mode(&mut self) -> Vec<AppEffect> {
+        if self.busy {
+            self.footer_notice = Some(
+                "Wait for the active turn to finish before switching permission mode.".to_string(),
+            );
+            return Vec::new();
+        }
+        let next_mode = self.permission_mode.cycle_next();
+        vec![AppEffect::SendCommand(Command::SwitchPermissionMode {
+            mode: next_mode,
+        })]
+    }
+
+    fn handle_escape_key(&mut self) -> Vec<AppEffect> {
+        if self.composer.is_shell_mode() && self.composer.is_empty() {
+            self.composer.exit_shell_mode();
+            self.sync_completion_popup();
+        } else if self.composer.is_empty()
+            && let Some(prompt) = self.queued_prompts.pop_back()
+        {
+            self.composer.set_text(prompt);
+            if self.queued_prompts.is_empty() {
+                self.queue_paused = false;
             }
-            ComposerAction::Delete => {
-                self.composer.delete();
-                self.sync_completion_popup();
-            }
-            ComposerAction::DeleteOrQuit => {
-                if self.composer.is_empty() {
-                    if !self.busy {
-                        return vec![AppEffect::Quit];
-                    }
-                } else {
-                    self.composer.delete();
-                    self.sync_completion_popup();
-                }
-            }
-            ComposerAction::DeleteWordBack => {
-                self.composer.delete_word_back();
-                self.sync_completion_popup();
-            }
-            ComposerAction::DeleteWordForward => {
-                self.composer.delete_word_forward();
-                self.sync_completion_popup();
-            }
-            ComposerAction::DeleteToLineStart => {
-                self.composer.delete_to_line_start();
-                self.sync_completion_popup();
-            }
-            ComposerAction::DeleteToLineEnd => {
-                self.composer.delete_to_line_end();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveLeft => {
-                self.composer.move_left();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveRight => {
-                self.composer.move_right();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveWordLeft => {
-                self.composer.move_word_left();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveWordRight => {
-                self.composer.move_word_right();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveLineStart => {
-                self.composer.move_line_start();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveLineEnd => {
-                self.composer.move_line_end();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveDocStart => {
-                self.composer.move_doc_start();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveDocEnd => {
-                self.composer.move_doc_end();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveUpOrHistory => {
-                self.composer.move_up_or_history();
-                self.sync_completion_popup();
-            }
-            ComposerAction::MoveDownOrHistory => {
-                self.composer.move_down_or_history();
-                self.sync_completion_popup();
-            }
-            ComposerAction::ScrollTranscriptUp => self.scroll_up(1),
-            ComposerAction::ScrollTranscriptDown => self.scroll_down(1),
-            ComposerAction::PageTranscriptUp => self.scroll_up(self.page_scroll_step()),
-            ComposerAction::PageTranscriptDown => self.scroll_down(self.page_scroll_step()),
-            ComposerAction::ScrollTranscriptTop => {
-                self.follow_tail = false;
-                self.scroll_offset = 0;
-            }
-            ComposerAction::ScrollTranscriptBottom => {
-                self.scroll_offset = self.max_scroll;
-                self.follow_tail = true;
-            }
-            ComposerAction::InsertChar('?')
-                if self.composer.is_empty() && !self.composer.is_shell_mode() =>
-            {
-                self.modals.open_help();
-            }
-            ComposerAction::InsertChar('!')
-                if self.composer.is_empty() && !self.composer.is_shell_mode() =>
-            {
-                self.composer.enter_shell_mode();
-                self.sync_completion_popup();
-            }
-            ComposerAction::InsertChar(ch) => {
-                self.composer.insert_char(ch);
-                self.sync_completion_popup();
-            }
+            self.sync_completion_popup();
+            self.footer_notice = Some("Popped queued prompt back into composer.".to_string());
+        } else if self.busy {
+            self.pause_queue_on_interruption();
+            return vec![AppEffect::SendCommand(Command::CancelTurn)];
         }
         Vec::new()
     }

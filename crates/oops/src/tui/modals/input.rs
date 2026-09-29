@@ -1,16 +1,16 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{ApprovalDecision, Command, PermissionMode, RewindScope};
 
-use crate::tui::keymap::{
-    ApprovalAction, ApprovalFeedbackAction, HelpModalAction, PlanApprovalAction,
-    SessionsModalAction, resolve_approval_feedback_key, resolve_approval_key,
-    resolve_help_modal_key, resolve_plan_approval_key, resolve_sessions_modal_key,
-};
+use crate::tui::composer::LineInputOutcome;
 
 use super::{
     ActiveModal, FeedbackBar, MOUSE_SCROLL_LINES, ModalCtrlC, ModalOutcome, ModalOverlay,
     PAGE_SCROLL_LINES, ScrollPane,
 };
+
+fn is_plain(modifiers: KeyModifiers) -> bool {
+    !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+}
 
 enum FeedbackKeyOutcome {
     Consumed,
@@ -19,30 +19,80 @@ enum FeedbackKeyOutcome {
 
 impl FeedbackBar {
     fn handle_key(&mut self, key: KeyEvent) -> FeedbackKeyOutcome {
-        let Some(action) = resolve_approval_feedback_key(key) else {
-            return FeedbackKeyOutcome::Consumed;
-        };
-        match action {
-            ApprovalFeedbackAction::Cancel => self.exit(),
-            ApprovalFeedbackAction::Submit => {
-                return FeedbackKeyOutcome::Submit(self.trimmed_text());
+        match self.input.handle_key(key) {
+            LineInputOutcome::Consumed => FeedbackKeyOutcome::Consumed,
+            LineInputOutcome::Cancel => {
+                self.exit();
+                FeedbackKeyOutcome::Consumed
             }
-            ApprovalFeedbackAction::MoveLeft => self.input.move_left(),
-            ApprovalFeedbackAction::MoveRight => self.input.move_right(),
-            ApprovalFeedbackAction::MoveWordLeft => self.input.move_word_left(),
-            ApprovalFeedbackAction::MoveWordRight => self.input.move_word_right(),
-            ApprovalFeedbackAction::MoveLineStart => self.input.move_start(),
-            ApprovalFeedbackAction::MoveLineEnd => self.input.move_end(),
-            ApprovalFeedbackAction::Backspace => self.input.backspace(),
-            ApprovalFeedbackAction::Delete => self.input.delete(),
-            ApprovalFeedbackAction::DeleteWordBack => self.input.delete_word_back(),
-            ApprovalFeedbackAction::DeleteWordForward => self.input.delete_word_forward(),
-            ApprovalFeedbackAction::DeleteToLineStart => self.input.delete_to_start(),
-            ApprovalFeedbackAction::DeleteToLineEnd => self.input.delete_to_end(),
-            ApprovalFeedbackAction::InsertChar(ch) => self.input.insert_char(ch),
+            LineInputOutcome::Submit => FeedbackKeyOutcome::Submit(self.trimmed_text()),
         }
-        FeedbackKeyOutcome::Consumed
     }
+}
+
+enum ListNavOutcome {
+    Consumed,
+    Close,
+    Confirm,
+}
+
+fn handle_list_nav_key(key: KeyEvent, selected: &mut usize, len: usize) -> ListNavOutcome {
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        match key.code {
+            KeyCode::Char('p' | 'P') => *selected = selected.saturating_sub(1),
+            KeyCode::Char('n' | 'N') if *selected + 1 < len => *selected += 1,
+            _ => {}
+        }
+        return ListNavOutcome::Consumed;
+    }
+
+    let plain = is_plain(key.modifiers);
+    match key.code {
+        KeyCode::Esc => ListNavOutcome::Close,
+        KeyCode::Char('q') if plain => ListNavOutcome::Close,
+        KeyCode::Up => {
+            *selected = selected.saturating_sub(1);
+            ListNavOutcome::Consumed
+        }
+        KeyCode::Char('k') if plain => {
+            *selected = selected.saturating_sub(1);
+            ListNavOutcome::Consumed
+        }
+        KeyCode::Down => {
+            if *selected + 1 < len {
+                *selected += 1;
+            }
+            ListNavOutcome::Consumed
+        }
+        KeyCode::Char('j') if plain => {
+            if *selected + 1 < len {
+                *selected += 1;
+            }
+            ListNavOutcome::Consumed
+        }
+        KeyCode::Enter => ListNavOutcome::Confirm,
+        _ => ListNavOutcome::Consumed,
+    }
+}
+
+fn handle_scroll_pane_key(key: KeyEvent, pane: &mut ScrollPane, allow_jk: bool) -> bool {
+    let plain = is_plain(key.modifiers);
+    match key.code {
+        KeyCode::Up => pane.scroll_up(1),
+        KeyCode::Char('k') if allow_jk && plain => pane.scroll_up(1),
+        KeyCode::Down => pane.scroll_down(1),
+        KeyCode::Char('j') if allow_jk && plain => pane.scroll_down(1),
+        KeyCode::PageUp => pane.scroll_up(PAGE_SCROLL_LINES),
+        KeyCode::PageDown => pane.scroll_down(PAGE_SCROLL_LINES),
+        KeyCode::Home => pane.scroll_top(),
+        KeyCode::End => pane.scroll_bottom(),
+        _ => return false,
+    }
+    true
 }
 
 impl ModalOverlay {
@@ -56,58 +106,42 @@ impl ModalOverlay {
                 }
                 ModalOutcome::Consumed
             }
-            ActiveModal::Copy(modal) => match resolve_sessions_modal_key(key) {
-                Some(SessionsModalAction::Close) => {
-                    self.active = None;
-                    ModalOutcome::Consumed
-                }
-                Some(SessionsModalAction::SelectPrev) => {
-                    modal.selected = modal.selected.saturating_sub(1);
-                    ModalOutcome::Consumed
-                }
-                Some(SessionsModalAction::SelectNext) => {
-                    if modal.selected + 1 < modal.entries.len() {
-                        modal.selected += 1;
+            ActiveModal::Copy(modal) => {
+                match handle_list_nav_key(key, &mut modal.selected, modal.entries.len()) {
+                    ListNavOutcome::Consumed => ModalOutcome::Consumed,
+                    ListNavOutcome::Close => {
+                        self.active = None;
+                        ModalOutcome::Consumed
                     }
-                    ModalOutcome::Consumed
-                }
-                Some(SessionsModalAction::Confirm) => {
-                    let chosen = modal.entries.get(modal.selected).cloned();
-                    self.active = None;
-                    chosen.map_or(ModalOutcome::Consumed, |entry| {
-                        ModalOutcome::CopyToClipboard {
-                            label: entry.label,
-                            content: entry.content,
-                        }
-                    })
-                }
-                None => ModalOutcome::Consumed,
-            },
-            ActiveModal::Sessions(modal) => match resolve_sessions_modal_key(key) {
-                Some(SessionsModalAction::Close) => {
-                    self.active = None;
-                    ModalOutcome::Consumed
-                }
-                Some(SessionsModalAction::SelectPrev) => {
-                    modal.selected = modal.selected.saturating_sub(1);
-                    ModalOutcome::Consumed
-                }
-                Some(SessionsModalAction::SelectNext) => {
-                    if modal.selected + 1 < modal.sessions.len() {
-                        modal.selected += 1;
+                    ListNavOutcome::Confirm => {
+                        let chosen = modal.entries.get(modal.selected).cloned();
+                        self.active = None;
+                        chosen.map_or(ModalOutcome::Consumed, |entry| {
+                            ModalOutcome::CopyToClipboard {
+                                label: entry.label,
+                                content: entry.content,
+                            }
+                        })
                     }
-                    ModalOutcome::Consumed
                 }
-                Some(SessionsModalAction::Confirm) => {
-                    let target_id = modal
-                        .sessions
-                        .get(modal.selected)
-                        .map(|s| s.session_id.clone());
-                    self.active = None;
-                    target_id.map_or(ModalOutcome::Consumed, ModalOutcome::SwitchSession)
+            }
+            ActiveModal::Sessions(modal) => {
+                match handle_list_nav_key(key, &mut modal.selected, modal.sessions.len()) {
+                    ListNavOutcome::Consumed => ModalOutcome::Consumed,
+                    ListNavOutcome::Close => {
+                        self.active = None;
+                        ModalOutcome::Consumed
+                    }
+                    ListNavOutcome::Confirm => {
+                        let target_id = modal
+                            .sessions
+                            .get(modal.selected)
+                            .map(|s| s.session_id.clone());
+                        self.active = None;
+                        target_id.map_or(ModalOutcome::Consumed, ModalOutcome::SwitchSession)
+                    }
                 }
-                None => ModalOutcome::Consumed,
-            },
+            }
             ActiveModal::Rewind(modal) => match handle_rewind_key(key, modal) {
                 RewindAction::Consumed => ModalOutcome::Consumed,
                 RewindAction::Close => {
@@ -207,19 +241,15 @@ impl ModalOverlay {
 }
 
 fn handle_help_key(key: KeyEvent, pane: &mut ScrollPane) -> bool {
-    let Some(action) = resolve_help_modal_key(key) else {
-        return false;
-    };
-    match action {
-        HelpModalAction::Close => return true,
-        HelpModalAction::ScrollUp => pane.scroll_up(1),
-        HelpModalAction::ScrollDown => pane.scroll_down(1),
-        HelpModalAction::PageUp => pane.scroll_up(PAGE_SCROLL_LINES),
-        HelpModalAction::PageDown => pane.scroll_down(PAGE_SCROLL_LINES),
-        HelpModalAction::ScrollTop => pane.scroll_top(),
-        HelpModalAction::ScrollBottom => pane.scroll_bottom(),
+    let plain = is_plain(key.modifiers);
+    match key.code {
+        KeyCode::Esc => true,
+        KeyCode::Char('?' | 'q') if plain => true,
+        _ => {
+            handle_scroll_pane_key(key, pane, true);
+            false
+        }
     }
-    false
 }
 
 enum RewindAction {
@@ -229,10 +259,7 @@ enum RewindAction {
 }
 
 fn handle_rewind_key(key: KeyEvent, modal: &mut super::RewindModal) -> RewindAction {
-    let plain = !key
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-    if !plain {
+    if !is_plain(key.modifiers) {
         return RewindAction::Consumed;
     }
     match key.code {
@@ -283,52 +310,30 @@ fn handle_approval_key(key: KeyEvent, modal: &mut super::ApprovalModal) -> Appro
         };
     }
 
-    let Some(action) = resolve_approval_key(key) else {
-        return ApprovalStep::Consumed;
-    };
-    match action {
-        ApprovalAction::AllowOnce => ApprovalStep::Resolve {
+    let plain = is_plain(key.modifiers);
+    match key.code {
+        KeyCode::Char('a' | 'A' | 'y' | 'Y') if plain => ApprovalStep::Resolve {
             decision: ApprovalDecision::AllowOnce,
             feedback: None,
         },
-        ApprovalAction::AllowSession => ApprovalStep::Resolve {
+        KeyCode::Char('s' | 'S') if plain => ApprovalStep::Resolve {
             decision: ApprovalDecision::AllowSession,
             feedback: None,
         },
-        ApprovalAction::AllowProject => ApprovalStep::Resolve {
+        KeyCode::Char('p' | 'P') if plain => ApprovalStep::Resolve {
             decision: ApprovalDecision::AllowProject,
             feedback: None,
         },
-        ApprovalAction::Deny => ApprovalStep::Resolve {
+        KeyCode::Char('d' | 'D' | 'n' | 'N') | KeyCode::Esc if plain => ApprovalStep::Resolve {
             decision: ApprovalDecision::Deny,
             feedback: None,
         },
-        ApprovalAction::EnterFeedback => {
+        KeyCode::Char('r' | 'R') if plain => {
             modal.feedback.enter();
             ApprovalStep::Consumed
         }
-        ApprovalAction::ScrollUp => {
-            modal.pane.scroll_up(1);
-            ApprovalStep::Consumed
-        }
-        ApprovalAction::ScrollDown => {
-            modal.pane.scroll_down(1);
-            ApprovalStep::Consumed
-        }
-        ApprovalAction::PageUp => {
-            modal.pane.scroll_up(PAGE_SCROLL_LINES);
-            ApprovalStep::Consumed
-        }
-        ApprovalAction::PageDown => {
-            modal.pane.scroll_down(PAGE_SCROLL_LINES);
-            ApprovalStep::Consumed
-        }
-        ApprovalAction::ScrollTop => {
-            modal.pane.scroll_top();
-            ApprovalStep::Consumed
-        }
-        ApprovalAction::ScrollBottom => {
-            modal.pane.scroll_bottom();
+        _ => {
+            handle_scroll_pane_key(key, &mut modal.pane, false);
             ApprovalStep::Consumed
         }
     }
@@ -349,39 +354,17 @@ fn handle_plan_key(key: KeyEvent, modal: &mut super::PlanApprovalModal) -> PlanS
         };
     }
 
-    let Some(action) = resolve_plan_approval_key(key) else {
-        return PlanStep::Consumed;
-    };
-    match action {
-        PlanApprovalAction::ApproveDefault => PlanStep::Approve(PermissionMode::Default),
-        PlanApprovalAction::ApproveAcceptEdits => PlanStep::Approve(PermissionMode::AcceptEdits),
-        PlanApprovalAction::EnterRevise => {
+    let plain = is_plain(key.modifiers);
+    match key.code {
+        KeyCode::Char('a' | 'A' | 'y' | 'Y') if plain => PlanStep::Approve(PermissionMode::Default),
+        KeyCode::Char('e' | 'E') if plain => PlanStep::Approve(PermissionMode::AcceptEdits),
+        KeyCode::Char('r' | 'R') if plain => {
             modal.feedback.enter();
             PlanStep::Consumed
         }
-        PlanApprovalAction::Close => PlanStep::Close,
-        PlanApprovalAction::ScrollUp => {
-            modal.pane.scroll_up(1);
-            PlanStep::Consumed
-        }
-        PlanApprovalAction::ScrollDown => {
-            modal.pane.scroll_down(1);
-            PlanStep::Consumed
-        }
-        PlanApprovalAction::PageUp => {
-            modal.pane.scroll_up(PAGE_SCROLL_LINES);
-            PlanStep::Consumed
-        }
-        PlanApprovalAction::PageDown => {
-            modal.pane.scroll_down(PAGE_SCROLL_LINES);
-            PlanStep::Consumed
-        }
-        PlanApprovalAction::ScrollTop => {
-            modal.pane.scroll_top();
-            PlanStep::Consumed
-        }
-        PlanApprovalAction::ScrollBottom => {
-            modal.pane.scroll_bottom();
+        KeyCode::Char('q' | 'Q' | 'c' | 'C') | KeyCode::Esc if plain => PlanStep::Close,
+        _ => {
+            handle_scroll_pane_key(key, &mut modal.pane, false);
             PlanStep::Consumed
         }
     }

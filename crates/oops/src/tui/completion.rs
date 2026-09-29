@@ -1,9 +1,27 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{PermissionMode, ProviderKind, ReasoningEffort};
 
 use crate::tui::composer::Composer;
 use crate::tui::slash::{SLASH_COMMANDS, SlashArgMode, SlashCommandSpec, find_command_spec};
 
 const MAX_COMPLETION_RESULTS: usize = 40;
+
+/// Result of routing a key event through an open [`CompletionPopup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CompletionKeyAction {
+    /// Key is not handled by the popup; keep popup open and route to composer.
+    Ignored,
+    /// Selection moved inside the popup; keep popup open.
+    KeepOpen,
+    /// User explicitly dismissed the popup with `Esc`.
+    Dismissed(CompletionKind, usize),
+    /// User accepted an item and inserted its replacement into the composer.
+    Accepted { reopen: bool, submit: bool },
+    /// Popup closed without inserting; fall through so composer handles `Enter`.
+    CloseAndFallThrough,
+    /// Popup closed and consumed the key (e.g., `Tab` on empty result list).
+    CloseConsumed,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProviderProfileSummary {
@@ -66,6 +84,86 @@ impl CompletionPopup {
         }
         self.navigated = true;
         self.selected = (self.selected + 1) % self.items.len();
+    }
+
+    /// Handles popup navigation, dismissal, and item acceptance/insertion.
+    pub(super) fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        composer: &mut Composer,
+    ) -> CompletionKeyAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+
+        if ctrl && !alt && !super_key {
+            return match key.code {
+                KeyCode::Char('p' | 'P') => {
+                    self.select_prev();
+                    CompletionKeyAction::KeepOpen
+                }
+                KeyCode::Char('n' | 'N') => {
+                    self.select_next();
+                    CompletionKeyAction::KeepOpen
+                }
+                _ => CompletionKeyAction::Ignored,
+            };
+        }
+
+        let is_enter = match key.code {
+            KeyCode::Esc => {
+                return CompletionKeyAction::Dismissed(self.kind.clone(), self.replace_start);
+            }
+            KeyCode::BackTab => {
+                self.select_prev();
+                return CompletionKeyAction::KeepOpen;
+            }
+            KeyCode::Up if !alt => {
+                self.select_prev();
+                return CompletionKeyAction::KeepOpen;
+            }
+            KeyCode::Down if !alt => {
+                self.select_next();
+                return CompletionKeyAction::KeepOpen;
+            }
+            KeyCode::Tab if shift => {
+                self.select_prev();
+                return CompletionKeyAction::KeepOpen;
+            }
+            KeyCode::Tab if !alt && !ctrl => false,
+            KeyCode::Enter if !shift && !alt && !ctrl => true,
+            _ => return CompletionKeyAction::Ignored,
+        };
+
+        let is_mention = matches!(self.kind, CompletionKind::FileMention);
+        let is_shell_history = matches!(self.kind, CompletionKind::ShellHistory);
+        if is_shell_history && is_enter && !composer.is_empty() && !self.navigated {
+            return CompletionKeyAction::CloseAndFallThrough;
+        }
+        if let Some(selected) = self.selected_item().cloned() {
+            let start = self.replace_start;
+            let end = self.replace_end.min(composer.cursor_byte());
+            let is_dir_mention = is_mention && selected.insert_text.ends_with('/');
+            let replacement = if is_enter && is_dir_mention {
+                format!("{} ", selected.insert_text)
+            } else if is_enter && selected.submit_on_enter {
+                selected.insert_text.trim_end().to_string()
+            } else {
+                selected.insert_text
+            };
+            composer.replace_range(start, end, &replacement);
+            return CompletionKeyAction::Accepted {
+                reopen: selected.reopen_after_insert && !(is_enter && is_dir_mention),
+                submit: is_enter && selected.submit_on_enter,
+            };
+        }
+        if is_enter {
+            // Fall through on Enter so unmatched `/typo`, custom `/model`, or raw `@` submits normally.
+            CompletionKeyAction::CloseAndFallThrough
+        } else {
+            CompletionKeyAction::CloseConsumed
+        }
     }
 }
 
