@@ -1,8 +1,11 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use oops_proto::{SecretString, ToolCallId};
 use tokio::sync::Notify;
 
 use super::*;
+use crate::llm::ToolCallRequest;
 use crate::llm::http_support::test_server;
 use crate::tools;
 

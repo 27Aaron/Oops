@@ -1,133 +1,55 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::time::Duration;
 
-use oops_proto::{Config, SecretString, TokenUsage, ToolCallId};
+use oops_proto::{Config, TokenUsage};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
 use crate::llm::http_support::{
-    SseDecoder, SseEvent, SseLineOutcome, SseRequestOptions, build_http_client,
-    cached_tool_schemas, is_unsupported_reasoning_error, send_and_stream_sse, send_event,
+    AuthMode, SseDecoder, SseEvent, SseLineOutcome, SseTransport, emit_tool_call, encode_wire_json,
+    resolve_request_tools, send_event,
 };
-use crate::llm::{
-    CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
-};
+use crate::llm::{CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture};
+
+const CHAT_EOF_MESSAGE: &str = "unexpected EOF before stream completion marker";
 
 /// OpenAI Chat Completions streaming provider.
-pub struct OpenAiChatProvider {
-    client: reqwest::Client,
-    endpoint: String,
-    api_key: Option<SecretString>,
-    timeout: Duration,
-    max_retries: u32,
-    max_response_bytes: usize,
+pub(crate) struct OpenAiChatProvider {
+    transport: SseTransport,
 }
 
 impl OpenAiChatProvider {
-    pub fn new(config: &Config) -> Result<Self, AgentError> {
-        Self::with_options(
-            format!("{}/chat/completions", config.base_url),
-            config.api_key.clone(),
-            Duration::from_secs(config.timeout_secs),
-            config.max_retries,
-            config.max_response_bytes,
-        )
+    pub(crate) fn new(config: &Config) -> Result<Self, AgentError> {
+        Ok(Self {
+            transport: SseTransport::from_config(
+                config,
+                "/chat/completions",
+                AuthMode::Bearer,
+                CHAT_EOF_MESSAGE,
+            )?,
+        })
     }
 
     #[cfg(test)]
     fn with_timeout(
         endpoint: String,
-        api_key: Option<SecretString>,
-        timeout: Duration,
+        api_key: Option<oops_proto::SecretString>,
+        timeout: std::time::Duration,
         max_response_bytes: usize,
     ) -> Result<Self, AgentError> {
-        Self::with_options(endpoint, api_key, timeout, 0, max_response_bytes)
-    }
-
-    fn with_options(
-        endpoint: String,
-        api_key: Option<SecretString>,
-        timeout: Duration,
-        max_retries: u32,
-        max_response_bytes: usize,
-    ) -> Result<Self, AgentError> {
-        let client = build_http_client(timeout)?;
-
         Ok(Self {
-            client,
-            endpoint,
-            api_key,
-            timeout,
-            max_retries,
-            max_response_bytes,
+            transport: SseTransport::with_options(
+                endpoint,
+                api_key,
+                AuthMode::Bearer,
+                timeout,
+                0,
+                max_response_bytes,
+                CHAT_EOF_MESSAGE,
+            )?,
         })
-    }
-
-    async fn run_stream(
-        &self,
-        mut request: CompletionRequest,
-        tx: mpsc::Sender<ProviderEvent>,
-        cancel: CancellationToken,
-    ) -> Result<(), AgentError> {
-        let had_reasoning = request.reasoning_effort.is_some();
-        match self.run_stream_once(&request, &tx, &cancel).await {
-            Ok(()) => Ok(()),
-            Err(err) if had_reasoning && is_unsupported_reasoning_error(&err) => {
-                request.reasoning_effort = None;
-                self.run_stream_once(&request, &tx, &cancel).await
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    async fn run_stream_once(
-        &self,
-        request: &CompletionRequest,
-        tx: &mpsc::Sender<ProviderEvent>,
-        cancel: &CancellationToken,
-    ) -> Result<(), AgentError> {
-        let payload = build_wire_request(request)?;
-        let body_bytes = serde_json::to_vec(&payload).map_err(|err| AgentError::Provider {
-            message: format!("failed to serialize request payload: {err}"),
-        })?;
-
-        let decoder = ChatSseDecoder {
-            tx: tx.clone(),
-            cancel: cancel.clone(),
-            partial_calls: BTreeMap::new(),
-            last_unindexed_index: None,
-            finish_reason: None,
-            refusal: String::new(),
-            usage: None,
-        };
-
-        send_and_stream_sse(
-            || {
-                let mut req = self
-                    .client
-                    .post(&self.endpoint)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body_bytes.clone());
-                if let Some(key) = &self.api_key {
-                    req = req.bearer_auth(key.expose());
-                }
-                req
-            },
-            SseRequestOptions {
-                timeout: self.timeout,
-                max_retries: self.max_retries,
-                max_response_bytes: self.max_response_bytes,
-                api_key: self.api_key.as_ref(),
-                eof_message: "unexpected EOF before stream completion marker",
-            },
-            tx,
-            cancel,
-            decoder,
-        )
-        .await
     }
 }
 
@@ -138,7 +60,25 @@ impl Provider for OpenAiChatProvider {
         tx: mpsc::Sender<ProviderEvent>,
         cancel: CancellationToken,
     ) -> ProviderFuture<'a> {
-        Box::pin(async move { self.run_stream(request, tx, cancel).await })
+        Box::pin(async move {
+            self.transport
+                .stream_completion(
+                    request,
+                    &tx,
+                    &cancel,
+                    |req| encode_wire_json(&build_wire_request(req)?),
+                    || ChatSseDecoder {
+                        tx: tx.clone(),
+                        cancel: cancel.clone(),
+                        partial_calls: BTreeMap::new(),
+                        last_unindexed_index: None,
+                        finish_reason: None,
+                        refusal: String::new(),
+                        usage: None,
+                    },
+                )
+                .await
+        })
     }
 }
 
@@ -301,28 +241,16 @@ impl SseDecoder for ChatSseDecoder {
         }
 
         for (_, partial) in self.partial_calls {
-            if partial.name.trim().is_empty() {
-                return Err(AgentError::Provider {
-                    message: "received tool call without a function name".to_string(),
-                });
-            }
-            let id = if partial.id.is_empty() {
-                ToolCallId::generate()
-            } else {
-                ToolCallId::parse(partial.id).map_err(|_| AgentError::Provider {
-                    message: "received invalid tool_call id from provider".to_string(),
-                })?
-            };
-            let call = ToolCallRequest {
-                id,
-                name: partial.name,
-                arguments_json: if partial.arguments_json.is_empty() {
-                    "{}".to_string()
-                } else {
-                    partial.arguments_json
-                },
-            };
-            send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await?;
+            emit_tool_call(
+                &self.tx,
+                &self.cancel,
+                partial.id,
+                partial.name,
+                partial.arguments_json,
+                "received tool call without a function name",
+                "received invalid tool_call id from provider",
+            )
+            .await?;
         }
         if let Some(usage) = self.usage {
             send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
@@ -332,17 +260,6 @@ impl SseDecoder for ChatSseDecoder {
 }
 
 fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>, AgentError> {
-    if crate::media::request_contains_images(&request.messages)
-        && !crate::media::model_supports_vision(&request.model)
-    {
-        return Err(AgentError::Provider {
-            message: format!(
-                "model `{}` does not support vision/image inputs; switch to a vision-capable model (e.g. via `/model`) or remove image attachments",
-                request.model
-            ),
-        });
-    }
-
     let mut messages = Vec::with_capacity(request.messages.len() + 1);
     if !request.system_prompt.is_empty() {
         messages.push(WireMessage {
@@ -466,29 +383,17 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
     }
     flush_tool_images(&mut messages, &mut deferred_tool_images);
 
-    let mut tools: Vec<WireTool<'_>> = cached_tool_schemas(request.tools)?
+    let tools: Vec<WireTool<'_>> = resolve_request_tools(request)?
         .into_iter()
-        .map(|(def, parameters)| WireTool {
+        .map(|spec| WireTool {
             kind: "function",
             function: WireToolFunction {
-                name: def.name,
-                description: def.description,
-                parameters,
+                name: spec.name,
+                description: spec.description,
+                parameters: spec.parameters,
             },
         })
         .collect();
-    for extra in &request.extra_tools {
-        let parameters: serde_json::Value = serde_json::from_str(&extra.parameters_schema)
-            .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
-        tools.push(WireTool {
-            kind: "function",
-            function: WireToolFunction {
-                name: extra.name.as_str(),
-                description: extra.description.as_str(),
-                parameters: Cow::Owned(parameters),
-            },
-        });
-    }
 
     Ok(WireChatRequest {
         model: &request.model,

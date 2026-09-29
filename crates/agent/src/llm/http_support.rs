@@ -4,14 +4,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use oops_proto::SecretString;
+use oops_proto::{Config, SecretString, ToolCallId};
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
-use crate::llm::ProviderEvent;
+use crate::llm::{CompletionRequest, ProviderEvent, ToolCallRequest};
 use crate::tools::{self, ToolDefinition};
 
 const MAX_ERROR_BODY_BYTES: usize = 4096;
@@ -28,6 +28,233 @@ fn bounded_deadline(timeout: Duration) -> tokio::time::Instant {
     now.checked_add(bounded_timeout(timeout))
         .or_else(|| now.checked_add(Duration::from_secs(60)))
         .unwrap_or(now)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AuthMode {
+    Bearer,
+    AnthropicKey { api_version: &'static str },
+}
+
+/// Shared HTTP/SSE transport for streaming LLM protocol adapters.
+///
+/// Centralizes client construction, auth headers, vision-model preflight validation,
+/// JSON serialization, HTTP-400 unsupported-reasoning downgrade retries, pre-stream
+/// backoff retries, response byte caps, timeouts, secret redaction, and cancellation.
+pub(crate) struct SseTransport {
+    client: reqwest::Client,
+    endpoint: String,
+    api_key: Option<SecretString>,
+    auth: AuthMode,
+    timeout: Duration,
+    max_retries: u32,
+    max_response_bytes: usize,
+    eof_message: &'static str,
+}
+
+impl SseTransport {
+    pub(crate) fn from_config(
+        config: &Config,
+        path_suffix: &str,
+        auth: AuthMode,
+        eof_message: &'static str,
+    ) -> Result<Self, AgentError> {
+        Self::with_options(
+            format!("{}{path_suffix}", config.base_url),
+            config.api_key.clone(),
+            auth,
+            Duration::from_secs(config.timeout_secs),
+            config.max_retries,
+            config.max_response_bytes,
+            eof_message,
+        )
+    }
+
+    pub(crate) fn with_options(
+        endpoint: String,
+        api_key: Option<SecretString>,
+        auth: AuthMode,
+        timeout: Duration,
+        max_retries: u32,
+        max_response_bytes: usize,
+        eof_message: &'static str,
+    ) -> Result<Self, AgentError> {
+        let client = build_http_client(timeout)?;
+        Ok(Self {
+            client,
+            endpoint,
+            api_key,
+            auth,
+            timeout,
+            max_retries,
+            max_response_bytes,
+            eof_message,
+        })
+    }
+
+    pub(crate) async fn stream_completion<E, DF, D>(
+        &self,
+        mut request: CompletionRequest,
+        tx: &mpsc::Sender<ProviderEvent>,
+        cancel: &CancellationToken,
+        encode_payload: E,
+        make_decoder: DF,
+    ) -> Result<(), AgentError>
+    where
+        E: Fn(&CompletionRequest) -> Result<Vec<u8>, AgentError>,
+        DF: Fn() -> D,
+        D: SseDecoder,
+    {
+        validate_vision_support(&request)?;
+        let had_reasoning = request.reasoning_effort.is_some();
+        match self
+            .stream_once(&request, tx, cancel, &encode_payload, &make_decoder)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if had_reasoning && is_unsupported_reasoning_error(&err) => {
+                request.reasoning_effort = None;
+                self.stream_once(&request, tx, cancel, &encode_payload, &make_decoder)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn stream_once<E, DF, D>(
+        &self,
+        request: &CompletionRequest,
+        tx: &mpsc::Sender<ProviderEvent>,
+        cancel: &CancellationToken,
+        encode_payload: &E,
+        make_decoder: &DF,
+    ) -> Result<(), AgentError>
+    where
+        E: Fn(&CompletionRequest) -> Result<Vec<u8>, AgentError>,
+        DF: Fn() -> D,
+        D: SseDecoder,
+    {
+        let body_bytes = encode_payload(request)?;
+        let decoder = make_decoder();
+        send_and_stream_sse(
+            || {
+                let mut req = self
+                    .client
+                    .post(&self.endpoint)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body_bytes.clone());
+                match self.auth {
+                    AuthMode::Bearer => {
+                        if let Some(key) = &self.api_key {
+                            req = req.bearer_auth(key.expose());
+                        }
+                    }
+                    AuthMode::AnthropicKey { api_version } => {
+                        req = req.header("anthropic-version", api_version);
+                        if let Some(key) = &self.api_key {
+                            req = req.header("x-api-key", key.expose());
+                        }
+                    }
+                }
+                req
+            },
+            SseRequestOptions {
+                timeout: self.timeout,
+                max_retries: self.max_retries,
+                max_response_bytes: self.max_response_bytes,
+                api_key: self.api_key.as_ref(),
+                eof_message: self.eof_message,
+            },
+            tx,
+            cancel,
+            decoder,
+        )
+        .await
+    }
+}
+
+pub(crate) fn encode_wire_json<T: Serialize>(payload: &T) -> Result<Vec<u8>, AgentError> {
+    serde_json::to_vec(payload).map_err(|err| AgentError::Provider {
+        message: format!("failed to serialize request payload: {err}"),
+    })
+}
+
+pub(crate) fn validate_vision_support(request: &CompletionRequest) -> Result<(), AgentError> {
+    if crate::media::request_contains_images(&request.messages)
+        && !crate::media::model_supports_vision(&request.model)
+    {
+        return Err(AgentError::Provider {
+            message: format!(
+                "model `{}` does not support vision/image inputs; switch to a vision-capable model (e.g. via `/model`) or remove image attachments",
+                request.model
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) struct ResolvedToolSpec<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) description: &'a str,
+    pub(crate) parameters: Cow<'static, serde_json::Value>,
+}
+
+/// Assembles static built-in tools followed by dynamic MCP tools in deterministic order.
+pub(crate) fn resolve_request_tools<'a>(
+    request: &'a CompletionRequest,
+) -> Result<Vec<ResolvedToolSpec<'a>>, AgentError> {
+    let mut specs: Vec<ResolvedToolSpec<'a>> = cached_tool_schemas(request.tools)?
+        .into_iter()
+        .map(|(def, parameters)| ResolvedToolSpec {
+            name: def.name,
+            description: def.description,
+            parameters,
+        })
+        .collect();
+    for extra in &request.extra_tools {
+        let parameters: serde_json::Value = serde_json::from_str(&extra.parameters_schema)
+            .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
+        specs.push(ResolvedToolSpec {
+            name: extra.name.as_str(),
+            description: extra.description.as_str(),
+            parameters: Cow::Owned(parameters),
+        });
+    }
+    Ok(specs)
+}
+
+/// Validates, normalizes, and emits a completed tool call onto the provider event channel.
+pub(crate) async fn emit_tool_call(
+    tx: &mpsc::Sender<ProviderEvent>,
+    cancel: &CancellationToken,
+    raw_id: String,
+    name: String,
+    arguments_json: String,
+    empty_name_message: &'static str,
+    invalid_id_message: &'static str,
+) -> Result<(), AgentError> {
+    if name.trim().is_empty() {
+        return Err(AgentError::Provider {
+            message: empty_name_message.to_string(),
+        });
+    }
+    let id = if raw_id.is_empty() {
+        ToolCallId::generate()
+    } else {
+        ToolCallId::parse(raw_id).map_err(|_| AgentError::Provider {
+            message: invalid_id_message.to_string(),
+        })?
+    };
+    let call = ToolCallRequest {
+        id,
+        name,
+        arguments_json: if arguments_json.is_empty() {
+            "{}".to_string()
+        } else {
+            arguments_json
+        },
+    };
+    send_event(tx, cancel, ProviderEvent::ToolCall(call)).await
 }
 
 #[derive(Clone, Copy)]

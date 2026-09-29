@@ -1,11 +1,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use oops_proto::{SecretString, ToolCallId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use super::*;
+use crate::llm::ToolCallRequest;
 use crate::llm::http_support::test_server::spawn_single_response_server;
 use crate::tools;
 

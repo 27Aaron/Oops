@@ -1,140 +1,61 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::time::Duration;
 
-use oops_proto::{Config, ReasoningEffort, SecretString, ThinkingBlock, TokenUsage, ToolCallId};
+use oops_proto::{Config, ReasoningEffort, ThinkingBlock, TokenUsage};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
 use crate::llm::http_support::{
-    SseDecoder, SseEvent, SseLineOutcome, SseRequestOptions, build_http_client,
-    cached_tool_schemas, is_unsupported_reasoning_error, send_and_stream_sse, send_event,
+    AuthMode, SseDecoder, SseEvent, SseLineOutcome, SseTransport, emit_tool_call, encode_wire_json,
+    resolve_request_tools, send_event,
 };
-use crate::llm::{
-    CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
-};
+use crate::llm::{CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture};
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
+const ANTHROPIC_EOF_MESSAGE: &str = "unexpected EOF before message_stop";
 
 /// Anthropic Messages API streaming provider.
-pub struct AnthropicProvider {
-    client: reqwest::Client,
-    endpoint: String,
-    api_key: Option<SecretString>,
-    timeout: Duration,
-    max_retries: u32,
-    max_response_bytes: usize,
+pub(crate) struct AnthropicProvider {
+    transport: SseTransport,
 }
 
 impl AnthropicProvider {
-    pub fn new(config: &Config) -> Result<Self, AgentError> {
-        Self::with_options(
-            format!("{}/messages", config.base_url),
-            config.api_key.clone(),
-            Duration::from_secs(config.timeout_secs),
-            config.max_retries,
-            config.max_response_bytes,
-        )
+    pub(crate) fn new(config: &Config) -> Result<Self, AgentError> {
+        Ok(Self {
+            transport: SseTransport::from_config(
+                config,
+                "/messages",
+                AuthMode::AnthropicKey {
+                    api_version: ANTHROPIC_API_VERSION,
+                },
+                ANTHROPIC_EOF_MESSAGE,
+            )?,
+        })
     }
 
     #[cfg(test)]
     fn with_timeout(
         endpoint: String,
-        api_key: Option<SecretString>,
-        timeout: Duration,
+        api_key: Option<oops_proto::SecretString>,
+        timeout: std::time::Duration,
         max_response_bytes: usize,
     ) -> Result<Self, AgentError> {
-        Self::with_options(endpoint, api_key, timeout, 0, max_response_bytes)
-    }
-
-    fn with_options(
-        endpoint: String,
-        api_key: Option<SecretString>,
-        timeout: Duration,
-        max_retries: u32,
-        max_response_bytes: usize,
-    ) -> Result<Self, AgentError> {
-        let client = build_http_client(timeout)?;
         Ok(Self {
-            client,
-            endpoint,
-            api_key,
-            timeout,
-            max_retries,
-            max_response_bytes,
+            transport: SseTransport::with_options(
+                endpoint,
+                api_key,
+                AuthMode::AnthropicKey {
+                    api_version: ANTHROPIC_API_VERSION,
+                },
+                timeout,
+                0,
+                max_response_bytes,
+                ANTHROPIC_EOF_MESSAGE,
+            )?,
         })
-    }
-
-    async fn run_stream(
-        &self,
-        mut request: CompletionRequest,
-        tx: mpsc::Sender<ProviderEvent>,
-        cancel: CancellationToken,
-    ) -> Result<(), AgentError> {
-        let had_reasoning = request.reasoning_effort.is_some();
-        match self.run_stream_once(&request, &tx, &cancel).await {
-            Ok(()) => Ok(()),
-            Err(err) if had_reasoning && is_unsupported_reasoning_error(&err) => {
-                request.reasoning_effort = None;
-                self.run_stream_once(&request, &tx, &cancel).await
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    async fn run_stream_once(
-        &self,
-        request: &CompletionRequest,
-        tx: &mpsc::Sender<ProviderEvent>,
-        cancel: &CancellationToken,
-    ) -> Result<(), AgentError> {
-        let payload = build_wire_request(request)?;
-        let body_bytes = serde_json::to_vec(&payload).map_err(|err| AgentError::Provider {
-            message: format!("failed to serialize request payload: {err}"),
-        })?;
-
-        let decoder = AnthropicSseDecoder {
-            tx: tx.clone(),
-            cancel: cancel.clone(),
-            stop_reason: None,
-            partial_thinking: BTreeMap::new(),
-            last_thinking_index: None,
-            partial_calls: BTreeMap::new(),
-            uncached_input_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            output_tokens: 0,
-            saw_usage: false,
-        };
-
-        send_and_stream_sse(
-            || {
-                let mut req = self
-                    .client
-                    .post(&self.endpoint)
-                    .header("anthropic-version", ANTHROPIC_API_VERSION)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body_bytes.clone());
-                if let Some(key) = &self.api_key {
-                    req = req.header("x-api-key", key.expose());
-                }
-                req
-            },
-            SseRequestOptions {
-                timeout: self.timeout,
-                max_retries: self.max_retries,
-                max_response_bytes: self.max_response_bytes,
-                api_key: self.api_key.as_ref(),
-                eof_message: "unexpected EOF before message_stop",
-            },
-            tx,
-            cancel,
-            decoder,
-        )
-        .await
     }
 }
 
@@ -145,7 +66,29 @@ impl Provider for AnthropicProvider {
         tx: mpsc::Sender<ProviderEvent>,
         cancel: CancellationToken,
     ) -> ProviderFuture<'a> {
-        Box::pin(async move { self.run_stream(request, tx, cancel).await })
+        Box::pin(async move {
+            self.transport
+                .stream_completion(
+                    request,
+                    &tx,
+                    &cancel,
+                    |req| encode_wire_json(&build_wire_request(req)?),
+                    || AnthropicSseDecoder {
+                        tx: tx.clone(),
+                        cancel: cancel.clone(),
+                        stop_reason: None,
+                        partial_thinking: BTreeMap::new(),
+                        last_thinking_index: None,
+                        partial_calls: BTreeMap::new(),
+                        uncached_input_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        output_tokens: 0,
+                        saw_usage: false,
+                    },
+                )
+                .await
+        })
     }
 }
 
@@ -426,31 +369,21 @@ impl SseDecoder for AnthropicSseDecoder {
         }
 
         for (_, partial) in std::mem::take(&mut self.partial_calls) {
-            if partial.name.trim().is_empty() {
-                return Err(AgentError::Provider {
-                    message: "received tool_use block without a tool name".to_string(),
-                });
-            }
-            let id = if partial.id.is_empty() {
-                ToolCallId::generate()
-            } else {
-                ToolCallId::parse(partial.id).map_err(|_| AgentError::Provider {
-                    message: "received invalid tool_use id from provider".to_string(),
-                })?
-            };
             let arguments_json = if !partial.arguments_json.is_empty() {
                 partial.arguments_json
-            } else if let Some(initial) = partial.initial_input_json {
-                initial
             } else {
-                "{}".to_string()
+                partial.initial_input_json.unwrap_or_default()
             };
-            let call = ToolCallRequest {
-                id,
-                name: partial.name,
+            emit_tool_call(
+                &self.tx,
+                &self.cancel,
+                partial.id,
+                partial.name,
                 arguments_json,
-            };
-            send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await?;
+                "received tool_use block without a tool name",
+                "received invalid tool_use id from provider",
+            )
+            .await?;
         }
         self.emit_usage().await?;
         Ok(())
@@ -458,17 +391,6 @@ impl SseDecoder for AnthropicSseDecoder {
 }
 
 fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest<'_>, AgentError> {
-    if crate::media::request_contains_images(&request.messages)
-        && !crate::media::model_supports_vision(&request.model)
-    {
-        return Err(AgentError::Provider {
-            message: format!(
-                "model `{}` does not support vision/image inputs; switch to a vision-capable model (e.g. via `/model`) or remove image attachments",
-                request.model
-            ),
-        });
-    }
-
     let read_tool_ids = crate::media::image_capable_tool_calls(&request.messages);
     let mut wire_messages: Vec<WireMessage> = Vec::with_capacity(request.messages.len());
 
@@ -614,25 +536,15 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
         last_block.set_cache_control(CacheControl::ephemeral());
     }
 
-    let mut tools: Vec<WireTool<'_>> = cached_tool_schemas(request.tools)?
+    let mut tools: Vec<WireTool<'_>> = resolve_request_tools(request)?
         .into_iter()
-        .map(|(def, input_schema)| WireTool {
-            name: def.name,
-            description: def.description,
-            input_schema,
+        .map(|spec| WireTool {
+            name: spec.name,
+            description: spec.description,
+            input_schema: spec.parameters,
             cache_control: None,
         })
         .collect();
-    for extra in &request.extra_tools {
-        let input_schema: serde_json::Value = serde_json::from_str(&extra.parameters_schema)
-            .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
-        tools.push(WireTool {
-            name: extra.name.as_str(),
-            description: extra.description.as_str(),
-            input_schema: Cow::Owned(input_schema),
-            cache_control: None,
-        });
-    }
     if let Some(last_tool) = tools.last_mut() {
         last_tool.cache_control = Some(CacheControl::ephemeral());
     }

@@ -16,9 +16,9 @@ use tokio_util::sync::CancellationToken;
 use crate::AgentError;
 use crate::tools::{DynamicToolDefinition, ToolDefinition};
 
-pub use anthropic::AnthropicProvider;
-pub use openai_chat::OpenAiChatProvider;
-pub use openai_responses::OpenAiResponsesProvider;
+use anthropic::AnthropicProvider;
+use openai_chat::OpenAiChatProvider;
+use openai_responses::OpenAiResponsesProvider;
 
 /// Normalized tool-call request shared across providers, actor execution, and session journals.
 pub type ToolCallRequest = RecordedToolCall;
