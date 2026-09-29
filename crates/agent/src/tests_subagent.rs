@@ -1,6 +1,7 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use oops_proto::{Command, Config, Event, ToolCallId};
+use oops_proto::{Command, Config, Event, PermissionMode, ToolCallId};
 use tempfile::TempDir;
 use tokio::sync::{Barrier, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -9,6 +10,26 @@ use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
 };
 use crate::{AgentRuntime, SessionConfig, journal_path};
+
+fn bypass_session_config(
+    workspace_root: PathBuf,
+    sessions_dir: PathBuf,
+    base: Config,
+) -> SessionConfig {
+    let missing = sessions_dir.join("missing.md");
+    SessionConfig {
+        workspace_root,
+        additional_dirs: Vec::new(),
+        config: Config {
+            permission_mode: PermissionMode::Bypass,
+            ..base
+        },
+        cli_overrides: Default::default(),
+        sessions_dir: Some(sessions_dir),
+        resume_session: None,
+        global_instructions_path: Some(missing),
+    }
+}
 
 #[tokio::test]
 async fn concurrent_explore_subagents_use_fast_model_isolate_context_and_link_journals() {
@@ -128,18 +149,7 @@ async fn concurrent_explore_subagents_use_fast_model_isolate_context_and_link_jo
     };
 
     let mut session = AgentRuntime::start_session_with_provider(
-        SessionConfig {
-            workspace_root: ws.path().to_path_buf(),
-            additional_dirs: Vec::new(),
-            config: Config {
-                permission_mode: oops_proto::PermissionMode::Bypass,
-                ..cfg
-            },
-            cli_overrides: Default::default(),
-            sessions_dir: Some(sessions.path().to_path_buf()),
-            resume_session: None,
-            global_instructions_path: Some(sessions.path().join("missing.md")),
-        },
+        bypass_session_config(ws.path().to_path_buf(), sessions.path().to_path_buf(), cfg),
         Arc::clone(&provider) as Arc<dyn Provider>,
     )
     .await
@@ -253,18 +263,11 @@ async fn cancelling_parent_turn_immediately_aborts_running_subagent() {
     });
 
     let mut session = AgentRuntime::start_session_with_provider(
-        SessionConfig {
-            workspace_root: ws.path().to_path_buf(),
-            additional_dirs: Vec::new(),
-            config: Config {
-                permission_mode: oops_proto::PermissionMode::Bypass,
-                ..Config::default()
-            },
-            cli_overrides: Default::default(),
-            sessions_dir: Some(sessions.path().to_path_buf()),
-            resume_session: None,
-            global_instructions_path: Some(sessions.path().join("missing.md")),
-        },
+        bypass_session_config(
+            ws.path().to_path_buf(),
+            sessions.path().to_path_buf(),
+            Config::default(),
+        ),
         provider,
     )
     .await
@@ -415,18 +418,11 @@ async fn worktree_subagent_isolates_edits_cleans_up_when_clean_and_reports_diff_
         parent_calls: Mutex::new(0),
     });
     let mut session = AgentRuntime::start_session_with_provider(
-        SessionConfig {
-            workspace_root: ws.path().to_path_buf(),
-            additional_dirs: Vec::new(),
-            config: Config {
-                permission_mode: oops_proto::PermissionMode::Bypass,
-                ..Config::default()
-            },
-            cli_overrides: Default::default(),
-            sessions_dir: Some(sessions.path().to_path_buf()),
-            resume_session: None,
-            global_instructions_path: Some(sessions.path().join("missing.md")),
-        },
+        bypass_session_config(
+            ws.path().to_path_buf(),
+            sessions.path().to_path_buf(),
+            Config::default(),
+        ),
         provider,
     )
     .await
@@ -595,18 +591,11 @@ async fn switching_from_yolo_to_plan_blocks_general_subagent_writes_and_worktree
     }
 
     let mut session = AgentRuntime::start_session_with_provider(
-        SessionConfig {
-            workspace_root: ws.path().to_path_buf(),
-            additional_dirs: Vec::new(),
-            config: Config {
-                permission_mode: oops_proto::PermissionMode::Bypass,
-                ..Config::default()
-            },
-            cli_overrides: Default::default(),
-            sessions_dir: Some(sessions.path().to_path_buf()),
-            resume_session: None,
-            global_instructions_path: Some(sessions.path().join("missing.md")),
-        },
+        bypass_session_config(
+            ws.path().to_path_buf(),
+            sessions.path().to_path_buf(),
+            Config::default(),
+        ),
         Arc::new(PlanSubagentProvider {
             parent_step: Mutex::new(0),
         }),
@@ -769,18 +758,7 @@ async fn worktree_subagent_preserves_subdirectory_workspace_boundary() {
         child_tool_outputs: Mutex::new(Vec::new()),
     });
     let mut session = AgentRuntime::start_session_with_provider(
-        SessionConfig {
-            workspace_root: sub,
-            additional_dirs: Vec::new(),
-            config: Config {
-                permission_mode: oops_proto::PermissionMode::Bypass,
-                ..Config::default()
-            },
-            cli_overrides: Default::default(),
-            sessions_dir: Some(sessions.clone()),
-            resume_session: None,
-            global_instructions_path: Some(sessions.join("missing.md")),
-        },
+        bypass_session_config(sub, sessions.clone(), Config::default()),
         Arc::clone(&prov) as Arc<dyn Provider>,
     )
     .await
@@ -942,18 +920,7 @@ async fn shared_workspace_general_subagents_run_serially_and_skip_session_hooks_
     });
 
     let mut session = AgentRuntime::start_session_with_provider(
-        SessionConfig {
-            workspace_root: ws,
-            additional_dirs: Vec::new(),
-            config: Config {
-                permission_mode: oops_proto::PermissionMode::Bypass,
-                ..cfg
-            },
-            cli_overrides: Default::default(),
-            sessions_dir: Some(sessions.clone()),
-            resume_session: None,
-            global_instructions_path: Some(sessions.join("missing.md")),
-        },
+        bypass_session_config(ws, sessions.clone(), cfg),
         provider,
     )
     .await
