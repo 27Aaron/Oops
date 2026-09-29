@@ -5,13 +5,17 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
+use crate::terminal_text::{
+    head_to_display_width, sanitize_command_line, strip_ansi_escapes, tail_to_display_width,
+    wrap_styled_lines,
+};
 use crate::tui::completion::CompletionPopup;
 use crate::tui::composer::LineInput;
 use crate::tui::markdown::{ExtractedCodeBlock, render_markdown_lines};
 use crate::tui::slash::{SHORTCUT_HELP_ROWS, SLASH_COMMANDS};
-use crate::tui::ui::{strip_ansi_escapes, style_diff_line, wrap_styled_lines};
+use crate::tui::transcript::style_diff_line;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RewindModal {
@@ -96,7 +100,7 @@ pub(super) fn render_approval_modal(
         .split(inner);
 
     let summary_text = if modal.request.command.is_some() {
-        crate::sanitize_command_line(&modal.request.summary, true)
+        sanitize_command_line(&modal.request.summary, true)
     } else {
         strip_ansi_escapes(&modal.request.summary)
     };
@@ -745,7 +749,7 @@ fn style_command_preview(command: &str) -> Vec<Line<'_>> {
     trimmed
         .split('\n')
         .map(|line| {
-            let clean = crate::sanitize_command_line(line, true);
+            let clean = sanitize_command_line(line, true);
             Line::from(vec![
                 Span::raw("  "),
                 Span::styled(clean, Style::default().fg(Color::White)),
@@ -789,38 +793,4 @@ fn slice_line_input_window(text: &str, cursor_byte: usize, max_width: usize) -> 
         head_to_display_width(suffix.as_ref(), rem).to_string()
     };
     (vis_prefix, vis_suffix)
-}
-
-fn head_to_display_width(text: &str, max_width: usize) -> &str {
-    if max_width == 0 || text.is_empty() {
-        return "";
-    }
-    let mut used = 0usize;
-    let mut end = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + ch_w > max_width {
-            break;
-        }
-        used += ch_w;
-        end = idx + ch.len_utf8();
-    }
-    &text[..end]
-}
-
-fn tail_to_display_width(text: &str, max_width: usize) -> &str {
-    if max_width == 0 || text.is_empty() {
-        return "";
-    }
-    let mut used = 0usize;
-    let mut start = text.len();
-    for (idx, ch) in text.char_indices().rev() {
-        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + ch_w > max_width {
-            break;
-        }
-        used += ch_w;
-        start = idx;
-    }
-    &text[start..]
 }

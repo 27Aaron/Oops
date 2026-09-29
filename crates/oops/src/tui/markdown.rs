@@ -1,7 +1,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::tui::ui::strip_ansi_escapes;
+use crate::terminal_text::strip_ansi_escapes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ExtractedCodeBlock {

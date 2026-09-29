@@ -141,7 +141,10 @@ fn build_shell_history_completion(composer: &Composer) -> Option<CompletionPopup
         .take(MAX_COMPLETION_RESULTS)
         .map(|(_, _, cmd)| CompletionItem {
             insert_text: cmd.to_string(),
-            label: format!("! {}", crate::sanitize_command_line(cmd, false)),
+            label: format!(
+                "! {}",
+                crate::terminal_text::sanitize_command_line(cmd, false)
+            ),
             detail: Some("history".to_string()),
             submit_on_enter: false,
             reopen_after_insert: false,

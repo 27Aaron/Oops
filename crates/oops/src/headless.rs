@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-use std::fmt::Write as _;
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
@@ -12,6 +10,8 @@ use oops_proto::{
 };
 use serde::Serialize;
 use tokio::sync::mpsc;
+
+use crate::terminal_text::sanitize_command_line;
 
 pub(crate) const EXIT_MAX_TURNS: u8 = 2;
 pub(crate) const EXIT_CANCELLED: u8 = 130;
@@ -532,38 +532,6 @@ impl HeadlessStdin {
             Self::NonInteractive
         }
     }
-}
-
-/// Sanitizes a single command or preview line for terminal display without hiding any bytes.
-///
-/// Escapes control characters (including ESC/CSI/OSC triggers, `\r`, and `\x08`) as visible
-/// notation so terminal sequences can neither execute nor swallow subsequent text.
-pub(crate) fn sanitize_command_line(line: &str, expand_tabs: bool) -> Cow<'_, str> {
-    if !line
-        .chars()
-        .any(|c| c.is_control() && (expand_tabs || c != '\t'))
-    {
-        return Cow::Borrowed(line);
-    }
-
-    let mut out = String::with_capacity(line.len());
-    for ch in line.chars() {
-        match ch {
-            '\t' if expand_tabs => out.push_str("    "),
-            '\t' => out.push('\t'),
-            '\r' => out.push_str("\\r"),
-            c if c.is_control() => {
-                let code = c as u32;
-                if code <= 0xff {
-                    let _ = write!(out, "\\x{code:02x}");
-                } else {
-                    let _ = write!(out, "\\u{{{code:04x}}}");
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    Cow::Owned(out)
 }
 
 pub(crate) fn write_approval_preview(

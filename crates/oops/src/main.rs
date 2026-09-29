@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod cli_tests;
 mod headless;
+mod terminal_text;
 mod tui;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -17,7 +18,6 @@ use oops_agent::{
 };
 use oops_proto::{ConfigLayer, PermissionMode, ProviderKind, ReasoningEffort, SessionId};
 
-pub(crate) use headless::sanitize_command_line;
 use headless::{OutputFormat, run_headless};
 
 const MAX_PIPED_STDIN_BYTES: usize = 64 * 1024;

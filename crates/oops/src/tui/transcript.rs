@@ -1,9 +1,9 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::terminal_text::{sanitize_command_line, strip_ansi_escapes};
 use crate::tui::app::{ToolStatus, TranscriptItem};
 use crate::tui::markdown::render_markdown_lines;
-use crate::tui::ui::strip_ansi_escapes;
 
 const MAX_EXPANDED_TOOL_OUTPUT_LINES: usize = 40;
 const MAX_RUNNING_TOOL_TAIL_LINES: usize = 8;
@@ -139,7 +139,7 @@ pub(super) fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> 
                     ToolStatus::Succeeded => ("✓", Color::Green),
                     ToolStatus::Failed => ("✗", Color::Red),
                 };
-                let safe_cmd = crate::sanitize_command_line(command, false);
+                let safe_cmd = sanitize_command_line(command, false);
                 let mut header = vec![
                     Span::styled(arrow, Style::default().fg(Color::DarkGray)),
                     Span::styled(
