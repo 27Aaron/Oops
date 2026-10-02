@@ -1,0 +1,71 @@
+use serde::{Deserialize, Serialize};
+
+use crate::error::ErrorCode;
+use crate::id::{ToolCallId, TurnId};
+use crate::message::{StopReason, TokenUsage};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    TurnStarted {
+        turn_id: TurnId,
+    },
+    TextDelta {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    ToolCallStarted {
+        id: ToolCallId,
+        name: String,
+    },
+    ToolCallDelta {
+        id: ToolCallId,
+        input_json_delta: String,
+    },
+    ToolCallCompleted {
+        id: ToolCallId,
+        name: String,
+        input_json: String,
+    },
+    ToolExecutionCompleted {
+        id: ToolCallId,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+    UsageUpdated {
+        usage: TokenUsage,
+    },
+    TurnCompleted {
+        turn_id: TurnId,
+        stop_reason: StopReason,
+        usage: TokenUsage,
+    },
+    RetryScheduled {
+        attempt: usize,
+        max_attempts: usize,
+        delay_ms: u64,
+        reason: String,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+        retryable: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_serializes_with_snake_case_tag() {
+        let ev = Event::TextDelta {
+            text: "hello".into(),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"type":"text_delta","text":"hello"}"#);
+    }
+}
