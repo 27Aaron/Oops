@@ -1,9 +1,13 @@
 pub mod config;
 pub mod llm;
+pub mod permission;
 pub mod runtime;
+pub mod workspace;
 
 pub use config::{ConfigOverrides, load_provider_config};
 pub use llm::{
     AnthropicClient, CompletionRequest, CompletionResponse, DEFAULT_SYSTEM_PROMPT, LlmProvider,
 };
+pub use permission::{AutoAllowGate, PermissionGate, PermissionOutcome, PermissionRequest};
 pub use runtime::{SessionConfig, SessionHandle, spawn_session};
+pub use workspace::WorkspaceRoot;
