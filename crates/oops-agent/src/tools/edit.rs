@@ -1,0 +1,185 @@
+use std::fs;
+
+use oops_proto::{OopsError, ToolSpec};
+use serde::Deserialize;
+use similar::TextDiff;
+
+use crate::llm::BoxFuture;
+use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
+
+pub struct EditTool;
+
+#[derive(Deserialize)]
+struct EditArgs {
+    path: String,
+    old_string: String,
+    new_string: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+impl Tool for EditTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "edit".into(),
+            description: "Replace an exact string inside a workspace file and return a unified diff. Fails if old_string is missing or ambiguous unless replace_all is true."
+                .into(),
+            input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative or workspace-contained path to edit."},"old_string":{"type":"string","description":"Exact text to replace."},"new_string":{"type":"string","description":"Replacement text."},"replace_all":{"type":"boolean","description":"Replace every occurrence when true (default false)."}},"required":["path","old_string","new_string"],"additionalProperties":false}"#
+                .into(),
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input_json: &'a str,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
+        Box::pin(async move {
+            let args: EditArgs = match parse_args(input_json) {
+                Ok(a) => a,
+                Err(out) => return Ok(out),
+            };
+            if args.old_string.is_empty() {
+                return Ok(ToolOutput::err("old_string must not be empty"));
+            }
+            if args.old_string == args.new_string {
+                return Ok(ToolOutput::err("new_string must differ from old_string"));
+            }
+
+            let target = match ctx.workspace.resolve_existing(&args.path) {
+                Ok(p) => p,
+                Err(err) => return Ok(ToolOutput::err(err.to_string())),
+            };
+            let rel = ctx.workspace.display_relative(&target);
+
+            let original = match fs::read_to_string(&target) {
+                Ok(text) => text,
+                Err(err) => return Ok(ToolOutput::err(format!("failed to read `{rel}`: {err}"))),
+            };
+
+            let count = original.matches(&args.old_string).count();
+            if count == 0 {
+                return Ok(ToolOutput::err(format!("old_string not found in `{rel}`")));
+            }
+            if count > 1 && !args.replace_all {
+                return Ok(ToolOutput::err(format!(
+                    "old_string matched {count} times in `{rel}`; provide more surrounding context or set replace_all=true"
+                )));
+            }
+
+            let updated = if args.replace_all {
+                original.replace(&args.old_string, &args.new_string)
+            } else {
+                original.replacen(&args.old_string, &args.new_string, 1)
+            };
+
+            if let Err(err) = fs::write(&target, &updated) {
+                return Ok(ToolOutput::err(format!("failed to write `{rel}`: {err}")));
+            }
+
+            let diff = TextDiff::from_lines(&original, &updated)
+                .unified_diff()
+                .context_radius(3)
+                .header(&format!("a/{rel}"), &format!("b/{rel}"))
+                .to_string();
+
+            Ok(ToolOutput::ok(diff))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::workspace::WorkspaceRoot;
+
+    fn make_ctx(tag: &str) -> (PathBuf, ToolContext) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oops-edit-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let workspace = WorkspaceRoot::new(&dir).unwrap();
+        (
+            dir,
+            ToolContext {
+                workspace,
+                cancel: CancellationToken::new(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn replaces_exact_unique_match_and_returns_diff() {
+        let (dir, ctx) = make_ctx("unique");
+        fs::write(
+            dir.join("lib.rs"),
+            "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+        )
+        .unwrap();
+
+        let out = EditTool
+            .execute(
+                r#"{"path":"lib.rs","old_string":"a - b","new_string":"a + b"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert!(out.content.contains("-    a - b"));
+        assert!(out.content.contains("+    a + b"));
+        assert!(
+            fs::read_to_string(dir.join("lib.rs"))
+                .unwrap()
+                .contains("a + b")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_ambiguous_unless_replace_all() {
+        let (dir, ctx) = make_ctx("ambiguous");
+        fs::write(dir.join("a.txt"), "foo\nbar\nfoo\n").unwrap();
+
+        let missing = EditTool
+            .execute(
+                r#"{"path":"a.txt","old_string":"baz","new_string":"qux"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(missing.is_error);
+
+        let ambiguous = EditTool
+            .execute(
+                r#"{"path":"a.txt","old_string":"foo","new_string":"baz"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(ambiguous.is_error);
+        assert!(ambiguous.content.contains("matched 2 times"));
+
+        let all = EditTool
+            .execute(
+                r#"{"path":"a.txt","old_string":"foo","new_string":"baz","replace_all":true}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!all.is_error);
+        assert_eq!(
+            fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "baz\nbar\nbaz\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
