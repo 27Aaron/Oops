@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use oops_agent::{
-    AnthropicClient, ConfigOverrides, SessionConfig, load_provider_config, spawn_session,
+    AnthropicClient, ConfigOverrides, SessionConfig, WorkspaceRoot, load_provider_config,
+    spawn_session,
 };
 use oops_proto::{Command, Event, ProviderKind, SecretString, StopReason};
 
@@ -79,7 +80,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             Arc::new(AnthropicClient::from_config(&resolved).map_err(|err| err.to_string())?)
         }
     };
-    let session_cfg = SessionConfig::from_provider_config(&resolved);
+    let workspace = WorkspaceRoot::new(&cwd).map_err(|err| err.to_string())?;
+    let session_cfg = SessionConfig::from_provider_config(&resolved, workspace);
 
     match cli.command {
         Commands::Run { prompt, json } => run_once(provider, session_cfg, prompt, json).await,

@@ -1,32 +1,50 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use oops_proto::{
-    Command, Event, Message, OopsError, ResolvedProviderConfig, StopReason, ThinkingConfig,
-    TokenUsage, ToolSpec, TurnId,
+    Command, ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, StopReason,
+    ThinkingConfig, TokenUsage, ToolCallId, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::{CompletionRequest, DEFAULT_SYSTEM_PROMPT, LlmProvider};
+use crate::permission::{AutoAllowGate, PermissionGate, PermissionOutcome, PermissionRequest};
+use crate::session::SessionJournal;
+use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools};
+use crate::workspace::WorkspaceRoot;
 
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
-const EVENT_CHANNEL_CAPACITY: usize = 128;
+const EVENT_CHANNEL_CAPACITY: usize = 256;
 
-#[derive(Debug, Clone)]
 pub struct SessionConfig {
+    pub workspace: WorkspaceRoot,
     pub system_prompt: String,
     pub max_tokens: u32,
+    pub max_turns: usize,
     pub thinking: Option<ThinkingConfig>,
-    pub tools: Vec<ToolSpec>,
+    pub tools: ToolRegistry,
+    pub permission_gate: Arc<dyn PermissionGate>,
+    pub journal: Option<SessionJournal>,
+    pub initial_history: Vec<Message>,
 }
 
 impl SessionConfig {
-    pub fn from_provider_config(config: &ResolvedProviderConfig) -> Self {
+    pub fn from_provider_config(config: &ResolvedProviderConfig, workspace: WorkspaceRoot) -> Self {
+        let system_prompt = format!(
+            "{DEFAULT_SYSTEM_PROMPT}\nWorkspace root: {}",
+            workspace.path().display()
+        );
         Self {
-            system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
+            workspace,
+            system_prompt,
             max_tokens: config.max_tokens,
+            max_turns: config.max_turns.max(1),
             thinking: config.thinking,
-            tools: Vec::new(),
+            tools: default_tools(),
+            permission_gate: Arc::new(AutoAllowGate),
+            journal: None,
+            initial_history: Vec::new(),
         }
     }
 }
@@ -49,236 +67,904 @@ pub fn spawn_session(provider: Arc<dyn LlmProvider>, config: SessionConfig) -> S
     }
 }
 
+struct PendingToolCall {
+    id: ToolCallId,
+    name: String,
+    input_json: String,
+}
+
 async fn run_actor(
     provider: Arc<dyn LlmProvider>,
-    config: SessionConfig,
+    mut config: SessionConfig,
     mut cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<Event>,
 ) {
-    let mut history: Vec<Message> = Vec::new();
+    let mut history = std::mem::take(&mut config.initial_history);
+    let mut journal = config.journal.take();
+    let tool_specs = config.tools.specs();
+    let max_turns = config.max_turns.max(1);
     let mut turn_seq: u64 = 0;
+    let mut follow_ups: VecDeque<String> = VecDeque::new();
 
-    while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
-            Command::Prompt { text } => {
-                turn_seq += 1;
-                let turn_id = TurnId::new(format!("turn-{turn_seq}"));
-                if event_tx
-                    .send(Event::TurnStarted {
-                        turn_id: turn_id.clone(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+    if let Some(j) = journal.as_ref()
+        && event_tx
+            .send(Event::SessionOpened {
+                session_id: j.session_id().clone(),
+            })
+            .await
+            .is_err()
+    {
+        return;
+    }
 
-                history.push(Message::user_text(text));
-                let request = CompletionRequest {
-                    system_prompt: config.system_prompt.clone(),
-                    messages: history.clone(),
-                    tools: config.tools.clone(),
-                    max_tokens: config.max_tokens,
-                    thinking: config.thinking,
-                };
-
-                let cancel = CancellationToken::new();
-                let mut stream_fut =
-                    provider.stream_completion(&request, &event_tx, cancel.clone());
-                let mut shutdown_requested = false;
-
-                let result = loop {
-                    tokio::select! {
-                        res = &mut stream_fut => break res,
-                        next_cmd = cmd_rx.recv() => {
-                            match next_cmd {
-                                Some(Command::Cancel) => cancel.cancel(),
-                                Some(Command::Shutdown) | None => {
-                                    shutdown_requested = true;
-                                    cancel.cancel();
-                                }
-                                Some(_) => {}
-                            }
-                        }
-                    }
-                };
-
-                match result {
-                    Ok(resp) => {
-                        history.push(resp.message);
-                        let _ = event_tx
-                            .send(Event::TurnCompleted {
-                                turn_id,
-                                stop_reason: resp.stop_reason,
-                                usage: resp.usage,
-                            })
-                            .await;
-                    }
-                    Err(OopsError::Cancelled) => {
-                        history.pop();
-                        let _ = event_tx
-                            .send(Event::TurnCompleted {
-                                turn_id,
-                                stop_reason: StopReason::Cancelled,
-                                usage: TokenUsage::default(),
-                            })
-                            .await;
-                    }
-                    Err(err) => {
-                        history.pop();
-                        let _ = event_tx
-                            .send(Event::Error {
-                                code: err.code(),
-                                message: err.to_string(),
-                                retryable: err.is_retryable(),
-                            })
-                            .await;
-                    }
-                }
-
-                if shutdown_requested {
-                    break;
-                }
+    loop {
+        let prompt_text = if let Some(next) = follow_ups.pop_front() {
+            next
+        } else {
+            match cmd_rx.recv().await {
+                Some(Command::Prompt { text })
+                | Some(Command::FollowUp { text })
+                | Some(Command::Steer { text }) => text,
+                Some(Command::Shutdown) | None => break,
+                Some(Command::Cancel) | Some(Command::ApproveTool { .. }) => continue,
             }
-            Command::Shutdown => break,
-            Command::Cancel
-            | Command::Steer { .. }
-            | Command::FollowUp { .. }
-            | Command::ApproveTool { .. } => {}
+        };
+
+        turn_seq += 1;
+        let turn_id = TurnId::new(format!("turn-{turn_seq}"));
+        if event_tx
+            .send(Event::TurnStarted {
+                turn_id: turn_id.clone(),
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+
+        let shutdown = run_prompt_turn(
+            &provider,
+            &config,
+            &tool_specs,
+            max_turns,
+            &turn_id,
+            prompt_text,
+            &mut history,
+            &mut journal,
+            &mut follow_ups,
+            &mut cmd_rx,
+            &event_tx,
+        )
+        .await;
+
+        if shutdown {
+            break;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_prompt_turn(
+    provider: &Arc<dyn LlmProvider>,
+    config: &SessionConfig,
+    tool_specs: &[oops_proto::ToolSpec],
+    max_turns: usize,
+    turn_id: &TurnId,
+    prompt_text: String,
+    history: &mut Vec<Message>,
+    journal: &mut Option<SessionJournal>,
+    follow_ups: &mut VecDeque<String>,
+    cmd_rx: &mut mpsc::Receiver<Command>,
+    event_tx: &mpsc::Sender<Event>,
+) -> bool {
+    let initial_user_msg = Message::user_text(prompt_text);
+    history.push(initial_user_msg.clone());
+    let mut initial_user_persisted = false;
+    let mut turn_usage = TokenUsage::default();
+    let mut pending_steer: Option<String> = None;
+    let mut shutdown = false;
+
+    for step in 0..max_turns {
+        let request = CompletionRequest {
+            system_prompt: config.system_prompt.clone(),
+            messages: history.clone(),
+            tools: tool_specs.to_vec(),
+            max_tokens: config.max_tokens,
+            thinking: config.thinking,
+        };
+
+        let cancel = CancellationToken::new();
+        let mut stream_fut = provider.stream_completion(&request, event_tx, cancel.clone());
+        let mut cancelled = false;
+
+        let llm_res = loop {
+            tokio::select! {
+                res = &mut stream_fut => break res,
+                next_cmd = cmd_rx.recv() => {
+                    match next_cmd {
+                        Some(Command::Cancel) => {
+                            cancelled = true;
+                            cancel.cancel();
+                        }
+                        Some(Command::Steer { text }) => {
+                            pending_steer = Some(text);
+                        }
+                        Some(Command::FollowUp { text }) => {
+                            follow_ups.push_back(text);
+                        }
+                        Some(Command::Shutdown) | None => {
+                            shutdown = true;
+                            cancelled = true;
+                            cancel.cancel();
+                        }
+                        Some(Command::Prompt { text }) => {
+                            follow_ups.push_back(text);
+                        }
+                        Some(Command::ApproveTool { .. }) => {}
+                    }
+                }
+            }
+        };
+
+        let resp = match llm_res {
+            Ok(r) => r,
+            Err(OopsError::Cancelled) => {
+                if !initial_user_persisted {
+                    history.pop();
+                }
+                follow_ups.clear();
+                let _ = event_tx
+                    .send(Event::TurnCompleted {
+                        turn_id: turn_id.clone(),
+                        stop_reason: StopReason::Cancelled,
+                        usage: turn_usage,
+                    })
+                    .await;
+                return shutdown;
+            }
+            Err(err) => {
+                if !initial_user_persisted {
+                    history.pop();
+                }
+                let _ = event_tx
+                    .send(Event::Error {
+                        code: err.code(),
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                    })
+                    .await;
+                return shutdown;
+            }
+        };
+
+        turn_usage.accumulate(resp.usage);
+
+        // 先将 user + assistant 成对落盘并 flush，避免首轮中途取消留下悬空 user 记录。
+        if !initial_user_persisted {
+            if let Err(err) = persist_message(journal, &initial_user_msg) {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
+            initial_user_persisted = true;
+        }
+        if let Err(err) = persist_message(journal, &resp.message) {
+            emit_error(event_tx, &err).await;
+            return shutdown;
+        }
+        history.push(resp.message.clone());
+
+        let tool_calls = extract_tool_calls(&resp.message);
+        if tool_calls.is_empty() {
+            if let Some(steer_text) = pending_steer.take() {
+                follow_ups.push_front(steer_text);
+            }
+            let _ = event_tx
+                .send(Event::TurnCompleted {
+                    turn_id: turn_id.clone(),
+                    stop_reason: if cancelled {
+                        StopReason::Cancelled
+                    } else {
+                        resp.stop_reason
+                    },
+                    usage: turn_usage,
+                })
+                .await;
+            return shutdown;
+        }
+
+        // 达到轮次上限时补齐错误 ToolResult 并落盘，确保恢复会话时协议配对合法。
+        if step + 1 >= max_turns {
+            let mut blocks = Vec::with_capacity(tool_calls.len());
+            for call in tool_calls {
+                let msg = format!("max_turns limit reached ({max_turns})");
+                blocks.push(ContentBlock::ToolResult {
+                    tool_use_id: call.id.clone(),
+                    content: msg.clone(),
+                    is_error: true,
+                });
+                let _ = event_tx
+                    .send(Event::ToolExecutionCompleted {
+                        id: call.id,
+                        name: call.name,
+                        output: msg,
+                        is_error: true,
+                    })
+                    .await;
+            }
+            let result_msg = Message {
+                role: Role::User,
+                content: blocks,
+            };
+            if let Err(err) = persist_message(journal, &result_msg) {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
+            history.push(result_msg);
+            let _ = event_tx
+                .send(Event::TurnCompleted {
+                    turn_id: turn_id.clone(),
+                    stop_reason: StopReason::Unknown("max_turns".into()),
+                    usage: turn_usage,
+                })
+                .await;
+            return shutdown;
+        }
+
+        let mut result_blocks: Vec<ContentBlock> = Vec::with_capacity(tool_calls.len() + 1);
+
+        for (idx, call) in tool_calls.iter().enumerate() {
+            drain_pending_commands(
+                cmd_rx,
+                &mut cancelled,
+                &mut shutdown,
+                &mut pending_steer,
+                follow_ups,
+            );
+
+            if cancelled {
+                fill_skipped_tools(
+                    &tool_calls[idx..],
+                    "cancelled by user",
+                    &mut result_blocks,
+                    event_tx,
+                )
+                .await;
+                break;
+            }
+
+            if pending_steer.is_some() {
+                fill_skipped_tools(
+                    &tool_calls[idx..],
+                    "skipped due to user steering",
+                    &mut result_blocks,
+                    event_tx,
+                )
+                .await;
+                break;
+            }
+
+            let perm_req = PermissionRequest {
+                tool_use_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                input_json: call.input_json.clone(),
+            };
+            let tool_output = match config.permission_gate.check(&perm_req) {
+                PermissionOutcome::Deny(reason) => {
+                    ToolOutput::err(format!("permission denied: {reason}"))
+                }
+                PermissionOutcome::Allow => match config.tools.get(&call.name) {
+                    None => ToolOutput::err(format!("unknown tool `{}`", call.name)),
+                    Some(tool) => {
+                        let tool_cancel = CancellationToken::new();
+                        let ctx = ToolContext {
+                            workspace: config.workspace.clone(),
+                            cancel: tool_cancel.clone(),
+                        };
+                        let mut exec_fut = tool.execute(&call.input_json, &ctx);
+
+                        let exec_res = loop {
+                            tokio::select! {
+                                res = &mut exec_fut => break res,
+                                next_cmd = cmd_rx.recv() => {
+                                    match next_cmd {
+                                        Some(Command::Cancel) => {
+                                            cancelled = true;
+                                            tool_cancel.cancel();
+                                        }
+                                        Some(Command::Steer { text }) => {
+                                            pending_steer = Some(text);
+                                        }
+                                        Some(Command::FollowUp { text })
+                                        | Some(Command::Prompt { text }) => {
+                                            follow_ups.push_back(text);
+                                        }
+                                        Some(Command::Shutdown) | None => {
+                                            shutdown = true;
+                                            cancelled = true;
+                                            tool_cancel.cancel();
+                                        }
+                                        Some(Command::ApproveTool { .. }) => {}
+                                    }
+                                }
+                            }
+                        };
+
+                        match exec_res {
+                            Ok(out) => out,
+                            Err(OopsError::Cancelled) => {
+                                cancelled = true;
+                                fill_skipped_tools(
+                                    &tool_calls[idx..],
+                                    "cancelled by user",
+                                    &mut result_blocks,
+                                    event_tx,
+                                )
+                                .await;
+                                break;
+                            }
+                            Err(err) => ToolOutput::err(err.to_string()),
+                        }
+                    }
+                },
+            };
+
+            result_blocks.push(ContentBlock::ToolResult {
+                tool_use_id: call.id.clone(),
+                content: tool_output.content.clone(),
+                is_error: tool_output.is_error,
+            });
+            let _ = event_tx
+                .send(Event::ToolExecutionCompleted {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: tool_output.content,
+                    is_error: tool_output.is_error,
+                })
+                .await;
+        }
+
+        if cancelled {
+            let result_msg = Message {
+                role: Role::User,
+                content: result_blocks,
+            };
+            if let Err(err) = persist_message(journal, &result_msg) {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
+            history.push(result_msg);
+            follow_ups.clear();
+            let _ = event_tx
+                .send(Event::TurnCompleted {
+                    turn_id: turn_id.clone(),
+                    stop_reason: StopReason::Cancelled,
+                    usage: turn_usage,
+                })
+                .await;
+            return shutdown;
+        }
+
+        // 将用户插话拼入同一条 user ToolResult 消息，保持 Anthropic 角色严格交替。
+        if let Some(steer_text) = pending_steer.take() {
+            result_blocks.push(ContentBlock::Text { text: steer_text });
+        }
+
+        let result_msg = Message {
+            role: Role::User,
+            content: result_blocks,
+        };
+        if let Err(err) = persist_message(journal, &result_msg) {
+            emit_error(event_tx, &err).await;
+            return shutdown;
+        }
+        history.push(result_msg);
+    }
+
+    shutdown
+}
+
+fn drain_pending_commands(
+    cmd_rx: &mut mpsc::Receiver<Command>,
+    cancelled: &mut bool,
+    shutdown: &mut bool,
+    pending_steer: &mut Option<String>,
+    follow_ups: &mut VecDeque<String>,
+) {
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            Command::Cancel => *cancelled = true,
+            Command::Steer { text } => *pending_steer = Some(text),
+            Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
+            Command::Shutdown => {
+                *shutdown = true;
+                *cancelled = true;
+            }
+            Command::ApproveTool { .. } => {}
+        }
+    }
+}
+
+async fn fill_skipped_tools(
+    calls: &[PendingToolCall],
+    reason: &str,
+    out_blocks: &mut Vec<ContentBlock>,
+    event_tx: &mpsc::Sender<Event>,
+) {
+    for call in calls {
+        out_blocks.push(ContentBlock::ToolResult {
+            tool_use_id: call.id.clone(),
+            content: reason.to_owned(),
+            is_error: true,
+        });
+        let _ = event_tx
+            .send(Event::ToolExecutionCompleted {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                output: reason.to_owned(),
+                is_error: true,
+            })
+            .await;
+    }
+}
+
+fn extract_tool_calls(message: &Message) -> Vec<PendingToolCall> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse {
+                id,
+                name,
+                input_json,
+            } => Some(PendingToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                input_json: input_json.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn persist_message(
+    journal: &mut Option<SessionJournal>,
+    message: &Message,
+) -> Result<(), OopsError> {
+    if let Some(j) = journal.as_mut() {
+        j.append_message(message)?;
+    }
+    Ok(())
+}
+
+async fn emit_error(event_tx: &mpsc::Sender<Event>, err: &OopsError) {
+    let _ = event_tx
+        .send(Event::Error {
+            code: err.code(),
+            message: err.to_string(),
+            retryable: err.is_retryable(),
+        })
+        .await;
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use oops_proto::ContentBlock;
+    use oops_proto::ToolSpec;
 
     use super::*;
     use crate::llm::{BoxFuture, CompletionResponse};
+    use crate::session::SessionStore;
+    use crate::tools::Tool;
 
-    struct FakeProvider {
-        delay_ms: u64,
-        reply: String,
+    struct ScriptedProvider {
+        responses: Mutex<VecDeque<(u64, CompletionResponse)>>,
+        seen_requests: Mutex<Vec<Vec<Message>>>,
     }
 
-    impl LlmProvider for FakeProvider {
+    impl ScriptedProvider {
+        fn new(items: Vec<(u64, CompletionResponse)>) -> Self {
+            Self {
+                responses: Mutex::new(items.into()),
+                seen_requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LlmProvider for ScriptedProvider {
         fn stream_completion<'a>(
             &'a self,
-            _request: &'a CompletionRequest,
+            request: &'a CompletionRequest,
             events: &'a mpsc::Sender<Event>,
             cancel: CancellationToken,
         ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
             Box::pin(async move {
-                if self.delay_ms > 0 {
+                self.seen_requests
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.clone());
+                let (delay_ms, resp) = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected LLM call");
+                if delay_ms > 0 {
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(OopsError::Cancelled),
-                        _ = tokio::time::sleep(Duration::from_millis(self.delay_ms)) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                     }
                 }
-                let _ = events
-                    .send(Event::TextDelta {
-                        text: self.reply.clone(),
-                    })
-                    .await;
-                Ok(CompletionResponse {
-                    message: Message::assistant(vec![ContentBlock::Text {
-                        text: self.reply.clone(),
-                    }]),
-                    stop_reason: StopReason::EndTurn,
-                    usage: TokenUsage {
-                        input_tokens: 5,
-                        output_tokens: 3,
-                        ..Default::default()
-                    },
-                })
+                for block in &resp.message.content {
+                    if let ContentBlock::Text { text } = block {
+                        let _ = events.send(Event::TextDelta { text: text.clone() }).await;
+                    }
+                }
+                Ok(resp)
             })
         }
     }
 
+    struct SlowEchoTool {
+        delay_ms: u64,
+    }
+
+    impl Tool for SlowEchoTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow_echo".into(),
+                description: "echo after delay".into(),
+                input_schema_json: r#"{"type":"object"}"#.into(),
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            input_json: &'a str,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
+            Box::pin(async move {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(OopsError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(self.delay_ms)) => {}
+                }
+                Ok(ToolOutput::ok(format!("echo:{input_json}")))
+            })
+        }
+    }
+
+    fn temp_ws(tag: &str) -> (PathBuf, WorkspaceRoot) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oops-rt-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let ws = WorkspaceRoot::new(&dir).unwrap();
+        (dir, ws)
+    }
+
+    fn text_resp(text: &str) -> CompletionResponse {
+        CompletionResponse {
+            message: Message::assistant(vec![ContentBlock::Text { text: text.into() }]),
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage {
+                input_tokens: 5,
+                output_tokens: 3,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn tool_resp(calls: Vec<(&str, &str, &str)>) -> CompletionResponse {
+        CompletionResponse {
+            message: Message::assistant(
+                calls
+                    .into_iter()
+                    .map(|(id, name, input)| ContentBlock::ToolUse {
+                        id: ToolCallId::new(id),
+                        name: name.into(),
+                        input_json: input.into(),
+                    })
+                    .collect(),
+            ),
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 4,
+                ..Default::default()
+            },
+        }
+    }
+
     #[tokio::test]
-    async fn streams_turn_and_completes() {
-        let provider = Arc::new(FakeProvider {
-            delay_ms: 0,
-            reply: "pong".into(),
-        });
+    async fn runs_multi_turn_tool_loop_and_flushes_before_turn_completed() {
+        let (dir, ws) = temp_ws("loop");
+        fs::write(dir.join("hello.txt"), "world\n").unwrap();
+        let store = SessionStore::new(dir.join("sessions"));
+        let journal = store.create(&ws, "test-model").unwrap();
+        let session_id = journal.session_id().clone();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (
+                0,
+                tool_resp(vec![("c1", "read", r#"{"path":"hello.txt"}"#)]),
+            ),
+            (0, text_resp("file says world")),
+        ]));
+
         let mut handle = spawn_session(
             provider,
             SessionConfig {
+                workspace: ws.clone(),
                 system_prompt: String::new(),
                 max_tokens: 128,
+                max_turns: 5,
                 thinking: None,
-                tools: Vec::new(),
+                tools: default_tools(),
+                permission_gate: Arc::new(AutoAllowGate),
+                journal: Some(journal),
+                initial_history: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::SessionOpened { .. })
+        ));
+        handle
+            .commands
+            .send(Command::Prompt {
+                text: "read hello.txt".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut saw_tool_ok = false;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                Event::ToolExecutionCompleted {
+                    is_error, output, ..
+                } => {
+                    assert!(!is_error);
+                    assert!(output.contains("1| world"));
+                    saw_tool_ok = true;
+                }
+                Event::TurnCompleted {
+                    stop_reason: StopReason::EndTurn,
+                    usage,
+                    ..
+                } => {
+                    assert_eq!(usage.input_tokens, 15);
+                    assert_eq!(usage.output_tokens, 7);
+                    // 收到 TurnCompleted 的瞬间磁盘上必须已完整落盘。
+                    let (_, reopened) = store.open(&ws, &session_id).unwrap();
+                    assert_eq!(reopened.len(), 4);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_tool_ok);
+
+        handle.commands.send(Command::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn steer_skips_remaining_tools_and_preserves_role_alternation() {
+        let (dir, ws) = temp_ws("steer");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (
+                0,
+                tool_resp(vec![
+                    ("c1", "slow_echo", r#"{"n":1}"#),
+                    ("c2", "slow_echo", r#"{"n":2}"#),
+                ]),
+            ),
+            (0, text_resp("redirected")),
+        ]));
+
+        let mut handle = spawn_session(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
+                permission_gate: Arc::new(AutoAllowGate),
+                journal: None,
+                initial_history: Vec::new(),
             },
         );
 
         handle
             .commands
             .send(Command::Prompt {
-                text: "ping".into(),
+                text: "run both".into(),
             })
             .await
             .unwrap();
-        handle.commands.send(Command::Shutdown).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle
+            .commands
+            .send(Command::Steer {
+                text: "stop and answer".into(),
+            })
+            .await
+            .unwrap();
 
-        let mut events = Vec::new();
+        let mut results = Vec::new();
         while let Some(ev) = handle.events.recv().await {
-            events.push(ev);
+            match ev {
+                Event::ToolExecutionCompleted {
+                    id,
+                    output,
+                    is_error,
+                    ..
+                } => results.push((id, output, is_error)),
+                Event::TurnCompleted { .. } => break,
+                _ => {}
+            }
         }
 
-        assert!(matches!(events[0], Event::TurnStarted { .. }));
-        assert_eq!(
-            events[1],
-            Event::TextDelta {
-                text: "pong".into()
-            }
-        );
-        assert!(matches!(
-            events[2],
-            Event::TurnCompleted {
-                stop_reason: StopReason::EndTurn,
-                ..
-            }
-        ));
+        assert_eq!(results.len(), 2);
+        assert!(!results[0].2);
+        assert!(results[1].2);
+        assert!(results[1].1.contains("steering"));
+
+        {
+            let reqs = provider.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            let second_msgs = &reqs[1];
+            assert_eq!(second_msgs.len(), 3);
+            assert_eq!(second_msgs[2].role, Role::User);
+            assert!(matches!(
+                second_msgs[2].content.last(),
+                Some(ContentBlock::Text { text }) if text == "stop and answer"
+            ));
+        }
+
+        handle.commands.send(Command::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn cancels_inflight_prompt() {
-        let provider = Arc::new(FakeProvider {
-            delay_ms: 5_000,
-            reply: "never".into(),
-        });
+    async fn follow_up_runs_after_active_turn_and_respects_max_turns() {
+        let (dir, ws) = temp_ws("followup");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (60, text_resp("first")),
+            (0, text_resp("second")),
+        ]));
+
         let mut handle = spawn_session(
             provider,
             SessionConfig {
+                workspace: ws,
                 system_prompt: String::new(),
                 max_tokens: 128,
+                max_turns: 2,
                 thinking: None,
-                tools: Vec::new(),
+                tools: ToolRegistry::default(),
+                permission_gate: Arc::new(AutoAllowGate),
+                journal: None,
+                initial_history: Vec::new(),
             },
         );
 
         handle
+            .commands
+            .send(Command::Prompt { text: "one".into() })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        handle
+            .commands
+            .send(Command::FollowUp { text: "two".into() })
+            .await
+            .unwrap();
+
+        let mut texts = Vec::new();
+        let mut completed = 0;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                Event::TextDelta { text } => texts.push(text),
+                Event::TurnCompleted { .. } => {
+                    completed += 1;
+                    if completed == 2 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(texts, vec!["first", "second"]);
+
+        handle.commands.send(Command::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enforces_max_turns_and_cancels_running_tool() {
+        let (dir, ws) = temp_ws("cancel_and_limit");
+        let provider = Arc::new(ScriptedProvider::new(vec![(
+            0,
+            tool_resp(vec![("c1", "slow_echo", "{}")]),
+        )]));
+
+        let mut handle = spawn_session(
+            provider,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 1,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 10 })]),
+                permission_gate: Arc::new(AutoAllowGate),
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+
+        handle
+            .commands
+            .send(Command::Prompt { text: "go".into() })
+            .await
+            .unwrap();
+        let mut stop = None;
+        while let Some(ev) = handle.events.recv().await {
+            if let Event::TurnCompleted { stop_reason, .. } = ev {
+                stop = Some(stop_reason);
+                break;
+            }
+        }
+        assert_eq!(stop, Some(StopReason::Unknown("max_turns".into())));
+        handle.commands.send(Command::Shutdown).await.unwrap();
+
+        let provider2 = Arc::new(ScriptedProvider::new(vec![(
+            0,
+            tool_resp(vec![("c1", "slow_echo", "{}")]),
+        )]));
+        let mut handle2 = spawn_session(
+            provider2,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 5_000 })]),
+                permission_gate: Arc::new(AutoAllowGate),
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        handle2
             .commands
             .send(Command::Prompt {
                 text: "slow".into(),
             })
             .await
             .unwrap();
-        assert!(matches!(
-            handle.events.recv().await,
-            Some(Event::TurnStarted { .. })
-        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        handle2.commands.send(Command::Cancel).await.unwrap();
 
-        handle.commands.send(Command::Cancel).await.unwrap();
-        assert!(matches!(
-            handle.events.recv().await,
-            Some(Event::TurnCompleted {
-                stop_reason: StopReason::Cancelled,
-                ..
-            })
-        ));
-        handle.commands.send(Command::Shutdown).await.unwrap();
+        let mut cancelled_stop = None;
+        while let Some(ev) = handle2.events.recv().await {
+            if let Event::TurnCompleted { stop_reason, .. } = ev {
+                cancelled_stop = Some(stop_reason);
+                break;
+            }
+        }
+        assert_eq!(cancelled_stop, Some(StopReason::Cancelled));
+        handle2.commands.send(Command::Shutdown).await.unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
