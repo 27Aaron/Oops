@@ -2,6 +2,7 @@ pub mod config;
 pub mod llm;
 pub mod permission;
 pub mod runtime;
+pub mod session;
 pub mod tools;
 pub mod workspace;
 
@@ -11,5 +12,6 @@ pub use llm::{
 };
 pub use permission::{AutoAllowGate, PermissionGate, PermissionOutcome, PermissionRequest};
 pub use runtime::{SessionConfig, SessionHandle, spawn_session};
+pub use session::{SessionJournal, SessionStore};
 pub use tools::{Tool, ToolContext, ToolOutput, ToolRegistry, default_tools};
 pub use workspace::WorkspaceRoot;

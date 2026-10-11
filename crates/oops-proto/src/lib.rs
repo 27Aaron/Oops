@@ -5,6 +5,7 @@ pub mod event;
 pub mod id;
 pub mod message;
 pub mod secret;
+pub mod session;
 
 pub use command::{ApprovalDecision, Command};
 pub use config::{
@@ -16,3 +17,4 @@ pub use event::Event;
 pub use id::{EntryId, SessionId, ToolCallId, TurnId};
 pub use message::{ContentBlock, Message, Role, StopReason, TokenUsage, ToolSpec};
 pub use secret::SecretString;
+pub use session::{EntryKind, JournalRecord, SESSION_SCHEMA_VERSION, SessionEntry, SessionHeader};

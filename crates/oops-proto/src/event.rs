@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorCode;
-use crate::id::{ToolCallId, TurnId};
+use crate::id::{SessionId, ToolCallId, TurnId};
 use crate::message::{StopReason, TokenUsage};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    SessionOpened {
+        session_id: SessionId,
+    },
     TurnStarted {
         turn_id: TurnId,
     },
