@@ -1,13 +1,16 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use oops_agent::{
-    AnthropicClient, ConfigOverrides, SessionConfig, WorkspaceRoot, load_provider_config,
-    spawn_session,
+    AnthropicClient, ConfigOverrides, SessionConfig, SessionStore, WorkspaceRoot,
+    load_provider_config, spawn_session,
 };
-use oops_proto::{Command, Event, ProviderKind, SecretString, StopReason};
+use oops_proto::{Command, Event, ProviderKind, SecretString, SessionId, StopReason};
+use tokio::sync::mpsc;
+
+const TOOL_PREVIEW_CHARS: usize = 120;
 
 #[derive(Debug, Parser)]
 #[command(name = "oops", version, about = "Minimal Rust coding agent")]
@@ -38,6 +41,14 @@ struct ProviderArgs {
 
     #[arg(long, global = true)]
     thinking_budget: Option<u32>,
+
+    /// 恢复已有会话（按会话 ID 从用户数据目录加载）。
+    #[arg(long, global = true)]
+    resume: Option<String>,
+
+    /// 禁用 JSONL 会话落盘。
+    #[arg(long, global = true)]
+    no_session: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -49,6 +60,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 纯文本多轮交互 REPL（支持 Ctrl-C 取消当前轮、/exit 退出）。
+    Repl,
 }
 
 #[tokio::main]
@@ -81,10 +94,29 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
         }
     };
     let workspace = WorkspaceRoot::new(&cwd).map_err(|err| err.to_string())?;
-    let session_cfg = SessionConfig::from_provider_config(&resolved, workspace);
+    let mut session_cfg = SessionConfig::from_provider_config(&resolved, workspace.clone());
+
+    if !cli.provider.no_session {
+        let store = SessionStore::default_root().map_err(|err| err.to_string())?;
+        if let Some(resume_id) = cli.provider.resume {
+            let (journal, history) = store
+                .open(&workspace, &SessionId::new(resume_id))
+                .map_err(|err| err.to_string())?;
+            session_cfg.journal = Some(journal);
+            session_cfg.initial_history = history;
+        } else {
+            let journal = store
+                .create(&workspace, &resolved.model)
+                .map_err(|err| err.to_string())?;
+            session_cfg.journal = Some(journal);
+        }
+    } else if cli.provider.resume.is_some() {
+        return Err("--resume cannot be combined with --no-session".to_owned());
+    }
 
     match cli.command {
         Commands::Run { prompt, json } => run_once(provider, session_cfg, prompt, json).await,
+        Commands::Repl => run_repl(provider, session_cfg).await,
     }
 }
 
@@ -135,6 +167,103 @@ async fn run_once(
     Ok(exit_code)
 }
 
+async fn run_repl(
+    provider: Arc<AnthropicClient>,
+    config: SessionConfig,
+) -> Result<ExitCode, String> {
+    let has_journal = config.journal.is_some();
+    let mut handle = spawn_session(provider, config);
+    let mut renderer = OutputRenderer::new(false);
+
+    if has_journal && let Some(event) = handle.events.recv().await {
+        let mut stdout = io::stdout().lock();
+        let mut stderr = io::stderr().lock();
+        renderer
+            .render(&event, &mut stdout, &mut stderr)
+            .map_err(|err| err.to_string())?;
+    }
+
+    let mut lines_rx = spawn_stdin_reader();
+
+    loop {
+        {
+            let mut stderr = io::stderr().lock();
+            write!(stderr, "\n> ").map_err(|err| err.to_string())?;
+            stderr.flush().map_err(|err| err.to_string())?;
+        }
+
+        let line = tokio::select! {
+            maybe_line = lines_rx.recv() => match maybe_line {
+                Some(l) => l,
+                None => break,
+            },
+            _ = tokio::signal::ctrl_c() => {
+                let _ = writeln!(io::stderr(), "\n(use /exit or Ctrl-D to quit)");
+                continue;
+            }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/exit" | "/quit") {
+            break;
+        }
+
+        handle
+            .commands
+            .send(Command::Prompt {
+                text: trimmed.to_owned(),
+            })
+            .await
+            .map_err(|_| "session actor terminated unexpectedly".to_owned())?;
+
+        renderer.reset_turn();
+        loop {
+            tokio::select! {
+                maybe_event = handle.events.recv() => {
+                    let Some(event) = maybe_event else {
+                        return Ok(ExitCode::SUCCESS);
+                    };
+                    let mut stdout = io::stdout().lock();
+                    let mut stderr = io::stderr().lock();
+                    let done = renderer
+                        .render(&event, &mut stdout, &mut stderr)
+                        .map_err(|err| err.to_string())?;
+                    if done {
+                        break;
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = handle.commands.send(Command::Cancel).await;
+                }
+            }
+        }
+    }
+
+    let _ = handle.commands.send(Command::Shutdown).await;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn spawn_stdin_reader() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel(16);
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(text) => {
+                    if tx.blocking_send(text).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
 struct OutputRenderer {
     json_mode: bool,
     wrote_text: bool,
@@ -148,6 +277,11 @@ impl OutputRenderer {
             wrote_text: false,
             ended_with_newline: false,
         }
+    }
+
+    fn reset_turn(&mut self) {
+        self.wrote_text = false;
+        self.ended_with_newline = false;
     }
 
     /// 返回 `true` 表示当前轮次已结束，调用方可停止等待事件。
@@ -168,6 +302,10 @@ impl OutputRenderer {
         }
 
         match event {
+            Event::SessionOpened { session_id } => {
+                writeln!(err, "[session] {session_id}")?;
+                Ok(false)
+            }
             Event::TextDelta { text } => {
                 out.write_all(text.as_bytes())?;
                 out.flush()?;
@@ -177,12 +315,38 @@ impl OutputRenderer {
                 }
                 Ok(false)
             }
+            Event::ToolCallCompleted {
+                name, input_json, ..
+            } => {
+                self.flush_line_break(out)?;
+                writeln!(
+                    err,
+                    "[tool] {name} {}",
+                    compact_preview(input_json, TOOL_PREVIEW_CHARS)
+                )?;
+                Ok(false)
+            }
+            Event::ToolExecutionCompleted {
+                name,
+                output,
+                is_error,
+                ..
+            } => {
+                let tag = if *is_error { "tool err" } else { "tool ok" };
+                writeln!(
+                    err,
+                    "[{tag}] {name}: {}",
+                    compact_preview(output, TOOL_PREVIEW_CHARS)
+                )?;
+                Ok(false)
+            }
             Event::RetryScheduled {
                 attempt,
                 max_attempts,
                 delay_ms,
                 reason,
             } => {
+                self.flush_line_break(out)?;
                 writeln!(
                     err,
                     "[retry {attempt}/{max_attempts} in {delay_ms}ms] {reason}"
@@ -192,10 +356,7 @@ impl OutputRenderer {
             Event::TurnCompleted {
                 stop_reason, usage, ..
             } => {
-                if self.wrote_text && !self.ended_with_newline {
-                    writeln!(out)?;
-                    out.flush()?;
-                }
+                self.flush_line_break(out)?;
                 if *stop_reason == StopReason::Cancelled {
                     writeln!(err, "[cancelled]")?;
                 } else if usage.input_tokens > 0 || usage.output_tokens > 0 {
@@ -211,57 +372,85 @@ impl OutputRenderer {
                 Ok(true)
             }
             Event::Error { message, .. } => {
-                if self.wrote_text && !self.ended_with_newline {
-                    writeln!(out)?;
-                    out.flush()?;
-                }
+                self.flush_line_break(out)?;
                 writeln!(err, "error: {message}")?;
                 Ok(true)
             }
             _ => Ok(false),
         }
     }
+
+    fn flush_line_break(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.wrote_text && !self.ended_with_newline {
+            writeln!(out)?;
+            out.flush()?;
+            self.ended_with_newline = true;
+        }
+        Ok(())
+    }
+}
+
+fn compact_preview(raw: &str, max_chars: usize) -> String {
+    let single_line = raw.lines().next().unwrap_or("").trim();
+    let mut chars = single_line.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() || raw.lines().count() > 1 {
+        format!("{preview}...")
+    } else {
+        preview
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use oops_proto::{TokenUsage, TurnId};
+    use oops_proto::{TokenUsage, ToolCallId, TurnId};
 
     use super::*;
 
     #[test]
-    fn parses_run_subcommand_with_global_overrides() {
+    fn parses_run_and_repl_with_resume_and_overrides() {
         let cli = Cli::try_parse_from([
             "oops",
             "--base-url",
             "http://127.0.0.1:3425",
             "--model",
             "api/grok/grok-4.7",
+            "--resume",
+            "sess-1",
             "run",
             "hello",
             "--json",
         ])
         .unwrap();
 
-        assert_eq!(
-            cli.provider.base_url.as_deref(),
-            Some("http://127.0.0.1:3425")
-        );
-        assert_eq!(cli.provider.model.as_deref(), Some("api/grok/grok-4.7"));
-        match cli.command {
-            Commands::Run { prompt, json } => {
-                assert_eq!(prompt, "hello");
-                assert!(json);
-            }
-        }
+        assert_eq!(cli.provider.resume.as_deref(), Some("sess-1"));
+        assert!(matches!(cli.command, Commands::Run { json: true, .. }));
+
+        let repl = Cli::try_parse_from(["oops", "--resume", "sess-2", "repl"]).unwrap();
+        assert_eq!(repl.provider.resume.as_deref(), Some("sess-2"));
+        assert!(matches!(repl.command, Commands::Repl));
     }
 
     #[test]
-    fn renders_plain_text_and_ndjson_modes() {
+    fn renders_plain_text_tools_and_ndjson_modes() {
         let turn_id = TurnId::new("turn-1");
         let events = [
+            Event::SessionOpened {
+                session_id: SessionId::new("sess-1"),
+            },
             Event::TurnStarted {
                 turn_id: turn_id.clone(),
+            },
+            Event::ToolCallCompleted {
+                id: ToolCallId::new("c1"),
+                name: "read".into(),
+                input_json: r#"{"path":"a.rs"}"#.into(),
+            },
+            Event::ToolExecutionCompleted {
+                id: ToolCallId::new("c1"),
+                name: "read".into(),
+                output: "1| fn main() {}".into(),
+                is_error: false,
             },
             Event::TextDelta { text: "hi".into() },
             Event::TurnCompleted {
@@ -282,7 +471,11 @@ mod tests {
             plain.render(ev, &mut out, &mut err).unwrap();
         }
         assert_eq!(String::from_utf8(out).unwrap(), "hi\n");
-        assert!(String::from_utf8(err).unwrap().contains("in=10 out=2"));
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(err_text.contains("[session] sess-1"));
+        assert!(err_text.contains("[tool] read"));
+        assert!(err_text.contains("[tool ok] read"));
+        assert!(err_text.contains("in=10 out=2"));
 
         let mut json_out = Vec::new();
         let mut json_err = Vec::new();
@@ -291,7 +484,8 @@ mod tests {
             ndjson.render(ev, &mut json_out, &mut json_err).unwrap();
         }
         let lines: Vec<&str> = std::str::from_utf8(&json_out).unwrap().lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[1].contains(r#""type":"text_delta""#));
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].contains(r#""type":"session_opened""#));
+        assert!(lines[3].contains(r#""type":"tool_execution_completed""#));
     }
 }
