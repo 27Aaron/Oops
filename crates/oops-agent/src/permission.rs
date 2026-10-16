@@ -21,19 +21,6 @@ pub enum PermissionOutcome {
     NeedApproval(ApprovalPreview),
 }
 
-pub trait PermissionGate: Send + Sync {
-    fn check(&self, request: &PermissionRequest) -> PermissionOutcome;
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct AutoAllowGate;
-
-impl PermissionGate for AutoAllowGate {
-    fn check(&self, _request: &PermissionRequest) -> PermissionOutcome {
-        PermissionOutcome::Allow
-    }
-}
-
 /// Actor 独占的会话级权限策略，无需共享锁即可响应运行期模式切换与会话授权。
 #[derive(Debug, Clone)]
 pub struct PermissionPolicy {

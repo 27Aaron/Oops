@@ -2,14 +2,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use oops_proto::{
-    Command, ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, StopReason,
-    ThinkingConfig, TokenUsage, ToolCallId, TurnId,
+    ApprovalDecision, Command, ContentBlock, Event, Message, OopsError, PermissionMode,
+    ResolvedProviderConfig, Role, StopReason, ThinkingConfig, TokenUsage, ToolCallId, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::{CompletionRequest, DEFAULT_SYSTEM_PROMPT, LlmProvider};
-use crate::permission::{AutoAllowGate, PermissionGate, PermissionOutcome, PermissionRequest};
+use crate::permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
 use crate::session::SessionJournal;
 use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools};
 use crate::workspace::WorkspaceRoot;
@@ -24,7 +24,7 @@ pub struct SessionConfig {
     pub max_turns: usize,
     pub thinking: Option<ThinkingConfig>,
     pub tools: ToolRegistry,
-    pub permission_gate: Arc<dyn PermissionGate>,
+    pub permission_mode: PermissionMode,
     pub journal: Option<SessionJournal>,
     pub initial_history: Vec<Message>,
 }
@@ -42,7 +42,7 @@ impl SessionConfig {
             max_turns: config.max_turns.max(1),
             thinking: config.thinking,
             tools: default_tools(),
-            permission_gate: Arc::new(AutoAllowGate),
+            permission_mode: PermissionMode::Default,
             journal: None,
             initial_history: Vec::new(),
         }
@@ -73,6 +73,13 @@ struct PendingToolCall {
     input_json: String,
 }
 
+enum ApprovalWaitResult {
+    Approved,
+    Denied(String),
+    Cancelled,
+    Steered,
+}
+
 async fn run_actor(
     provider: Arc<dyn LlmProvider>,
     mut config: SessionConfig,
@@ -81,6 +88,7 @@ async fn run_actor(
 ) {
     let mut history = std::mem::take(&mut config.initial_history);
     let mut journal = config.journal.take();
+    let mut policy = PermissionPolicy::new(config.permission_mode, config.workspace.clone());
     let tool_specs = config.tools.specs();
     let max_turns = config.max_turns.max(1);
     let mut turn_seq: u64 = 0;
@@ -105,10 +113,12 @@ async fn run_actor(
                 Some(Command::Prompt { text })
                 | Some(Command::FollowUp { text })
                 | Some(Command::Steer { text }) => text,
+                Some(Command::SetPermissionMode { mode }) => {
+                    policy.set_mode(mode);
+                    continue;
+                }
                 Some(Command::Shutdown) | None => break,
-                Some(Command::Cancel)
-                | Some(Command::ApproveTool { .. })
-                | Some(Command::SetPermissionMode { .. }) => continue,
+                Some(Command::Cancel) | Some(Command::ApproveTool { .. }) => continue,
             }
         };
 
@@ -127,6 +137,7 @@ async fn run_actor(
         let shutdown = run_prompt_turn(
             &provider,
             &config,
+            &mut policy,
             &tool_specs,
             max_turns,
             &turn_id,
@@ -149,6 +160,7 @@ async fn run_actor(
 async fn run_prompt_turn(
     provider: &Arc<dyn LlmProvider>,
     config: &SessionConfig,
+    policy: &mut PermissionPolicy,
     tool_specs: &[oops_proto::ToolSpec],
     max_turns: usize,
     turn_id: &TurnId,
@@ -191,18 +203,18 @@ async fn run_prompt_turn(
                         Some(Command::Steer { text }) => {
                             pending_steer = Some(text);
                         }
-                        Some(Command::FollowUp { text }) => {
+                        Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
                             follow_ups.push_back(text);
+                        }
+                        Some(Command::SetPermissionMode { mode }) => {
+                            policy.set_mode(mode);
                         }
                         Some(Command::Shutdown) | None => {
                             shutdown = true;
                             cancelled = true;
                             cancel.cancel();
                         }
-                        Some(Command::Prompt { text }) => {
-                            follow_ups.push_back(text);
-                        }
-                        Some(Command::ApproveTool { .. }) | Some(Command::SetPermissionMode { .. }) => {}
+                        Some(Command::ApproveTool { .. }) => {}
                     }
                 }
             }
@@ -317,6 +329,7 @@ async fn run_prompt_turn(
         for (idx, call) in tool_calls.iter().enumerate() {
             drain_pending_commands(
                 cmd_rx,
+                policy,
                 &mut cancelled,
                 &mut shutdown,
                 &mut pending_steer,
@@ -350,14 +363,57 @@ async fn run_prompt_turn(
                 tool_name: call.name.clone(),
                 input_json: call.input_json.clone(),
             };
-            let tool_output = match config.permission_gate.check(&perm_req) {
-                PermissionOutcome::Deny(reason) => {
-                    ToolOutput::err(format!("permission denied: {reason}"))
+            let approved_to_run = match policy.evaluate(&perm_req) {
+                PermissionOutcome::Allow => Ok(()),
+                PermissionOutcome::Deny(reason) => Err(format!("permission denied: {reason}")),
+                PermissionOutcome::NeedApproval(preview) => {
+                    let _ = event_tx
+                        .send(Event::ApprovalRequired {
+                            tool_use_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            preview,
+                        })
+                        .await;
+                    match wait_for_approval(
+                        &perm_req,
+                        policy,
+                        cmd_rx,
+                        &mut shutdown,
+                        &mut pending_steer,
+                        follow_ups,
+                    )
+                    .await
+                    {
+                        ApprovalWaitResult::Approved => Ok(()),
+                        ApprovalWaitResult::Denied(reason) => Err(reason),
+                        ApprovalWaitResult::Cancelled => {
+                            cancelled = true;
+                            fill_skipped_tools(
+                                &tool_calls[idx..],
+                                "cancelled by user",
+                                &mut result_blocks,
+                                event_tx,
+                            )
+                            .await;
+                            break;
+                        }
+                        ApprovalWaitResult::Steered => {
+                            fill_skipped_tools(
+                                &tool_calls[idx..],
+                                "skipped due to user steering",
+                                &mut result_blocks,
+                                event_tx,
+                            )
+                            .await;
+                            break;
+                        }
+                    }
                 }
-                PermissionOutcome::NeedApproval(_) => {
-                    ToolOutput::err("permission approval required")
-                }
-                PermissionOutcome::Allow => match config.tools.get(&call.name) {
+            };
+
+            let tool_output = match approved_to_run {
+                Err(reason) => ToolOutput::err(reason),
+                Ok(()) => match config.tools.get(&call.name) {
                     None => ToolOutput::err(format!("unknown tool `{}`", call.name)),
                     Some(tool) => {
                         let tool_cancel = CancellationToken::new();
@@ -383,12 +439,15 @@ async fn run_prompt_turn(
                                         | Some(Command::Prompt { text }) => {
                                             follow_ups.push_back(text);
                                         }
+                                        Some(Command::SetPermissionMode { mode }) => {
+                                            policy.set_mode(mode);
+                                        }
                                         Some(Command::Shutdown) | None => {
                                             shutdown = true;
                                             cancelled = true;
                                             tool_cancel.cancel();
                                         }
-                                        Some(Command::ApproveTool { .. }) | Some(Command::SetPermissionMode { .. }) => {}
+                                        Some(Command::ApproveTool { .. }) => {}
                                     }
                                 }
                             }
@@ -468,8 +527,59 @@ async fn run_prompt_turn(
     shutdown
 }
 
+async fn wait_for_approval(
+    request: &PermissionRequest,
+    policy: &mut PermissionPolicy,
+    cmd_rx: &mut mpsc::Receiver<Command>,
+    shutdown: &mut bool,
+    pending_steer: &mut Option<String>,
+    follow_ups: &mut VecDeque<String>,
+) -> ApprovalWaitResult {
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            Command::ApproveTool {
+                tool_use_id,
+                decision,
+            } if tool_use_id == request.tool_use_id => match decision {
+                ApprovalDecision::AllowOnce => return ApprovalWaitResult::Approved,
+                ApprovalDecision::AllowSession => {
+                    policy.allow_for_session(&request.tool_name);
+                    return ApprovalWaitResult::Approved;
+                }
+                ApprovalDecision::Deny { reason } => {
+                    let msg = match reason.filter(|r| !r.trim().is_empty()) {
+                        Some(r) => format!("permission denied by user: {r}"),
+                        None => "permission denied by user".to_owned(),
+                    };
+                    return ApprovalWaitResult::Denied(msg);
+                }
+            },
+            Command::SetPermissionMode { mode } => {
+                policy.set_mode(mode);
+                if matches!(policy.evaluate(request), PermissionOutcome::Allow) {
+                    return ApprovalWaitResult::Approved;
+                }
+            }
+            Command::Cancel => return ApprovalWaitResult::Cancelled,
+            Command::Steer { text } => {
+                *pending_steer = Some(text);
+                return ApprovalWaitResult::Steered;
+            }
+            Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
+            Command::Shutdown => {
+                *shutdown = true;
+                return ApprovalWaitResult::Cancelled;
+            }
+            Command::ApproveTool { .. } => {}
+        }
+    }
+    *shutdown = true;
+    ApprovalWaitResult::Cancelled
+}
+
 fn drain_pending_commands(
     cmd_rx: &mut mpsc::Receiver<Command>,
+    policy: &mut PermissionPolicy,
     cancelled: &mut bool,
     shutdown: &mut bool,
     pending_steer: &mut Option<String>,
@@ -480,11 +590,12 @@ fn drain_pending_commands(
             Command::Cancel => *cancelled = true,
             Command::Steer { text } => *pending_steer = Some(text),
             Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
+            Command::SetPermissionMode { mode } => policy.set_mode(mode),
             Command::Shutdown => {
                 *shutdown = true;
                 *cancelled = true;
             }
-            Command::ApproveTool { .. } | Command::SetPermissionMode { .. } => {}
+            Command::ApproveTool { .. } => {}
         }
     }
 }
@@ -558,7 +669,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use oops_proto::ToolSpec;
+    use oops_proto::{ApprovalPreview, ToolSpec};
 
     use super::*;
     use crate::llm::{BoxFuture, CompletionResponse};
@@ -710,7 +821,7 @@ mod tests {
                 max_turns: 5,
                 thinking: None,
                 tools: default_tools(),
-                permission_gate: Arc::new(AutoAllowGate),
+                permission_mode: PermissionMode::Default,
                 journal: Some(journal),
                 initial_history: Vec::new(),
             },
@@ -782,7 +893,7 @@ mod tests {
                 max_turns: 5,
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
-                permission_gate: Arc::new(AutoAllowGate),
+                permission_mode: PermissionMode::Yolo,
                 journal: None,
                 initial_history: Vec::new(),
             },
@@ -856,7 +967,7 @@ mod tests {
                 max_turns: 2,
                 thinking: None,
                 tools: ToolRegistry::default(),
-                permission_gate: Arc::new(AutoAllowGate),
+                permission_mode: PermissionMode::Yolo,
                 journal: None,
                 initial_history: Vec::new(),
             },
@@ -911,7 +1022,7 @@ mod tests {
                 max_turns: 1,
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 10 })]),
-                permission_gate: Arc::new(AutoAllowGate),
+                permission_mode: PermissionMode::Yolo,
                 journal: None,
                 initial_history: Vec::new(),
             },
@@ -945,7 +1056,7 @@ mod tests {
                 max_turns: 5,
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 5_000 })]),
-                permission_gate: Arc::new(AutoAllowGate),
+                permission_mode: PermissionMode::Yolo,
                 journal: None,
                 initial_history: Vec::new(),
             },
@@ -970,6 +1081,142 @@ mod tests {
         assert_eq!(cancelled_stop, Some(StopReason::Cancelled));
         handle2.commands.send(Command::Shutdown).await.unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn approval_flow_supports_deny_and_allow_session() {
+        let (dir, ws) = temp_ws("approval");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (
+                0,
+                tool_resp(vec![
+                    ("c1", "write", r#"{"path":"a.txt","content":"nope"}"#),
+                    ("c2", "write", r#"{"path":"b.txt","content":"yes1"}"#),
+                    ("c3", "write", r#"{"path":"c.txt","content":"yes2"}"#),
+                ]),
+            ),
+            (0, text_resp("done")),
+        ]));
+
+        let mut handle = spawn_session(
+            provider,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                thinking: None,
+                tools: default_tools(),
+                permission_mode: PermissionMode::Default,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+
+        handle
+            .commands
+            .send(Command::Prompt {
+                text: "write files".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut approval_prompts = 0;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                Event::ApprovalRequired {
+                    tool_use_id,
+                    tool_name,
+                    preview,
+                } => {
+                    approval_prompts += 1;
+                    assert_eq!(tool_name, "write");
+                    assert!(matches!(preview, ApprovalPreview::Diff { .. }));
+                    let decision = if tool_use_id == ToolCallId::new("c1") {
+                        ApprovalDecision::Deny {
+                            reason: Some("not a.txt".into()),
+                        }
+                    } else {
+                        ApprovalDecision::AllowSession
+                    };
+                    handle
+                        .commands
+                        .send(Command::ApproveTool {
+                            tool_use_id,
+                            decision,
+                        })
+                        .await
+                        .unwrap();
+                }
+                Event::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+
+        // c1 被拒、c2 授予 AllowSession，因此 c3 自动放行，总共只弹 2 次审批。
+        assert_eq!(approval_prompts, 2);
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "yes1");
+        assert_eq!(fs::read_to_string(dir.join("c.txt")).unwrap(), "yes2");
+
+        handle.commands.send(Command::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn approval_wait_responds_to_cancel_and_mode_switch() {
+        let (dir, ws) = temp_ws("approval_ctrl");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (
+                0,
+                tool_resp(vec![("c1", "write", r#"{"path":"ok.txt","content":"hi"}"#)]),
+            ),
+            (0, text_resp("written")),
+        ]));
+
+        let mut handle = spawn_session(
+            provider,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                thinking: None,
+                tools: default_tools(),
+                permission_mode: PermissionMode::Default,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+
+        handle
+            .commands
+            .send(Command::Prompt { text: "go".into() })
+            .await
+            .unwrap();
+
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                Event::ApprovalRequired { .. } => {
+                    handle
+                        .commands
+                        .send(Command::SetPermissionMode {
+                            mode: PermissionMode::AutoEdit,
+                        })
+                        .await
+                        .unwrap();
+                }
+                Event::TurnCompleted {
+                    stop_reason: StopReason::EndTurn,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(fs::read_to_string(dir.join("ok.txt")).unwrap(), "hi");
+
+        handle.commands.send(Command::Shutdown).await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

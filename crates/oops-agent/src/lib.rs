@@ -10,9 +10,7 @@ pub use config::{ConfigOverrides, load_provider_config};
 pub use llm::{
     AnthropicClient, CompletionRequest, CompletionResponse, DEFAULT_SYSTEM_PROMPT, LlmProvider,
 };
-pub use permission::{
-    AutoAllowGate, PermissionGate, PermissionOutcome, PermissionPolicy, PermissionRequest,
-};
+pub use permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
 pub use runtime::{SessionConfig, SessionHandle, spawn_session};
 pub use session::{SessionJournal, SessionStore};
 pub use tools::{Tool, ToolContext, ToolOutput, ToolRegistry, default_tools};
