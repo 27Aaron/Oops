@@ -106,7 +106,9 @@ async fn run_actor(
                 | Some(Command::FollowUp { text })
                 | Some(Command::Steer { text }) => text,
                 Some(Command::Shutdown) | None => break,
-                Some(Command::Cancel) | Some(Command::ApproveTool { .. }) => continue,
+                Some(Command::Cancel)
+                | Some(Command::ApproveTool { .. })
+                | Some(Command::SetPermissionMode { .. }) => continue,
             }
         };
 
@@ -200,7 +202,7 @@ async fn run_prompt_turn(
                         Some(Command::Prompt { text }) => {
                             follow_ups.push_back(text);
                         }
-                        Some(Command::ApproveTool { .. }) => {}
+                        Some(Command::ApproveTool { .. }) | Some(Command::SetPermissionMode { .. }) => {}
                     }
                 }
             }
@@ -352,6 +354,9 @@ async fn run_prompt_turn(
                 PermissionOutcome::Deny(reason) => {
                     ToolOutput::err(format!("permission denied: {reason}"))
                 }
+                PermissionOutcome::NeedApproval(_) => {
+                    ToolOutput::err("permission approval required")
+                }
                 PermissionOutcome::Allow => match config.tools.get(&call.name) {
                     None => ToolOutput::err(format!("unknown tool `{}`", call.name)),
                     Some(tool) => {
@@ -383,7 +388,7 @@ async fn run_prompt_turn(
                                             cancelled = true;
                                             tool_cancel.cancel();
                                         }
-                                        Some(Command::ApproveTool { .. }) => {}
+                                        Some(Command::ApproveTool { .. }) | Some(Command::SetPermissionMode { .. }) => {}
                                     }
                                 }
                             }
@@ -479,7 +484,7 @@ fn drain_pending_commands(
                 *shutdown = true;
                 *cancelled = true;
             }
-            Command::ApproveTool { .. } => {}
+            Command::ApproveTool { .. } | Command::SetPermissionMode { .. } => {}
         }
     }
 }

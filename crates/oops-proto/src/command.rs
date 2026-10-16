@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::id::ToolCallId;
+use crate::permission::PermissionMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -28,6 +29,9 @@ pub enum Command {
     ApproveTool {
         tool_use_id: ToolCallId,
         decision: ApprovalDecision,
+    },
+    SetPermissionMode {
+        mode: PermissionMode,
     },
     Cancel,
     Shutdown,

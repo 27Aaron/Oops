@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ErrorCode;
 use crate::id::{SessionId, ToolCallId, TurnId};
 use crate::message::{StopReason, TokenUsage};
+use crate::permission::ApprovalPreview;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -31,6 +32,11 @@ pub enum Event {
         id: ToolCallId,
         name: String,
         input_json: String,
+    },
+    ApprovalRequired {
+        tool_use_id: ToolCallId,
+        tool_name: String,
+        preview: ApprovalPreview,
     },
     ToolExecutionCompleted {
         id: ToolCallId,
