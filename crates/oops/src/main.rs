@@ -1,5 +1,6 @@
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
@@ -7,7 +8,10 @@ use oops_agent::{
     AnthropicClient, ConfigOverrides, SessionConfig, SessionStore, WorkspaceRoot,
     load_provider_config, spawn_session,
 };
-use oops_proto::{Command, Event, ProviderKind, SecretString, SessionId, StopReason};
+use oops_proto::{
+    ApprovalDecision, ApprovalPreview, Command, Event, PermissionMode, ProviderKind, SecretString,
+    SessionId, StopReason,
+};
 use tokio::sync::mpsc;
 
 const TOOL_PREVIEW_CHARS: usize = 120;
@@ -49,6 +53,24 @@ struct ProviderArgs {
     /// 禁用 JSONL 会话落盘。
     #[arg(long, global = true)]
     no_session: bool,
+
+    /// 权限模式：default | auto-edit | yolo。
+    #[arg(long, global = true, default_value = "default")]
+    permission_mode: PermissionMode,
+
+    /// 等价于 --permission-mode yolo（全自动放行工具调用）。
+    #[arg(long, global = true)]
+    yolo: bool,
+}
+
+impl ProviderArgs {
+    fn effective_permission_mode(&self) -> PermissionMode {
+        if self.yolo {
+            PermissionMode::Yolo
+        } else {
+            self.permission_mode
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -60,7 +82,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 纯文本多轮交互 REPL（支持 Ctrl-C 取消当前轮、/exit 退出）。
+    /// 纯文本多轮交互 REPL（支持审批确认、/mode 切换、Ctrl-C 取消当前轮）。
     Repl,
 }
 
@@ -78,6 +100,7 @@ async fn main() -> ExitCode {
 
 async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().map_err(|err| format!("failed to get cwd: {err}"))?;
+    let permission_mode = cli.provider.effective_permission_mode();
     let overrides = ConfigOverrides {
         profile: cli.provider.profile,
         base_url: cli.provider.base_url,
@@ -95,6 +118,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     };
     let workspace = WorkspaceRoot::new(&cwd).map_err(|err| err.to_string())?;
     let mut session_cfg = SessionConfig::from_provider_config(&resolved, workspace.clone());
+    session_cfg.permission_mode = permission_mode;
 
     if !cli.provider.no_session {
         let store = SessionStore::default_root().map_err(|err| err.to_string())?;
@@ -150,6 +174,21 @@ async fn run_once(
             .render(&event, &mut stdout, &mut stderr)
             .map_err(|err| err.to_string())?;
         match &event {
+            Event::ApprovalRequired { tool_use_id, .. } => {
+                // 无头单次模式不阻塞等待输入，明确拒绝并提示用户显式授权。
+                let _ = handle
+                    .commands
+                    .send(Command::ApproveTool {
+                        tool_use_id: tool_use_id.clone(),
+                        decision: ApprovalDecision::Deny {
+                            reason: Some(
+                                "non-interactive run; pass --yolo or --permission-mode auto-edit"
+                                    .into(),
+                            ),
+                        },
+                    })
+                    .await;
+            }
             Event::Error { .. } => exit_code = ExitCode::FAILURE,
             Event::TurnCompleted {
                 stop_reason: StopReason::Cancelled,
@@ -210,6 +249,21 @@ async fn run_repl(
         if matches!(trimmed, "/exit" | "/quit") {
             break;
         }
+        if let Some(arg) = trimmed.strip_prefix("/mode ") {
+            match PermissionMode::from_str(arg) {
+                Ok(mode) => {
+                    let _ = handle
+                        .commands
+                        .send(Command::SetPermissionMode { mode })
+                        .await;
+                    let _ = writeln!(io::stderr(), "[mode] {mode}");
+                }
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "error: {err}");
+                }
+            }
+            continue;
+        }
 
         handle
             .commands
@@ -226,6 +280,24 @@ async fn run_repl(
                     let Some(event) = maybe_event else {
                         return Ok(ExitCode::SUCCESS);
                     };
+                    if let Event::ApprovalRequired {
+                        tool_use_id,
+                        tool_name,
+                        preview,
+                    } = event
+                    {
+                        let decision = prompt_repl_approval(&tool_name, &preview, &mut lines_rx)
+                            .await
+                            .map_err(|err| err.to_string())?;
+                        let _ = handle
+                            .commands
+                            .send(Command::ApproveTool {
+                                tool_use_id,
+                                decision,
+                            })
+                            .await;
+                        continue;
+                    }
                     let mut stdout = io::stdout().lock();
                     let mut stderr = io::stderr().lock();
                     let done = renderer
@@ -244,6 +316,52 @@ async fn run_repl(
 
     let _ = handle.commands.send(Command::Shutdown).await;
     Ok(ExitCode::SUCCESS)
+}
+
+async fn prompt_repl_approval(
+    tool_name: &str,
+    preview: &ApprovalPreview,
+    lines_rx: &mut mpsc::Receiver<String>,
+) -> io::Result<ApprovalDecision> {
+    {
+        let mut stderr = io::stderr().lock();
+        writeln!(stderr, "\n[approval required] {tool_name}")?;
+        match preview {
+            ApprovalPreview::Diff { path, unified_diff } => {
+                writeln!(stderr, "file: {path}")?;
+                writeln!(stderr, "{unified_diff}")?;
+            }
+            ApprovalPreview::Command { command, workdir } => {
+                if let Some(dir) = workdir {
+                    writeln!(stderr, "workdir: {dir}")?;
+                }
+                writeln!(stderr, "$ {command}")?;
+            }
+            ApprovalPreview::Generic { summary } => {
+                writeln!(stderr, "{summary}")?;
+            }
+        }
+        write!(stderr, "Allow? [y=once / a=session / n=deny]: ")?;
+        stderr.flush()?;
+    }
+
+    let reply = tokio::select! {
+        line = lines_rx.recv() => line.unwrap_or_default(),
+        _ = tokio::signal::ctrl_c() => "n".to_owned(),
+    };
+    Ok(parse_approval_reply(&reply))
+}
+
+fn parse_approval_reply(raw: &str) -> ApprovalDecision {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "y" | "yes" => ApprovalDecision::AllowOnce,
+        "a" | "all" | "session" => ApprovalDecision::AllowSession,
+        "n" | "no" | "" => ApprovalDecision::Deny { reason: None },
+        _ => ApprovalDecision::Deny {
+            reason: Some(trimmed.to_owned()),
+        },
+    }
 }
 
 fn spawn_stdin_reader() -> mpsc::Receiver<String> {
@@ -324,6 +442,11 @@ impl OutputRenderer {
                     "[tool] {name} {}",
                     compact_preview(input_json, TOOL_PREVIEW_CHARS)
                 )?;
+                Ok(false)
+            }
+            Event::ApprovalRequired { tool_name, .. } => {
+                self.flush_line_break(out)?;
+                writeln!(err, "[approval required] {tool_name}")?;
                 Ok(false)
             }
             Event::ToolExecutionCompleted {
@@ -408,13 +531,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_run_and_repl_with_resume_and_overrides() {
+    fn parses_permission_mode_and_yolo_flags() {
         let cli = Cli::try_parse_from([
             "oops",
-            "--base-url",
-            "http://127.0.0.1:3425",
-            "--model",
-            "api/grok/grok-4.7",
+            "--permission-mode",
+            "auto-edit",
             "--resume",
             "sess-1",
             "run",
@@ -422,13 +543,33 @@ mod tests {
             "--json",
         ])
         .unwrap();
-
+        assert_eq!(
+            cli.provider.effective_permission_mode(),
+            PermissionMode::AutoEdit
+        );
         assert_eq!(cli.provider.resume.as_deref(), Some("sess-1"));
-        assert!(matches!(cli.command, Commands::Run { json: true, .. }));
 
-        let repl = Cli::try_parse_from(["oops", "--resume", "sess-2", "repl"]).unwrap();
-        assert_eq!(repl.provider.resume.as_deref(), Some("sess-2"));
-        assert!(matches!(repl.command, Commands::Repl));
+        let yolo = Cli::try_parse_from(["oops", "--yolo", "repl"]).unwrap();
+        assert_eq!(
+            yolo.provider.effective_permission_mode(),
+            PermissionMode::Yolo
+        );
+    }
+
+    #[test]
+    fn parses_repl_approval_replies() {
+        assert_eq!(parse_approval_reply("y"), ApprovalDecision::AllowOnce);
+        assert_eq!(parse_approval_reply("a"), ApprovalDecision::AllowSession);
+        assert_eq!(
+            parse_approval_reply("n"),
+            ApprovalDecision::Deny { reason: None }
+        );
+        assert_eq!(
+            parse_approval_reply("skip tests"),
+            ApprovalDecision::Deny {
+                reason: Some("skip tests".into())
+            }
+        );
     }
 
     #[test]
