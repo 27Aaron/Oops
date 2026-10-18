@@ -1,3 +1,5 @@
+mod tui;
+
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -23,7 +25,7 @@ struct Cli {
     provider: ProviderArgs,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Args)]
@@ -139,8 +141,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     }
 
     match cli.command {
-        Commands::Run { prompt, json } => run_once(provider, session_cfg, prompt, json).await,
-        Commands::Repl => run_repl(provider, session_cfg).await,
+        Some(Commands::Run { prompt, json }) => run_once(provider, session_cfg, prompt, json).await,
+        Some(Commands::Repl) => run_repl(provider, session_cfg).await,
+        None => tui::run_tui(provider, session_cfg, resolved.model).await,
     }
 }
 
@@ -554,6 +557,9 @@ mod tests {
             yolo.provider.effective_permission_mode(),
             PermissionMode::Yolo
         );
+
+        let default_tui = Cli::try_parse_from(["oops"]).unwrap();
+        assert!(default_tui.command.is_none());
     }
 
     #[test]
