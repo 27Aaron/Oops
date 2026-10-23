@@ -10,8 +10,9 @@ pub mod session;
 
 pub use command::{ApprovalDecision, Command};
 pub use config::{
-    AppConfig, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, ModelProfile,
-    ProviderKind, ResolvedProviderConfig, ThinkingConfig,
+    AppConfig, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, ModelProfile, ProviderKind, ResolvedProviderConfig,
+    ThinkingConfig,
 };
 pub use error::{ErrorCode, OopsError};
 pub use event::Event;

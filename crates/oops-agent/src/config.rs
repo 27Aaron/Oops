@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use oops_proto::{
-    AppConfig, DEFAULT_MAX_TOKENS, ModelProfile, OopsError, ProviderKind, ResolvedProviderConfig,
-    SecretString, ThinkingConfig,
+    AppConfig, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, ModelProfile, OopsError, ProviderKind,
+    ResolvedProviderConfig, SecretString, ThinkingConfig,
 };
 use serde::Deserialize;
 
@@ -102,6 +102,10 @@ where
         .or_else(|| profile.map(|p| p.max_tokens))
         .unwrap_or(DEFAULT_MAX_TOKENS);
 
+    let context_window = profile
+        .map(|p| p.context_window)
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+
     let thinking = overrides
         .thinking_budget
         .map(|budget_tokens| ThinkingConfig { budget_tokens })
@@ -115,6 +119,7 @@ where
         base_url: base_url.trim_end_matches('/').to_owned(),
         model,
         max_tokens,
+        context_window,
         thinking,
         api_key,
         max_turns: merged.max_turns.max(1),

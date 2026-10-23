@@ -7,6 +7,8 @@ use crate::secret::SecretString;
 pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 pub const DEFAULT_MAX_TURNS: usize = 50;
 pub const DEFAULT_MAX_RETRIES: usize = 3;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +31,8 @@ pub struct ModelProfile {
     pub model: String,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
     #[serde(default)]
     pub thinking: Option<ThinkingConfig>,
     #[serde(default)]
@@ -67,6 +71,7 @@ pub struct ResolvedProviderConfig {
     pub base_url: String,
     pub model: String,
     pub max_tokens: u32,
+    pub context_window: u64,
     pub thinking: Option<ThinkingConfig>,
     pub api_key: SecretString,
     pub max_turns: usize,
@@ -75,6 +80,10 @@ pub struct ResolvedProviderConfig {
 
 const fn default_max_tokens() -> u32 {
     DEFAULT_MAX_TOKENS
+}
+
+const fn default_context_window() -> u64 {
+    DEFAULT_CONTEXT_WINDOW
 }
 
 const fn default_max_turns() -> usize {

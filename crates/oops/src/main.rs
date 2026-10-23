@@ -252,6 +252,17 @@ async fn run_repl(
         if matches!(trimmed, "/exit" | "/quit") {
             break;
         }
+        if trimmed == "/compact" {
+            let _ = handle.commands.send(Command::Compact).await;
+            if let Some(event) = handle.events.recv().await {
+                let mut stdout = io::stdout().lock();
+                let mut stderr = io::stderr().lock();
+                renderer
+                    .render(&event, &mut stdout, &mut stderr)
+                    .map_err(|err| err.to_string())?;
+            }
+            continue;
+        }
         if let Some(arg) = trimmed.strip_prefix("/mode ") {
             match PermissionMode::from_str(arg) {
                 Ok(mode) => {
@@ -496,6 +507,19 @@ impl OutputRenderer {
                     )?;
                 }
                 Ok(true)
+            }
+            Event::Compacted {
+                kept_messages,
+                summary,
+                ..
+            } => {
+                self.flush_line_break(out)?;
+                writeln!(
+                    err,
+                    "[compacted] kept={kept_messages} summary={}",
+                    compact_preview(summary, TOOL_PREVIEW_CHARS)
+                )?;
+                Ok(false)
             }
             Event::Error { message, .. } => {
                 self.flush_line_break(out)?;

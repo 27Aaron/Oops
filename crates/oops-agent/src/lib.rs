@@ -1,3 +1,4 @@
+pub mod compact;
 pub mod config;
 pub mod instructions;
 pub mod llm;

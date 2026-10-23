@@ -184,14 +184,30 @@ impl SessionJournal {
 
     /// 追加消息并同步 `flush` 落盘，调用方可在返回后安全向外发送完成事件。
     pub fn append_message(&mut self, message: &Message) -> Result<EntryId, OopsError> {
+        self.append_kind(EntryKind::Message {
+            message: message.clone(),
+        })
+    }
+
+    /// 追加压缩摘要节点并同步 `flush`，不删除任何历史记录。
+    pub fn append_compaction(
+        &mut self,
+        summary: &str,
+        kept_from_entry_id: Option<EntryId>,
+    ) -> Result<EntryId, OopsError> {
+        self.append_kind(EntryKind::Compaction {
+            summary: summary.to_owned(),
+            kept_from_entry_id,
+        })
+    }
+
+    fn append_kind(&mut self, kind: EntryKind) -> Result<EntryId, OopsError> {
         let entry_id = EntryId::new(format!("e-{}", self.next_entry_seq));
         let entry = SessionEntry {
             id: entry_id.clone(),
             parent_id: self.head.clone(),
             timestamp_ms: unix_millis(),
-            kind: EntryKind::Message {
-                message: message.clone(),
-            },
+            kind,
         };
         self.write_record(&JournalRecord::Entry(entry))?;
         self.head = Some(entry_id.clone());
@@ -235,19 +251,45 @@ fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec
     }
     branch.reverse();
 
-    let mut messages = Vec::new();
-    for entry in branch {
-        match &entry.kind {
-            EntryKind::Message { message } => messages.push(message.clone()),
-            EntryKind::Compaction { summary, .. } => {
-                messages.clear();
-                messages.push(Message::user_text(format!(
-                    "[compacted summary]\n{summary}"
-                )));
+    let latest_compaction = branch
+        .iter()
+        .rposition(|e| matches!(e.kind, EntryKind::Compaction { .. }));
+
+    let Some(comp_idx) = latest_compaction else {
+        return branch
+            .into_iter()
+            .filter_map(|e| match &e.kind {
+                EntryKind::Message { message } => Some(message.clone()),
+                EntryKind::Compaction { .. } => None,
+            })
+            .collect();
+    };
+
+    let (summary, kept_from) = match &branch[comp_idx].kind {
+        EntryKind::Compaction {
+            summary,
+            kept_from_entry_id,
+        } => (summary.as_str(), kept_from_entry_id.as_ref()),
+        EntryKind::Message { .. } => unreachable!(),
+    };
+
+    let mut kept_tail = Vec::new();
+    if let Some(kept_id) = kept_from
+        && let Some(start_idx) = branch[..comp_idx].iter().position(|e| &e.id == kept_id)
+    {
+        for entry in &branch[start_idx..comp_idx] {
+            if let EntryKind::Message { message } = &entry.kind {
+                kept_tail.push(message.clone());
             }
         }
     }
-    messages
+    for entry in &branch[comp_idx + 1..] {
+        if let EntryKind::Message { message } = &entry.kind {
+            kept_tail.push(message.clone());
+        }
+    }
+
+    crate::compact::build_compacted_history(summary, kept_tail)
 }
 
 fn validate_session_id(id: &SessionId) -> Result<(), OopsError> {
@@ -360,5 +402,51 @@ mod tests {
                 Message::user_text("active branch")
             ]
         );
+    }
+
+    #[test]
+    fn compaction_appends_without_deleting_history_and_replays_tail() {
+        let (base, ws, store) = temp_dirs("compact");
+        let mut journal = store.create(&ws, "test-model").unwrap();
+        let _e1 = journal
+            .append_message(&Message::user_text("old 1"))
+            .unwrap();
+        let _e2 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "old 2".into(),
+            }]))
+            .unwrap();
+        let e3 = journal
+            .append_message(&Message::user_text("recent 1"))
+            .unwrap();
+        let _e4 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "recent 2".into(),
+            }]))
+            .unwrap();
+        let _c = journal
+            .append_compaction("earlier summary", Some(e3))
+            .unwrap();
+        let _e6 = journal
+            .append_message(&Message::user_text("after"))
+            .unwrap();
+        let id = journal.session_id().clone();
+        let path = journal.path().to_path_buf();
+        drop(journal);
+
+        // 原始历史行未被删改：1 条 header + 6 条 entry。
+        let line_count = fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(line_count, 7);
+
+        let (_, history) = store.open(&ws, &id).unwrap();
+        assert_eq!(history.len(), 5);
+        assert!(matches!(
+            &history[0].content[0],
+            ContentBlock::Text { text } if text.contains("earlier summary")
+        ));
+        assert_eq!(history[2], Message::user_text("recent 1"));
+        assert_eq!(history[4], Message::user_text("after"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

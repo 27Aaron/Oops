@@ -778,6 +778,7 @@ mod tests {
             base_url,
             model: "test-model".into(),
             max_tokens: 1024,
+            context_window: 200_000,
             thinking: None,
             api_key: SecretString::new(api_key),
             max_turns: 50,

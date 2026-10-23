@@ -216,6 +216,12 @@ impl App {
                     });
                 }
             }
+            Event::Compacted { kept_messages, .. } => {
+                self.transcript.push(TranscriptItem::Notice {
+                    text: format!("compacted context (kept {kept_messages} recent messages)"),
+                    is_error: false,
+                });
+            }
             Event::Error { message, .. } => {
                 self.busy = false;
                 self.pending_approval = None;
@@ -375,6 +381,13 @@ impl App {
             if text == "/clear" {
                 self.transcript.clear();
                 return Vec::new();
+            }
+            if text == "/compact" {
+                self.transcript.push(TranscriptItem::Notice {
+                    text: "compacting context...".into(),
+                    is_error: false,
+                });
+                return vec![UiAction::Send(Command::Compact)];
             }
             if let Some(arg) = text.strip_prefix("/mode ") {
                 match PermissionMode::from_str(arg) {

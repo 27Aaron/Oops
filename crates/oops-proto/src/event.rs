@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorCode;
-use crate::id::{SessionId, ToolCallId, TurnId};
+use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
 use crate::message::{StopReason, TokenUsage};
 use crate::permission::ApprovalPreview;
 
@@ -57,6 +57,12 @@ pub enum Event {
         max_attempts: usize,
         delay_ms: u64,
         reason: String,
+    },
+    Compacted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_id: Option<EntryId>,
+        summary: String,
+        kept_messages: usize,
     },
     Error {
         code: ErrorCode,

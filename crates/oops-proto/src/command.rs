@@ -33,6 +33,7 @@ pub enum Command {
     SetPermissionMode {
         mode: PermissionMode,
     },
+    Compact,
     Cancel,
     Shutdown,
 }

@@ -3,12 +3,17 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use oops_proto::{
-    ApprovalDecision, Command, ContentBlock, Event, Message, OopsError, PermissionMode,
-    ResolvedProviderConfig, Role, StopReason, ThinkingConfig, TokenUsage, ToolCallId, TurnId,
+    ApprovalDecision, Command, ContentBlock, DEFAULT_KEEP_RECENT_TOKENS, EntryId, Event, Message,
+    OopsError, PermissionMode, ResolvedProviderConfig, Role, StopReason, ThinkingConfig,
+    TokenUsage, ToolCallId, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::compact::{
+    build_compacted_history, estimate_messages_tokens, select_compaction_split,
+    should_auto_compact, summarize_messages,
+};
 use crate::instructions::load_workspace_instructions;
 use crate::llm::{CompletionRequest, DEFAULT_SYSTEM_PROMPT, LlmProvider};
 use crate::permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
@@ -24,6 +29,8 @@ pub struct SessionConfig {
     pub system_prompt: String,
     pub max_tokens: u32,
     pub max_turns: usize,
+    pub context_window: u64,
+    pub keep_recent_tokens: u64,
     pub thinking: Option<ThinkingConfig>,
     pub tools: ToolRegistry,
     pub permission_mode: PermissionMode,
@@ -46,6 +53,8 @@ impl SessionConfig {
             system_prompt,
             max_tokens: config.max_tokens,
             max_turns: config.max_turns.max(1),
+            context_window: config.context_window,
+            keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
             thinking: config.thinking,
             tools: default_tools(),
             permission_mode: PermissionMode::Default,
@@ -86,13 +95,40 @@ enum ApprovalWaitResult {
     Steered,
 }
 
+struct HistoryState {
+    messages: Vec<Message>,
+    entry_ids: Vec<Option<EntryId>>,
+    last_input_tokens: u64,
+}
+
+impl HistoryState {
+    fn from_initial(messages: Vec<Message>) -> Self {
+        let len = messages.len();
+        Self {
+            messages,
+            entry_ids: vec![None; len],
+            last_input_tokens: 0,
+        }
+    }
+
+    fn push(&mut self, message: Message, entry_id: Option<EntryId>) {
+        self.messages.push(message);
+        self.entry_ids.push(entry_id);
+    }
+
+    fn pop(&mut self) {
+        self.messages.pop();
+        self.entry_ids.pop();
+    }
+}
+
 async fn run_actor(
     provider: Arc<dyn LlmProvider>,
     mut config: SessionConfig,
     mut cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<Event>,
 ) {
-    let mut history = std::mem::take(&mut config.initial_history);
+    let mut history = HistoryState::from_initial(std::mem::take(&mut config.initial_history));
     let mut journal = config.journal.take();
     let mut policy = PermissionPolicy::new(config.permission_mode, config.workspace.clone());
     let tool_specs = config.tools.specs();
@@ -121,6 +157,21 @@ async fn run_actor(
                 | Some(Command::Steer { text }) => text,
                 Some(Command::SetPermissionMode { mode }) => {
                     policy.set_mode(mode);
+                    continue;
+                }
+                Some(Command::Compact) => {
+                    if let Err(err) = run_compaction(
+                        &provider,
+                        &mut history,
+                        &mut journal,
+                        config.keep_recent_tokens,
+                        true,
+                        &event_tx,
+                    )
+                    .await
+                    {
+                        emit_error(&event_tx, &err).await;
+                    }
                     continue;
                 }
                 Some(Command::Shutdown) | None => break,
@@ -171,14 +222,31 @@ async fn run_prompt_turn(
     max_turns: usize,
     turn_id: &TurnId,
     prompt_text: String,
-    history: &mut Vec<Message>,
+    history: &mut HistoryState,
     journal: &mut Option<SessionJournal>,
     follow_ups: &mut VecDeque<String>,
     cmd_rx: &mut mpsc::Receiver<Command>,
     event_tx: &mpsc::Sender<Event>,
 ) -> bool {
+    if should_auto_compact(
+        &history.messages,
+        history.last_input_tokens,
+        config.context_window,
+    ) && let Err(err) = run_compaction(
+        provider,
+        history,
+        journal,
+        config.keep_recent_tokens,
+        false,
+        event_tx,
+    )
+    .await
+    {
+        emit_error(event_tx, &err).await;
+    }
+
     let initial_user_msg = Message::user_text(prompt_text);
-    history.push(initial_user_msg.clone());
+    history.push(initial_user_msg.clone(), None);
     let mut initial_user_persisted = false;
     let mut turn_usage = TokenUsage::default();
     let mut pending_steer: Option<String> = None;
@@ -187,7 +255,7 @@ async fn run_prompt_turn(
     for step in 0..max_turns {
         let request = CompletionRequest {
             system_prompt: config.system_prompt.clone(),
-            messages: history.clone(),
+            messages: history.messages.clone(),
             tools: tool_specs.to_vec(),
             max_tokens: config.max_tokens,
             thinking: config.thinking,
@@ -220,7 +288,7 @@ async fn run_prompt_turn(
                             cancelled = true;
                             cancel.cancel();
                         }
-                        Some(Command::ApproveTool { .. }) => {}
+                        Some(Command::ApproveTool { .. }) | Some(Command::Compact) => {}
                     }
                 }
             }
@@ -258,20 +326,33 @@ async fn run_prompt_turn(
         };
 
         turn_usage.accumulate(resp.usage);
+        if resp.usage.input_tokens > 0 {
+            history.last_input_tokens = resp.usage.input_tokens;
+        }
 
         // 先将 user + assistant 成对落盘并 flush，避免首轮中途取消留下悬空 user 记录。
         if !initial_user_persisted {
-            if let Err(err) = persist_message(journal, &initial_user_msg) {
-                emit_error(event_tx, &err).await;
-                return shutdown;
+            match persist_message(journal, &initial_user_msg) {
+                Ok(entry_id) => {
+                    if let Some(slot) = history.entry_ids.last_mut() {
+                        *slot = entry_id;
+                    }
+                }
+                Err(err) => {
+                    emit_error(event_tx, &err).await;
+                    return shutdown;
+                }
             }
             initial_user_persisted = true;
         }
-        if let Err(err) = persist_message(journal, &resp.message) {
-            emit_error(event_tx, &err).await;
-            return shutdown;
-        }
-        history.push(resp.message.clone());
+        let assistant_entry_id = match persist_message(journal, &resp.message) {
+            Ok(id) => id,
+            Err(err) => {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
+        };
+        history.push(resp.message.clone(), assistant_entry_id);
 
         let tool_calls = extract_tool_calls(&resp.message);
         if tool_calls.is_empty() {
@@ -315,11 +396,14 @@ async fn run_prompt_turn(
                 role: Role::User,
                 content: blocks,
             };
-            if let Err(err) = persist_message(journal, &result_msg) {
-                emit_error(event_tx, &err).await;
-                return shutdown;
-            }
-            history.push(result_msg);
+            let entry_id = match persist_message(journal, &result_msg) {
+                Ok(id) => id,
+                Err(err) => {
+                    emit_error(event_tx, &err).await;
+                    return shutdown;
+                }
+            };
+            history.push(result_msg, entry_id);
             let _ = event_tx
                 .send(Event::TurnCompleted {
                     turn_id: turn_id.clone(),
@@ -403,7 +487,7 @@ async fn run_prompt_turn(
                                     cancelled = true;
                                     batch_cancel.cancel();
                                 }
-                                Some(Command::ApproveTool { .. }) => {}
+                                Some(Command::ApproveTool { .. }) | Some(Command::Compact) => {}
                             }
                         }
                     }
@@ -555,7 +639,7 @@ async fn run_prompt_turn(
                                                 cancelled = true;
                                                 tool_cancel.cancel();
                                             }
-                                            Some(Command::ApproveTool { .. }) => {}
+                                            Some(Command::ApproveTool { .. }) | Some(Command::Compact) => {}
                                         }
                                     }
                                 }
@@ -601,11 +685,14 @@ async fn run_prompt_turn(
                 role: Role::User,
                 content: result_blocks,
             };
-            if let Err(err) = persist_message(journal, &result_msg) {
-                emit_error(event_tx, &err).await;
-                return shutdown;
-            }
-            history.push(result_msg);
+            let entry_id = match persist_message(journal, &result_msg) {
+                Ok(id) => id,
+                Err(err) => {
+                    emit_error(event_tx, &err).await;
+                    return shutdown;
+                }
+            };
+            history.push(result_msg, entry_id);
             follow_ups.clear();
             let _ = event_tx
                 .send(Event::TurnCompleted {
@@ -626,11 +713,14 @@ async fn run_prompt_turn(
             role: Role::User,
             content: result_blocks,
         };
-        if let Err(err) = persist_message(journal, &result_msg) {
-            emit_error(event_tx, &err).await;
-            return shutdown;
-        }
-        history.push(result_msg);
+        let entry_id = match persist_message(journal, &result_msg) {
+            Ok(id) => id,
+            Err(err) => {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
+        };
+        history.push(result_msg, entry_id);
     }
 
     shutdown
@@ -679,7 +769,7 @@ async fn wait_for_approval(
                 *shutdown = true;
                 return ApprovalWaitResult::Cancelled;
             }
-            Command::ApproveTool { .. } => {}
+            Command::ApproveTool { .. } | Command::Compact => {}
         }
     }
     *shutdown = true;
@@ -704,7 +794,7 @@ fn drain_pending_commands(
                 *shutdown = true;
                 *cancelled = true;
             }
-            Command::ApproveTool { .. } => {}
+            Command::ApproveTool { .. } | Command::Compact => {}
         }
     }
 }
@@ -751,14 +841,70 @@ fn extract_tool_calls(message: &Message) -> Vec<PendingToolCall> {
         .collect()
 }
 
+async fn run_compaction(
+    provider: &Arc<dyn LlmProvider>,
+    history: &mut HistoryState,
+    journal: &mut Option<SessionJournal>,
+    keep_recent_tokens: u64,
+    emit_noop: bool,
+    event_tx: &mpsc::Sender<Event>,
+) -> Result<(), OopsError> {
+    let Some(split) = select_compaction_split(&history.messages, keep_recent_tokens) else {
+        if emit_noop {
+            let _ = event_tx
+                .send(Event::Compacted {
+                    entry_id: None,
+                    summary: "nothing to compact yet".into(),
+                    kept_messages: history.messages.len(),
+                })
+                .await;
+        }
+        return Ok(());
+    };
+
+    let summary = summarize_messages(
+        provider,
+        &history.messages[..split],
+        CancellationToken::new(),
+    )
+    .await?;
+    let kept_from = history.entry_ids.get(split).cloned().flatten();
+    let entry_id = if let Some(j) = journal.as_mut() {
+        Some(j.append_compaction(&summary, kept_from)?)
+    } else {
+        None
+    };
+
+    let kept_tail = history.messages.split_off(split);
+    let kept_entry_ids = history.entry_ids.split_off(split);
+    let kept_count = kept_tail.len();
+    let compacted_msgs = build_compacted_history(&summary, kept_tail);
+    let synthetic_prefix = compacted_msgs.len().saturating_sub(kept_count);
+    let mut new_ids = vec![None; synthetic_prefix];
+    new_ids.extend(kept_entry_ids);
+
+    history.last_input_tokens = estimate_messages_tokens(&compacted_msgs);
+    history.messages = compacted_msgs;
+    history.entry_ids = new_ids;
+
+    let _ = event_tx
+        .send(Event::Compacted {
+            entry_id,
+            summary,
+            kept_messages: kept_count,
+        })
+        .await;
+    Ok(())
+}
+
 fn persist_message(
     journal: &mut Option<SessionJournal>,
     message: &Message,
-) -> Result<(), OopsError> {
+) -> Result<Option<EntryId>, OopsError> {
     if let Some(j) = journal.as_mut() {
-        j.append_message(message)?;
+        return Ok(Some(j.append_message(message)?));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn emit_error(event_tx: &mpsc::Sender<Event>, err: &OopsError) {
@@ -778,7 +924,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use oops_proto::{ApprovalPreview, ToolSpec};
+    use oops_proto::{ApprovalPreview, DEFAULT_CONTEXT_WINDOW, ToolSpec};
 
     use super::*;
     use crate::llm::{BoxFuture, CompletionResponse};
@@ -928,6 +1074,8 @@ mod tests {
                 system_prompt: String::new(),
                 max_tokens: 128,
                 max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
                 thinking: None,
                 tools: default_tools(),
                 permission_mode: PermissionMode::Default,
@@ -1000,6 +1148,8 @@ mod tests {
                 system_prompt: String::new(),
                 max_tokens: 128,
                 max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
                 permission_mode: PermissionMode::Yolo,
@@ -1074,6 +1224,8 @@ mod tests {
                 system_prompt: String::new(),
                 max_tokens: 128,
                 max_turns: 2,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
@@ -1129,6 +1281,8 @@ mod tests {
                 system_prompt: String::new(),
                 max_tokens: 128,
                 max_turns: 1,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 10 })]),
                 permission_mode: PermissionMode::Yolo,
@@ -1163,6 +1317,8 @@ mod tests {
                 system_prompt: String::new(),
                 max_tokens: 128,
                 max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 5_000 })]),
                 permission_mode: PermissionMode::Yolo,
@@ -1215,6 +1371,8 @@ mod tests {
                 system_prompt: String::new(),
                 max_tokens: 128,
                 max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
                 thinking: None,
                 tools: default_tools(),
                 permission_mode: PermissionMode::Default,
@@ -1291,6 +1449,8 @@ mod tests {
                 system_prompt: String::new(),
                 max_tokens: 128,
                 max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
                 thinking: None,
                 tools: default_tools(),
                 permission_mode: PermissionMode::Default,
@@ -1324,6 +1484,97 @@ mod tests {
             }
         }
         assert_eq!(fs::read_to_string(dir.join("ok.txt")).unwrap(), "hi");
+
+        handle.commands.send(Command::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_and_auto_compaction_persists_entry() {
+        let (dir, ws) = temp_ws("compact_rt");
+        let store = SessionStore::new(dir.join("sessions"));
+        let journal = store.create(&ws, "test-model").unwrap();
+        let session_id = journal.session_id().clone();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (0, text_resp("reply 1")),
+            (0, text_resp("reply 2")),
+            (0, text_resp("compacted summary text")),
+            (0, text_resp("reply 3")),
+        ]));
+
+        let mut handle = spawn_session(
+            provider,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                context_window: 10_000,
+                keep_recent_tokens: 10,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: Some(journal),
+                initial_history: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::SessionOpened { .. })
+        ));
+
+        for prompt in ["first prompt", "second prompt"] {
+            handle
+                .commands
+                .send(Command::Prompt {
+                    text: prompt.into(),
+                })
+                .await
+                .unwrap();
+            while let Some(ev) = handle.events.recv().await {
+                if matches!(ev, Event::TurnCompleted { .. }) {
+                    break;
+                }
+            }
+        }
+
+        handle.commands.send(Command::Compact).await.unwrap();
+        let compacted = handle.events.recv().await.unwrap();
+        assert!(matches!(
+            compacted,
+            Event::Compacted {
+                entry_id: Some(_),
+                kept_messages: 2,
+                ..
+            }
+        ));
+
+        handle
+            .commands
+            .send(Command::Prompt {
+                text: "third prompt".into(),
+            })
+            .await
+            .unwrap();
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+
+        let (_, reopened) = store.open(&ws, &session_id).unwrap();
+        assert!(matches!(
+            &reopened[0].content[0],
+            ContentBlock::Text { text } if text.contains("compacted summary text")
+        ));
+        assert_eq!(
+            reopened.last().unwrap(),
+            &Message::assistant(vec![ContentBlock::Text {
+                text: "reply 3".into(),
+            }])
+        );
 
         handle.commands.send(Command::Shutdown).await.unwrap();
         let _ = fs::remove_dir_all(&dir);
