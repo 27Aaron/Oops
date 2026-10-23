@@ -1,6 +1,7 @@
 mod bash;
 mod edit;
 mod read;
+mod search;
 mod write;
 
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use crate::workspace::WorkspaceRoot;
 pub use bash::BashTool;
 pub use edit::EditTool;
 pub use read::ReadTool;
+pub use search::{GlobTool, GrepTool};
 pub use write::WriteTool;
 
 #[derive(Debug, Clone)]
@@ -84,7 +86,13 @@ pub fn default_tools() -> ToolRegistry {
         Arc::new(WriteTool),
         Arc::new(EditTool),
         Arc::new(BashTool),
+        Arc::new(GlobTool),
+        Arc::new(GrepTool),
     ])
+}
+
+pub fn is_read_only_tool(name: &str) -> bool {
+    matches!(name, "read" | "glob" | "grep")
 }
 
 pub(crate) fn parse_args<T: for<'de> serde::Deserialize<'de>>(

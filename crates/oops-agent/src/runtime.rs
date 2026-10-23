@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use futures_util::future::join_all;
 use oops_proto::{
     ApprovalDecision, Command, ContentBlock, Event, Message, OopsError, PermissionMode,
     ResolvedProviderConfig, Role, StopReason, ThinkingConfig, TokenUsage, ToolCallId, TurnId,
@@ -8,10 +9,11 @@ use oops_proto::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::instructions::load_workspace_instructions;
 use crate::llm::{CompletionRequest, DEFAULT_SYSTEM_PROMPT, LlmProvider};
 use crate::permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
 use crate::session::SessionJournal;
-use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools};
+use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools, is_read_only_tool};
 use crate::workspace::WorkspaceRoot;
 
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
@@ -31,10 +33,14 @@ pub struct SessionConfig {
 
 impl SessionConfig {
     pub fn from_provider_config(config: &ResolvedProviderConfig, workspace: WorkspaceRoot) -> Self {
-        let system_prompt = format!(
+        let mut system_prompt = format!(
             "{DEFAULT_SYSTEM_PROMPT}\nWorkspace root: {}",
             workspace.path().display()
         );
+        if let Some(instructions) = load_workspace_instructions(&workspace) {
+            system_prompt.push_str("\n\n# Project Instructions (AGENTS.md)\n");
+            system_prompt.push_str(&instructions);
+        }
         Self {
             workspace,
             system_prompt,
@@ -325,8 +331,20 @@ async fn run_prompt_turn(
         }
 
         let mut result_blocks: Vec<ContentBlock> = Vec::with_capacity(tool_calls.len() + 1);
+        let all_read_only = tool_calls.len() > 1
+            && tool_calls.iter().all(|c| {
+                is_read_only_tool(&c.name)
+                    && matches!(
+                        policy.evaluate(&PermissionRequest {
+                            tool_use_id: c.id.clone(),
+                            tool_name: c.name.clone(),
+                            input_json: c.input_json.clone(),
+                        }),
+                        PermissionOutcome::Allow
+                    )
+            });
 
-        for (idx, call) in tool_calls.iter().enumerate() {
+        if all_read_only {
             drain_pending_commands(
                 cmd_rx,
                 policy,
@@ -335,127 +353,148 @@ async fn run_prompt_turn(
                 &mut pending_steer,
                 follow_ups,
             );
-
             if cancelled {
                 fill_skipped_tools(
-                    &tool_calls[idx..],
+                    &tool_calls,
                     "cancelled by user",
                     &mut result_blocks,
                     event_tx,
                 )
                 .await;
-                break;
-            }
-
-            if pending_steer.is_some() {
+            } else if pending_steer.is_some() {
                 fill_skipped_tools(
-                    &tool_calls[idx..],
+                    &tool_calls,
                     "skipped due to user steering",
                     &mut result_blocks,
                     event_tx,
                 )
                 .await;
-                break;
-            }
-
-            let perm_req = PermissionRequest {
-                tool_use_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                input_json: call.input_json.clone(),
-            };
-            let approved_to_run = match policy.evaluate(&perm_req) {
-                PermissionOutcome::Allow => Ok(()),
-                PermissionOutcome::Deny(reason) => Err(format!("permission denied: {reason}")),
-                PermissionOutcome::NeedApproval(preview) => {
-                    let _ = event_tx
-                        .send(Event::ApprovalRequired {
-                            tool_use_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            preview,
-                        })
-                        .await;
-                    match wait_for_approval(
-                        &perm_req,
-                        policy,
-                        cmd_rx,
-                        &mut shutdown,
-                        &mut pending_steer,
-                        follow_ups,
-                    )
-                    .await
-                    {
-                        ApprovalWaitResult::Approved => Ok(()),
-                        ApprovalWaitResult::Denied(reason) => Err(reason),
-                        ApprovalWaitResult::Cancelled => {
-                            cancelled = true;
-                            fill_skipped_tools(
-                                &tool_calls[idx..],
-                                "cancelled by user",
-                                &mut result_blocks,
-                                event_tx,
-                            )
-                            .await;
-                            break;
-                        }
-                        ApprovalWaitResult::Steered => {
-                            fill_skipped_tools(
-                                &tool_calls[idx..],
-                                "skipped due to user steering",
-                                &mut result_blocks,
-                                event_tx,
-                            )
-                            .await;
-                            break;
+            } else {
+                let batch_cancel = CancellationToken::new();
+                let mut batch_fut = Box::pin(join_all(tool_calls.iter().map(|call| {
+                    let tool = config.tools.get(&call.name).cloned();
+                    let ctx = ToolContext {
+                        workspace: config.workspace.clone(),
+                        cancel: batch_cancel.clone(),
+                    };
+                    async move {
+                        match tool {
+                            Some(t) => t.execute(&call.input_json, &ctx).await,
+                            None => Ok(ToolOutput::err(format!("unknown tool `{}`", call.name))),
                         }
                     }
-                }
-            };
+                })));
 
-            let tool_output = match approved_to_run {
-                Err(reason) => ToolOutput::err(reason),
-                Ok(()) => match config.tools.get(&call.name) {
-                    None => ToolOutput::err(format!("unknown tool `{}`", call.name)),
-                    Some(tool) => {
-                        let tool_cancel = CancellationToken::new();
-                        let ctx = ToolContext {
-                            workspace: config.workspace.clone(),
-                            cancel: tool_cancel.clone(),
-                        };
-                        let mut exec_fut = tool.execute(&call.input_json, &ctx);
-
-                        let exec_res = loop {
-                            tokio::select! {
-                                res = &mut exec_fut => break res,
-                                next_cmd = cmd_rx.recv() => {
-                                    match next_cmd {
-                                        Some(Command::Cancel) => {
-                                            cancelled = true;
-                                            tool_cancel.cancel();
-                                        }
-                                        Some(Command::Steer { text }) => {
-                                            pending_steer = Some(text);
-                                        }
-                                        Some(Command::FollowUp { text })
-                                        | Some(Command::Prompt { text }) => {
-                                            follow_ups.push_back(text);
-                                        }
-                                        Some(Command::SetPermissionMode { mode }) => {
-                                            policy.set_mode(mode);
-                                        }
-                                        Some(Command::Shutdown) | None => {
-                                            shutdown = true;
-                                            cancelled = true;
-                                            tool_cancel.cancel();
-                                        }
-                                        Some(Command::ApproveTool { .. }) => {}
-                                    }
+                let batch_results = loop {
+                    tokio::select! {
+                        results = &mut batch_fut => break results,
+                        next_cmd = cmd_rx.recv() => {
+                            match next_cmd {
+                                Some(Command::Cancel) => {
+                                    cancelled = true;
+                                    batch_cancel.cancel();
                                 }
+                                Some(Command::Steer { text }) => pending_steer = Some(text),
+                                Some(Command::FollowUp { text })
+                                | Some(Command::Prompt { text }) => follow_ups.push_back(text),
+                                Some(Command::SetPermissionMode { mode }) => policy.set_mode(mode),
+                                Some(Command::Shutdown) | None => {
+                                    shutdown = true;
+                                    cancelled = true;
+                                    batch_cancel.cancel();
+                                }
+                                Some(Command::ApproveTool { .. }) => {}
                             }
-                        };
+                        }
+                    }
+                };
 
-                        match exec_res {
-                            Ok(out) => out,
-                            Err(OopsError::Cancelled) => {
+                for (call, res) in tool_calls.iter().zip(batch_results) {
+                    let out = match res {
+                        Ok(o) => o,
+                        Err(OopsError::Cancelled) => {
+                            cancelled = true;
+                            ToolOutput::err("cancelled by user")
+                        }
+                        Err(err) => ToolOutput::err(err.to_string()),
+                    };
+                    result_blocks.push(ContentBlock::ToolResult {
+                        tool_use_id: call.id.clone(),
+                        content: out.content.clone(),
+                        is_error: out.is_error,
+                    });
+                    let _ = event_tx
+                        .send(Event::ToolExecutionCompleted {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            output: out.content,
+                            is_error: out.is_error,
+                        })
+                        .await;
+                }
+            }
+        } else {
+            for (idx, call) in tool_calls.iter().enumerate() {
+                drain_pending_commands(
+                    cmd_rx,
+                    policy,
+                    &mut cancelled,
+                    &mut shutdown,
+                    &mut pending_steer,
+                    follow_ups,
+                );
+
+                if cancelled {
+                    fill_skipped_tools(
+                        &tool_calls[idx..],
+                        "cancelled by user",
+                        &mut result_blocks,
+                        event_tx,
+                    )
+                    .await;
+                    break;
+                }
+
+                if pending_steer.is_some() {
+                    fill_skipped_tools(
+                        &tool_calls[idx..],
+                        "skipped due to user steering",
+                        &mut result_blocks,
+                        event_tx,
+                    )
+                    .await;
+                    break;
+                }
+
+                let perm_req = PermissionRequest {
+                    tool_use_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    input_json: call.input_json.clone(),
+                };
+                let approved_to_run = match policy.evaluate(&perm_req) {
+                    PermissionOutcome::Allow => Ok(()),
+                    PermissionOutcome::Deny(reason) => Err(format!("permission denied: {reason}")),
+                    PermissionOutcome::NeedApproval(preview) => {
+                        let _ = event_tx
+                            .send(Event::ApprovalRequired {
+                                tool_use_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                preview,
+                            })
+                            .await;
+                        match wait_for_approval(
+                            &perm_req,
+                            policy,
+                            cmd_rx,
+                            &mut shutdown,
+                            &mut pending_steer,
+                            follow_ups,
+                        )
+                        .await
+                        {
+                            ApprovalWaitResult::Approved => Ok(()),
+                            ApprovalWaitResult::Denied(reason) => Err(reason),
+                            ApprovalWaitResult::Cancelled => {
                                 cancelled = true;
                                 fill_skipped_tools(
                                     &tool_calls[idx..],
@@ -466,25 +505,95 @@ async fn run_prompt_turn(
                                 .await;
                                 break;
                             }
-                            Err(err) => ToolOutput::err(err.to_string()),
+                            ApprovalWaitResult::Steered => {
+                                fill_skipped_tools(
+                                    &tool_calls[idx..],
+                                    "skipped due to user steering",
+                                    &mut result_blocks,
+                                    event_tx,
+                                )
+                                .await;
+                                break;
+                            }
                         }
                     }
-                },
-            };
+                };
 
-            result_blocks.push(ContentBlock::ToolResult {
-                tool_use_id: call.id.clone(),
-                content: tool_output.content.clone(),
-                is_error: tool_output.is_error,
-            });
-            let _ = event_tx
-                .send(Event::ToolExecutionCompleted {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    output: tool_output.content,
+                let tool_output = match approved_to_run {
+                    Err(reason) => ToolOutput::err(reason),
+                    Ok(()) => match config.tools.get(&call.name) {
+                        None => ToolOutput::err(format!("unknown tool `{}`", call.name)),
+                        Some(tool) => {
+                            let tool_cancel = CancellationToken::new();
+                            let ctx = ToolContext {
+                                workspace: config.workspace.clone(),
+                                cancel: tool_cancel.clone(),
+                            };
+                            let mut exec_fut = tool.execute(&call.input_json, &ctx);
+
+                            let exec_res = loop {
+                                tokio::select! {
+                                    res = &mut exec_fut => break res,
+                                    next_cmd = cmd_rx.recv() => {
+                                        match next_cmd {
+                                            Some(Command::Cancel) => {
+                                                cancelled = true;
+                                                tool_cancel.cancel();
+                                            }
+                                            Some(Command::Steer { text }) => {
+                                                pending_steer = Some(text);
+                                            }
+                                            Some(Command::FollowUp { text })
+                                            | Some(Command::Prompt { text }) => {
+                                                follow_ups.push_back(text);
+                                            }
+                                            Some(Command::SetPermissionMode { mode }) => {
+                                                policy.set_mode(mode);
+                                            }
+                                            Some(Command::Shutdown) | None => {
+                                                shutdown = true;
+                                                cancelled = true;
+                                                tool_cancel.cancel();
+                                            }
+                                            Some(Command::ApproveTool { .. }) => {}
+                                        }
+                                    }
+                                }
+                            };
+
+                            match exec_res {
+                                Ok(out) => out,
+                                Err(OopsError::Cancelled) => {
+                                    cancelled = true;
+                                    fill_skipped_tools(
+                                        &tool_calls[idx..],
+                                        "cancelled by user",
+                                        &mut result_blocks,
+                                        event_tx,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                Err(err) => ToolOutput::err(err.to_string()),
+                            }
+                        }
+                    },
+                };
+
+                result_blocks.push(ContentBlock::ToolResult {
+                    tool_use_id: call.id.clone(),
+                    content: tool_output.content.clone(),
                     is_error: tool_output.is_error,
-                })
-                .await;
+                });
+                let _ = event_tx
+                    .send(Event::ToolExecutionCompleted {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: tool_output.content,
+                        is_error: tool_output.is_error,
+                    })
+                    .await;
+            }
         }
 
         if cancelled {
