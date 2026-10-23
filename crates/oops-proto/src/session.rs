@@ -1,9 +1,21 @@
 use serde::{Deserialize, Serialize};
 
 use crate::id::{EntryId, SessionId};
-use crate::message::Message;
+use crate::message::{Message, Role};
 
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchNode {
+    pub id: EntryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<EntryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
+    pub preview: String,
+    pub is_head: bool,
+    pub is_compaction: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHeader {

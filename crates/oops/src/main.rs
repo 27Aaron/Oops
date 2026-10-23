@@ -11,8 +11,8 @@ use oops_agent::{
     load_provider_config, spawn_session,
 };
 use oops_proto::{
-    ApprovalDecision, ApprovalPreview, Command, Event, PermissionMode, ProviderKind, SecretString,
-    SessionId, StopReason,
+    ApprovalDecision, ApprovalPreview, Command, EntryId, Event, PermissionMode, ProviderKind,
+    SecretString, SessionId, StopReason,
 };
 use tokio::sync::mpsc;
 
@@ -260,6 +260,36 @@ async fn run_repl(
                 renderer
                     .render(&event, &mut stdout, &mut stderr)
                     .map_err(|err| err.to_string())?;
+            }
+            continue;
+        }
+        if trimmed == "/tree" {
+            let _ = handle.commands.send(Command::Tree).await;
+            if let Some(event) = handle.events.recv().await {
+                let mut stdout = io::stdout().lock();
+                let mut stderr = io::stderr().lock();
+                renderer
+                    .render(&event, &mut stdout, &mut stderr)
+                    .map_err(|err| err.to_string())?;
+            }
+            continue;
+        }
+        if let Some(arg) = trimmed.strip_prefix("/fork ") {
+            let target = arg.trim();
+            if !target.is_empty() {
+                let _ = handle
+                    .commands
+                    .send(Command::Fork {
+                        entry_id: EntryId::new(target),
+                    })
+                    .await;
+                if let Some(event) = handle.events.recv().await {
+                    let mut stdout = io::stdout().lock();
+                    let mut stderr = io::stderr().lock();
+                    renderer
+                        .render(&event, &mut stdout, &mut stderr)
+                        .map_err(|err| err.to_string())?;
+                }
             }
             continue;
         }
@@ -519,6 +549,27 @@ impl OutputRenderer {
                     "[compacted] kept={kept_messages} summary={}",
                     compact_preview(summary, TOOL_PREVIEW_CHARS)
                 )?;
+                Ok(false)
+            }
+            Event::SessionTree { nodes, .. } => {
+                self.flush_line_break(out)?;
+                for node in nodes {
+                    let mark = if node.is_head { "*" } else { " " };
+                    let parent = node
+                        .parent_id
+                        .as_ref()
+                        .map(|p| p.as_str())
+                        .unwrap_or("root");
+                    writeln!(err, "{mark} {} <- {parent}: {}", node.id, node.preview)?;
+                }
+                Ok(false)
+            }
+            Event::BranchSwitched {
+                head,
+                message_count,
+            } => {
+                self.flush_line_break(out)?;
+                writeln!(err, "[branch] head={head} messages={message_count}")?;
                 Ok(false)
             }
             Event::Error { message, .. } => {

@@ -4,6 +4,7 @@ use crate::error::ErrorCode;
 use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
 use crate::message::{StopReason, TokenUsage};
 use crate::permission::ApprovalPreview;
+use crate::session::BranchNode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -63,6 +64,16 @@ pub enum Event {
         entry_id: Option<EntryId>,
         summary: String,
         kept_messages: usize,
+    },
+    SessionTree {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<EntryId>,
+        nodes: Vec<BranchNode>,
+    },
+    BranchSwitched {
+        head: EntryId,
+        message_count: usize,
     },
     Error {
         code: ErrorCode,

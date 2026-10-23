@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oops_proto::{
-    EntryId, EntryKind, JournalRecord, Message, OopsError, SESSION_SCHEMA_VERSION, SessionEntry,
-    SessionHeader, SessionId,
+    BranchNode, ContentBlock, EntryId, EntryKind, JournalRecord, Message, OopsError,
+    SESSION_SCHEMA_VERSION, SessionEntry, SessionHeader, SessionId,
 };
 
 use crate::workspace::WorkspaceRoot;
@@ -215,6 +215,47 @@ impl SessionJournal {
         Ok(entry_id)
     }
 
+    pub fn list_tree(&self) -> Result<Vec<BranchNode>, OopsError> {
+        let entries = read_entries_from_path(&self.path)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                let is_head = self.head.as_ref() == Some(&entry.id);
+                let (role, preview, is_compaction) = match &entry.kind {
+                    EntryKind::Message { message } => {
+                        (Some(message.role), summarize_message(message), false)
+                    }
+                    EntryKind::Compaction { summary, .. } => {
+                        (None, first_line_preview(summary, 60), true)
+                    }
+                };
+                BranchNode {
+                    id: entry.id,
+                    parent_id: entry.parent_id,
+                    role,
+                    preview,
+                    is_head,
+                    is_compaction,
+                }
+            })
+            .collect())
+    }
+
+    /// 切换活动分支头指针到已有节点；后续追加将自然形成新分支而不改写历史。
+    pub fn checkout(
+        &mut self,
+        target: &EntryId,
+    ) -> Result<(Vec<Message>, Vec<Option<EntryId>>), OopsError> {
+        let entries = read_entries_from_path(&self.path)?;
+        if !entries.iter().any(|e| &e.id == target) {
+            return Err(OopsError::Config(format!("unknown entry id `{target}`")));
+        }
+        self.head = Some(target.clone());
+        let messages = replay_active_branch(&entries, Some(target));
+        let entry_ids = vec![None; messages.len()];
+        Ok((messages, entry_ids))
+    }
+
     fn write_record(&mut self, record: &JournalRecord) -> Result<(), OopsError> {
         let line = serde_json::to_string(record).map_err(|err| {
             OopsError::Internal(format!("failed to serialize session record: {err}"))
@@ -290,6 +331,52 @@ fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec
     }
 
     crate::compact::build_compacted_history(summary, kept_tail)
+}
+
+fn read_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>, OopsError> {
+    let file = File::open(path)
+        .map_err(|err| OopsError::Io(format!("failed to open {}: {err}", path.display())))?;
+    let mut entries = Vec::new();
+    for (idx, line_res) in BufReader::new(file).lines().enumerate() {
+        let line = line_res.map_err(|err| {
+            OopsError::Io(format!("failed reading session line {}: {err}", idx + 1))
+        })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: JournalRecord = serde_json::from_str(&line).map_err(|err| {
+            OopsError::Protocol(format!("corrupt session record at line {}: {err}", idx + 1))
+        })?;
+        if let JournalRecord::Entry(entry) = record {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn summarize_message(message: &Message) -> String {
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
+                return first_line_preview(text, 60);
+            }
+            ContentBlock::ToolUse { name, .. } => return format!("[tool_use:{name}]"),
+            ContentBlock::ToolResult { .. } => return "[tool_result]".to_owned(),
+            _ => {}
+        }
+    }
+    "(empty)".to_owned()
+}
+
+fn first_line_preview(raw: &str, max_chars: usize) -> String {
+    let line = raw.lines().next().unwrap_or("").trim();
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() || raw.lines().count() > 1 {
+        format!("{head}...")
+    } else {
+        head
+    }
 }
 
 fn validate_session_id(id: &SessionId) -> Result<(), OopsError> {
@@ -446,6 +533,35 @@ mod tests {
         ));
         assert_eq!(history[2], Message::user_text("recent 1"));
         assert_eq!(history[4], Message::user_text("after"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkout_forks_from_earlier_entry_without_losing_original_branch() {
+        let (base, ws, store) = temp_dirs("fork");
+        let mut journal = store.create(&ws, "test-model").unwrap();
+        let e1 = journal.append_message(&Message::user_text("root")).unwrap();
+        let _e2 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "branch A".into(),
+            }]))
+            .unwrap();
+
+        let (fork_msgs, _) = journal.checkout(&e1).unwrap();
+        assert_eq!(fork_msgs, vec![Message::user_text("root")]);
+        let e3 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "branch B".into(),
+            }]))
+            .unwrap();
+
+        let tree = journal.list_tree().unwrap();
+        assert_eq!(tree.len(), 3);
+        assert_eq!(tree[1].parent_id, Some(e1.clone()));
+        assert_eq!(tree[2].parent_id, Some(e1));
+        assert!(tree[2].is_head);
+        assert_eq!(tree[2].id, e3);
 
         let _ = fs::remove_dir_all(&base);
     }

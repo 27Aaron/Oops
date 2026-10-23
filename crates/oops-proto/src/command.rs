@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::id::ToolCallId;
+use crate::id::{EntryId, ToolCallId};
 use crate::permission::PermissionMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +34,10 @@ pub enum Command {
         mode: PermissionMode,
     },
     Compact,
+    Tree,
+    Fork {
+        entry_id: EntryId,
+    },
     Cancel,
     Shutdown,
 }

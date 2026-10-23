@@ -174,6 +174,57 @@ async fn run_actor(
                     }
                     continue;
                 }
+                Some(Command::Tree) => {
+                    match journal.as_ref() {
+                        Some(j) => match j.list_tree() {
+                            Ok(nodes) => {
+                                let _ = event_tx
+                                    .send(Event::SessionTree {
+                                        session_id: j.session_id().clone(),
+                                        head: j.head().cloned(),
+                                        nodes,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => emit_error(&event_tx, &err).await,
+                        },
+                        None => {
+                            emit_error(
+                                &event_tx,
+                                &OopsError::Config("session persistence is disabled".into()),
+                            )
+                            .await;
+                        }
+                    }
+                    continue;
+                }
+                Some(Command::Fork { entry_id }) => {
+                    match journal.as_mut() {
+                        Some(j) => match j.checkout(&entry_id) {
+                            Ok((messages, entry_ids)) => {
+                                let count = messages.len();
+                                history.last_input_tokens = estimate_messages_tokens(&messages);
+                                history.messages = messages;
+                                history.entry_ids = entry_ids;
+                                let _ = event_tx
+                                    .send(Event::BranchSwitched {
+                                        head: entry_id,
+                                        message_count: count,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => emit_error(&event_tx, &err).await,
+                        },
+                        None => {
+                            emit_error(
+                                &event_tx,
+                                &OopsError::Config("session persistence is disabled".into()),
+                            )
+                            .await;
+                        }
+                    }
+                    continue;
+                }
                 Some(Command::Shutdown) | None => break,
                 Some(Command::Cancel) | Some(Command::ApproveTool { .. }) => continue,
             }
@@ -267,31 +318,34 @@ async fn run_prompt_turn(
 
         let llm_res = loop {
             tokio::select! {
-                res = &mut stream_fut => break res,
-                next_cmd = cmd_rx.recv() => {
-                    match next_cmd {
-                        Some(Command::Cancel) => {
-                            cancelled = true;
-                            cancel.cancel();
+                            res = &mut stream_fut => break res,
+                            next_cmd = cmd_rx.recv() => {
+                                match next_cmd {
+                                    Some(Command::Cancel) => {
+                                        cancelled = true;
+                                        cancel.cancel();
+                                    }
+                                    Some(Command::Steer { text }) => {
+                                        pending_steer = Some(text);
+                                    }
+                                    Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
+                                        follow_ups.push_back(text);
+                                    }
+                                    Some(Command::SetPermissionMode { mode }) => {
+                                        policy.set_mode(mode);
+                                    }
+                                    Some(Command::Shutdown) | None => {
+                                        shutdown = true;
+                                        cancelled = true;
+                                        cancel.cancel();
+                                    }
+                                    Some(Command::ApproveTool { .. })
+            | Some(Command::Compact)
+            | Some(Command::Tree)
+            | Some(Command::Fork { .. }) => {}
+                                }
+                            }
                         }
-                        Some(Command::Steer { text }) => {
-                            pending_steer = Some(text);
-                        }
-                        Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
-                            follow_ups.push_back(text);
-                        }
-                        Some(Command::SetPermissionMode { mode }) => {
-                            policy.set_mode(mode);
-                        }
-                        Some(Command::Shutdown) | None => {
-                            shutdown = true;
-                            cancelled = true;
-                            cancel.cancel();
-                        }
-                        Some(Command::ApproveTool { .. }) | Some(Command::Compact) => {}
-                    }
-                }
-            }
         };
 
         let resp = match llm_res {
@@ -471,26 +525,29 @@ async fn run_prompt_turn(
 
                 let batch_results = loop {
                     tokio::select! {
-                        results = &mut batch_fut => break results,
-                        next_cmd = cmd_rx.recv() => {
-                            match next_cmd {
-                                Some(Command::Cancel) => {
-                                    cancelled = true;
-                                    batch_cancel.cancel();
-                                }
-                                Some(Command::Steer { text }) => pending_steer = Some(text),
-                                Some(Command::FollowUp { text })
-                                | Some(Command::Prompt { text }) => follow_ups.push_back(text),
-                                Some(Command::SetPermissionMode { mode }) => policy.set_mode(mode),
-                                Some(Command::Shutdown) | None => {
-                                    shutdown = true;
-                                    cancelled = true;
-                                    batch_cancel.cancel();
-                                }
-                                Some(Command::ApproveTool { .. }) | Some(Command::Compact) => {}
-                            }
-                        }
-                    }
+                                            results = &mut batch_fut => break results,
+                                            next_cmd = cmd_rx.recv() => {
+                                                match next_cmd {
+                                                    Some(Command::Cancel) => {
+                                                        cancelled = true;
+                                                        batch_cancel.cancel();
+                                                    }
+                                                    Some(Command::Steer { text }) => pending_steer = Some(text),
+                                                    Some(Command::FollowUp { text })
+                                                    | Some(Command::Prompt { text }) => follow_ups.push_back(text),
+                                                    Some(Command::SetPermissionMode { mode }) => policy.set_mode(mode),
+                                                    Some(Command::Shutdown) | None => {
+                                                        shutdown = true;
+                                                        cancelled = true;
+                                                        batch_cancel.cancel();
+                                                    }
+                                                    Some(Command::ApproveTool { .. })
+                    | Some(Command::Compact)
+                    | Some(Command::Tree)
+                    | Some(Command::Fork { .. }) => {}
+                                                }
+                                            }
+                                        }
                 };
 
                 for (call, res) in tool_calls.iter().zip(batch_results) {
@@ -617,32 +674,35 @@ async fn run_prompt_turn(
 
                             let exec_res = loop {
                                 tokio::select! {
-                                    res = &mut exec_fut => break res,
-                                    next_cmd = cmd_rx.recv() => {
-                                        match next_cmd {
-                                            Some(Command::Cancel) => {
-                                                cancelled = true;
-                                                tool_cancel.cancel();
-                                            }
-                                            Some(Command::Steer { text }) => {
-                                                pending_steer = Some(text);
-                                            }
-                                            Some(Command::FollowUp { text })
-                                            | Some(Command::Prompt { text }) => {
-                                                follow_ups.push_back(text);
-                                            }
-                                            Some(Command::SetPermissionMode { mode }) => {
-                                                policy.set_mode(mode);
-                                            }
-                                            Some(Command::Shutdown) | None => {
-                                                shutdown = true;
-                                                cancelled = true;
-                                                tool_cancel.cancel();
-                                            }
-                                            Some(Command::ApproveTool { .. }) | Some(Command::Compact) => {}
-                                        }
-                                    }
-                                }
+                                                                    res = &mut exec_fut => break res,
+                                                                    next_cmd = cmd_rx.recv() => {
+                                                                        match next_cmd {
+                                                                            Some(Command::Cancel) => {
+                                                                                cancelled = true;
+                                                                                tool_cancel.cancel();
+                                                                            }
+                                                                            Some(Command::Steer { text }) => {
+                                                                                pending_steer = Some(text);
+                                                                            }
+                                                                            Some(Command::FollowUp { text })
+                                                                            | Some(Command::Prompt { text }) => {
+                                                                                follow_ups.push_back(text);
+                                                                            }
+                                                                            Some(Command::SetPermissionMode { mode }) => {
+                                                                                policy.set_mode(mode);
+                                                                            }
+                                                                            Some(Command::Shutdown) | None => {
+                                                                                shutdown = true;
+                                                                                cancelled = true;
+                                                                                tool_cancel.cancel();
+                                                                            }
+                                                                            Some(Command::ApproveTool { .. })
+                                | Some(Command::Compact)
+                                | Some(Command::Tree)
+                                | Some(Command::Fork { .. }) => {}
+                                                                        }
+                                                                    }
+                                                                }
                             };
 
                             match exec_res {
@@ -769,7 +829,10 @@ async fn wait_for_approval(
                 *shutdown = true;
                 return ApprovalWaitResult::Cancelled;
             }
-            Command::ApproveTool { .. } | Command::Compact => {}
+            Command::ApproveTool { .. }
+            | Command::Compact
+            | Command::Tree
+            | Command::Fork { .. } => {}
         }
     }
     *shutdown = true;
@@ -794,7 +857,10 @@ fn drain_pending_commands(
                 *shutdown = true;
                 *cancelled = true;
             }
-            Command::ApproveTool { .. } | Command::Compact => {}
+            Command::ApproveTool { .. }
+            | Command::Compact
+            | Command::Tree
+            | Command::Fork { .. } => {}
         }
     }
 }

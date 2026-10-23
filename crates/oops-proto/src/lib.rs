@@ -20,4 +20,6 @@ pub use id::{EntryId, SessionId, ToolCallId, TurnId};
 pub use message::{ContentBlock, Message, Role, StopReason, TokenUsage, ToolSpec};
 pub use permission::{ApprovalPreview, PermissionMode};
 pub use secret::SecretString;
-pub use session::{EntryKind, JournalRecord, SESSION_SCHEMA_VERSION, SessionEntry, SessionHeader};
+pub use session::{
+    BranchNode, EntryKind, JournalRecord, SESSION_SCHEMA_VERSION, SessionEntry, SessionHeader,
+};

@@ -2,8 +2,8 @@ use std::str::FromStr;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{
-    ApprovalDecision, ApprovalPreview, Command, ContentBlock, Event, Message, PermissionMode, Role,
-    SessionId, StopReason, TokenUsage, ToolCallId,
+    ApprovalDecision, ApprovalPreview, Command, ContentBlock, EntryId, Event, Message,
+    PermissionMode, Role, SessionId, StopReason, TokenUsage, ToolCallId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +222,36 @@ impl App {
                     is_error: false,
                 });
             }
+            Event::SessionTree { nodes, .. } => {
+                if nodes.is_empty() {
+                    self.transcript.push(TranscriptItem::Notice {
+                        text: "session tree is empty".into(),
+                        is_error: false,
+                    });
+                } else {
+                    for node in nodes {
+                        let mark = if node.is_head { "*" } else { " " };
+                        let parent = node
+                            .parent_id
+                            .as_ref()
+                            .map(|p| p.as_str())
+                            .unwrap_or("root");
+                        self.transcript.push(TranscriptItem::Notice {
+                            text: format!("{mark} {} <- {parent}: {}", node.id, node.preview),
+                            is_error: false,
+                        });
+                    }
+                }
+            }
+            Event::BranchSwitched {
+                head,
+                message_count,
+            } => {
+                self.transcript.push(TranscriptItem::Notice {
+                    text: format!("switched branch to {head} ({message_count} messages)"),
+                    is_error: false,
+                });
+            }
             Event::Error { message, .. } => {
                 self.busy = false;
                 self.pending_approval = None;
@@ -388,6 +418,17 @@ impl App {
                     is_error: false,
                 });
                 return vec![UiAction::Send(Command::Compact)];
+            }
+            if text == "/tree" {
+                return vec![UiAction::Send(Command::Tree)];
+            }
+            if let Some(arg) = text.strip_prefix("/fork ") {
+                let target = arg.trim();
+                if !target.is_empty() {
+                    return vec![UiAction::Send(Command::Fork {
+                        entry_id: EntryId::new(target),
+                    })];
+                }
             }
             if let Some(arg) = text.strip_prefix("/mode ") {
                 match PermissionMode::from_str(arg) {
