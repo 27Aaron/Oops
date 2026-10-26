@@ -1,0 +1,601 @@
+use std::collections::BTreeMap;
+
+use futures_util::StreamExt;
+use oops_proto::{
+    ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, SecretString,
+    StopReason, TokenUsage, ToolCallId, ToolSpec,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::llm::http::{
+    AttemptError, DEFAULT_RETRY_BASE_MS, build_http_client, classify_http_error, endpoint_with_v1,
+    parse_retry_after, run_with_retries,
+};
+use crate::llm::sse::SseParser;
+use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
+
+pub struct OpenAiChatClient {
+    http: reqwest::Client,
+    endpoint: String,
+    model: String,
+    api_key: SecretString,
+    max_retries: usize,
+    retry_base_ms: u64,
+}
+
+impl OpenAiChatClient {
+    pub fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
+        Ok(Self {
+            http: build_http_client()?,
+            endpoint: endpoint_with_v1(&config.base_url, "chat/completions"),
+            model: config.model.clone(),
+            api_key: config.api_key.clone(),
+            max_retries: config.max_retries,
+            retry_base_ms: DEFAULT_RETRY_BASE_MS,
+        })
+    }
+
+    async fn stream_once(
+        &self,
+        body: &WireChatRequest<'_>,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) -> Result<CompletionResponse, AttemptError> {
+        let response = tokio::select! {
+            _ = cancel.cancelled() => return Err(AttemptError::fatal(OopsError::Cancelled)),
+            res = self.http
+                .post(&self.endpoint)
+                .bearer_auth(self.api_key.expose())
+                .header("accept", "text/event-stream")
+                .json(body)
+                .send() => {
+                    res.map_err(|err| {
+                        AttemptError::retryable(
+                            OopsError::Network(redact_secret(&err.to_string(), &self.api_key)),
+                            None,
+                        )
+                    })?
+                }
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(response.headers());
+            let body_text = response.text().await.unwrap_or_default();
+            return Err(classify_http_error(
+                status,
+                &body_text,
+                &self.api_key,
+                retry_after,
+            ));
+        }
+
+        // 流式响应开始后不再重试，防止重复推送增量文本。
+        self.consume_stream(response, events, cancel)
+            .await
+            .map_err(AttemptError::fatal)
+    }
+
+    async fn consume_stream(
+        &self,
+        response: reqwest::Response,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) -> Result<CompletionResponse, OopsError> {
+        let mut byte_stream = response.bytes_stream();
+        let mut parser = SseParser::default();
+        let mut acc = ChatAccumulator::default();
+
+        loop {
+            let next_chunk = tokio::select! {
+                _ = cancel.cancelled() => return Err(OopsError::Cancelled),
+                chunk = byte_stream.next() => chunk,
+            };
+
+            match next_chunk {
+                Some(Ok(bytes)) => {
+                    for frame in parser.push(&bytes) {
+                        acc.handle_data(&frame.data, events).await?;
+                    }
+                }
+                Some(Err(err)) => {
+                    let msg = redact_secret(&err.to_string(), &self.api_key);
+                    return Err(OopsError::Network(format!("stream read error: {msg}")));
+                }
+                None => {
+                    for frame in parser.finish() {
+                        acc.handle_data(&frame.data, events).await?;
+                    }
+                    break;
+                }
+            }
+        }
+
+        Ok(acc.finalize(events).await)
+    }
+}
+
+impl LlmProvider for OpenAiChatClient {
+    fn stream_completion<'a>(
+        &'a self,
+        request: &'a CompletionRequest,
+        events: &'a mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
+        Box::pin(async move {
+            let body = build_wire_request(&self.model, request)?;
+            run_with_retries(
+                self.max_retries,
+                self.retry_base_ms,
+                events,
+                &cancel,
+                || self.stream_once(&body, events, &cancel),
+            )
+            .await
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct WireChatRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    stream: bool,
+    stream_options: WireStreamOptions,
+    messages: Vec<WireChatMessage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireChatTool>,
+}
+
+#[derive(Serialize)]
+struct WireStreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct WireChatTool {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireChatFunction,
+}
+
+#[derive(Serialize)]
+struct WireChatFunction {
+    name: String,
+    description: String,
+    parameters: Value,
+}
+
+#[derive(Serialize)]
+struct WireChatMessage {
+    role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<WireOutToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WireOutToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireOutFunctionCall,
+}
+
+#[derive(Serialize)]
+struct WireOutFunctionCall {
+    name: String,
+    arguments: String,
+}
+
+fn build_wire_request<'a>(
+    model: &'a str,
+    request: &'a CompletionRequest,
+) -> Result<WireChatRequest<'a>, OopsError> {
+    let mut messages = Vec::new();
+    if !request.system_prompt.trim().is_empty() {
+        messages.push(WireChatMessage {
+            role: "system",
+            content: Some(request.system_prompt.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+
+    for msg in &request.messages {
+        match msg.role {
+            Role::User => {
+                let mut text_parts = Vec::new();
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } => {
+                            messages.push(WireChatMessage {
+                                role: "tool",
+                                content: Some(content.clone()),
+                                tool_calls: None,
+                                tool_call_id: Some(tool_use_id.as_str().to_owned()),
+                            });
+                        }
+                        ContentBlock::Text { text } => text_parts.push(text.as_str()),
+                        _ => {}
+                    }
+                }
+                if !text_parts.is_empty() {
+                    messages.push(WireChatMessage {
+                        role: "user",
+                        content: Some(text_parts.join("\n")),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+            }
+            Role::Assistant => {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } => text_parts.push(text.as_str()),
+                        ContentBlock::ToolUse {
+                            id,
+                            name,
+                            input_json,
+                        } => {
+                            tool_calls.push(WireOutToolCall {
+                                id: id.as_str().to_owned(),
+                                kind: "function",
+                                function: WireOutFunctionCall {
+                                    name: name.clone(),
+                                    arguments: if input_json.trim().is_empty() {
+                                        "{}".to_owned()
+                                    } else {
+                                        input_json.clone()
+                                    },
+                                },
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                messages.push(WireChatMessage {
+                    role: "assistant",
+                    content: if text_parts.is_empty() {
+                        None
+                    } else {
+                        Some(text_parts.join(""))
+                    },
+                    tool_calls: if tool_calls.is_empty() {
+                        None
+                    } else {
+                        Some(tool_calls)
+                    },
+                    tool_call_id: None,
+                });
+            }
+        }
+    }
+
+    let mut tools = Vec::with_capacity(request.tools.len());
+    for ToolSpec {
+        name,
+        description,
+        input_schema_json,
+    } in &request.tools
+    {
+        let parameters: Value = serde_json::from_str(input_schema_json).map_err(|err| {
+            OopsError::Protocol(format!("invalid tool schema JSON for `{name}`: {err}"))
+        })?;
+        tools.push(WireChatTool {
+            kind: "function",
+            function: WireChatFunction {
+                name: name.clone(),
+                description: description.clone(),
+                parameters,
+            },
+        });
+    }
+
+    Ok(WireChatRequest {
+        model,
+        max_tokens: request.max_tokens,
+        stream: true,
+        stream_options: WireStreamOptions {
+            include_usage: true,
+        },
+        messages,
+        tools,
+    })
+}
+
+#[derive(Deserialize)]
+struct WireChatChunk {
+    #[serde(default)]
+    choices: Vec<WireChatChoice>,
+    #[serde(default)]
+    usage: Option<WireChatUsage>,
+}
+
+#[derive(Deserialize)]
+struct WireChatChoice {
+    #[serde(default)]
+    delta: WireChatDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct WireChatDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<WireDeltaToolCall>,
+}
+
+#[derive(Deserialize)]
+struct WireDeltaToolCall {
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<WireDeltaFunction>,
+}
+
+#[derive(Deserialize)]
+struct WireDeltaFunction {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireChatUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Option<WirePromptDetails>,
+}
+
+#[derive(Deserialize)]
+struct WirePromptDetails {
+    #[serde(default)]
+    cached_tokens: u64,
+}
+
+struct PartialToolCall {
+    id: ToolCallId,
+    name: String,
+    arguments: String,
+    started: bool,
+}
+
+#[derive(Default)]
+struct ChatAccumulator {
+    text: String,
+    thinking: String,
+    tool_calls: BTreeMap<usize, PartialToolCall>,
+    stop_reason: Option<StopReason>,
+    usage: TokenUsage,
+}
+
+impl ChatAccumulator {
+    async fn handle_data(
+        &mut self,
+        data: &str,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<(), OopsError> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+        let chunk: WireChatChunk = serde_json::from_str(trimmed)
+            .map_err(|err| OopsError::Protocol(format!("invalid OpenAI chat chunk: {err}")))?;
+
+        if let Some(usage) = chunk.usage {
+            self.usage = TokenUsage {
+                input_tokens: usage.prompt_tokens,
+                output_tokens: usage.completion_tokens,
+                cache_read_input_tokens: usage
+                    .prompt_tokens_details
+                    .map(|d| d.cached_tokens)
+                    .unwrap_or(0),
+                cache_creation_input_tokens: 0,
+            };
+            let _ = events.send(Event::UsageUpdated { usage: self.usage }).await;
+        }
+
+        for choice in chunk.choices {
+            if let Some(reasoning) = choice.delta.reasoning_content
+                && !reasoning.is_empty()
+            {
+                self.thinking.push_str(&reasoning);
+                let _ = events.send(Event::ThinkingDelta { text: reasoning }).await;
+            }
+            if let Some(text) = choice.delta.content
+                && !text.is_empty()
+            {
+                self.text.push_str(&text);
+                let _ = events.send(Event::TextDelta { text }).await;
+            }
+            for tc in choice.delta.tool_calls {
+                let entry = self
+                    .tool_calls
+                    .entry(tc.index)
+                    .or_insert_with(|| PartialToolCall {
+                        id: ToolCallId::new(format!("call_{}", tc.index)),
+                        name: String::new(),
+                        arguments: String::new(),
+                        started: false,
+                    });
+                if let Some(id) = tc.id
+                    && !id.is_empty()
+                {
+                    entry.id = ToolCallId::new(id);
+                }
+                if let Some(func) = tc.function {
+                    if let Some(name) = func.name
+                        && !name.is_empty()
+                    {
+                        entry.name.push_str(&name);
+                    }
+                    if !entry.started && !entry.name.is_empty() {
+                        entry.started = true;
+                        let _ = events
+                            .send(Event::ToolCallStarted {
+                                id: entry.id.clone(),
+                                name: entry.name.clone(),
+                            })
+                            .await;
+                    }
+                    if let Some(args) = func.arguments
+                        && !args.is_empty()
+                    {
+                        entry.arguments.push_str(&args);
+                        let _ = events
+                            .send(Event::ToolCallDelta {
+                                id: entry.id.clone(),
+                                input_json_delta: args,
+                            })
+                            .await;
+                    }
+                }
+            }
+            if let Some(reason) = choice.finish_reason {
+                self.stop_reason = Some(match reason.as_str() {
+                    "stop" => StopReason::EndTurn,
+                    "tool_calls" => StopReason::ToolUse,
+                    "length" => StopReason::MaxTokens,
+                    other => StopReason::Unknown(other.to_owned()),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn finalize(self, events: &mpsc::Sender<Event>) -> CompletionResponse {
+        let mut content = Vec::new();
+        if !self.thinking.is_empty() {
+            content.push(ContentBlock::Thinking {
+                text: self.thinking,
+                signature: None,
+            });
+        }
+        if !self.text.is_empty() {
+            content.push(ContentBlock::Text { text: self.text });
+        }
+        for (_, tc) in self.tool_calls {
+            let input_json = if tc.arguments.trim().is_empty() {
+                "{}".to_owned()
+            } else {
+                tc.arguments
+            };
+            let _ = events
+                .send(Event::ToolCallCompleted {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    input_json: input_json.clone(),
+                })
+                .await;
+            content.push(ContentBlock::ToolUse {
+                id: tc.id,
+                name: tc.name,
+                input_json,
+            });
+        }
+        let has_tools = content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        let stop_reason = self.stop_reason.unwrap_or(if has_tools {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        });
+        CompletionResponse {
+            message: Message::assistant(content),
+            stop_reason,
+            usage: self.usage,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oops_proto::ProviderKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn streams_text_tool_calls_and_usage() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = ResolvedProviderConfig {
+            profile_name: None,
+            provider: ProviderKind::OpenAiChat,
+            base_url: format!("http://{addr}"),
+            model: "gpt-test".into(),
+            max_tokens: 1024,
+            context_window: 200_000,
+            thinking: None,
+            api_key: SecretString::new("sk-test"),
+            max_turns: 50,
+            max_retries: 0,
+        };
+        let client = OpenAiChatClient::from_config(&cfg).unwrap();
+        let (tx, _rx) = mpsc::channel(32);
+        let resp = client
+            .stream_completion(
+                &CompletionRequest {
+                    system_prompt: "sys".into(),
+                    messages: vec![Message::user_text("hi")],
+                    tools: Vec::new(),
+                    max_tokens: 128,
+                    thinking: None,
+                },
+                &tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.stop_reason, StopReason::ToolUse);
+        assert_eq!(resp.usage.input_tokens, 20);
+        assert_eq!(resp.usage.cache_read_input_tokens, 10);
+        assert_eq!(resp.message.content.len(), 3);
+    }
+}

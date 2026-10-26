@@ -12,6 +12,7 @@ pub use config::{ConfigOverrides, load_provider_config};
 pub use instructions::load_workspace_instructions;
 pub use llm::{
     AnthropicClient, CompletionRequest, CompletionResponse, DEFAULT_SYSTEM_PROMPT, LlmProvider,
+    OpenAiChatClient, OpenAiResponsesClient, build_provider,
 };
 pub use permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
 pub use runtime::{SessionConfig, SessionHandle, spawn_session};

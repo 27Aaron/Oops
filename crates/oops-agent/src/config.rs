@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use oops_proto::{
     AppConfig, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, ModelProfile, OopsError, ProviderKind,
@@ -9,10 +10,12 @@ use oops_proto::{
 use serde::Deserialize;
 
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
 
 #[derive(Debug, Default, Clone)]
 pub struct ConfigOverrides {
     pub profile: Option<String>,
+    pub provider: Option<ProviderKind>,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<SecretString>,
@@ -75,13 +78,25 @@ where
 
     let (profile_name, profile) = select_profile(&merged, requested_profile)?;
 
-    let provider = profile.map(|p| p.provider).unwrap_or_default();
+    let provider = match overrides.provider {
+        Some(p) => p,
+        None => match env_non_empty("OOPS_PROVIDER") {
+            Some(raw) => ProviderKind::from_str(&raw).map_err(OopsError::Config)?,
+            None => profile.map(|p| p.provider).unwrap_or_default(),
+        },
+    };
 
+    let provider_base_url_env = match provider {
+        ProviderKind::Anthropic => env_non_empty("ANTHROPIC_BASE_URL"),
+        ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat => {
+            env_non_empty("OPENAI_BASE_URL")
+        }
+    };
     let base_url = overrides
         .base_url
         .clone()
         .or_else(|| env_non_empty("OOPS_BASE_URL"))
-        .or_else(|| env_non_empty("ANTHROPIC_BASE_URL"))
+        .or(provider_base_url_env)
         .or_else(|| profile.and_then(|p| p.base_url.clone()))
         .unwrap_or_else(|| default_base_url(provider).to_owned());
 
@@ -163,9 +178,11 @@ fn resolve_api_key(
     {
         return Ok(SecretString::new(val));
     }
-    if provider == ProviderKind::Anthropic
-        && let Some(val) = env("ANTHROPIC_API_KEY")
-    {
+    let default_env_key = match provider {
+        ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+        ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat => "OPENAI_API_KEY",
+    };
+    if let Some(val) = env(default_env_key) {
         return Ok(SecretString::new(val));
     }
     if let Some(key) = profile
@@ -214,6 +231,7 @@ fn apply_file_if_exists(path: &Path, target: &mut AppConfig) -> Result<(), OopsE
 fn default_base_url(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::Anthropic => DEFAULT_ANTHROPIC_BASE_URL,
+        ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat => DEFAULT_OPENAI_BASE_URL,
     }
 }
 

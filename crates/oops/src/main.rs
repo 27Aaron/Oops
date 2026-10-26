@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use oops_agent::{
-    AnthropicClient, ConfigOverrides, SessionConfig, SessionStore, WorkspaceRoot,
+    ConfigOverrides, LlmProvider, SessionConfig, SessionStore, WorkspaceRoot, build_provider,
     load_provider_config, spawn_session,
 };
 use oops_proto::{
@@ -32,6 +32,10 @@ struct Cli {
 struct ProviderArgs {
     #[arg(long, global = true)]
     profile: Option<String>,
+
+    /// 模型协议：anthropic | openai-responses | openai-chat。
+    #[arg(long, global = true)]
+    provider: Option<ProviderKind>,
 
     #[arg(long, global = true)]
     base_url: Option<String>,
@@ -105,6 +109,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     let permission_mode = cli.provider.effective_permission_mode();
     let overrides = ConfigOverrides {
         profile: cli.provider.profile,
+        provider: cli.provider.provider,
         base_url: cli.provider.base_url,
         model: cli.provider.model,
         api_key: cli.provider.api_key.map(SecretString::new),
@@ -113,11 +118,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     };
 
     let resolved = load_provider_config(&cwd, &overrides).map_err(|err| err.to_string())?;
-    let provider = match resolved.provider {
-        ProviderKind::Anthropic => {
-            Arc::new(AnthropicClient::from_config(&resolved).map_err(|err| err.to_string())?)
-        }
-    };
+    let provider = build_provider(&resolved).map_err(|err| err.to_string())?;
     let workspace = WorkspaceRoot::new(&cwd).map_err(|err| err.to_string())?;
     let mut session_cfg = SessionConfig::from_provider_config(&resolved, workspace.clone());
     session_cfg.permission_mode = permission_mode;
@@ -148,7 +149,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
 }
 
 async fn run_once(
-    provider: Arc<AnthropicClient>,
+    provider: Arc<dyn LlmProvider>,
     config: SessionConfig,
     prompt: String,
     json_mode: bool,
@@ -210,7 +211,7 @@ async fn run_once(
 }
 
 async fn run_repl(
-    provider: Arc<AnthropicClient>,
+    provider: Arc<dyn LlmProvider>,
     config: SessionConfig,
 ) -> Result<ExitCode, String> {
     let has_journal = config.journal.is_some();

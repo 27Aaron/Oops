@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,10 +13,45 @@ pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
     #[default]
     Anthropic,
+    #[serde(alias = "openai_responses")]
+    OpenAiResponses,
+    #[serde(alias = "openai_chat")]
+    OpenAiChat,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAiResponses => "openai-responses",
+            Self::OpenAiChat => "openai-chat",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "anthropic" => Ok(Self::Anthropic),
+            "openai-responses" | "openai_responses" => Ok(Self::OpenAiResponses),
+            "openai-chat" | "openai_chat" => Ok(Self::OpenAiChat),
+            other => Err(format!(
+                "invalid provider `{other}` (expected anthropic, openai-responses, or openai-chat)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

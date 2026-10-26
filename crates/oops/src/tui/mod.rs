@@ -12,7 +12,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
-use oops_agent::{AnthropicClient, SessionConfig, spawn_session};
+use oops_agent::{LlmProvider, SessionConfig, spawn_session};
 use oops_proto::Command;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -43,7 +43,7 @@ impl Drop for TerminalGuard {
 }
 
 pub async fn run_tui(
-    provider: Arc<AnthropicClient>,
+    provider: Arc<dyn LlmProvider>,
     config: SessionConfig,
     model: String,
 ) -> Result<ExitCode, String> {
