@@ -1,3 +1,4 @@
+mod serve;
 mod tui;
 
 use std::io::{self, BufRead, Write};
@@ -90,6 +91,8 @@ enum Commands {
     },
     /// 纯文本多轮交互 REPL（支持审批确认、/mode 切换、Ctrl-C 取消当前轮）。
     Repl,
+    /// 启动 stdio JSON-RPC 2.0 无头服务，供桌面端或外部宿主接入。
+    Serve,
 }
 
 #[tokio::main]
@@ -144,6 +147,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Some(Commands::Run { prompt, json }) => run_once(provider, session_cfg, prompt, json).await,
         Some(Commands::Repl) => run_repl(provider, session_cfg).await,
+        Some(Commands::Serve) => serve::run_serve(provider, session_cfg).await,
         None => tui::run_tui(provider, session_cfg, resolved.model).await,
     }
 }
