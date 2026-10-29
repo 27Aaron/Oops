@@ -69,7 +69,7 @@ pub struct SessionHandle {
     pub events: mpsc::Receiver<Event>,
 }
 
-/// 启动独占会话状态的 Tokio Actor，前端仅通过返回的通道交互。
+/// 启动独占会话状态的 Tokio Actor。
 pub fn spawn_session(provider: Arc<dyn LlmProvider>, config: SessionConfig) -> SessionHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -764,7 +764,7 @@ async fn run_prompt_turn(
             return shutdown;
         }
 
-        // 将用户插话拼入同一条 user ToolResult 消息，保持 Anthropic 角色严格交替。
+        // 拼入同一条 user 消息，保持角色严格交替。
         if let Some(steer_text) = pending_steer.take() {
             result_blocks.push(ContentBlock::Text { text: steer_text });
         }
@@ -1179,7 +1179,6 @@ mod tests {
                 } => {
                     assert_eq!(usage.input_tokens, 15);
                     assert_eq!(usage.output_tokens, 7);
-                    // 收到 TurnCompleted 的瞬间磁盘上必须已完整落盘。
                     let (_, reopened) = store.open(&ws, &session_id).unwrap();
                     assert_eq!(reopened.len(), 4);
                     break;
@@ -1487,7 +1486,6 @@ mod tests {
             }
         }
 
-        // c1 被拒、c2 授予 AllowSession，因此 c3 自动放行，总共只弹 2 次审批。
         assert_eq!(approval_prompts, 2);
         assert!(!dir.join("a.txt").exists());
         assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "yes1");

@@ -4,7 +4,7 @@ use crate::workspace::WorkspaceRoot;
 
 const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 
-/// 仅加载工作区根目录的 `AGENTS.md`（刻意忽略 `CLAUDE.md`），静态拼接以保持 Prompt Cache 稳定。
+/// 读取工作区根目录的 `AGENTS.md`（超过 32KB 时截断）。
 pub fn load_workspace_instructions(workspace: &WorkspaceRoot) -> Option<String> {
     let path = workspace.resolve_existing("AGENTS.md").ok()?;
     if !path.is_file() {

@@ -4,7 +4,7 @@ pub(crate) struct SseFrame {
     pub data: String,
 }
 
-/// 增量解析 SSE 字节流，按行切分以容忍跨 TCP 分片的 UTF-8 字符。
+/// 按字节缓存行，避免跨 TCP 分片截断 UTF-8 字符。
 #[derive(Debug, Default)]
 pub(crate) struct SseParser {
     line_buf: Vec<u8>,

@@ -81,7 +81,7 @@ impl AnthropicClient {
             return Err(classify_http_error(status, &safe_body, retry_after));
         }
 
-        // 流式帧开始向前端发射后不再重试，避免重复输出增量文本。
+        // 流式帧发出后不再重试，避免重复输出增量文本。
         self.consume_sse_stream(response, events, cancel)
             .await
             .map_err(AttemptError::fatal)

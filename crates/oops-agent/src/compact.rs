@@ -32,7 +32,7 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> u64 {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
-/// 约 80% 窗口阈值判断，结合实测 `input_tokens` 与本地估算取较大值。
+/// 上下文达到窗口 80% 时返回 `true`。
 pub fn should_auto_compact(
     messages: &[Message],
     last_input_tokens: u64,
@@ -46,7 +46,7 @@ pub fn should_auto_compact(
     estimated >= threshold
 }
 
-/// 从末尾回溯保留约 `keep_recent_tokens` 原文，且切分点必须落在非 `ToolResult` 的 `User` 消息边界上。
+/// 保留末尾约 `keep_recent_tokens` 原文，切分点仅落在非 `ToolResult` 的 `User` 边界。
 pub fn select_compaction_split(messages: &[Message], keep_recent_tokens: u64) -> Option<usize> {
     if messages.len() < 2 {
         return None;
@@ -68,7 +68,6 @@ pub fn select_compaction_split(messages: &[Message], keep_recent_tokens: u64) ->
     }
 
     if split_idx == 0 {
-        // 若近期保留量超过整段历史，尝试退到最后一个合法 user 边界（仍至少摘要前面一轮）。
         split_idx = (1..messages.len())
             .rev()
             .find(|&i| is_clean_user_turn(&messages[i]))?;
@@ -86,7 +85,7 @@ pub fn build_compacted_history(summary: &str, kept_tail: Vec<Message>) -> Vec<Me
         "[compacted conversation summary]\n{}",
         summary.trim()
     )));
-    // 保持 Anthropic 严格 user/assistant 交替：若保留尾部以 user 开头，插入简短确认。
+    // 保持 user/assistant 严格交替。
     if kept_tail.first().is_some_and(|m| m.role == Role::User) {
         out.push(Message::assistant(vec![ContentBlock::Text {
             text: "Understood. Continuing from the compacted summary.".into(),

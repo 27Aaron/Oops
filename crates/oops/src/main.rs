@@ -34,7 +34,7 @@ struct ProviderArgs {
     #[arg(long, global = true)]
     profile: Option<String>,
 
-    /// 模型协议：anthropic | openai-responses | openai-chat。
+    /// 模型协议：anthropic | openai-responses | openai-chat
     #[arg(long, global = true)]
     provider: Option<ProviderKind>,
 
@@ -53,19 +53,19 @@ struct ProviderArgs {
     #[arg(long, global = true)]
     thinking_budget: Option<u32>,
 
-    /// 恢复已有会话（按会话 ID 从用户数据目录加载）。
+    /// 按会话 ID 恢复已有会话
     #[arg(long, global = true)]
     resume: Option<String>,
 
-    /// 禁用 JSONL 会话落盘。
+    /// 禁用 JSONL 会话落盘
     #[arg(long, global = true)]
     no_session: bool,
 
-    /// 权限模式：default | auto-edit | yolo。
+    /// 权限模式：default | auto-edit | yolo
     #[arg(long, global = true, default_value = "default")]
     permission_mode: PermissionMode,
 
-    /// 等价于 --permission-mode yolo（全自动放行工具调用）。
+    /// 等价于 --permission-mode yolo
     #[arg(long, global = true)]
     yolo: bool,
 }
@@ -82,16 +82,16 @@ impl ProviderArgs {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// 单次无头执行并流式输出结果。
+    /// 单次无头执行并流式输出结果
     Run {
         prompt: String,
-        /// 按 NDJSON 输出全部 Event 流。
+        /// 按 NDJSON 输出全部事件流
         #[arg(long)]
         json: bool,
     },
-    /// 纯文本多轮交互 REPL（支持审批确认、/mode 切换、Ctrl-C 取消当前轮）。
+    /// 纯文本多轮交互 REPL
     Repl,
-    /// 启动 stdio JSON-RPC 2.0 无头服务，供桌面端或外部宿主接入。
+    /// 启动 stdio JSON-RPC 2.0 无头服务
     Serve,
 }
 
@@ -183,7 +183,6 @@ async fn run_once(
             .map_err(|err| err.to_string())?;
         match &event {
             Event::ApprovalRequired { tool_use_id, .. } => {
-                // 无头单次模式不阻塞等待输入，明确拒绝并提示用户显式授权。
                 let _ = handle
                     .commands
                     .send(Command::ApproveTool {
@@ -451,7 +450,6 @@ impl OutputRenderer {
         self.ended_with_newline = false;
     }
 
-    /// 返回 `true` 表示当前轮次已结束，调用方可停止等待事件。
     fn render(
         &mut self,
         event: &Event,

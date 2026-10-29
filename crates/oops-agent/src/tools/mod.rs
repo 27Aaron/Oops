@@ -56,7 +56,7 @@ pub trait Tool: Send + Sync {
     ) -> BoxFuture<'a, Result<ToolOutput, OopsError>>;
 }
 
-/// 按固定注册顺序维护工具，保证整场会话发送给 LLM 的工具列表顺序稳定以命中 Prompt Cache。
+/// 按固定顺序维护工具列表，保持 Prompt Cache 稳定。
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,

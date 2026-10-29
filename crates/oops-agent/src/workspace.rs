@@ -77,7 +77,6 @@ impl WorkspaceRoot {
         Ok(resolved)
     }
 
-    /// 将工作区内绝对路径格式化为相对路径，便于展示与 diff 输出。
     pub fn display_relative(&self, abs: &Path) -> String {
         abs.strip_prefix(&self.root)
             .unwrap_or(abs)

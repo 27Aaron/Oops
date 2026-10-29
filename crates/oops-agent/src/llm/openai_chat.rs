@@ -73,7 +73,7 @@ impl OpenAiChatClient {
             ));
         }
 
-        // 流式响应开始后不再重试，防止重复推送增量文本。
+        // 流式帧发出后不再重试，避免重复输出增量文本。
         self.consume_stream(response, events, cancel)
             .await
             .map_err(AttemptError::fatal)

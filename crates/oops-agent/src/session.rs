@@ -182,14 +182,14 @@ impl SessionJournal {
         &self.path
     }
 
-    /// 追加消息并同步 `flush` 落盘，调用方可在返回后安全向外发送完成事件。
+    /// 追加消息并 `flush` 落盘。
     pub fn append_message(&mut self, message: &Message) -> Result<EntryId, OopsError> {
         self.append_kind(EntryKind::Message {
             message: message.clone(),
         })
     }
 
-    /// 追加压缩摘要节点并同步 `flush`，不删除任何历史记录。
+    /// 追加压缩摘要节点并 `flush` 落盘。
     pub fn append_compaction(
         &mut self,
         summary: &str,
@@ -241,7 +241,7 @@ impl SessionJournal {
             .collect())
     }
 
-    /// 切换活动分支头指针到已有节点；后续追加将自然形成新分支而不改写历史。
+    /// 切换活动分支头指针到 `target`，后续追加将从该节点分叉。
     pub fn checkout(
         &mut self,
         target: &EntryId,
@@ -521,7 +521,6 @@ mod tests {
         let path = journal.path().to_path_buf();
         drop(journal);
 
-        // 原始历史行未被删改：1 条 header + 6 条 entry。
         let line_count = fs::read_to_string(&path).unwrap().lines().count();
         assert_eq!(line_count, 7);
 

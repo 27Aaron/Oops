@@ -21,7 +21,6 @@ pub enum PermissionOutcome {
     NeedApproval(ApprovalPreview),
 }
 
-/// Actor 独占的会话级权限策略，无需共享锁即可响应运行期模式切换与会话授权。
 #[derive(Debug, Clone)]
 pub struct PermissionPolicy {
     mode: PermissionMode,

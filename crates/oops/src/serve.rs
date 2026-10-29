@@ -40,7 +40,6 @@ struct RpcNotification<'a> {
     params: &'a Event,
 }
 
-/// 通过 stdio 暴露换行分隔的 JSON-RPC 2.0 协议，供未来桌面端或外部宿主复用引擎。
 pub async fn run_serve(
     provider: Arc<dyn LlmProvider>,
     config: SessionConfig,
