@@ -48,7 +48,13 @@ impl Serialize for SecretString {
 
 impl<'de> Deserialize<'de> for SecretString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self)
+        let value = String::deserialize(deserializer)?;
+        if value == REDACTED {
+            return Err(serde::de::Error::custom(
+                "refusing to deserialize redacted placeholder as secret",
+            ));
+        }
+        Ok(Self(value))
     }
 }
 
@@ -65,5 +71,18 @@ mod tests {
             format!("\"{REDACTED}\"")
         );
         assert_eq!(secret.expose(), "sk-top-secret");
+    }
+
+    #[test]
+    fn deserializes_secret_and_rejects_redacted_placeholder() {
+        let decoded: SecretString = serde_json::from_str("\"sk-real-key\"").unwrap();
+        assert_eq!(decoded.expose(), "sk-real-key");
+        assert!(!decoded.is_empty());
+
+        let err = serde_json::from_str::<SecretString>(&format!("\"{REDACTED}\"")).unwrap_err();
+        assert!(err.to_string().contains("redacted"));
+
+        assert!(SecretString::from("").is_empty());
+        assert_eq!(SecretString::from("abc".to_owned()).expose(), "abc");
     }
 }
