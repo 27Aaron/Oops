@@ -94,4 +94,54 @@ mod tests {
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(json, r#"{"type":"text_delta","text":"hello"}"#);
     }
+
+    #[test]
+    fn event_wire_contract_remains_compatible() {
+        let approval = Event::ApprovalRequired {
+            tool_use_id: ToolCallId::new("call_1"),
+            tool_name: "bash".into(),
+            preview: ApprovalPreview::Command {
+                command: "ls".into(),
+                workdir: Some(".".into()),
+            },
+        };
+        let approval_json = serde_json::to_string(&approval).unwrap();
+        assert!(approval_json.contains("\"type\":\"approval_required\""));
+        assert!(approval_json.contains("\"tool_use_id\":\"call_1\""));
+        assert!(approval_json.contains("\"tool_name\":\"bash\""));
+        assert!(approval_json.contains("\"kind\":\"command\""));
+        assert_eq!(
+            serde_json::from_str::<Event>(&approval_json).unwrap(),
+            approval
+        );
+
+        let completed = Event::TurnCompleted {
+            turn_id: TurnId::new("turn-1"),
+            stop_reason: StopReason::Unknown("provider_custom".into()),
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_input_tokens: 2,
+                cache_creation_input_tokens: 1,
+            },
+        };
+        let completed_json = serde_json::to_string(&completed).unwrap();
+        assert!(completed_json.contains("\"stop_reason\":\"provider_custom\""));
+        assert_eq!(
+            serde_json::from_str::<Event>(&completed_json).unwrap(),
+            completed
+        );
+
+        let compacted = Event::Compacted {
+            entry_id: None,
+            summary: "ok".into(),
+            kept_messages: 3,
+        };
+        let compacted_json = serde_json::to_string(&compacted).unwrap();
+        assert!(!compacted_json.contains("entry_id"));
+        assert_eq!(
+            serde_json::from_str::<Event>(&compacted_json).unwrap(),
+            compacted
+        );
+    }
 }

@@ -17,9 +17,13 @@ pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
 pub enum ProviderKind {
     #[default]
     Anthropic,
-    #[serde(alias = "openai_responses")]
+    #[serde(
+        rename = "openai-responses",
+        alias = "openai_responses",
+        alias = "open-ai-responses"
+    )]
     OpenAiResponses,
-    #[serde(alias = "openai_chat")]
+    #[serde(rename = "openai-chat", alias = "openai_chat", alias = "open-ai-chat")]
     OpenAiChat,
 }
 
@@ -129,4 +133,96 @@ const fn default_max_turns() -> usize {
 
 const fn default_max_retries() -> usize {
     DEFAULT_MAX_RETRIES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::REDACTED;
+
+    #[test]
+    fn provider_kind_parse_display_and_serde_aliases() {
+        assert_eq!(ProviderKind::default(), ProviderKind::Anthropic);
+        assert_eq!(ProviderKind::Anthropic.to_string(), "anthropic");
+        assert_eq!(
+            ProviderKind::OpenAiResponses.to_string(),
+            "openai-responses"
+        );
+        assert_eq!(ProviderKind::OpenAiChat.to_string(), "openai-chat");
+
+        assert_eq!(
+            ProviderKind::from_str(" ANTHROPIC ").unwrap(),
+            ProviderKind::Anthropic
+        );
+        assert_eq!(
+            ProviderKind::from_str("openai-responses").unwrap(),
+            ProviderKind::OpenAiResponses
+        );
+        assert_eq!(
+            ProviderKind::from_str("openai_responses").unwrap(),
+            ProviderKind::OpenAiResponses
+        );
+        assert_eq!(
+            ProviderKind::from_str("openai-chat").unwrap(),
+            ProviderKind::OpenAiChat
+        );
+        assert_eq!(
+            ProviderKind::from_str("openai_chat").unwrap(),
+            ProviderKind::OpenAiChat
+        );
+        assert!(ProviderKind::from_str("gemini").is_err());
+
+        assert_eq!(
+            serde_json::from_str::<ProviderKind>("\"openai-responses\"").unwrap(),
+            ProviderKind::OpenAiResponses
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderKind>("\"openai_responses\"").unwrap(),
+            ProviderKind::OpenAiResponses
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderKind>("\"openai-chat\"").unwrap(),
+            ProviderKind::OpenAiChat
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderKind>("\"openai_chat\"").unwrap(),
+            ProviderKind::OpenAiChat
+        );
+        assert_eq!(
+            serde_json::to_string(&ProviderKind::OpenAiResponses).unwrap(),
+            "\"openai-responses\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProviderKind::OpenAiChat).unwrap(),
+            "\"openai-chat\""
+        );
+    }
+
+    #[test]
+    fn app_config_and_model_profile_defaults_and_redaction() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.default_profile, None);
+        assert_eq!(cfg.max_turns, DEFAULT_MAX_TURNS);
+        assert_eq!(cfg.max_retries, DEFAULT_MAX_RETRIES);
+        assert!(cfg.profiles.is_empty());
+
+        let profile: ModelProfile = serde_json::from_str(
+            r#"{"model":"claude-sonnet-4","api_key":"sk-secret","thinking":{"budget_tokens":2048}}"#,
+        )
+        .unwrap();
+        assert_eq!(profile.provider, ProviderKind::Anthropic);
+        assert_eq!(profile.max_tokens, DEFAULT_MAX_TOKENS);
+        assert_eq!(profile.context_window, DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(
+            profile.thinking,
+            Some(ThinkingConfig {
+                budget_tokens: 2048
+            })
+        );
+        assert_eq!(profile.api_key.as_ref().unwrap().expose(), "sk-secret");
+
+        let serialized = serde_json::to_string(&profile).unwrap();
+        assert!(!serialized.contains("sk-secret"));
+        assert!(serialized.contains(REDACTED));
+    }
 }

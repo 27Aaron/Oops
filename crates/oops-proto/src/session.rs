@@ -54,3 +54,76 @@ pub enum JournalRecord {
     Header(SessionHeader),
     Entry(SessionEntry),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_records_and_branch_node_roundtrip_json() {
+        let header = JournalRecord::Header(SessionHeader {
+            schema_version: SESSION_SCHEMA_VERSION,
+            session_id: SessionId::new("sess-100-1"),
+            cwd: "/workspace".into(),
+            model: "claude-sonnet-4".into(),
+            created_at_ms: 1_700_000_000_000,
+        });
+        let header_json = serde_json::to_string(&header).unwrap();
+        assert!(header_json.contains("\"record\":\"header\""));
+        assert_eq!(
+            serde_json::from_str::<JournalRecord>(&header_json).unwrap(),
+            header
+        );
+
+        let msg_entry = JournalRecord::Entry(SessionEntry {
+            id: EntryId::new("e1"),
+            parent_id: None,
+            timestamp_ms: 1_700_000_000_100,
+            kind: EntryKind::Message {
+                message: Message::user_text("hello"),
+            },
+        });
+        let msg_json = serde_json::to_string(&msg_entry).unwrap();
+        assert!(msg_json.contains("\"record\":\"entry\""));
+        assert!(!msg_json.contains("parent_id"));
+        assert_eq!(
+            serde_json::from_str::<JournalRecord>(&msg_json).unwrap(),
+            msg_entry
+        );
+
+        let compact_entry = JournalRecord::Entry(SessionEntry {
+            id: EntryId::new("e2"),
+            parent_id: Some(EntryId::new("e1")),
+            timestamp_ms: 1_700_000_000_200,
+            kind: EntryKind::Compaction {
+                summary: "short summary".into(),
+                kept_from_entry_id: Some(EntryId::new("e1")),
+            },
+        });
+        let compact_json = serde_json::to_string(&compact_entry).unwrap();
+        assert_eq!(
+            serde_json::from_str::<JournalRecord>(&compact_json).unwrap(),
+            compact_entry
+        );
+
+        let node = BranchNode {
+            id: EntryId::new("e2"),
+            parent_id: Some(EntryId::new("e1")),
+            role: Some(Role::Assistant),
+            preview: "summary".into(),
+            is_head: true,
+            is_compaction: true,
+        };
+        let node_json = serde_json::to_string(&node).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BranchNode>(&node_json).unwrap(),
+            node
+        );
+    }
+
+    #[test]
+    fn session_header_rejects_unsafe_session_id() {
+        let bad = r#"{"record":"header","schema_version":1,"session_id":"../pwn","cwd":"/","model":"m","created_at_ms":1}"#;
+        assert!(serde_json::from_str::<JournalRecord>(bad).is_err());
+    }
+}

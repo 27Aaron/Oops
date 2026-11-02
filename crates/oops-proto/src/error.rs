@@ -60,3 +60,50 @@ impl OopsError {
         matches!(self, Self::RateLimited(_) | Self::Network(_))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_code_and_retryability_mapping() {
+        let cases = [
+            (OopsError::Config("c".into()), ErrorCode::Config, false),
+            (OopsError::Auth("a".into()), ErrorCode::Auth, false),
+            (
+                OopsError::RateLimited("r".into()),
+                ErrorCode::RateLimited,
+                true,
+            ),
+            (OopsError::Network("n".into()), ErrorCode::Network, true),
+            (OopsError::Protocol("p".into()), ErrorCode::Protocol, false),
+            (OopsError::Tool("t".into()), ErrorCode::Tool, false),
+            (
+                OopsError::PermissionDenied("d".into()),
+                ErrorCode::PermissionDenied,
+                false,
+            ),
+            (OopsError::Cancelled, ErrorCode::Cancelled, false),
+            (OopsError::Io("i".into()), ErrorCode::Io, false),
+            (OopsError::Internal("x".into()), ErrorCode::Internal, false),
+        ];
+
+        for (err, expected_code, expected_retryable) in cases {
+            assert_eq!(err.code(), expected_code);
+            assert_eq!(err.is_retryable(), expected_retryable);
+            assert!(!err.to_string().is_empty());
+
+            let json = serde_json::to_string(&expected_code).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ErrorCode>(&json).unwrap(),
+                expected_code
+            );
+        }
+
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::PermissionDenied).unwrap(),
+            "\"permission_denied\""
+        );
+        assert_eq!(OopsError::Cancelled.to_string(), "cancelled");
+    }
+}
