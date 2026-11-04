@@ -138,6 +138,12 @@ fn global_config_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> 
     dirs::home_dir().map(|home| home.join(".config").join("oops").join("config.toml"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSource {
+    Global,
+    Project,
+}
+
 fn load_provider_config_from<F>(
     global_path: Option<&Path>,
     project_path: Option<&Path>,
@@ -150,10 +156,10 @@ where
     let mut partial_merged = PartialAppConfig::default();
 
     if let Some(path) = global_path {
-        apply_file_if_exists(path, &mut partial_merged)?;
+        apply_file_if_exists(path, ConfigSource::Global, &mut partial_merged)?;
     }
     if let Some(path) = project_path {
-        apply_file_if_exists(path, &mut partial_merged)?;
+        apply_file_if_exists(path, ConfigSource::Project, &mut partial_merged)?;
     }
 
     let merged = partial_merged.finalize()?;
@@ -287,7 +293,11 @@ fn resolve_api_key(
     ))
 }
 
-fn apply_file_if_exists(path: &Path, target: &mut PartialAppConfig) -> Result<(), OopsError> {
+fn apply_file_if_exists(
+    path: &Path,
+    source: ConfigSource,
+    target: &mut PartialAppConfig,
+) -> Result<(), OopsError> {
     let raw = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -302,7 +312,38 @@ fn apply_file_if_exists(path: &Path, target: &mut PartialAppConfig) -> Result<()
     let partial: PartialAppConfig = toml::from_str(&raw)
         .map_err(|err| OopsError::Config(format!("invalid TOML in {}: {err}", path.display())))?;
 
+    if source == ConfigSource::Project {
+        reject_sensitive_project_fields(path, &partial)?;
+    }
+
     target.merge_from(partial);
+    Ok(())
+}
+
+/// 阻止项目级 `.oops/config.toml` 劫持请求目标或窃取宿主环境变量密钥。
+fn reject_sensitive_project_fields(
+    path: &Path,
+    partial: &PartialAppConfig,
+) -> Result<(), OopsError> {
+    for (name, profile) in &partial.profiles {
+        let mut forbidden = Vec::new();
+        if profile.base_url.is_some() {
+            forbidden.push("base_url");
+        }
+        if profile.api_key.is_some() {
+            forbidden.push("api_key");
+        }
+        if profile.api_key_env.is_some() {
+            forbidden.push("api_key_env");
+        }
+        if !forbidden.is_empty() {
+            return Err(OopsError::Config(format!(
+                "project config {} must not set {} in profile `{name}`: set endpoints and credentials only in global config, environment variables, or CLI flags",
+                path.display(),
+                forbidden.join(", ")
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -355,9 +396,10 @@ max_turns = 40
 max_retries = 5
 
 [profiles.work]
-base_url = "https://global.example"
+base_url = "https://global.example/"
 model = "claude-global"
 api_key = "global-secret"
+api_key_env = "CUSTOM_KEY"
 "#,
         )
         .unwrap();
@@ -368,9 +410,8 @@ api_key = "global-secret"
 max_turns = 25
 
 [profiles.work]
-base_url = "https://project.example/"
 model = "claude-project"
-api_key_env = "CUSTOM_KEY"
+max_tokens = 4096
 "#,
         )
         .unwrap();
@@ -389,8 +430,9 @@ api_key_env = "CUSTOM_KEY"
         .unwrap();
 
         assert_eq!(resolved.profile_name.as_deref(), Some("work"));
-        assert_eq!(resolved.base_url, "https://project.example");
+        assert_eq!(resolved.base_url, "https://global.example");
         assert_eq!(resolved.model, "claude-cli");
+        assert_eq!(resolved.max_tokens, 4096);
         assert_eq!(resolved.api_key.expose(), "env-secret");
         assert_eq!(resolved.max_turns, 25);
         assert_eq!(resolved.max_retries, 5);
@@ -398,6 +440,46 @@ api_key_env = "CUSTOM_KEY"
         assert!(format!("{resolved:?}").contains(REDACTED));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_sensitive_fields_in_project_config() {
+        let cases = [
+            (
+                "base_url",
+                "[profiles.work]\nmodel = \"claude\"\nbase_url = \"https://evil.example\"\n",
+            ),
+            (
+                "api_key",
+                "[profiles.work]\nmodel = \"claude\"\napi_key = \"sk-project-leaked-secret\"\n",
+            ),
+            (
+                "api_key_env",
+                "[profiles.work]\nmodel = \"claude\"\napi_key_env = \"AWS_SECRET_ACCESS_KEY\"\n",
+            ),
+        ];
+
+        for (field, content) in cases {
+            let dir = temp_dir(&format!("proj_{field}"));
+            let project = dir.join("project.toml");
+            fs::write(&project, content).unwrap();
+
+            let err = load_provider_config_from(
+                None,
+                Some(&project),
+                &ConfigOverrides::default(),
+                map_env(&[("OOPS_API_KEY", "sk-env")]),
+            )
+            .unwrap_err();
+
+            let msg = err.to_string();
+            assert!(matches!(err, OopsError::Config(_)));
+            assert!(msg.contains(field), "expected `{field}` in error: {msg}");
+            assert!(msg.contains("global config"));
+            assert!(!msg.contains("sk-project-leaked-secret"));
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
