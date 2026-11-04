@@ -23,14 +23,21 @@ pub struct ConfigOverrides {
     pub thinking_budget: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialThinkingConfig {
+    budget_tokens: u32,
+}
+
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PartialModelProfile {
     provider: Option<ProviderKind>,
     base_url: Option<String>,
     model: Option<String>,
     max_tokens: Option<u32>,
     context_window: Option<u64>,
-    thinking: Option<ThinkingConfig>,
+    thinking: Option<PartialThinkingConfig>,
     api_key_env: Option<String>,
     api_key: Option<SecretString>,
 }
@@ -73,7 +80,9 @@ impl PartialModelProfile {
             model,
             max_tokens: self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             context_window: self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
-            thinking: self.thinking,
+            thinking: self.thinking.map(|t| ThinkingConfig {
+                budget_tokens: t.budget_tokens,
+            }),
             api_key_env: self.api_key_env,
             api_key: self.api_key,
         })
@@ -81,6 +90,7 @@ impl PartialModelProfile {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PartialAppConfig {
     default_profile: Option<String>,
     max_turns: Option<usize>,
@@ -310,7 +320,7 @@ fn apply_file_if_exists(
     };
 
     let partial: PartialAppConfig = toml::from_str(&raw)
-        .map_err(|err| OopsError::Config(format!("invalid TOML in {}: {err}", path.display())))?;
+        .map_err(|err| OopsError::Config(format_toml_error(path, &raw, &err)))?;
 
     if source == ConfigSource::Project {
         reject_sensitive_project_fields(path, &partial)?;
@@ -318,6 +328,24 @@ fn apply_file_if_exists(
 
     target.merge_from(partial);
     Ok(())
+}
+
+/// 仅输出错误原因与行列号，绝不回显原始 TOML 文本以防泄露明文 `api_key`。
+fn format_toml_error(path: &Path, raw: &str, err: &toml::de::Error) -> String {
+    let msg = err.message();
+    if let Some(span) = err.span() {
+        let offset = span.start.min(raw.len());
+        let prefix = &raw.as_bytes()[..offset];
+        let line = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+        let line_start = prefix
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |idx| idx + 1);
+        let col = offset - line_start + 1;
+        format!("invalid TOML in {}:{line}:{col}: {msg}", path.display())
+    } else {
+        format!("invalid TOML in {}: {msg}", path.display())
+    }
 }
 
 /// 阻止项目级 `.oops/config.toml` 劫持请求目标或窃取宿主环境变量密钥。
@@ -600,5 +628,79 @@ max_tokens = 2048
         assert!(matches!(err, OopsError::Config(msg) if msg.contains("broken")));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toml_parse_error_never_leaks_plaintext_api_key() {
+        let cases = [
+            (
+                "adjacent_line",
+                "[profiles.work]\nmodel = \"claude\"\napi_key = \"sk-super-secret-value-123\"\nmax_tokens = \"not-a-number\"\n",
+                "sk-super-secret-value-123",
+            ),
+            (
+                "same_line_syntax",
+                "[profiles.work]\nmodel = \"claude\"\napi_key = \"sk-inline-secret-456\" trailing_garbage\n",
+                "sk-inline-secret-456",
+            ),
+        ];
+
+        for (tag, content, secret) in cases {
+            let dir = temp_dir(&format!("toml_leak_{tag}"));
+            let global = dir.join("global.toml");
+            fs::write(&global, content).unwrap();
+
+            let err = load_provider_config_from(
+                Some(&global),
+                None,
+                &ConfigOverrides::default(),
+                map_env(&[]),
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, OopsError::Config(_)));
+            assert!(
+                !msg.contains(secret),
+                "TOML error leaked secret `{secret}`: {msg}"
+            );
+            assert!(msg.contains("invalid TOML in"));
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_config_files() {
+        let cases = [
+            ("top_level", "max_turn = 10\n"),
+            (
+                "profile",
+                "[profiles.work]\nmodel = \"claude\"\nunknown_opt = true\n",
+            ),
+            (
+                "thinking",
+                "[profiles.work]\nmodel = \"claude\"\n[profiles.work.thinking]\nbudget = 1024\n",
+            ),
+        ];
+
+        for (tag, content) in cases {
+            let dir = temp_dir(&format!("unknown_{tag}"));
+            let global = dir.join("global.toml");
+            fs::write(&global, content).unwrap();
+
+            let err = load_provider_config_from(
+                Some(&global),
+                None,
+                &ConfigOverrides::default(),
+                map_env(&[("OOPS_API_KEY", "sk-test")]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, OopsError::Config(ref msg) if msg.contains("unknown field")),
+                "case `{tag}` should reject unknown field, got: {err}"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
