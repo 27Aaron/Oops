@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use oops_proto::{
-    AppConfig, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, ModelProfile, OopsError, ProviderKind,
-    ResolvedProviderConfig, SecretString, ThinkingConfig,
+    AppConfig, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS,
+    ModelProfile, OopsError, ProviderKind, ResolvedProviderConfig, SecretString, ThinkingConfig,
 };
 use serde::Deserialize;
 
@@ -24,12 +24,100 @@ pub struct ConfigOverrides {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct PartialModelProfile {
+    provider: Option<ProviderKind>,
+    base_url: Option<String>,
+    model: Option<String>,
+    max_tokens: Option<u32>,
+    context_window: Option<u64>,
+    thinking: Option<ThinkingConfig>,
+    api_key_env: Option<String>,
+    api_key: Option<SecretString>,
+}
+
+impl PartialModelProfile {
+    fn merge_from(&mut self, other: Self) {
+        if other.provider.is_some() {
+            self.provider = other.provider;
+        }
+        if other.base_url.is_some() {
+            self.base_url = other.base_url;
+        }
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        if other.max_tokens.is_some() {
+            self.max_tokens = other.max_tokens;
+        }
+        if other.context_window.is_some() {
+            self.context_window = other.context_window;
+        }
+        if other.thinking.is_some() {
+            self.thinking = other.thinking;
+        }
+        if other.api_key_env.is_some() {
+            self.api_key_env = other.api_key_env;
+        }
+        if other.api_key.is_some() {
+            self.api_key = other.api_key;
+        }
+    }
+
+    fn finalize(self, name: &str) -> Result<ModelProfile, OopsError> {
+        let model = self.model.filter(|m| !m.trim().is_empty()).ok_or_else(|| {
+            OopsError::Config(format!("profile `{name}` is missing required `model`"))
+        })?;
+        Ok(ModelProfile {
+            provider: self.provider.unwrap_or_default(),
+            base_url: self.base_url,
+            model,
+            max_tokens: self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            context_window: self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+            thinking: self.thinking,
+            api_key_env: self.api_key_env,
+            api_key: self.api_key,
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct PartialAppConfig {
     default_profile: Option<String>,
     max_turns: Option<usize>,
     max_retries: Option<usize>,
     #[serde(default)]
-    profiles: BTreeMap<String, ModelProfile>,
+    profiles: BTreeMap<String, PartialModelProfile>,
+}
+
+impl PartialAppConfig {
+    fn merge_from(&mut self, other: Self) {
+        if other.default_profile.is_some() {
+            self.default_profile = other.default_profile;
+        }
+        if other.max_turns.is_some() {
+            self.max_turns = other.max_turns;
+        }
+        if other.max_retries.is_some() {
+            self.max_retries = other.max_retries;
+        }
+        for (name, profile) in other.profiles {
+            self.profiles.entry(name).or_default().merge_from(profile);
+        }
+    }
+
+    fn finalize(self) -> Result<AppConfig, OopsError> {
+        let mut profiles = BTreeMap::new();
+        for (name, partial) in self.profiles {
+            let profile = partial.finalize(&name)?;
+            profiles.insert(name, profile);
+        }
+        Ok(AppConfig {
+            default_profile: self.default_profile,
+            max_turns: self.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+            max_retries: self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
+            profiles,
+        })
+    }
 }
 
 /// 按 `CLI > Env > 项目 .oops/config.toml > 全局 ~/.config/oops/config.toml` 解析生效配置。
@@ -59,14 +147,16 @@ fn load_provider_config_from<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut merged = AppConfig::default();
+    let mut partial_merged = PartialAppConfig::default();
 
     if let Some(path) = global_path {
-        apply_file_if_exists(path, &mut merged)?;
+        apply_file_if_exists(path, &mut partial_merged)?;
     }
     if let Some(path) = project_path {
-        apply_file_if_exists(path, &mut merged)?;
+        apply_file_if_exists(path, &mut partial_merged)?;
     }
+
+    let merged = partial_merged.finalize()?;
 
     let env_non_empty = |key: &str| env(key).filter(|v| !v.trim().is_empty());
 
@@ -197,7 +287,7 @@ fn resolve_api_key(
     ))
 }
 
-fn apply_file_if_exists(path: &Path, target: &mut AppConfig) -> Result<(), OopsError> {
+fn apply_file_if_exists(path: &Path, target: &mut PartialAppConfig) -> Result<(), OopsError> {
     let raw = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -212,19 +302,7 @@ fn apply_file_if_exists(path: &Path, target: &mut AppConfig) -> Result<(), OopsE
     let partial: PartialAppConfig = toml::from_str(&raw)
         .map_err(|err| OopsError::Config(format!("invalid TOML in {}: {err}", path.display())))?;
 
-    if let Some(default_profile) = partial.default_profile {
-        target.default_profile = Some(default_profile);
-    }
-    if let Some(max_turns) = partial.max_turns {
-        target.max_turns = max_turns;
-    }
-    if let Some(max_retries) = partial.max_retries {
-        target.max_retries = max_retries;
-    }
-    for (name, profile) in partial.profiles {
-        target.profiles.insert(name, profile);
-    }
-
+    target.merge_from(partial);
     Ok(())
 }
 
@@ -360,5 +438,85 @@ api_key_env = "CUSTOM_KEY"
         )
         .unwrap_err();
         assert!(matches!(err, OopsError::Config(_)));
+    }
+
+    #[test]
+    fn merges_same_profile_fields_across_global_and_project() {
+        let dir = temp_dir("partial_profile");
+        let global = dir.join("global.toml");
+        let project = dir.join("project.toml");
+
+        fs::write(
+            &global,
+            r#"
+default_profile = "work"
+
+[profiles.work]
+provider = "openai-chat"
+base_url = "https://global.example"
+model = "gpt-4o"
+context_window = 128000
+api_key_env = "WORK_KEY"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &project,
+            r#"
+[profiles.work]
+max_tokens = 4096
+thinking = { budget_tokens = 1024 }
+"#,
+        )
+        .unwrap();
+
+        let resolved = load_provider_config_from(
+            Some(&global),
+            Some(&project),
+            &ConfigOverrides::default(),
+            map_env(&[("WORK_KEY", "sk-work")]),
+        )
+        .unwrap();
+
+        assert_eq!(resolved.provider, ProviderKind::OpenAiChat);
+        assert_eq!(resolved.base_url, "https://global.example");
+        assert_eq!(resolved.model, "gpt-4o");
+        assert_eq!(resolved.max_tokens, 4096);
+        assert_eq!(resolved.context_window, 128_000);
+        assert_eq!(
+            resolved.thinking,
+            Some(ThinkingConfig {
+                budget_tokens: 1024
+            })
+        );
+        assert_eq!(resolved.api_key.expose(), "sk-work");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn errors_when_merged_profile_still_lacks_model() {
+        let dir = temp_dir("missing_model_profile");
+        let project = dir.join("project.toml");
+        fs::write(
+            &project,
+            r#"
+[profiles.broken]
+max_tokens = 2048
+"#,
+        )
+        .unwrap();
+
+        let err = load_provider_config_from(
+            None,
+            Some(&project),
+            &ConfigOverrides::default(),
+            map_env(&[("OOPS_API_KEY", "sk-test")]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, OopsError::Config(msg) if msg.contains("broken")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
