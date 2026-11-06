@@ -47,11 +47,11 @@ impl PartialModelProfile {
         if other.provider.is_some() {
             self.provider = other.provider;
         }
-        if other.base_url.is_some() {
-            self.base_url = other.base_url;
+        if let Some(base_url) = other.base_url.as_deref().and_then(trim_non_empty) {
+            self.base_url = Some(base_url);
         }
-        if other.model.is_some() {
-            self.model = other.model;
+        if let Some(model) = other.model.as_deref().and_then(trim_non_empty) {
+            self.model = Some(model);
         }
         if other.max_tokens.is_some() {
             self.max_tokens = other.max_tokens;
@@ -62,29 +62,33 @@ impl PartialModelProfile {
         if other.thinking.is_some() {
             self.thinking = other.thinking;
         }
-        if other.api_key_env.is_some() {
-            self.api_key_env = other.api_key_env;
+        if let Some(api_key_env) = other.api_key_env.as_deref().and_then(trim_non_empty) {
+            self.api_key_env = Some(api_key_env);
         }
-        if other.api_key.is_some() {
-            self.api_key = other.api_key;
+        if let Some(api_key) = other.api_key.as_ref().and_then(trim_secret_non_empty) {
+            self.api_key = Some(api_key);
         }
     }
 
     fn finalize(self, name: &str) -> Result<ModelProfile, OopsError> {
-        let model = self.model.filter(|m| !m.trim().is_empty()).ok_or_else(|| {
-            OopsError::Config(format!("profile `{name}` is missing required `model`"))
-        })?;
+        let model = self
+            .model
+            .as_deref()
+            .and_then(trim_non_empty)
+            .ok_or_else(|| {
+                OopsError::Config(format!("profile `{name}` is missing required `model`"))
+            })?;
         Ok(ModelProfile {
             provider: self.provider.unwrap_or_default(),
-            base_url: self.base_url,
+            base_url: self.base_url.as_deref().and_then(trim_non_empty),
             model,
             max_tokens: self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             context_window: self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
             thinking: self.thinking.map(|t| ThinkingConfig {
                 budget_tokens: t.budget_tokens,
             }),
-            api_key_env: self.api_key_env,
-            api_key: self.api_key,
+            api_key_env: self.api_key_env.as_deref().and_then(trim_non_empty),
+            api_key: self.api_key.as_ref().and_then(trim_secret_non_empty),
         })
     }
 }
@@ -101,8 +105,8 @@ struct PartialAppConfig {
 
 impl PartialAppConfig {
     fn merge_from(&mut self, other: Self) {
-        if other.default_profile.is_some() {
-            self.default_profile = other.default_profile;
+        if let Some(default_profile) = other.default_profile.as_deref().and_then(trim_non_empty) {
+            self.default_profile = Some(default_profile);
         }
         if other.max_turns.is_some() {
             self.max_turns = other.max_turns;
@@ -122,7 +126,7 @@ impl PartialAppConfig {
             profiles.insert(name, profile);
         }
         Ok(AppConfig {
-            default_profile: self.default_profile,
+            default_profile: self.default_profile.as_deref().and_then(trim_non_empty),
             max_turns: self.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
             max_retries: self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
             profiles,
@@ -142,7 +146,11 @@ pub fn load_provider_config(
 }
 
 fn global_config_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    if let Some(xdg) = env("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+    if let Some(xdg) = env("XDG_CONFIG_HOME")
+        .as_deref()
+        .and_then(trim_non_empty)
+        .filter(|v| Path::new(v).is_absolute())
+    {
         return Some(PathBuf::from(xdg).join("oops").join("config.toml"));
     }
     dirs::home_dir().map(|home| home.join(".config").join("oops").join("config.toml"))
@@ -174,11 +182,12 @@ where
 
     let merged = partial_merged.finalize()?;
 
-    let env_non_empty = |key: &str| env(key).filter(|v| !v.trim().is_empty());
+    let env_non_empty = |key: &str| env(key).as_deref().and_then(trim_non_empty);
 
     let requested_profile = overrides
         .profile
-        .clone()
+        .as_deref()
+        .and_then(trim_non_empty)
         .or_else(|| env_non_empty("OOPS_PROFILE"))
         .or_else(|| merged.default_profile.clone());
 
@@ -192,26 +201,31 @@ where
         },
     };
 
+    // 显式切换到异构 provider 时，不继承原 profile 的端点与密钥配置。
+    let profile_for_provider = profile.filter(|p| p.provider == provider);
+
     let provider_base_url_env = match provider {
         ProviderKind::Anthropic => env_non_empty("ANTHROPIC_BASE_URL"),
         ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat => {
             env_non_empty("OPENAI_BASE_URL")
         }
     };
-    let base_url = overrides
+    let raw_base_url = overrides
         .base_url
-        .clone()
+        .as_deref()
+        .and_then(trim_non_empty)
         .or_else(|| env_non_empty("OOPS_BASE_URL"))
         .or(provider_base_url_env)
-        .or_else(|| profile.and_then(|p| p.base_url.clone()))
+        .or_else(|| profile_for_provider.and_then(|p| p.base_url.clone()))
         .unwrap_or_else(|| default_base_url(provider).to_owned());
+    let base_url = validate_base_url(&raw_base_url)?;
 
     let model = overrides
         .model
-        .clone()
+        .as_deref()
+        .and_then(trim_non_empty)
         .or_else(|| env_non_empty("OOPS_MODEL"))
         .or_else(|| profile.map(|p| p.model.clone()))
-        .filter(|m| !m.trim().is_empty())
         .ok_or_else(|| {
             OopsError::Config(
                 "missing model: set --model, OOPS_MODEL, or configure a profile".into(),
@@ -222,28 +236,55 @@ where
         .max_tokens
         .or_else(|| profile.map(|p| p.max_tokens))
         .unwrap_or(DEFAULT_MAX_TOKENS);
+    if max_tokens == 0 {
+        return Err(OopsError::Config(
+            "max_tokens must be greater than 0".into(),
+        ));
+    }
 
     let context_window = profile
         .map(|p| p.context_window)
         .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    if context_window == 0 {
+        return Err(OopsError::Config(
+            "context_window must be greater than 0".into(),
+        ));
+    }
+
+    if merged.max_turns == 0 {
+        return Err(OopsError::Config("max_turns must be greater than 0".into()));
+    }
 
     let thinking = overrides
         .thinking_budget
         .map(|budget_tokens| ThinkingConfig { budget_tokens })
         .or_else(|| profile.and_then(|p| p.thinking));
+    if let Some(thinking) = thinking {
+        if thinking.budget_tokens == 0 {
+            return Err(OopsError::Config(
+                "thinking.budget_tokens must be greater than 0".into(),
+            ));
+        }
+        if thinking.budget_tokens >= max_tokens {
+            return Err(OopsError::Config(format!(
+                "thinking.budget_tokens ({}) must be less than max_tokens ({max_tokens})",
+                thinking.budget_tokens
+            )));
+        }
+    }
 
-    let api_key = resolve_api_key(overrides, profile, provider, &env_non_empty)?;
+    let api_key = resolve_api_key(overrides, profile_for_provider, provider, &env_non_empty)?;
 
     Ok(ResolvedProviderConfig {
         profile_name,
         provider,
-        base_url: base_url.trim_end_matches('/').to_owned(),
+        base_url,
         model,
         max_tokens,
         context_window,
         thinking,
         api_key,
-        max_turns: merged.max_turns.max(1),
+        max_turns: merged.max_turns,
         max_retries: merged.max_retries,
     })
 }
@@ -259,12 +300,23 @@ fn select_profile(
             .ok_or_else(|| OopsError::Config(format!("unknown profile `{name}`")))?;
         return Ok((Some(name), Some(profile)));
     }
-    if config.profiles.len() == 1
-        && let Some((name, profile)) = config.profiles.iter().next()
-    {
-        return Ok((Some(name.clone()), Some(profile)));
+    match config.profiles.len() {
+        0 => Ok((None, None)),
+        1 => {
+            if let Some((name, profile)) = config.profiles.iter().next() {
+                Ok((Some(name.clone()), Some(profile)))
+            } else {
+                Ok((None, None))
+            }
+        }
+        _ => {
+            let names: Vec<&str> = config.profiles.keys().map(String::as_str).collect();
+            Err(OopsError::Config(format!(
+                "multiple profiles configured ({}) without default_profile: set --profile, OOPS_PROFILE, or default_profile",
+                names.join(", ")
+            )))
+        }
     }
-    Ok((None, None))
 }
 
 fn resolve_api_key(
@@ -273,13 +325,14 @@ fn resolve_api_key(
     provider: ProviderKind,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<SecretString, OopsError> {
-    if let Some(key) = overrides.api_key.as_ref().filter(|k| !k.is_empty()) {
-        return Ok(key.clone());
+    if let Some(key) = overrides.api_key.as_ref().and_then(trim_secret_non_empty) {
+        return Ok(key);
     }
     if let Some(val) = env("OOPS_API_KEY") {
         return Ok(SecretString::new(val));
     }
-    if let Some(var_name) = profile.and_then(|p| p.api_key_env.as_deref())
+    let profile_env = profile.and_then(|p| p.api_key_env.as_deref());
+    if let Some(var_name) = profile_env
         && let Some(val) = env(var_name)
     {
         return Ok(SecretString::new(val));
@@ -293,14 +346,46 @@ fn resolve_api_key(
     }
     if let Some(key) = profile
         .and_then(|p| p.api_key.as_ref())
-        .filter(|k| !k.is_empty())
+        .and_then(trim_secret_non_empty)
     {
-        return Ok(key.clone());
+        return Ok(key);
     }
-    Err(OopsError::Config(
-        "missing API key: set --api-key, OOPS_API_KEY, ANTHROPIC_API_KEY, or profile api_key"
-            .into(),
-    ))
+    let env_hint = match profile_env {
+        Some(custom) if custom != default_env_key => format!("{custom}, {default_env_key}"),
+        _ => default_env_key.to_owned(),
+    };
+    Err(OopsError::Config(format!(
+        "missing API key for provider `{provider}`: set --api-key, OOPS_API_KEY, {env_hint}, or profile api_key"
+    )))
+}
+
+fn trim_non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn trim_secret_non_empty(secret: &SecretString) -> Option<SecretString> {
+    let trimmed = secret.expose().trim();
+    (!trimmed.is_empty()).then(|| SecretString::new(trimmed))
+}
+
+fn validate_base_url(raw: &str) -> Result<String, OopsError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| {
+            OopsError::Config(format!(
+                "invalid base_url `{trimmed}`: must start with http:// or https://"
+            ))
+        })?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || rest.chars().any(char::is_whitespace) {
+        return Err(OopsError::Config(format!(
+            "invalid base_url `{trimmed}`: missing or malformed host"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn apply_file_if_exists(
@@ -702,5 +787,288 @@ max_tokens = 2048
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn strips_mismatched_profile_endpoint_and_credentials_on_provider_switch() {
+        let dir = temp_dir("provider_switch");
+        let global = dir.join("global.toml");
+        fs::write(
+            &global,
+            r#"
+default_profile = "claude"
+
+[profiles.claude]
+provider = "anthropic"
+base_url = "https://anthropic-proxy.example"
+model = "claude-sonnet"
+api_key = "sk-ant-profile"
+api_key_env = "CLAUDE_CUSTOM_KEY"
+"#,
+        )
+        .unwrap();
+
+        let resolved = load_provider_config_from(
+            Some(&global),
+            None,
+            &ConfigOverrides {
+                provider: Some(ProviderKind::OpenAiChat),
+                model: Some("gpt-4o".into()),
+                ..Default::default()
+            },
+            map_env(&[
+                ("CLAUDE_CUSTOM_KEY", "sk-wrong-provider"),
+                ("OPENAI_API_KEY", "sk-openai-real"),
+            ]),
+        )
+        .unwrap();
+
+        assert_eq!(resolved.provider, ProviderKind::OpenAiChat);
+        assert_eq!(resolved.base_url, DEFAULT_OPENAI_BASE_URL);
+        assert_eq!(resolved.api_key.expose(), "sk-openai-real");
+
+        let err = load_provider_config_from(
+            Some(&global),
+            None,
+            &ConfigOverrides::default(),
+            map_env(&[
+                ("OOPS_PROVIDER", "openai-responses"),
+                ("CLAUDE_CUSTOM_KEY", "sk-wrong-provider"),
+            ]),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, OopsError::Config(_)));
+        assert!(msg.contains("OPENAI_API_KEY"));
+        assert!(!msg.contains("CLAUDE_CUSTOM_KEY"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trims_string_values_and_treats_whitespace_as_unset() {
+        let resolved = load_provider_config_from(
+            None,
+            None,
+            &ConfigOverrides {
+                profile: Some("   ".into()),
+                base_url: Some("  \t ".into()),
+                model: Some("   ".into()),
+                api_key: Some(SecretString::new("   ")),
+                ..Default::default()
+            },
+            map_env(&[
+                ("OOPS_BASE_URL", "  https://env.example/v1/  "),
+                ("OOPS_MODEL", "  claude-3-7  "),
+                ("OOPS_API_KEY", "  sk-trimmed  "),
+            ]),
+        )
+        .unwrap();
+
+        assert_eq!(resolved.base_url, "https://env.example/v1");
+        assert_eq!(resolved.model, "claude-3-7");
+        assert_eq!(resolved.api_key.expose(), "sk-trimmed");
+    }
+
+    #[test]
+    fn validates_base_url_and_numeric_bounds() {
+        for bad_url in [
+            "ftp://example.com",
+            "api.example.com",
+            "https://",
+            "https://bad host.example",
+        ] {
+            let err = load_provider_config_from(
+                None,
+                None,
+                &ConfigOverrides {
+                    base_url: Some(bad_url.into()),
+                    model: Some("claude".into()),
+                    api_key: Some(SecretString::new("sk-test")),
+                    ..Default::default()
+                },
+                map_env(&[]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, OopsError::Config(ref msg) if msg.contains("base_url")),
+                "expected base_url error for `{bad_url}`, got: {err}"
+            );
+        }
+
+        let zero_max_tokens = load_provider_config_from(
+            None,
+            None,
+            &ConfigOverrides {
+                model: Some("claude".into()),
+                api_key: Some(SecretString::new("sk-test")),
+                max_tokens: Some(0),
+                ..Default::default()
+            },
+            map_env(&[]),
+        )
+        .unwrap_err();
+        assert!(matches!(zero_max_tokens, OopsError::Config(ref m) if m.contains("max_tokens")));
+
+        let zero_thinking = load_provider_config_from(
+            None,
+            None,
+            &ConfigOverrides {
+                model: Some("claude".into()),
+                api_key: Some(SecretString::new("sk-test")),
+                thinking_budget: Some(0),
+                ..Default::default()
+            },
+            map_env(&[]),
+        )
+        .unwrap_err();
+        assert!(matches!(zero_thinking, OopsError::Config(ref m) if m.contains("budget_tokens")));
+
+        let thinking_ge_max = load_provider_config_from(
+            None,
+            None,
+            &ConfigOverrides {
+                model: Some("claude".into()),
+                api_key: Some(SecretString::new("sk-test")),
+                max_tokens: Some(2048),
+                thinking_budget: Some(2048),
+                ..Default::default()
+            },
+            map_env(&[]),
+        )
+        .unwrap_err();
+        assert!(matches!(thinking_ge_max, OopsError::Config(ref m) if m.contains("budget_tokens")));
+
+        let dir = temp_dir("zero_bounds");
+        let zero_turns = dir.join("turns.toml");
+        fs::write(&zero_turns, "max_turns = 0\n").unwrap();
+        let err = load_provider_config_from(
+            Some(&zero_turns),
+            None,
+            &ConfigOverrides {
+                model: Some("claude".into()),
+                api_key: Some(SecretString::new("sk-test")),
+                ..Default::default()
+            },
+            map_env(&[]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, OopsError::Config(ref m) if m.contains("max_turns")));
+
+        let zero_ctx = dir.join("ctx.toml");
+        fs::write(
+            &zero_ctx,
+            "[profiles.work]\nmodel = \"claude\"\ncontext_window = 0\n",
+        )
+        .unwrap();
+        let err = load_provider_config_from(
+            Some(&zero_ctx),
+            None,
+            &ConfigOverrides {
+                api_key: Some(SecretString::new("sk-test")),
+                ..Default::default()
+            },
+            map_env(&[]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, OopsError::Config(ref m) if m.contains("context_window")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_api_key_error_matches_active_provider() {
+        for (provider, expected_env, forbidden_env) in [
+            (
+                ProviderKind::Anthropic,
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+            ),
+            (
+                ProviderKind::OpenAiChat,
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+            ),
+            (
+                ProviderKind::OpenAiResponses,
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+            ),
+        ] {
+            let err = load_provider_config_from(
+                None,
+                None,
+                &ConfigOverrides {
+                    provider: Some(provider),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+                map_env(&[]),
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(expected_env), "got: {msg}");
+            assert!(!msg.contains(forbidden_env), "got: {msg}");
+        }
+    }
+
+    #[test]
+    fn errors_on_multiple_profiles_without_default_profile() {
+        let dir = temp_dir("multi_profiles");
+        let global = dir.join("global.toml");
+        fs::write(
+            &global,
+            r#"
+[profiles.alpha]
+model = "claude-a"
+
+[profiles.beta]
+model = "claude-b"
+"#,
+        )
+        .unwrap();
+
+        let err = load_provider_config_from(
+            Some(&global),
+            None,
+            &ConfigOverrides::default(),
+            map_env(&[("OOPS_API_KEY", "sk-test")]),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, OopsError::Config(_)));
+        assert!(msg.contains("alpha") && msg.contains("beta"));
+        assert!(msg.contains("default_profile"));
+
+        let resolved = load_provider_config_from(
+            Some(&global),
+            None,
+            &ConfigOverrides {
+                profile: Some("beta".into()),
+                ..Default::default()
+            },
+            map_env(&[("OOPS_API_KEY", "sk-test")]),
+        )
+        .unwrap();
+        assert_eq!(resolved.profile_name.as_deref(), Some("beta"));
+        assert_eq!(resolved.model, "claude-b");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_config_path_validates_xdg_config_home() {
+        let abs = global_config_path(&map_env(&[("XDG_CONFIG_HOME", "  /custom/xdg  ")])).unwrap();
+        assert_eq!(abs, PathBuf::from("/custom/xdg/oops/config.toml"));
+
+        let fallback = global_config_path(&map_env(&[]));
+        assert_eq!(
+            global_config_path(&map_env(&[("XDG_CONFIG_HOME", "relative/path")])),
+            fallback
+        );
+        assert_eq!(
+            global_config_path(&map_env(&[("XDG_CONFIG_HOME", "   ")])),
+            fallback
+        );
     }
 }
