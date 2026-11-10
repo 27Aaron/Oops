@@ -75,10 +75,10 @@ impl Tool for GlobTool {
                 if ctx.cancel.is_cancelled() {
                     return Err(OopsError::Cancelled);
                 }
-                let path = entry.path();
-                if !path.is_file() {
+                if entry.path_is_symlink() || !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     continue;
                 }
+                let path = entry.path();
                 let rel_from_search = path.strip_prefix(&search_root).unwrap_or(path);
                 if matcher.is_match(rel_from_search) {
                     if matches.len() >= MAX_GLOB_RESULTS {
@@ -153,7 +153,9 @@ impl Tool for GrepTool {
             let mut match_count = 0usize;
             let mut truncated = false;
 
-            let files: Vec<PathBuf> = if target.is_file() {
+            let files: Vec<PathBuf> = if fs::symlink_metadata(&target)
+                .is_ok_and(|m| m.file_type().is_file())
+            {
                 vec![target]
             } else {
                 let mut collected = Vec::new();
@@ -161,10 +163,11 @@ impl Tool for GrepTool {
                     if ctx.cancel.is_cancelled() {
                         return Err(OopsError::Cancelled);
                     }
-                    let path = entry.path();
-                    if !path.is_file() {
+                    if entry.path_is_symlink() || !entry.file_type().is_some_and(|ft| ft.is_file())
+                    {
                         continue;
                     }
+                    let path = entry.path();
                     if let Some(filter) = glob_filter.as_ref() {
                         let rel = path.strip_prefix(&target).unwrap_or(path);
                         let name_match = path
@@ -185,10 +188,10 @@ impl Tool for GrepTool {
                 if ctx.cancel.is_cancelled() {
                     return Err(OopsError::Cancelled);
                 }
-                let Ok(meta) = fs::metadata(&file) else {
+                let Ok(meta) = fs::symlink_metadata(&file) else {
                     continue;
                 };
-                if meta.len() > MAX_GREP_FILE_BYTES {
+                if !meta.file_type().is_file() || meta.len() > MAX_GREP_FILE_BYTES {
                     continue;
                 }
                 let Ok(bytes) = fs::read(&file) else {
@@ -316,5 +319,48 @@ mod tests {
         assert!(!out.is_error);
         assert_eq!(out.content, "src/a.rs:2: fn beta() {}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_and_grep_skip_symlinks_pointing_outside_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("oops-search-symlink-{nanos}"));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join("src/ok.rs"), "fn safe() {}\n").unwrap();
+        let secret = outside.join("secret.rs");
+        fs::write(&secret, "const SECRET_LEAK: &str = \"top-secret\";\n").unwrap();
+
+        symlink(&secret, ws.join("src/leak.rs")).unwrap();
+        symlink(&outside, ws.join("ext")).unwrap();
+
+        let ctx = ToolContext {
+            workspace: WorkspaceRoot::new(&ws).unwrap(),
+            cancel: CancellationToken::new(),
+        };
+
+        let glob_out = GlobTool
+            .execute(r#"{"pattern":"**/*.rs"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!glob_out.is_error);
+        assert_eq!(glob_out.content, "src/ok.rs");
+
+        let grep_out = GrepTool
+            .execute(r#"{"pattern":"SECRET_LEAK"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!grep_out.is_error);
+        assert_eq!(grep_out.content, "(no matches)");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
