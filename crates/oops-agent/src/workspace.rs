@@ -49,6 +49,26 @@ impl WorkspaceRoot {
             match fs::canonicalize(current) {
                 Ok(canonical) => break canonical,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // 悬空符号链接会使 canonicalize 返回 NotFound，需用 lstat 阻断写逃逸。
+                    match fs::symlink_metadata(current) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(OopsError::PermissionDenied(format!(
+                                "path `{raw}` targets or traverses a dangling symlink"
+                            )));
+                        }
+                        Ok(_) => {
+                            return Err(OopsError::Tool(format!(
+                                "failed to inspect path `{raw}`: path changed during resolution"
+                            )));
+                        }
+                        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(meta_err) => {
+                            return Err(OopsError::Tool(format!(
+                                "failed to inspect path `{raw}`: {meta_err}"
+                            )));
+                        }
+                    }
+
                     let Some(name) = current.file_name() else {
                         return Err(OopsError::PermissionDenied(format!(
                             "path `{raw}` escapes workspace root"
@@ -212,6 +232,35 @@ mod tests {
         ));
         assert!(matches!(
             guard.resolve_for_write("link_dir/nested/pwn.txt"),
+            Err(OopsError::PermissionDenied(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_dangling_symlink_writes_including_chains() {
+        let (base, ws) = temp_workspace("dangling");
+        let outside_new = base.join("outside/new.txt");
+        let outside_missing_dir = base.join("outside/missing_dir");
+
+        symlink(&outside_new, ws.join("dangling_file")).unwrap();
+        symlink(ws.join("dangling_file"), ws.join("dangling_hop1")).unwrap();
+        symlink(ws.join("dangling_hop1"), ws.join("dangling_hop2")).unwrap();
+        symlink(&outside_missing_dir, ws.join("dangling_dir")).unwrap();
+
+        let guard = WorkspaceRoot::new(&ws).unwrap();
+
+        assert!(matches!(
+            guard.resolve_for_write("dangling_file"),
+            Err(OopsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            guard.resolve_for_write("dangling_hop2"),
+            Err(OopsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            guard.resolve_for_write("dangling_dir/sub/pwn.txt"),
             Err(OopsError::PermissionDenied(_))
         ));
 
