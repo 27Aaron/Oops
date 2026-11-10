@@ -1,5 +1,6 @@
+use std::collections::BinaryHeap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobMatcher};
 use ignore::WalkBuilder;
@@ -68,7 +69,7 @@ impl Tool for GlobTool {
                 Err(out) => return Ok(out),
             };
 
-            let mut matches = Vec::new();
+            let mut top_matches: BinaryHeap<String> = BinaryHeap::new();
             let mut truncated = false;
 
             for entry in build_walker(&search_root).build().flatten() {
@@ -81,15 +82,22 @@ impl Tool for GlobTool {
                 let path = entry.path();
                 let rel_from_search = path.strip_prefix(&search_root).unwrap_or(path);
                 if matcher.is_match(rel_from_search) {
-                    if matches.len() >= MAX_GLOB_RESULTS {
+                    let rel = ctx.workspace.display_relative(path);
+                    if top_matches.len() < MAX_GLOB_RESULTS {
+                        top_matches.push(rel);
+                    } else {
                         truncated = true;
-                        break;
+                        if let Some(largest) = top_matches.peek()
+                            && rel < *largest
+                        {
+                            top_matches.pop();
+                            top_matches.push(rel);
+                        }
                     }
-                    matches.push(ctx.workspace.display_relative(path));
                 }
             }
 
-            matches.sort();
+            let matches = top_matches.into_sorted_vec();
             if matches.is_empty() {
                 return Ok(ToolOutput::ok("(no matching files)"));
             }
@@ -153,12 +161,15 @@ impl Tool for GrepTool {
             let mut match_count = 0usize;
             let mut truncated = false;
 
-            let files: Vec<PathBuf> = if fs::symlink_metadata(&target)
-                .is_ok_and(|m| m.file_type().is_file())
-            {
-                vec![target]
+            if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
+                let allowed = glob_filter
+                    .as_ref()
+                    .is_none_or(|f| matches_glob_filter(&target, ctx.workspace.path(), f));
+                if allowed {
+                    truncated =
+                        grep_file(&target, &ctx.workspace, &regex, &mut out, &mut match_count);
+                }
             } else {
-                let mut collected = Vec::new();
                 for entry in build_walker(&target).build().flatten() {
                     if ctx.cancel.is_cancelled() {
                         return Err(OopsError::Cancelled);
@@ -168,57 +179,15 @@ impl Tool for GrepTool {
                         continue;
                     }
                     let path = entry.path();
-                    if let Some(filter) = glob_filter.as_ref() {
-                        let rel = path.strip_prefix(&target).unwrap_or(path);
-                        let name_match = path
-                            .file_name()
-                            .map(|n| filter.is_match(n))
-                            .unwrap_or(false);
-                        if !filter.is_match(rel) && !name_match {
-                            continue;
-                        }
-                    }
-                    collected.push(path.to_path_buf());
-                }
-                collected.sort();
-                collected
-            };
-
-            'outer: for file in files {
-                if ctx.cancel.is_cancelled() {
-                    return Err(OopsError::Cancelled);
-                }
-                let Ok(meta) = fs::symlink_metadata(&file) else {
-                    continue;
-                };
-                if !meta.file_type().is_file() || meta.len() > MAX_GREP_FILE_BYTES {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&file) else {
-                    continue;
-                };
-                let probe = bytes.len().min(BINARY_PROBE_BYTES);
-                if bytes[..probe].contains(&0) {
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(bytes) else {
-                    continue;
-                };
-
-                let rel = ctx.workspace.display_relative(&file);
-                for (idx, line) in text.lines().enumerate() {
-                    if !regex.is_match(line) {
+                    if let Some(filter) = glob_filter.as_ref()
+                        && !matches_glob_filter(path, &target, filter)
+                    {
                         continue;
                     }
-                    let row = format!("{rel}:{}: {line}\n", idx + 1);
-                    if match_count >= MAX_GREP_MATCHES
-                        || (!out.is_empty() && out.len() + row.len() > MAX_GREP_BYTES)
-                    {
+                    if grep_file(path, &ctx.workspace, &regex, &mut out, &mut match_count) {
                         truncated = true;
-                        break 'outer;
+                        break;
                     }
-                    out.push_str(&row);
-                    match_count += 1;
                 }
             }
 
@@ -257,12 +226,64 @@ fn compile_glob(pattern: &str) -> Result<GlobMatcher, ToolOutput> {
         .map_err(|err| ToolOutput::err(format!("invalid glob pattern `{pattern}`: {err}")))
 }
 
-fn build_walker(root: &std::path::Path) -> WalkBuilder {
+fn matches_glob_filter(path: &Path, base: &Path, filter: &GlobMatcher) -> bool {
+    let rel = path.strip_prefix(base).unwrap_or(path);
+    let name_match = path
+        .file_name()
+        .map(|n| filter.is_match(n))
+        .unwrap_or(false);
+    filter.is_match(rel) || name_match
+}
+
+fn grep_file(
+    file: &Path,
+    workspace: &WorkspaceRoot,
+    regex: &regex::Regex,
+    out: &mut String,
+    match_count: &mut usize,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(file) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_GREP_FILE_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(file) else {
+        return false;
+    };
+    let probe = bytes.len().min(BINARY_PROBE_BYTES);
+    if bytes[..probe].contains(&0) {
+        return false;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return false;
+    };
+
+    let rel = workspace.display_relative(file);
+    for (idx, line) in text.lines().enumerate() {
+        if !regex.is_match(line) {
+            continue;
+        }
+        let row = format!("{rel}:{}: {line}\n", idx + 1);
+        if *match_count >= MAX_GREP_MATCHES
+            || (!out.is_empty() && out.len() + row.len() > MAX_GREP_BYTES)
+        {
+            return true;
+        }
+        out.push_str(&row);
+        *match_count += 1;
+    }
+    false
+}
+
+fn build_walker(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
-    // 禁止跟随符号链接，避免遍历逃出工作区边界。
+    // 禁止跟随符号链接，并在非 Git 目录中同样生效 .gitignore。
     builder
         .follow_links(false)
         .hidden(false)
+        .require_git(false)
+        .sort_by_file_path(|a, b| a.cmp(b))
         .filter_entry(|e| e.file_name() != ".git");
     builder
 }
@@ -362,5 +383,62 @@ mod tests {
         assert_eq!(grep_out.content, "(no matches)");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn glob_truncates_deterministically_after_sorting() {
+        let (dir, ctx) = make_ctx("glob-sort");
+        for i in (0..205).rev() {
+            fs::write(dir.join(format!("item_{i:03}.txt")), "x").unwrap();
+        }
+
+        let out = GlobTool
+            .execute(r#"{"pattern":"item_*.txt"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        let lines: Vec<&str> = out.content.lines().collect();
+        assert_eq!(lines.len(), MAX_GLOB_RESULTS + 1);
+        assert_eq!(lines[0], "item_000.txt");
+        assert_eq!(lines[MAX_GLOB_RESULTS - 1], "item_199.txt");
+        assert!(lines[MAX_GLOB_RESULTS].contains("truncated"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_applies_glob_to_single_file_and_respects_gitignore_without_git() {
+        let (dir, ctx) = make_ctx("grep-filter");
+        fs::write(dir.join(".gitignore"), "ignored.rs\n").unwrap();
+        fs::write(dir.join("ignored.rs"), "fn alpha() {}\n").unwrap();
+
+        let excluded = GrepTool
+            .execute(
+                r#"{"pattern":"alpha","path":"src/a.rs","glob":"*.txt"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!excluded.is_error);
+        assert_eq!(excluded.content, "(no matches)");
+
+        let included = GrepTool
+            .execute(
+                r#"{"pattern":"alpha","path":"src/a.rs","glob":"*.rs"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!included.is_error);
+        assert_eq!(included.content, "src/a.rs:1: fn alpha() {}");
+
+        let ignored = GrepTool
+            .execute(r#"{"pattern":"alpha"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!ignored.is_error);
+        assert_eq!(ignored.content, "src/a.rs:1: fn alpha() {}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
