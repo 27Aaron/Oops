@@ -7,14 +7,17 @@ use oops_proto::OopsError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRoot {
     root: PathBuf,
+    /// 记录原始逻辑根路径（如根目录经 symlink 访问时的前缀），用于接受对应的合法绝对路径。
+    original_root: Option<PathBuf>,
 }
 
 impl WorkspaceRoot {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, OopsError> {
-        let canonical = fs::canonicalize(root.as_ref()).map_err(|err| {
+        let raw_input = root.as_ref();
+        let canonical = fs::canonicalize(raw_input).map_err(|err| {
             OopsError::Io(format!(
                 "failed to resolve workspace root {}: {err}",
-                root.as_ref().display()
+                raw_input.display()
             ))
         })?;
         if !canonical.is_dir() {
@@ -23,7 +26,20 @@ impl WorkspaceRoot {
                 canonical.display()
             )));
         }
-        Ok(Self { root: canonical })
+        let raw_abs = if raw_input.is_absolute() {
+            raw_input.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(raw_input))
+                .unwrap_or_else(|_| raw_input.to_path_buf())
+        };
+        let original_root = lexical_normalize(&raw_abs)
+            .ok()
+            .filter(|p| p.is_absolute() && p != &canonical);
+        Ok(Self {
+            root: canonical,
+            original_root,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -99,6 +115,12 @@ impl WorkspaceRoot {
 
     pub fn display_relative(&self, abs: &Path) -> String {
         abs.strip_prefix(&self.root)
+            .ok()
+            .or_else(|| {
+                self.original_root
+                    .as_deref()
+                    .and_then(|orig| abs.strip_prefix(orig).ok())
+            })
             .unwrap_or(abs)
             .to_string_lossy()
             .into_owned()
@@ -109,12 +131,26 @@ impl WorkspaceRoot {
             return Err(OopsError::Tool("path must not be empty".into()));
         }
         let path = Path::new(raw);
-        let joined = if path.is_absolute() {
-            path.to_path_buf()
+        let normalized = if path.is_absolute() {
+            let norm = lexical_normalize(path)?;
+            if norm.starts_with(&self.root) {
+                norm
+            } else if let Some(orig) = &self.original_root
+                && let Ok(rel) = norm.strip_prefix(orig)
+            {
+                if rel.as_os_str().is_empty() {
+                    self.root.clone()
+                } else {
+                    self.root.join(rel)
+                }
+            } else {
+                return Err(OopsError::PermissionDenied(format!(
+                    "path `{raw}` escapes workspace root"
+                )));
+            }
         } else {
-            self.root.join(path)
+            lexical_normalize(&self.root.join(path))?
         };
-        let normalized = lexical_normalize(&joined)?;
         // 先做词法边界拦截，避免后续探测工作区外的路径存在性。
         self.ensure_inside(&normalized, raw)?;
         Ok(normalized)
@@ -261,6 +297,40 @@ mod tests {
         ));
         assert!(matches!(
             guard.resolve_for_write("dangling_dir/sub/pwn.txt"),
+            Err(OopsError::PermissionDenied(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn allows_absolute_paths_via_symlinked_workspace_root() {
+        let (base, ws) = temp_workspace("symlink-root");
+        let link_root = base.join("repo-link");
+        symlink(&ws, &link_root).unwrap();
+        fs::write(ws.join("hello.txt"), "world").unwrap();
+        fs::write(base.join("outside/secret.txt"), "nope").unwrap();
+
+        let guard = WorkspaceRoot::new(&link_root).unwrap();
+
+        let via_link = guard
+            .resolve_existing(link_root.join("hello.txt").to_str().unwrap())
+            .unwrap();
+        assert_eq!(guard.display_relative(&via_link), "hello.txt");
+
+        let via_canonical = guard
+            .resolve_existing(ws.join("hello.txt").to_str().unwrap())
+            .unwrap();
+        assert_eq!(via_link, via_canonical);
+
+        let write_via_link = guard
+            .resolve_for_write(link_root.join("sub/new.txt").to_str().unwrap())
+            .unwrap();
+        assert!(write_via_link.starts_with(guard.path()));
+        assert!(write_via_link.ends_with("sub/new.txt"));
+
+        assert!(matches!(
+            guard.resolve_existing(link_root.join("../outside/secret.txt").to_str().unwrap()),
             Err(OopsError::PermissionDenied(_))
         ));
 
