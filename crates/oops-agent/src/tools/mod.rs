@@ -4,7 +4,12 @@ mod read;
 mod search;
 mod write;
 
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use oops_proto::{OopsError, ToolSpec};
 use tokio_util::sync::CancellationToken;
@@ -100,4 +105,84 @@ pub(crate) fn parse_args<T: for<'de> serde::Deserialize<'de>>(
 ) -> Result<T, ToolOutput> {
     serde_json::from_str(input_json)
         .map_err(|err| ToolOutput::err(format!("invalid arguments: {err}")))
+}
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 通过同父目录唯一临时文件 + 保留权限 + sync_all + 原子 rename 写入，避免原地截断损坏与跟随目标 symlink。
+pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    let existing_perms = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                "target is a directory",
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target is not a regular file",
+            ));
+        }
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
+    })?;
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut created = None;
+    for _ in 0..64 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".oops-tmp-{pid}-{nanos}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((file, candidate));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (mut file, tmp_path) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file",
+        )
+    })?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
 }

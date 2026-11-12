@@ -4,7 +4,7 @@ use oops_proto::{OopsError, ToolSpec};
 use serde::Deserialize;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
+use crate::tools::{Tool, ToolContext, ToolOutput, atomic_write_file, parse_args};
 
 pub struct WriteTool;
 
@@ -69,7 +69,7 @@ impl Tool for WriteTool {
                     )));
                 }
 
-                if let Err(err) = fs::write(&target, &args.content) {
+                if let Err(err) = atomic_write_file(&target, args.content.as_bytes()) {
                     return Ok(ToolOutput::err(format!("failed to write file: {err}")));
                 }
 
@@ -151,6 +151,41 @@ mod tests {
             .unwrap();
         assert!(out.is_error);
         assert!(out.content.contains("not a regular file"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_write_preserves_permissions_and_cleans_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, ctx) = make_ctx("perms");
+        let script = dir.join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = WriteTool
+            .execute(
+                r##"{"path":"run.sh","content":"#!/bin/sh\necho new\n"}"##,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "#!/bin/sh\necho new\n"
+        );
+        let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".oops-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

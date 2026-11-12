@@ -6,7 +6,7 @@ use serde::Deserialize;
 use similar::TextDiff;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
+use crate::tools::{Tool, ToolContext, ToolOutput, atomic_write_file, parse_args};
 
 const MAX_DIFF_BYTES: usize = 32 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -121,7 +121,7 @@ impl Tool for EditTool {
                     original.replacen(&args.old_string, &args.new_string, 1)
                 };
 
-                if let Err(err) = fs::write(&target, &updated) {
+                if let Err(err) = atomic_write_file(&target, updated.as_bytes()) {
                     return Ok(ToolOutput::err(format!("failed to write `{rel}`: {err}")));
                 }
 
@@ -291,6 +291,41 @@ mod tests {
             .unwrap();
         assert!(out.is_error);
         assert!(out.content.contains("not a regular file"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_edit_preserves_permissions_and_cleans_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, ctx) = make_ctx("perms");
+        let script = dir.join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = EditTool
+            .execute(
+                r#"{"path":"run.sh","old_string":"old","new_string":"new"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "#!/bin/sh\necho new\n"
+        );
+        let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".oops-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
