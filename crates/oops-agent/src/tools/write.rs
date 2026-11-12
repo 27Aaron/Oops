@@ -35,28 +35,51 @@ impl Tool for WriteTool {
                 Ok(a) => a,
                 Err(out) => return Ok(out),
             };
-            let target = match ctx.workspace.resolve_for_write(&args.path) {
-                Ok(p) => p,
-                Err(err) => return Ok(ToolOutput::err(err.to_string())),
-            };
+            let workspace = ctx.workspace.clone();
+            tokio::task::spawn_blocking(move || {
+                let target = match workspace.resolve_for_write(&args.path) {
+                    Ok(p) => p,
+                    Err(err) => return Ok(ToolOutput::err(err.to_string())),
+                };
+                let rel = workspace.display_relative(&target);
 
-            if let Some(parent) = target.parent()
-                && let Err(err) = fs::create_dir_all(parent)
-            {
-                return Ok(ToolOutput::err(format!(
-                    "failed to create parent directory: {err}"
-                )));
-            }
+                match fs::symlink_metadata(&target) {
+                    Ok(meta) if meta.is_dir() => {
+                        return Ok(ToolOutput::err(format!(
+                            "`{rel}` is a directory, not a file"
+                        )));
+                    }
+                    Ok(meta) if !meta.file_type().is_file() => {
+                        return Ok(ToolOutput::err(format!("`{rel}` is not a regular file")));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Ok(ToolOutput::err(format!(
+                            "failed to inspect target `{rel}`: {err}"
+                        )));
+                    }
+                }
 
-            if let Err(err) = fs::write(&target, &args.content) {
-                return Ok(ToolOutput::err(format!("failed to write file: {err}")));
-            }
+                if let Some(parent) = target.parent()
+                    && let Err(err) = fs::create_dir_all(parent)
+                {
+                    return Ok(ToolOutput::err(format!(
+                        "failed to create parent directory: {err}"
+                    )));
+                }
 
-            let rel = ctx.workspace.display_relative(&target);
-            Ok(ToolOutput::ok(format!(
-                "wrote {} bytes to {rel}",
-                args.content.len()
-            )))
+                if let Err(err) = fs::write(&target, &args.content) {
+                    return Ok(ToolOutput::err(format!("failed to write file: {err}")));
+                }
+
+                Ok(ToolOutput::ok(format!(
+                    "wrote {} bytes to {rel}",
+                    args.content.len()
+                )))
+            })
+            .await
+            .map_err(|err| OopsError::Internal(format!("write task failed: {err}")))?
         })
     }
 }
@@ -107,6 +130,27 @@ mod tests {
             .await
             .unwrap();
         assert!(escaped.is_error);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_fifo_without_blocking() {
+        let (dir, ctx) = make_ctx("fifo");
+        let fifo = dir.join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let out = WriteTool
+            .execute(r#"{"path":"pipe.fifo","content":"hello"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("not a regular file"));
 
         let _ = fs::remove_dir_all(&dir);
     }

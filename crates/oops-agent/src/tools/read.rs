@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 
 use oops_proto::{OopsError, ToolSpec};
 use serde::Deserialize;
@@ -8,6 +9,7 @@ use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
 
 const DEFAULT_LINE_LIMIT: usize = 2000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
+const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8192;
 
 pub struct ReadTool;
@@ -42,101 +44,152 @@ impl Tool for ReadTool {
                 Ok(a) => a,
                 Err(out) => return Ok(out),
             };
-            let resolved = match ctx.workspace.resolve_existing(&args.path) {
-                Ok(p) => p,
-                Err(err) => return Ok(ToolOutput::err(err.to_string())),
-            };
-            if resolved.is_dir() {
-                return Ok(ToolOutput::err(format!(
-                    "`{}` is a directory, not a file",
-                    args.path
-                )));
-            }
+            let workspace = ctx.workspace.clone();
+            let offset = args.offset.unwrap_or(1).max(1);
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_LINE_LIMIT)
+                .clamp(1, DEFAULT_LINE_LIMIT);
+            let path = args.path;
 
-            let bytes = match fs::read(&resolved) {
-                Ok(b) => b,
-                Err(err) => return Ok(ToolOutput::err(format!("failed to read file: {err}"))),
-            };
-
-            let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
-            if bytes[..probe_len].contains(&0) {
-                return Ok(ToolOutput::err(format!(
-                    "`{}` appears to be a binary file",
-                    args.path
-                )));
-            }
-            let text = match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => {
+            tokio::task::spawn_blocking(move || {
+                let resolved = match workspace.resolve_existing(&path) {
+                    Ok(p) => p,
+                    Err(err) => return Ok(ToolOutput::err(err.to_string())),
+                };
+                let meta = match fs::symlink_metadata(&resolved) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Ok(ToolOutput::err(format!("failed to inspect file: {err}")));
+                    }
+                };
+                if meta.is_dir() {
                     return Ok(ToolOutput::err(format!(
-                        "`{}` is not valid UTF-8 text (binary or unsupported encoding)",
-                        args.path
+                        "`{path}` is a directory, not a file"
                     )));
                 }
-            };
+                if !meta.file_type().is_file() {
+                    return Ok(ToolOutput::err(format!("`{path}` is not a regular file")));
+                }
+                if meta.len() > MAX_READ_FILE_BYTES {
+                    return Ok(ToolOutput::err(format!(
+                        "`{path}` exceeds maximum readable file size ({MAX_READ_FILE_BYTES} bytes)"
+                    )));
+                }
 
-            Ok(ToolOutput::ok(format_lines(
-                &text,
-                args.offset.unwrap_or(1).max(1),
-                args.limit
-                    .unwrap_or(DEFAULT_LINE_LIMIT)
-                    .clamp(1, DEFAULT_LINE_LIMIT),
-                MAX_OUTPUT_BYTES,
-            )))
+                let file = match fs::File::open(&resolved) {
+                    Ok(f) => f,
+                    Err(err) => return Ok(ToolOutput::err(format!("failed to read file: {err}"))),
+                };
+
+                Ok(read_lines_streaming(
+                    BufReader::new(file),
+                    &path,
+                    offset,
+                    limit,
+                    MAX_OUTPUT_BYTES,
+                    MAX_READ_FILE_BYTES,
+                ))
+            })
+            .await
+            .map_err(|err| OopsError::Internal(format!("read task failed: {err}")))?
         })
     }
 }
 
-fn format_lines(text: &str, offset: usize, limit: usize, max_bytes: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    if total == 0 {
-        return "(empty file)".to_owned();
-    }
-    if offset > total {
-        return format!("(offset {offset} exceeds total lines {total})");
-    }
-
-    let start_idx = offset - 1;
-    let mut out = String::new();
-    let mut shown = 0usize;
+fn read_lines_streaming<R: Read>(
+    reader: BufReader<R>,
+    display_path: &str,
+    offset: usize,
+    limit: usize,
+    max_output_bytes: usize,
+    max_file_bytes: u64,
+) -> ToolOutput {
+    let mut limited = BufReader::new(reader.take(max_file_bytes.saturating_add(1)));
+    let mut line_buf = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut probed_bytes: usize = 0;
+    let mut total_lines: usize = 0;
+    let mut shown: usize = 0;
     let mut truncated_by_bytes = false;
+    let mut out = String::new();
 
-    for (idx, line) in lines.iter().enumerate().skip(start_idx).take(limit) {
-        let entry = format!("{}| {line}\n", idx + 1);
-        if !out.is_empty() && out.len() + entry.len() > max_bytes {
-            truncated_by_bytes = true;
-            break;
+    loop {
+        line_buf.clear();
+        let n = match limited.read_until(b'\n', &mut line_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => return ToolOutput::err(format!("failed to read file: {err}")),
+        };
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_file_bytes {
+            return ToolOutput::err(format!(
+                "`{display_path}` exceeds maximum readable file size ({max_file_bytes} bytes)"
+            ));
         }
-        if out.is_empty() && entry.len() > max_bytes {
-            let cut = floor_char_boundary(&entry, max_bytes);
+
+        if probed_bytes < BINARY_PROBE_BYTES {
+            let need = (BINARY_PROBE_BYTES - probed_bytes).min(line_buf.len());
+            if line_buf[..need].contains(&0) {
+                return ToolOutput::err(format!("`{display_path}` appears to be a binary file"));
+            }
+            probed_bytes += need;
+        }
+
+        let mut slice = line_buf.as_slice();
+        if let Some(stripped) = slice.strip_suffix(b"\n") {
+            slice = stripped.strip_suffix(b"\r").unwrap_or(stripped);
+        }
+
+        let line = match std::str::from_utf8(slice) {
+            Ok(s) => s,
+            Err(_) => {
+                return ToolOutput::err(format!(
+                    "`{display_path}` is not valid UTF-8 text (binary or unsupported encoding)"
+                ));
+            }
+        };
+
+        total_lines += 1;
+        if total_lines < offset || truncated_by_bytes || shown >= limit {
+            continue;
+        }
+
+        let entry = format!("{total_lines}| {line}\n");
+        if !out.is_empty() && out.len() + entry.len() > max_output_bytes {
+            truncated_by_bytes = true;
+            continue;
+        }
+        if out.is_empty() && entry.len() > max_output_bytes {
+            let cut = entry.floor_char_boundary(max_output_bytes);
             out.push_str(&entry[..cut]);
             out.push('\n');
             shown += 1;
             truncated_by_bytes = true;
-            break;
+            continue;
         }
         out.push_str(&entry);
         shown += 1;
     }
 
-    let end_line = start_idx + shown;
-    if truncated_by_bytes || end_line < total {
+    if total_lines == 0 {
+        return ToolOutput::ok("(empty file)");
+    }
+    if offset > total_lines {
+        return ToolOutput::ok(format!(
+            "(offset {offset} exceeds total lines {total_lines})"
+        ));
+    }
+
+    let end_line = offset - 1 + shown;
+    if truncated_by_bytes || end_line < total_lines {
         out.push_str(&format!(
-            "[truncated: showing lines {offset}..={end_line} of {total}]"
+            "[truncated: showing lines {offset}..={end_line} of {total_lines}]"
         ));
     } else if out.ends_with('\n') {
         out.pop();
     }
-    out
-}
-
-fn floor_char_boundary(s: &str, max: usize) -> usize {
-    let mut idx = max.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
+    ToolOutput::ok(out)
 }
 
 #[cfg(test)]
@@ -200,9 +253,53 @@ mod tests {
         let content = std::iter::repeat_n(big_line.as_str(), 80)
             .collect::<Vec<_>>()
             .join("\n");
-        let formatted = format_lines(&content, 1, 2000, MAX_OUTPUT_BYTES);
-        assert!(formatted.contains("[truncated:"));
-        assert!(formatted.len() <= MAX_OUTPUT_BYTES + 128);
+        let formatted = read_lines_streaming(
+            BufReader::new(std::io::Cursor::new(content.as_bytes())),
+            "big.txt",
+            1,
+            2000,
+            MAX_OUTPUT_BYTES,
+            MAX_READ_FILE_BYTES,
+        );
+        assert!(!formatted.is_error);
+        assert!(formatted.content.contains("[truncated:"));
+        assert!(formatted.content.len() <= MAX_OUTPUT_BYTES + 128);
+
+        let too_big = read_lines_streaming(
+            BufReader::new(std::io::Cursor::new(b"0123456789".as_slice())),
+            "too_big.txt",
+            1,
+            10,
+            MAX_OUTPUT_BYTES,
+            5,
+        );
+        assert!(too_big.is_error);
+        assert!(
+            too_big
+                .content
+                .contains("exceeds maximum readable file size")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_fifo_without_blocking() {
+        let (dir, ctx) = make_ctx("fifo");
+        let fifo = dir.join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let out = ReadTool
+            .execute(r#"{"path":"pipe.fifo"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("not a regular file"));
 
         let _ = fs::remove_dir_all(&dir);
     }

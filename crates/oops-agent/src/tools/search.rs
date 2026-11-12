@@ -1,5 +1,6 @@
 use std::collections::BinaryHeap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobMatcher};
@@ -60,52 +61,60 @@ impl Tool for GlobTool {
                 Ok(a) => a,
                 Err(out) => return Ok(out),
             };
-            let search_root = match resolve_search_root(&ctx.workspace, args.path.as_deref()) {
-                Ok(p) => p,
-                Err(out) => return Ok(out),
-            };
             let matcher = match compile_glob(&args.pattern) {
                 Ok(m) => m,
                 Err(out) => return Ok(out),
             };
+            let workspace = ctx.workspace.clone();
+            let cancel = ctx.cancel.clone();
 
-            let mut top_matches: BinaryHeap<String> = BinaryHeap::new();
-            let mut truncated = false;
+            tokio::task::spawn_blocking(move || {
+                let search_root = match resolve_search_root(&workspace, args.path.as_deref()) {
+                    Ok(p) => p,
+                    Err(out) => return Ok(out),
+                };
 
-            for entry in build_walker(&search_root).build().flatten() {
-                if ctx.cancel.is_cancelled() {
-                    return Err(OopsError::Cancelled);
-                }
-                if entry.path_is_symlink() || !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    continue;
-                }
-                let path = entry.path();
-                let rel_from_search = path.strip_prefix(&search_root).unwrap_or(path);
-                if matcher.is_match(rel_from_search) {
-                    let rel = ctx.workspace.display_relative(path);
-                    if top_matches.len() < MAX_GLOB_RESULTS {
-                        top_matches.push(rel);
-                    } else {
-                        truncated = true;
-                        if let Some(largest) = top_matches.peek()
-                            && rel < *largest
-                        {
-                            top_matches.pop();
+                let mut top_matches: BinaryHeap<String> = BinaryHeap::new();
+                let mut truncated = false;
+
+                for entry in build_walker(&search_root).build().flatten() {
+                    if cancel.is_cancelled() {
+                        return Err(OopsError::Cancelled);
+                    }
+                    if entry.path_is_symlink() || !entry.file_type().is_some_and(|ft| ft.is_file())
+                    {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let rel_from_search = path.strip_prefix(&search_root).unwrap_or(path);
+                    if matcher.is_match(rel_from_search) {
+                        let rel = workspace.display_relative(path);
+                        if top_matches.len() < MAX_GLOB_RESULTS {
                             top_matches.push(rel);
+                        } else {
+                            truncated = true;
+                            if let Some(largest) = top_matches.peek()
+                                && rel < *largest
+                            {
+                                top_matches.pop();
+                                top_matches.push(rel);
+                            }
                         }
                     }
                 }
-            }
 
-            let matches = top_matches.into_sorted_vec();
-            if matches.is_empty() {
-                return Ok(ToolOutput::ok("(no matching files)"));
-            }
-            let mut out = matches.join("\n");
-            if truncated {
-                out.push_str(&format!("\n[truncated at {MAX_GLOB_RESULTS} files]"));
-            }
-            Ok(ToolOutput::ok(out))
+                let matches = top_matches.into_sorted_vec();
+                if matches.is_empty() {
+                    return Ok(ToolOutput::ok("(no matching files)"));
+                }
+                let mut out = matches.join("\n");
+                if truncated {
+                    out.push_str(&format!("\n[truncated at {MAX_GLOB_RESULTS} files]"));
+                }
+                Ok(ToolOutput::ok(out))
+            })
+            .await
+            .map_err(|err| OopsError::Internal(format!("glob task failed: {err}")))?
         })
     }
 }
@@ -149,59 +158,77 @@ impl Tool for GrepTool {
                 None => None,
             };
 
-            let target = match args.path.as_deref() {
-                Some(p) => match ctx.workspace.resolve_existing(p) {
-                    Ok(resolved) => resolved,
-                    Err(err) => return Ok(ToolOutput::err(err.to_string())),
-                },
-                None => ctx.workspace.path().to_path_buf(),
-            };
+            let workspace = ctx.workspace.clone();
+            let cancel = ctx.cancel.clone();
 
-            let mut out = String::new();
-            let mut match_count = 0usize;
-            let mut truncated = false;
+            tokio::task::spawn_blocking(move || {
+                let target = match args.path.as_deref() {
+                    Some(p) => match workspace.resolve_existing(p) {
+                        Ok(resolved) => resolved,
+                        Err(err) => return Ok(ToolOutput::err(err.to_string())),
+                    },
+                    None => workspace.path().to_path_buf(),
+                };
+                let meta = match fs::symlink_metadata(&target) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Ok(ToolOutput::err(format!("failed to inspect target: {err}")));
+                    }
+                };
 
-            if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
-                let allowed = glob_filter
-                    .as_ref()
-                    .is_none_or(|f| matches_glob_filter(&target, ctx.workspace.path(), f));
-                if allowed {
-                    truncated =
-                        grep_file(&target, &ctx.workspace, &regex, &mut out, &mut match_count);
+                let mut out = String::new();
+                let mut match_count = 0usize;
+                let mut truncated = false;
+
+                if meta.file_type().is_file() {
+                    let allowed = glob_filter
+                        .as_ref()
+                        .is_none_or(|f| matches_glob_filter(&target, workspace.path(), f));
+                    if allowed {
+                        truncated =
+                            grep_file(&target, &workspace, &regex, &mut out, &mut match_count);
+                    }
+                } else if meta.is_dir() {
+                    for entry in build_walker(&target).build().flatten() {
+                        if cancel.is_cancelled() {
+                            return Err(OopsError::Cancelled);
+                        }
+                        if entry.path_is_symlink()
+                            || !entry.file_type().is_some_and(|ft| ft.is_file())
+                        {
+                            continue;
+                        }
+                        let path = entry.path();
+                        if let Some(filter) = glob_filter.as_ref()
+                            && !matches_glob_filter(path, &target, filter)
+                        {
+                            continue;
+                        }
+                        if grep_file(path, &workspace, &regex, &mut out, &mut match_count) {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                } else {
+                    return Ok(ToolOutput::err(
+                        "target path is neither a regular file nor a directory",
+                    ));
                 }
-            } else {
-                for entry in build_walker(&target).build().flatten() {
-                    if ctx.cancel.is_cancelled() {
-                        return Err(OopsError::Cancelled);
-                    }
-                    if entry.path_is_symlink() || !entry.file_type().is_some_and(|ft| ft.is_file())
-                    {
-                        continue;
-                    }
-                    let path = entry.path();
-                    if let Some(filter) = glob_filter.as_ref()
-                        && !matches_glob_filter(path, &target, filter)
-                    {
-                        continue;
-                    }
-                    if grep_file(path, &ctx.workspace, &regex, &mut out, &mut match_count) {
-                        truncated = true;
-                        break;
-                    }
-                }
-            }
 
-            if out.is_empty() {
-                return Ok(ToolOutput::ok("(no matches)"));
-            }
-            if truncated {
-                out.push_str(&format!(
-                    "[truncated at {match_count} matches / {MAX_GREP_BYTES} bytes]"
-                ));
-            } else if out.ends_with('\n') {
-                out.pop();
-            }
-            Ok(ToolOutput::ok(out))
+                if out.is_empty() {
+                    return Ok(ToolOutput::ok("(no matches)"));
+                }
+                if truncated {
+                    out.push_str(&format!(
+                        "[truncated at {match_count} matches / {MAX_GREP_BYTES} bytes]"
+                    ));
+                } else if out.ends_with('\n') {
+                    out.pop();
+                }
+                Ok(ToolOutput::ok(out))
+            })
+            .await
+            .map_err(|err| OopsError::Internal(format!("grep task failed: {err}")))?
         })
     }
 }
@@ -248,9 +275,18 @@ fn grep_file(
     if !meta.file_type().is_file() || meta.len() > MAX_GREP_FILE_BYTES {
         return false;
     }
-    let Ok(bytes) = fs::read(file) else {
+    let Ok(handle) = fs::File::open(file) else {
         return false;
     };
+    let mut bytes = Vec::new();
+    if handle
+        .take(MAX_GREP_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_GREP_FILE_BYTES
+    {
+        return false;
+    }
     let probe = bytes.len().min(BINARY_PROBE_BYTES);
     if bytes[..probe].contains(&0) {
         return false;

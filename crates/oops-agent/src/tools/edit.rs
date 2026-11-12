@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 
 use oops_proto::{OopsError, ToolSpec};
 use serde::Deserialize;
@@ -8,6 +9,7 @@ use crate::llm::BoxFuture;
 use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
 
 const MAX_DIFF_BYTES: usize = 32 * 1024;
+const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub struct EditTool;
 
@@ -48,44 +50,91 @@ impl Tool for EditTool {
                 return Ok(ToolOutput::err("new_string must differ from old_string"));
             }
 
-            let target = match ctx.workspace.resolve_existing(&args.path) {
-                Ok(p) => p,
-                Err(err) => return Ok(ToolOutput::err(err.to_string())),
-            };
-            let rel = ctx.workspace.display_relative(&target);
+            let workspace = ctx.workspace.clone();
+            tokio::task::spawn_blocking(move || {
+                let target = match workspace.resolve_existing(&args.path) {
+                    Ok(p) => p,
+                    Err(err) => return Ok(ToolOutput::err(err.to_string())),
+                };
+                let rel = workspace.display_relative(&target);
 
-            let original = match fs::read_to_string(&target) {
-                Ok(text) => text,
-                Err(err) => return Ok(ToolOutput::err(format!("failed to read `{rel}`: {err}"))),
-            };
+                let meta = match fs::symlink_metadata(&target) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Ok(ToolOutput::err(format!("failed to inspect `{rel}`: {err}")));
+                    }
+                };
+                if meta.is_dir() {
+                    return Ok(ToolOutput::err(format!(
+                        "`{rel}` is a directory, not a file"
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    return Ok(ToolOutput::err(format!("`{rel}` is not a regular file")));
+                }
+                if meta.len() > MAX_EDIT_FILE_BYTES {
+                    return Ok(ToolOutput::err(format!(
+                        "`{rel}` exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
+                    )));
+                }
 
-            let count = original.matches(&args.old_string).count();
-            if count == 0 {
-                return Ok(ToolOutput::err(format!("old_string not found in `{rel}`")));
-            }
-            if count > 1 && !args.replace_all {
-                return Ok(ToolOutput::err(format!(
-                    "old_string matched {count} times in `{rel}`; provide more surrounding context or set replace_all=true"
-                )));
-            }
+                let file = match fs::File::open(&target) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return Ok(ToolOutput::err(format!("failed to read `{rel}`: {err}")));
+                    }
+                };
+                let mut raw_bytes = Vec::new();
+                if let Err(err) = file
+                    .take(MAX_EDIT_FILE_BYTES.saturating_add(1))
+                    .read_to_end(&mut raw_bytes)
+                {
+                    return Ok(ToolOutput::err(format!("failed to read `{rel}`: {err}")));
+                }
+                if raw_bytes.len() as u64 > MAX_EDIT_FILE_BYTES {
+                    return Ok(ToolOutput::err(format!(
+                        "`{rel}` exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
+                    )));
+                }
+                let original = match String::from_utf8(raw_bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        return Ok(ToolOutput::err(format!(
+                            "`{rel}` is not valid UTF-8 text"
+                        )));
+                    }
+                };
 
-            let updated = if args.replace_all {
-                original.replace(&args.old_string, &args.new_string)
-            } else {
-                original.replacen(&args.old_string, &args.new_string, 1)
-            };
+                let count = original.matches(&args.old_string).count();
+                if count == 0 {
+                    return Ok(ToolOutput::err(format!("old_string not found in `{rel}`")));
+                }
+                if count > 1 && !args.replace_all {
+                    return Ok(ToolOutput::err(format!(
+                        "old_string matched {count} times in `{rel}`; provide more surrounding context or set replace_all=true"
+                    )));
+                }
 
-            if let Err(err) = fs::write(&target, &updated) {
-                return Ok(ToolOutput::err(format!("failed to write `{rel}`: {err}")));
-            }
+                let updated = if args.replace_all {
+                    original.replace(&args.old_string, &args.new_string)
+                } else {
+                    original.replacen(&args.old_string, &args.new_string, 1)
+                };
 
-            let diff = TextDiff::from_lines(&original, &updated)
-                .unified_diff()
-                .context_radius(3)
-                .header(&format!("a/{rel}"), &format!("b/{rel}"))
-                .to_string();
+                if let Err(err) = fs::write(&target, &updated) {
+                    return Ok(ToolOutput::err(format!("failed to write `{rel}`: {err}")));
+                }
 
-            Ok(ToolOutput::ok(truncate_diff(diff, MAX_DIFF_BYTES)))
+                let diff = TextDiff::from_lines(&original, &updated)
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{rel}"), &format!("b/{rel}"))
+                    .to_string();
+
+                Ok(ToolOutput::ok(truncate_diff(diff, MAX_DIFF_BYTES)))
+            })
+            .await
+            .map_err(|err| OopsError::Internal(format!("edit task failed: {err}")))?
         })
     }
 }
@@ -218,6 +267,30 @@ mod tests {
         assert!(!out.is_error);
         assert!(out.content.contains("truncated: diff exceeded"));
         assert!(out.content.len() <= MAX_DIFF_BYTES + 128);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_fifo_without_blocking() {
+        let (dir, ctx) = make_ctx("fifo");
+        let fifo = dir.join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let out = EditTool
+            .execute(
+                r#"{"path":"pipe.fifo","old_string":"a","new_string":"b"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("not a regular file"));
 
         let _ = fs::remove_dir_all(&dir);
     }
