@@ -264,10 +264,20 @@ fn grep_file(
         if !regex.is_match(line) {
             continue;
         }
+        if *match_count >= MAX_GREP_MATCHES {
+            return true;
+        }
         let row = format!("{rel}:{}: {line}\n", idx + 1);
-        if *match_count >= MAX_GREP_MATCHES
-            || (!out.is_empty() && out.len() + row.len() > MAX_GREP_BYTES)
-        {
+        if out.is_empty() && row.len() > MAX_GREP_BYTES {
+            let cut = row.floor_char_boundary(MAX_GREP_BYTES);
+            out.push_str(&row[..cut]);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            *match_count += 1;
+            return true;
+        }
+        if !out.is_empty() && out.len() + row.len() > MAX_GREP_BYTES {
             return true;
         }
         out.push_str(&row);
@@ -438,6 +448,23 @@ mod tests {
             .unwrap();
         assert!(!ignored.is_error);
         assert_eq!(ignored.content, "src/a.rs:1: fn alpha() {}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_truncates_oversized_first_utf8_line() {
+        let (dir, ctx) = make_ctx("grep-huge-line");
+        let huge = format!("needle {}", "中".repeat(20_000));
+        fs::write(dir.join("minified.txt"), huge).unwrap();
+
+        let out = GrepTool
+            .execute(r#"{"pattern":"needle","path":"minified.txt"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert!(out.content.contains("truncated"));
+        assert!(out.content.len() <= MAX_GREP_BYTES + 128);
 
         let _ = fs::remove_dir_all(&dir);
     }

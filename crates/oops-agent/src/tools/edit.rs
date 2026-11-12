@@ -7,6 +7,8 @@ use similar::TextDiff;
 use crate::llm::BoxFuture;
 use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
 
+const MAX_DIFF_BYTES: usize = 32 * 1024;
+
 pub struct EditTool;
 
 #[derive(Deserialize)]
@@ -83,9 +85,25 @@ impl Tool for EditTool {
                 .header(&format!("a/{rel}"), &format!("b/{rel}"))
                 .to_string();
 
-            Ok(ToolOutput::ok(diff))
+            Ok(ToolOutput::ok(truncate_diff(diff, MAX_DIFF_BYTES)))
         })
     }
+}
+
+fn truncate_diff(diff: String, max_bytes: usize) -> String {
+    if diff.len() <= max_bytes {
+        return diff;
+    }
+    let total = diff.len();
+    let cut = diff.floor_char_boundary(max_bytes);
+    let mut out = diff[..cut].to_owned();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "[truncated: diff exceeded {max_bytes} bytes (total {total} bytes)]"
+    ));
+    out
 }
 
 #[cfg(test)]
@@ -179,6 +197,27 @@ mod tests {
             fs::read_to_string(dir.join("a.txt")).unwrap(),
             "baz\nbar\nbaz\n"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn truncates_large_utf8_diff_safely() {
+        let (dir, ctx) = make_ctx("huge-diff");
+        let original = "旧行".repeat(12_000);
+        let replacement = "新行".repeat(12_000);
+        fs::write(dir.join("big.txt"), &original).unwrap();
+
+        let input = serde_json::json!({
+            "path": "big.txt",
+            "old_string": original,
+            "new_string": replacement,
+        })
+        .to_string();
+        let out = EditTool.execute(&input, &ctx).await.unwrap();
+        assert!(!out.is_error);
+        assert!(out.content.contains("truncated: diff exceeded"));
+        assert!(out.content.len() <= MAX_DIFF_BYTES + 128);
 
         let _ = fs::remove_dir_all(&dir);
     }
