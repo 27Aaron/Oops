@@ -7,6 +7,7 @@ use oops_proto::{OopsError, ToolSpec};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::llm::BoxFuture;
 use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
@@ -15,6 +16,10 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 const DRAIN_CHUNK_BYTES: usize = 8 * 1024;
+const DRAIN_GRACE_AFTER_EXIT: Duration = Duration::from_millis(250);
+const DRAIN_GRACE_AFTER_KILL: Duration = Duration::from_millis(200);
+const DRAIN_ABORT_GRACE: Duration = Duration::from_millis(50);
+const KILL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct BashTool;
 
@@ -88,7 +93,8 @@ async fn run_command(
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     // 清理父进程敏感凭据变量，防止通过子进程输出泄露到事件或会话日志。
     scrub_sensitive_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
@@ -97,14 +103,22 @@ async fn run_command(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    let started = tokio::time::Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => return Ok(ToolOutput::err(format!("failed to spawn bash: {err}"))),
     };
     let child_pid = child.id();
 
-    let stdout_task = child.stdout.take().map(spawn_drain);
-    let stderr_task = child.stderr.take().map(spawn_drain);
+    let drain_stop = CancellationToken::new();
+    let mut stdout_task = child
+        .stdout
+        .take()
+        .map(|r| spawn_drain(r, drain_stop.clone()));
+    let mut stderr_task = child
+        .stderr
+        .take()
+        .map(|r| spawn_drain(r, drain_stop.clone()));
 
     enum WaitOutcome {
         Exited(std::io::Result<std::process::ExitStatus>),
@@ -121,11 +135,21 @@ async fn run_command(
     match outcome {
         WaitOutcome::Cancelled => {
             kill_process_group(child_pid, &mut child).await;
+            abort_if_some(&mut stdout_task);
+            abort_if_some(&mut stderr_task);
             Err(OopsError::Cancelled)
         }
         WaitOutcome::TimedOut => {
             kill_process_group(child_pid, &mut child).await;
-            let body = collect_output(stdout_task, stderr_task).await;
+            let body = collect_output_bounded(
+                stdout_task,
+                stderr_task,
+                drain_stop,
+                child_pid,
+                DRAIN_GRACE_AFTER_KILL,
+                &ctx.cancel,
+            )
+            .await?;
             let msg = if body.is_empty() {
                 format!("command timed out after {}s", timeout.as_secs())
             } else {
@@ -137,10 +161,23 @@ async fn run_command(
             let status = match status_res {
                 Ok(s) => s,
                 Err(err) => {
+                    abort_if_some(&mut stdout_task);
+                    abort_if_some(&mut stderr_task);
                     return Ok(ToolOutput::err(format!("failed waiting on command: {err}")));
                 }
             };
-            let truncated = collect_output(stdout_task, stderr_task).await;
+            let grace = timeout
+                .saturating_sub(started.elapsed())
+                .min(DRAIN_GRACE_AFTER_EXIT);
+            let truncated = collect_output_bounded(
+                stdout_task,
+                stderr_task,
+                drain_stop,
+                child_pid,
+                grace,
+                &ctx.cancel,
+            )
+            .await?;
             if status.success() {
                 Ok(ToolOutput::ok(truncated))
             } else {
@@ -330,37 +367,107 @@ fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
 
 fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
+    stop: CancellationToken,
 ) -> tokio::task::JoinHandle<BoundedHeadTail> {
     tokio::spawn(async move {
         let mut buf = BoundedHeadTail::new(MAX_OUTPUT_BYTES);
         let mut chunk = [0u8; DRAIN_CHUNK_BYTES];
         loop {
-            match reader.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.push(&chunk[..n]),
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                res = reader.read(&mut chunk) => match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.push(&chunk[..n]),
+                },
             }
         }
         buf
     })
 }
 
-async fn collect_output(
-    stdout_task: Option<tokio::task::JoinHandle<BoundedHeadTail>>,
-    stderr_task: Option<tokio::task::JoinHandle<BoundedHeadTail>>,
-) -> String {
-    let stdout = match stdout_task {
-        Some(h) => h
+async fn await_join_opt(
+    slot: &mut Option<tokio::task::JoinHandle<BoundedHeadTail>>,
+) -> BoundedHeadTail {
+    match slot.as_mut() {
+        Some(handle) => handle
             .await
             .unwrap_or_else(|_| BoundedHeadTail::new(MAX_OUTPUT_BYTES)),
-        None => BoundedHeadTail::new(MAX_OUTPUT_BYTES),
-    };
-    let stderr = match stderr_task {
-        Some(h) => h
-            .await
-            .unwrap_or_else(|_| BoundedHeadTail::new(MAX_OUTPUT_BYTES)),
-        None => BoundedHeadTail::new(MAX_OUTPUT_BYTES),
-    };
-    combine_streams(stdout, stderr, MAX_OUTPUT_BYTES)
+        None => std::future::pending().await,
+    }
+}
+
+fn abort_if_some(slot: &mut Option<tokio::task::JoinHandle<BoundedHeadTail>>) {
+    if let Some(handle) = slot.take() {
+        handle.abort();
+    }
+}
+
+async fn finish_or_abort(
+    slot: &mut Option<tokio::task::JoinHandle<BoundedHeadTail>>,
+) -> Option<BoundedHeadTail> {
+    let mut handle = slot.take()?;
+    match tokio::time::timeout(DRAIN_ABORT_GRACE, &mut handle).await {
+        Ok(Ok(buf)) => Some(buf),
+        _ => {
+            handle.abort();
+            None
+        }
+    }
+}
+
+async fn collect_output_bounded(
+    mut stdout_task: Option<tokio::task::JoinHandle<BoundedHeadTail>>,
+    mut stderr_task: Option<tokio::task::JoinHandle<BoundedHeadTail>>,
+    drain_stop: CancellationToken,
+    child_pid: Option<u32>,
+    grace: Duration,
+    cancel: &CancellationToken,
+) -> Result<String, OopsError> {
+    let mut stdout_res: Option<BoundedHeadTail> = None;
+    let mut stderr_res: Option<BoundedHeadTail> = None;
+    let deadline = tokio::time::sleep(grace);
+    tokio::pin!(deadline);
+
+    while stdout_task.is_some() || stderr_task.is_some() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if let Some(pid) = child_pid {
+                    kill_process_group_by_pid(pid).await;
+                }
+                abort_if_some(&mut stdout_task);
+                abort_if_some(&mut stderr_task);
+                return Err(OopsError::Cancelled);
+            }
+            buf = await_join_opt(&mut stdout_task), if stdout_task.is_some() => {
+                stdout_task = None;
+                stdout_res = Some(buf);
+            }
+            buf = await_join_opt(&mut stderr_task), if stderr_task.is_some() => {
+                stderr_task = None;
+                stderr_res = Some(buf);
+            }
+            _ = &mut deadline => {
+                // 宽限期满仍未 EOF（如后台子进程继承管道）：清理进程组，通知并终止 drain 任务。
+                if let Some(pid) = child_pid {
+                    kill_process_group_by_pid(pid).await;
+                }
+                drain_stop.cancel();
+                if let Some(buf) = finish_or_abort(&mut stdout_task).await {
+                    stdout_res = Some(buf);
+                }
+                if let Some(buf) = finish_or_abort(&mut stderr_task).await {
+                    stderr_res = Some(buf);
+                }
+                break;
+            }
+        }
+    }
+
+    let stdout = stdout_res.unwrap_or_else(|| BoundedHeadTail::new(MAX_OUTPUT_BYTES));
+    let stderr = stderr_res.unwrap_or_else(|| BoundedHeadTail::new(MAX_OUTPUT_BYTES));
+    Ok(combine_streams(stdout, stderr, MAX_OUTPUT_BYTES))
 }
 
 fn combine_streams(stdout: BoundedHeadTail, stderr: BoundedHeadTail, max_bytes: usize) -> String {
@@ -407,19 +514,39 @@ fn combine_streams(stdout: BoundedHeadTail, stderr: BoundedHeadTail, max_bytes: 
     }
 }
 
-async fn kill_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
+async fn kill_process_group_by_pid(pid: u32) {
     #[cfg(unix)]
+    {
+        let pgid = format!("-{pid}");
+        let attempts: &[(&str, &[&str])] = &[
+            ("kill", &["-KILL", "--", &pgid]),
+            ("kill", &["-9", &pgid]),
+            ("/bin/kill", &["-9", &pgid]),
+        ];
+        for (bin, args) in attempts {
+            let mut cmd = Command::new(bin);
+            cmd.args(*args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if let Ok(Ok(status)) = tokio::time::timeout(KILL_CMD_TIMEOUT, cmd.status()).await
+                && status.success()
+            {
+                break;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+async fn kill_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
     if let Some(pid) = pid {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        kill_process_group_by_pid(pid).await;
     }
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(KILL_CMD_TIMEOUT, child.wait()).await;
 }
 
 fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
@@ -665,6 +792,60 @@ mod tests {
         assert!(!out.is_error);
         assert!(out.content.contains("omitted"));
         assert!(out.content.len() <= MAX_OUTPUT_BYTES + 128);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_child_inheriting_pipes_does_not_hang() {
+        let (dir, ctx) = make_ctx("bg-pipe");
+        let pid_file = dir.join("bg.pid");
+        let cmd = format!("echo ready; sleep 30 & echo $! > {}", pid_file.display());
+        let input = serde_json::json!({ "command": cmd, "timeout_secs": 10 }).to_string();
+
+        let started = tokio::time::Instant::now();
+        let out = BashTool.execute(&input, &ctx).await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(!out.is_error, "unexpected error: {}", out.content);
+        assert!(out.content.contains("ready"));
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "background pipe holder hung for {elapsed:?}"
+        );
+
+        if let Ok(pid_str) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_str.trim().parse::<u32>()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            assert!(!alive, "background child {pid} should be cleaned up");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_exit_drain_grace_returns_cancelled() {
+        let (dir, ctx) = make_ctx("cancel-drain");
+        let trigger = ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+
+        let started = tokio::time::Instant::now();
+        let err = BashTool
+            .execute(r#"{"command":"sleep 30 &","timeout_secs":10}"#, &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
