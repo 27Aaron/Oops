@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -87,6 +88,9 @@ async fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // 清理父进程敏感凭据变量，防止通过子进程输出泄露到事件或会话日志。
+    scrub_sensitive_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+
     // 独立进程组，便于超时或取消时一次清理整个子进程树。
     #[cfg(unix)]
     cmd.process_group(0);
@@ -153,6 +157,35 @@ async fn run_command(
             }
         }
     }
+}
+
+fn scrub_sensitive_env(cmd: &mut Command, keys: impl IntoIterator<Item = OsString>) {
+    for key in keys {
+        if key.to_str().is_some_and(is_sensitive_env_key) {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+fn is_sensitive_env_key(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "API_KEY"
+        || upper == "SECRET"
+        || upper == "TOKEN"
+        || upper == "PASSWORD"
+        || upper == "PASSWD"
+        || upper.ends_with("_API_KEY")
+        || upper.contains("_API_KEY_")
+        || upper.ends_with("_APIKEY")
+        || upper.contains("SECRET")
+        || upper.ends_with("_TOKEN")
+        || upper.contains("_TOKEN_")
+        || upper.ends_with("_PASSWORD")
+        || upper.contains("_PASSWORD_")
+        || upper.ends_with("_PASSWD")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("PRIVATE_KEY")
+        || upper.ends_with("_AUTH_KEY")
 }
 
 fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
@@ -341,6 +374,83 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, OopsError::Cancelled));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identifies_sensitive_env_keys() {
+        for key in [
+            "OOPS_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "DB_PASSWORD",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "SSH_PRIVATE_KEY",
+            "api_key",
+        ] {
+            assert!(is_sensitive_env_key(key), "expected sensitive: {key}");
+        }
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "CARGO_HOME",
+            "RUSTFLAGS",
+            "TERM",
+            "XDG_CONFIG_HOME",
+        ] {
+            assert!(!is_sensitive_env_key(key), "expected safe: {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scrub_sensitive_env_removes_credentials_from_child() {
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c").arg(
+            r#"printf "%s|%s|%s|%s|%s|%s" "$OOPS_API_KEY" "$AWS_SECRET_ACCESS_KEY" "$GITHUB_TOKEN" "$DB_PASSWORD" "$MY_CREDENTIALS" "$OOPS_SAFE_VAR""#,
+        );
+        cmd.env("OOPS_API_KEY", "sk-secret")
+            .env("AWS_SECRET_ACCESS_KEY", "aws-secret")
+            .env("GITHUB_TOKEN", "ghp-secret")
+            .env("DB_PASSWORD", "pw-secret")
+            .env("MY_CREDENTIALS", "cred-secret")
+            .env("OOPS_SAFE_VAR", "visible");
+
+        scrub_sensitive_env(
+            &mut cmd,
+            [
+                "OOPS_API_KEY",
+                "AWS_SECRET_ACCESS_KEY",
+                "GITHUB_TOKEN",
+                "DB_PASSWORD",
+                "MY_CREDENTIALS",
+                "OOPS_SAFE_VAR",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        );
+
+        let output = cmd.output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "|||||visible");
+    }
+
+    #[tokio::test]
+    async fn bash_tool_does_not_leak_parent_sensitive_env() {
+        let (dir, ctx) = make_ctx("env-scrub");
+        let out = BashTool
+            .execute(r#"{"command":"env | cut -d= -f1"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        for key in out.content.lines() {
+            assert!(
+                !is_sensitive_env_key(key),
+                "sensitive env leaked into bash child: {key}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
