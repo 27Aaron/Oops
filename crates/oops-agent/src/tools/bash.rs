@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
+const DRAIN_CHUNK_BYTES: usize = 8 * 1024;
 
 pub struct BashTool;
 
@@ -123,8 +125,7 @@ async fn run_command(
         }
         WaitOutcome::TimedOut => {
             kill_process_group(child_pid, &mut child).await;
-            let combined = collect_output(stdout_task, stderr_task).await;
-            let body = truncate_head_tail(&combined, MAX_OUTPUT_BYTES);
+            let body = collect_output(stdout_task, stderr_task).await;
             let msg = if body.is_empty() {
                 format!("command timed out after {}s", timeout.as_secs())
             } else {
@@ -139,8 +140,7 @@ async fn run_command(
                     return Ok(ToolOutput::err(format!("failed waiting on command: {err}")));
                 }
             };
-            let combined = collect_output(stdout_task, stderr_task).await;
-            let truncated = truncate_head_tail(&combined, MAX_OUTPUT_BYTES);
+            let truncated = collect_output(stdout_task, stderr_task).await;
             if status.success() {
                 Ok(ToolOutput::ok(truncated))
             } else {
@@ -188,35 +188,216 @@ fn is_sensitive_env_key(name: &str) -> bool {
         || upper.ends_with("_AUTH_KEY")
 }
 
+/// 有界头尾流式缓冲，流式消费任意大输出时内存占用恒定为 O(max_bytes)。
+#[derive(Default)]
+struct BoundedHeadTail {
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted_bytes: usize,
+}
+
+impl BoundedHeadTail {
+    fn new(max_bytes: usize) -> Self {
+        let head_cap = max_bytes / 2;
+        let tail_cap = max_bytes.saturating_sub(head_cap);
+        Self {
+            head_cap,
+            tail_cap,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            omitted_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let head_rem = self.head_cap.saturating_sub(self.head.len());
+        let to_head = chunk.len().min(head_rem);
+        self.head.extend_from_slice(&chunk[..to_head]);
+        let rest = &chunk[to_head..];
+        if rest.is_empty() {
+            return;
+        }
+
+        if self.tail_cap == 0 {
+            self.omitted_bytes = self.omitted_bytes.saturating_add(rest.len());
+            return;
+        }
+
+        if rest.len() >= self.tail_cap {
+            let dropped = self.tail.len().saturating_add(rest.len() - self.tail_cap);
+            self.omitted_bytes = self.omitted_bytes.saturating_add(dropped);
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - self.tail_cap..]);
+        } else {
+            let overflow = self
+                .tail
+                .len()
+                .saturating_add(rest.len())
+                .saturating_sub(self.tail_cap);
+            if overflow > 0 {
+                self.tail.drain(..overflow);
+                self.omitted_bytes = self.omitted_bytes.saturating_add(overflow);
+            }
+            self.tail.extend(rest);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.is_empty() && self.tail.is_empty()
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+
+    fn into_string_with_limit(self, max_bytes: usize) -> String {
+        if self.omitted_bytes == 0 {
+            let mut combined = self.head;
+            combined.extend(self.tail);
+            let text = String::from_utf8_lossy(&combined);
+            return truncate_head_tail(&text, max_bytes);
+        }
+
+        let head_limit = (max_bytes / 2).min(self.head.len());
+        let tail_limit = max_bytes.saturating_sub(head_limit).min(self.tail.len());
+
+        let mut omitted = self.omitted_bytes;
+        let head_slice = &self.head[..head_limit];
+        omitted = omitted.saturating_add(self.head.len() - head_limit);
+        let head_valid = trim_trailing_incomplete_utf8(head_slice);
+        omitted = omitted.saturating_add(head_slice.len() - head_valid.len());
+
+        let tail_vec: Vec<u8> = self.tail.into();
+        let tail_drop = tail_vec.len().saturating_sub(tail_limit);
+        omitted = omitted.saturating_add(tail_drop);
+        let tail_slice = &tail_vec[tail_drop..];
+        let tail_valid = trim_leading_utf8_continuations(tail_slice);
+        omitted = omitted.saturating_add(tail_slice.len() - tail_valid.len());
+
+        format!(
+            "{}\n[... omitted {omitted} bytes ...]\n{}",
+            String::from_utf8_lossy(head_valid),
+            String::from_utf8_lossy(tail_valid),
+        )
+    }
+}
+
+fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
+    if bytes.is_empty() {
+        return bytes;
+    }
+    let last = bytes[bytes.len() - 1];
+    if last < 0x80 {
+        return bytes;
+    }
+    let max_back = bytes.len().min(4);
+    for back in 1..=max_back {
+        let idx = bytes.len() - back;
+        let b = bytes[idx];
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        let expected = if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            return bytes;
+        };
+        return if back < expected {
+            &bytes[..idx]
+        } else {
+            bytes
+        };
+    }
+    bytes
+}
+
+fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut skip = 0usize;
+    while skip < bytes.len().min(3) && (bytes[skip] & 0xC0) == 0x80 {
+        skip += 1;
+    }
+    &bytes[skip..]
+}
+
 fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
-) -> tokio::task::JoinHandle<Vec<u8>> {
+) -> tokio::task::JoinHandle<BoundedHeadTail> {
     tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = reader.read_to_end(&mut buf).await;
+        let mut buf = BoundedHeadTail::new(MAX_OUTPUT_BYTES);
+        let mut chunk = [0u8; DRAIN_CHUNK_BYTES];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.push(&chunk[..n]),
+            }
+        }
         buf
     })
 }
 
 async fn collect_output(
-    stdout_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
-    stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    stdout_task: Option<tokio::task::JoinHandle<BoundedHeadTail>>,
+    stderr_task: Option<tokio::task::JoinHandle<BoundedHeadTail>>,
 ) -> String {
     let stdout = match stdout_task {
-        Some(h) => h.await.unwrap_or_default(),
-        None => Vec::new(),
+        Some(h) => h
+            .await
+            .unwrap_or_else(|_| BoundedHeadTail::new(MAX_OUTPUT_BYTES)),
+        None => BoundedHeadTail::new(MAX_OUTPUT_BYTES),
     };
     let stderr = match stderr_task {
-        Some(h) => h.await.unwrap_or_default(),
-        None => Vec::new(),
+        Some(h) => h
+            .await
+            .unwrap_or_else(|_| BoundedHeadTail::new(MAX_OUTPUT_BYTES)),
+        None => BoundedHeadTail::new(MAX_OUTPUT_BYTES),
     };
-    let out_str = String::from_utf8_lossy(&stdout);
-    let err_str = String::from_utf8_lossy(&stderr);
-    match (out_str.is_empty(), err_str.is_empty()) {
+    combine_streams(stdout, stderr, MAX_OUTPUT_BYTES)
+}
+
+fn combine_streams(stdout: BoundedHeadTail, stderr: BoundedHeadTail, max_bytes: usize) -> String {
+    match (stdout.is_empty(), stderr.is_empty()) {
         (true, true) => String::new(),
-        (false, true) => out_str.into_owned(),
-        (true, false) => err_str.into_owned(),
+        (false, true) => stdout.into_string_with_limit(max_bytes),
+        (true, false) => stderr.into_string_with_limit(max_bytes),
         (false, false) => {
+            if stdout.omitted_bytes == 0 && stderr.omitted_bytes == 0 {
+                let mut out_bytes = stdout.head;
+                out_bytes.extend(stdout.tail);
+                let mut err_bytes = stderr.head;
+                err_bytes.extend(stderr.tail);
+                let out_str = String::from_utf8_lossy(&out_bytes);
+                let err_str = String::from_utf8_lossy(&err_bytes);
+                let combined = if out_str.ends_with('\n') {
+                    format!("{out_str}{err_str}")
+                } else {
+                    format!("{out_str}\n{err_str}")
+                };
+                return truncate_head_tail(&combined, max_bytes);
+            }
+
+            let half = max_bytes / 2;
+            let (out_budget, err_budget) =
+                if stdout.omitted_bytes == 0 && stdout.stored_bytes() < half {
+                    let b = stdout.stored_bytes();
+                    (b, max_bytes.saturating_sub(b))
+                } else if stderr.omitted_bytes == 0 && stderr.stored_bytes() < half {
+                    let b = stderr.stored_bytes();
+                    (max_bytes.saturating_sub(b), b)
+                } else {
+                    (half, max_bytes.saturating_sub(half))
+                };
+
+            let out_str = stdout.into_string_with_limit(out_budget);
+            let err_str = stderr.into_string_with_limit(err_budget);
             if out_str.ends_with('\n') {
                 format!("{out_str}{err_str}")
             } else {
@@ -451,6 +632,39 @@ mod tests {
                 "sensitive env leaked into bash child: {key}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_head_tail_caps_memory_and_preserves_utf8() {
+        let mut buf = BoundedHeadTail::new(MAX_OUTPUT_BYTES);
+        let chunk = "中".repeat(4096); // 12 KiB per chunk
+        for _ in 0..100 {
+            buf.push(chunk.as_bytes());
+            assert!(buf.stored_bytes() <= MAX_OUTPUT_BYTES);
+        }
+        assert!(buf.omitted_bytes > 0);
+        let rendered = buf.into_string_with_limit(MAX_OUTPUT_BYTES);
+        assert!(rendered.contains("omitted"));
+        assert!(rendered.starts_with('中'));
+        assert!(rendered.ends_with('中'));
+        assert!(!rendered.contains('\u{FFFD}'));
+        assert!(rendered.len() <= MAX_OUTPUT_BYTES + 128);
+    }
+
+    #[tokio::test]
+    async fn streams_large_command_output_without_unbounded_buffering() {
+        let (dir, ctx) = make_ctx("stream-bound");
+        let out = BashTool
+            .execute(
+                r#"{"command":"head -c 524288 /dev/zero | tr '\\0' 'a'"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert!(out.content.contains("omitted"));
+        assert!(out.content.len() <= MAX_OUTPUT_BYTES + 128);
         let _ = fs::remove_dir_all(&dir);
     }
 }
