@@ -15,6 +15,7 @@ const BINARY_PROBE_BYTES: usize = 8192;
 pub struct ReadTool;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadArgs {
     path: String,
     #[serde(default)]

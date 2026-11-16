@@ -186,3 +186,48 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn all_default_tools_reject_unknown_argument_fields() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oops-tools-args-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolContext {
+            workspace: WorkspaceRoot::new(&dir).unwrap(),
+            cancel: CancellationToken::new(),
+        };
+
+        let cases: &[(&str, &str)] = &[
+            ("read", r#"{"path":"a.txt","unexpected":1}"#),
+            ("write", r#"{"path":"a.txt","content":"hi","unexpected":1}"#),
+            (
+                "edit",
+                r#"{"path":"a.txt","old_string":"a","new_string":"b","unexpected":1}"#,
+            ),
+            ("glob", r#"{"pattern":"*.rs","unexpected":1}"#),
+            ("grep", r#"{"pattern":"foo","unexpected":1}"#),
+            ("bash", r#"{"command":"echo hi","unexpected":1}"#),
+        ];
+
+        let registry = default_tools();
+        for (name, json) in cases {
+            let tool = registry.get(name).expect("default tool missing");
+            let out = tool.execute(json, &ctx).await.unwrap();
+            assert!(out.is_error, "{name} should reject unknown field");
+            assert!(
+                out.content.contains("unknown field"),
+                "{name} unexpected error: {}",
+                out.content
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

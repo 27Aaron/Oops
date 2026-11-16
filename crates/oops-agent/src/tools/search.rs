@@ -23,6 +23,7 @@ pub struct GlobTool;
 pub struct GrepTool;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GlobArgs {
     pattern: String,
     #[serde(default)]
@@ -30,6 +31,7 @@ struct GlobArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GrepArgs {
     pattern: String,
     #[serde(default)]

@@ -14,6 +14,7 @@ const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 pub struct EditTool;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EditArgs {
     path: String,
     old_string: String,

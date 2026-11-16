@@ -9,6 +9,7 @@ use crate::tools::{Tool, ToolContext, ToolOutput, atomic_write_file, parse_args}
 pub struct WriteTool;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WriteArgs {
     path: String,
     content: String,

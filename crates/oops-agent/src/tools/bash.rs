@@ -24,6 +24,7 @@ const KILL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct BashTool;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BashArgs {
     command: String,
     #[serde(default)]
