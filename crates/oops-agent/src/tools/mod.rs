@@ -4,6 +4,7 @@ mod read;
 mod search;
 mod write;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -54,6 +55,10 @@ impl ToolOutput {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         input_json: &'a str,
@@ -69,7 +74,15 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
-        Self { tools }
+        let mut seen = HashSet::with_capacity(tools.len());
+        let mut unique = Vec::with_capacity(tools.len());
+        for tool in tools {
+            let name = tool.spec().name;
+            if seen.insert(name) {
+                unique.push(tool);
+            }
+        }
+        Self { tools: unique }
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -78,6 +91,10 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
         self.tools.iter().find(|t| t.spec().name == name)
+    }
+
+    pub fn is_read_only(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|t| t.is_read_only())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -229,5 +246,37 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_deduplicates_duplicate_tool_names_preserving_order() {
+        let registry = ToolRegistry::new(vec![
+            Arc::new(ReadTool),
+            Arc::new(WriteTool),
+            Arc::new(ReadTool),
+            Arc::new(GlobTool),
+            Arc::new(WriteTool),
+        ]);
+        let names: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["read", "write", "glob"]);
+    }
+
+    #[test]
+    fn read_only_trait_matches_default_tools_and_helper() {
+        let registry = default_tools();
+        for spec in registry.specs() {
+            assert_eq!(
+                registry.is_read_only(&spec.name),
+                is_read_only_tool(&spec.name),
+                "mismatch for tool {}",
+                spec.name
+            );
+        }
+        assert!(registry.is_read_only("read"));
+        assert!(registry.is_read_only("glob"));
+        assert!(registry.is_read_only("grep"));
+        assert!(!registry.is_read_only("write"));
+        assert!(!registry.is_read_only("edit"));
+        assert!(!registry.is_read_only("bash"));
     }
 }

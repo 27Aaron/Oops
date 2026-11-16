@@ -53,6 +53,10 @@ impl Tool for GlobTool {
         }
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn execute<'a>(
         &'a self,
         input_json: &'a str,
@@ -130,6 +134,10 @@ impl Tool for GrepTool {
             input_schema_json: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for."},"path":{"type":"string","description":"Optional file or subdirectory inside the workspace."},"glob":{"type":"string","description":"Optional glob filter for file names/paths (e.g. '*.rs')."},"case_insensitive":{"type":"boolean","description":"Case-insensitive search when true."}},"required":["pattern"],"additionalProperties":false}"#
                 .into(),
         }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
     }
 
     fn execute<'a>(

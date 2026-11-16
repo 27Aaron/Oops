@@ -35,6 +35,10 @@ impl Tool for ReadTool {
         }
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn execute<'a>(
         &'a self,
         input_json: &'a str,
