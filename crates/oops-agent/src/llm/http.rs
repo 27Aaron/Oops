@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use oops_proto::{Event, OopsError, SecretString};
 use reqwest::StatusCode;
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -327,6 +328,115 @@ pub(crate) fn classify_send_error(err: &reqwest::Error, api_key: &SecretString) 
     }
 }
 
+pub(crate) fn classify_error_code(
+    code: Option<&str>,
+    kind: Option<&str>,
+    message: &str,
+) -> OopsError {
+    let tag = code.or(kind).unwrap_or("");
+    let tag_lower = tag.to_ascii_lowercase();
+    let detail = if tag.is_empty() {
+        message.to_owned()
+    } else if message.is_empty() {
+        tag.to_owned()
+    } else {
+        format!("{tag}: {message}")
+    };
+    match tag_lower.as_str() {
+        "authentication_error"
+        | "permission_error"
+        | "invalid_api_key"
+        | "unauthorized"
+        | "forbidden" => OopsError::Auth(detail),
+        "rate_limit_error"
+        | "rate_limit_exceeded"
+        | "overloaded_error"
+        | "insufficient_quota"
+        | "too_many_requests" => OopsError::RateLimited(detail),
+        "server_error" | "internal_error" | "api_error" | "timeout" | "service_unavailable" => {
+            OopsError::Network(detail)
+        }
+        _ => OopsError::Protocol(detail),
+    }
+}
+
+pub(crate) async fn validate_sse_response(
+    response: reqwest::Response,
+    cancel: &CancellationToken,
+    api_key: &SecretString,
+) -> Result<reqwest::Response, AttemptError> {
+    let raw_ct = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let media_type = raw_ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type == "text/event-stream" {
+        return Ok(response);
+    }
+
+    let ct_display = if raw_ct.is_empty() {
+        "<missing>".to_owned()
+    } else {
+        raw_ct.to_owned()
+    };
+    let body = read_error_body(response, cancel, api_key, MAX_ERROR_BODY_BYTES)
+        .await
+        .map_err(AttemptError::fatal)?;
+
+    if let Some(err) = parse_json_error_body(&body, api_key) {
+        return Err(AttemptError::fatal(err));
+    }
+
+    let detail = if body.is_empty() {
+        format!("unexpected Content-Type `{ct_display}` (expected text/event-stream)")
+    } else {
+        format!("unexpected Content-Type `{ct_display}` (expected text/event-stream): {body}")
+    };
+    Err(AttemptError::fatal(OopsError::Protocol(detail)))
+}
+
+fn parse_json_error_body(body: &str, api_key: &SecretString) -> Option<OopsError> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    let err_val = val.get("error")?;
+    match err_val {
+        Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str);
+            let code = map.get("code").and_then(Value::as_str);
+            let raw_msg = map.get("message").and_then(Value::as_str).unwrap_or(body);
+            let safe_msg = truncate_utf8(&redact_secret(raw_msg, api_key), MAX_ERROR_BODY_BYTES);
+            Some(classify_error_code(code, kind, &safe_msg))
+        }
+        Value::String(msg) => {
+            let safe_msg = truncate_utf8(&redact_secret(msg, api_key), MAX_ERROR_BODY_BYTES);
+            Some(OopsError::Protocol(safe_msg))
+        }
+        _ => None,
+    }
+}
+
+/// 校验工具入参必须是合法 JSON Object，避免截断或 `null` 污染会话历史。
+pub(crate) fn validate_tool_input_json(raw: &str) -> Result<String, OopsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("{}".to_owned());
+    }
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|err| OopsError::Protocol(format!("invalid tool_use input JSON: {err}")))?;
+    if !val.is_object() {
+        return Err(OopsError::Protocol(
+            "tool_use input JSON must be a JSON object".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 pub(crate) fn classify_http_error(
     status: StatusCode,
     body: &str,
@@ -640,5 +750,27 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, OopsError::Cancelled));
         let _ = hold_tx.send(());
+    }
+
+    #[test]
+    fn validate_tool_input_json_accepts_objects_and_rejects_invalid() {
+        assert_eq!(validate_tool_input_json("").unwrap(), "{}");
+        assert_eq!(validate_tool_input_json("  ").unwrap(), "{}");
+        assert_eq!(
+            validate_tool_input_json(r#"{"path":"a.rs"}"#).unwrap(),
+            r#"{"path":"a.rs"}"#
+        );
+        assert!(matches!(
+            validate_tool_input_json("null"),
+            Err(OopsError::Protocol(_))
+        ));
+        assert!(matches!(
+            validate_tool_input_json("[1,2]"),
+            Err(OopsError::Protocol(_))
+        ));
+        assert!(matches!(
+            validate_tool_input_json(r#"{"path":"a.rs""#),
+            Err(OopsError::Protocol(_))
+        ));
     }
 }

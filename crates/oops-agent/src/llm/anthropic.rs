@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::llm::http::{
     AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
     classify_http_error, classify_send_error, endpoint_with_v1, parse_retry_after, read_error_body,
-    run_with_retries,
+    run_with_retries, validate_sse_response, validate_tool_input_json,
 };
 use crate::llm::sse::SseParser;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
@@ -80,6 +80,8 @@ impl AnthropicClient {
             ));
         }
 
+        let response = validate_sse_response(response, cancel, &self.api_key).await?;
+
         // 流式帧发出后不再重试，避免重复输出增量文本。
         self.consume_sse_stream(response, events, cancel)
             .await
@@ -135,7 +137,7 @@ impl AnthropicClient {
             }
         }
 
-        Ok(state.into_response())
+        state.into_response()
     }
 }
 
@@ -436,6 +438,7 @@ struct StreamAccumulator {
     finished: BTreeMap<usize, ContentBlock>,
     stop_reason: Option<StopReason>,
     usage: TokenUsage,
+    message_stop_received: bool,
 }
 
 impl StreamAccumulator {
@@ -455,7 +458,11 @@ impl StreamAccumulator {
         };
 
         match event_name.as_str() {
-            "ping" | "message_stop" | "" => Ok(()),
+            "ping" | "" => Ok(()),
+            "message_stop" => {
+                self.message_stop_received = true;
+                Ok(())
+            }
             "message_start" => {
                 let parsed: WireMessageStart = parse_sse_json(data, "message_start")?;
                 if let Some(usage) = parsed.message.usage {
@@ -553,7 +560,7 @@ impl StreamAccumulator {
             "content_block_stop" => {
                 let parsed: WireContentBlockStop = parse_sse_json(data, "content_block_stop")?;
                 if let Some(block) = self.active.remove(&parsed.index) {
-                    let finalized = finalize_block(block);
+                    let finalized = finalize_block(block)?;
                     if let ContentBlock::ToolUse {
                         id,
                         name,
@@ -611,9 +618,16 @@ impl StreamAccumulator {
         }
     }
 
-    fn into_response(mut self) -> CompletionResponse {
-        for (idx, block) in std::mem::take(&mut self.active) {
-            self.finished.insert(idx, finalize_block(block));
+    fn into_response(self) -> Result<CompletionResponse, OopsError> {
+        if !self.message_stop_received {
+            return Err(OopsError::Network(
+                "incomplete Anthropic stream: missing message_stop".to_owned(),
+            ));
+        }
+        if !self.active.is_empty() {
+            return Err(OopsError::Network(
+                "incomplete Anthropic stream: unclosed content block".to_owned(),
+            ));
         }
         let content: Vec<ContentBlock> = self.finished.into_values().collect();
         let stop_reason = self.stop_reason.unwrap_or_else(|| {
@@ -626,18 +640,18 @@ impl StreamAccumulator {
                 StopReason::EndTurn
             }
         });
-        CompletionResponse {
+        Ok(CompletionResponse {
             message: Message::assistant(content),
             stop_reason,
             usage: self.usage,
-        }
+        })
     }
 }
 
-fn finalize_block(block: ActiveBlock) -> ContentBlock {
+fn finalize_block(block: ActiveBlock) -> Result<ContentBlock, OopsError> {
     match block {
-        ActiveBlock::Text(text) => ContentBlock::Text { text },
-        ActiveBlock::Thinking { text, signature } => ContentBlock::Thinking { text, signature },
+        ActiveBlock::Text(text) => Ok(ContentBlock::Text { text }),
+        ActiveBlock::Thinking { text, signature } => Ok(ContentBlock::Thinking { text, signature }),
         ActiveBlock::ToolUse {
             id,
             name,
@@ -645,17 +659,22 @@ fn finalize_block(block: ActiveBlock) -> ContentBlock {
             initial_input,
         } => {
             let final_json = if !input_json.trim().is_empty() {
-                input_json
+                validate_tool_input_json(&input_json)?
             } else if let Some(val) = initial_input {
+                if !val.is_object() {
+                    return Err(OopsError::Protocol(
+                        "tool_use input JSON must be a JSON object".to_owned(),
+                    ));
+                }
                 val.to_string()
             } else {
                 "{}".to_owned()
             };
-            ContentBlock::ToolUse {
+            Ok(ContentBlock::ToolUse {
                 id,
                 name,
                 input_json: final_json,
-            }
+            })
         }
     }
 }
@@ -852,6 +871,8 @@ mod tests {
             "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
             "event: message_delta\n",
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
         );
 
         let url = spawn_mock_server(move |_, attempt| {
@@ -945,5 +966,79 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OopsError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn rejects_non_sse_content_type_and_parses_json_error() {
+        let json_body = r#"{"error":{"type":"rate_limit_error","message":"slow down sk-secret"}}"#;
+        let url = spawn_mock_server(move |_, _| {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                json_body.len(),
+                json_body
+            );
+            async move { resp }
+        })
+        .await;
+
+        let client = AnthropicClient::from_config(&test_config(url, "sk-secret", 0)).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let err = client
+            .stream_completion(&sample_request(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::RateLimited(_)));
+        assert!(!err.to_string().contains("sk-secret"));
+        assert!(err.to_string().contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_stream_missing_message_stop() {
+        let sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        let url = spawn_mock_server(move |_, _| {
+            let body = sse_response(sse);
+            async move { body }
+        })
+        .await;
+
+        let client = AnthropicClient::from_config(&test_config(url, "sk-test", 0)).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let err = client
+            .stream_completion(&sample_request(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_or_null_tool_input_json() {
+        let sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"null\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let url = spawn_mock_server(move |_, _| {
+            let body = sse_response(sse);
+            async move { body }
+        })
+        .await;
+
+        let client = AnthropicClient::from_config(&test_config(url, "sk-test", 0)).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let err = client
+            .stream_completion(&sample_request(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::Protocol(_)));
     }
 }

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::llm::http::{
     AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
     classify_http_error, classify_send_error, endpoint_with_v1, parse_retry_after, read_error_body,
-    run_with_retries,
+    run_with_retries, validate_sse_response, validate_tool_input_json,
 };
 use crate::llm::sse::SseParser;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
@@ -71,6 +71,8 @@ impl OpenAiChatClient {
             ));
         }
 
+        let response = validate_sse_response(response, cancel, &self.api_key).await?;
+
         // 流式帧发出后不再重试，避免重复输出增量文本。
         self.consume_stream(response, events, cancel)
             .await
@@ -112,7 +114,7 @@ impl OpenAiChatClient {
             }
         }
 
-        Ok(acc.finalize(events).await)
+        acc.finalize(events).await
     }
 }
 
@@ -387,6 +389,7 @@ struct ChatAccumulator {
     tool_calls: BTreeMap<usize, PartialToolCall>,
     stop_reason: Option<StopReason>,
     usage: TokenUsage,
+    done_received: bool,
 }
 
 impl ChatAccumulator {
@@ -396,7 +399,11 @@ impl ChatAccumulator {
         events: &mpsc::Sender<Event>,
     ) -> Result<(), OopsError> {
         let trimmed = data.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == "[DONE]" {
+            self.done_received = true;
             return Ok(());
         }
         let chunk: WireChatChunk = serde_json::from_str(trimmed)
@@ -483,7 +490,12 @@ impl ChatAccumulator {
         Ok(())
     }
 
-    async fn finalize(self, events: &mpsc::Sender<Event>) -> CompletionResponse {
+    async fn finalize(self, events: &mpsc::Sender<Event>) -> Result<CompletionResponse, OopsError> {
+        if !self.done_received && self.stop_reason.is_none() {
+            return Err(OopsError::Network(
+                "incomplete OpenAI chat stream: missing finish_reason or [DONE]".to_owned(),
+            ));
+        }
         let mut content = Vec::new();
         if !self.thinking.is_empty() {
             content.push(ContentBlock::Thinking {
@@ -495,11 +507,20 @@ impl ChatAccumulator {
             content.push(ContentBlock::Text { text: self.text });
         }
         for (_, tc) in self.tool_calls {
-            let input_json = if tc.arguments.trim().is_empty() {
-                "{}".to_owned()
-            } else {
-                tc.arguments
-            };
+            if tc.name.trim().is_empty() {
+                return Err(OopsError::Protocol(
+                    "incomplete tool call: missing function name".to_owned(),
+                ));
+            }
+            let input_json = validate_tool_input_json(&tc.arguments)?;
+            if !tc.started {
+                let _ = events
+                    .send(Event::ToolCallStarted {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                    })
+                    .await;
+            }
             let _ = events
                 .send(Event::ToolCallCompleted {
                     id: tc.id.clone(),
@@ -521,11 +542,11 @@ impl ChatAccumulator {
         } else {
             StopReason::EndTurn
         });
-        CompletionResponse {
+        Ok(CompletionResponse {
             message: Message::assistant(content),
             stop_reason,
             usage: self.usage,
-        }
+        })
     }
 }
 
@@ -595,5 +616,99 @@ mod tests {
         assert_eq!(resp.usage.input_tokens, 20);
         assert_eq!(resp.usage.cache_read_input_tokens, 10);
         assert_eq!(resp.message.content.len(), 3);
+    }
+
+    async fn serve_single_http(raw_response: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.write_all(raw_response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn test_client(base_url: String) -> OpenAiChatClient {
+        let cfg = ResolvedProviderConfig {
+            profile_name: None,
+            provider: ProviderKind::OpenAiChat,
+            base_url,
+            model: "gpt-test".into(),
+            max_tokens: 1024,
+            context_window: 200_000,
+            thinking: None,
+            api_key: SecretString::new("sk-test"),
+            max_turns: 50,
+            max_retries: 0,
+        };
+        OpenAiChatClient::from_config(&cfg).unwrap()
+    }
+
+    fn simple_req() -> CompletionRequest {
+        CompletionRequest {
+            system_prompt: "sys".into(),
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            max_tokens: 128,
+            thinking: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_non_sse_html_response() {
+        let html = "<html>bad gateway</html>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, _rx) = mpsc::channel(8);
+        let err = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::Protocol(_)));
+        assert!(err.to_string().contains("text/html"));
+    }
+
+    #[tokio::test]
+    async fn rejects_incomplete_stream_without_finish_or_done() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, _rx) = mpsc::channel(8);
+        let err = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_tool_arguments_json() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::Protocol(_)));
     }
 }
