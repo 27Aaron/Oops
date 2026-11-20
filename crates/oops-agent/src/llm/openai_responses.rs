@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::llm::http::{
     AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
-    classify_http_error, classify_send_error, endpoint_with_v1, parse_retry_after, read_error_body,
-    run_with_retries, validate_sse_response, validate_tool_input_json,
+    classify_http_error, classify_send_error, deserialize_null_default, endpoint_with_v1,
+    parse_retry_after, read_error_body, run_with_retries, validate_sse_response,
+    validate_tool_input_json,
 };
 use crate::llm::sse::SseParser;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
@@ -283,20 +284,24 @@ fn build_wire_request<'a>(
 
 #[derive(Deserialize)]
 struct WireTextDelta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     delta: String,
 }
 
 #[derive(Deserialize)]
 struct WireItemEvent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     output_index: usize,
     item: WireOutputItem,
 }
 
 #[derive(Deserialize)]
 struct WireOutputItem {
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     kind: String,
     #[serde(default)]
     call_id: Option<String>,
@@ -308,9 +313,9 @@ struct WireOutputItem {
 
 #[derive(Deserialize)]
 struct WireArgDelta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     output_index: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     delta: String,
 }
 
@@ -330,9 +335,9 @@ struct WireCompletedBody {
 
 #[derive(Deserialize)]
 struct WireResponsesUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     output_tokens: u64,
     #[serde(default)]
     input_tokens_details: Option<WireInputDetails>,
@@ -340,7 +345,7 @@ struct WireResponsesUsage {
 
 #[derive(Deserialize)]
 struct WireInputDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cached_tokens: u64,
 }
 
@@ -717,5 +722,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OopsError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn accepts_explicit_null_fields_in_responses_events() {
+        let sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":null}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":null,\"output_tokens\":7,\"input_tokens_details\":{\"cached_tokens\":null}}}}\n\n",
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, _rx) = mpsc::channel(16);
+        let out = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.usage.input_tokens, 0);
+        assert_eq!(out.usage.output_tokens, 7);
+        assert_eq!(out.usage.cache_read_input_tokens, 0);
+        assert_eq!(
+            out.message.content,
+            vec![ContentBlock::Text { text: "ok".into() }]
+        );
     }
 }

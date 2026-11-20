@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::llm::http::{
     AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
-    classify_http_error, classify_send_error, endpoint_with_v1, parse_retry_after, read_error_body,
-    run_with_retries, validate_sse_response, validate_tool_input_json,
+    classify_error_code, classify_http_error, classify_send_error, deserialize_null_default,
+    endpoint_with_v1, parse_json_error_body, parse_retry_after, read_error_body, run_with_retries,
+    truncate_utf8, validate_sse_response, validate_tool_input_json,
 };
 use crate::llm::sse::SseParser;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
@@ -98,7 +99,13 @@ impl OpenAiChatClient {
             match next_chunk {
                 Some(Ok(bytes)) => {
                     for frame in parser.push(&bytes)? {
-                        acc.handle_data(&frame.data, events).await?;
+                        acc.handle_frame(
+                            frame.event.as_deref(),
+                            &frame.data,
+                            &self.api_key,
+                            events,
+                        )
+                        .await?;
                     }
                 }
                 Some(Err(err)) => {
@@ -107,7 +114,13 @@ impl OpenAiChatClient {
                 }
                 None => {
                     for frame in parser.finish()? {
-                        acc.handle_data(&frame.data, events).await?;
+                        acc.handle_frame(
+                            frame.event.as_deref(),
+                            &frame.data,
+                            &self.api_key,
+                            events,
+                        )
+                        .await?;
                     }
                     break;
                 }
@@ -318,15 +331,31 @@ fn build_wire_request<'a>(
 
 #[derive(Deserialize)]
 struct WireChatChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     choices: Vec<WireChatChoice>,
     #[serde(default)]
     usage: Option<WireChatUsage>,
+    #[serde(default)]
+    error: Option<WireChatError>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireChatError {
+    Object {
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(rename = "type", default)]
+        kind: Option<String>,
+        #[serde(default)]
+        code: Option<Value>,
+    },
+    Text(String),
 }
 
 #[derive(Deserialize)]
 struct WireChatChoice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     delta: WireChatDelta,
     #[serde(default)]
     finish_reason: Option<String>,
@@ -338,7 +367,7 @@ struct WireChatDelta {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tool_calls: Vec<WireDeltaToolCall>,
 }
 
@@ -361,9 +390,9 @@ struct WireDeltaFunction {
 
 #[derive(Deserialize)]
 struct WireChatUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     prompt_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: Option<WirePromptDetails>,
@@ -371,7 +400,7 @@ struct WireChatUsage {
 
 #[derive(Deserialize)]
 struct WirePromptDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cached_tokens: u64,
 }
 
@@ -393,14 +422,23 @@ struct ChatAccumulator {
 }
 
 impl ChatAccumulator {
-    async fn handle_data(
+    async fn handle_frame(
         &mut self,
+        event: Option<&str>,
         data: &str,
+        api_key: &SecretString,
         events: &mpsc::Sender<Event>,
     ) -> Result<(), OopsError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
             return Ok(());
+        }
+        if event == Some("error") {
+            if let Some(err) = parse_json_error_body(trimmed, api_key) {
+                return Err(err);
+            }
+            let safe = truncate_utf8(&redact_secret(trimmed, api_key), MAX_ERROR_BODY_BYTES);
+            return Err(OopsError::Protocol(format!("OpenAI chat error: {safe}")));
         }
         if trimmed == "[DONE]" {
             self.done_received = true;
@@ -408,6 +446,10 @@ impl ChatAccumulator {
         }
         let chunk: WireChatChunk = serde_json::from_str(trimmed)
             .map_err(|err| OopsError::Protocol(format!("invalid OpenAI chat chunk: {err}")))?;
+
+        if let Some(err) = chunk.error {
+            return Err(classify_wire_chat_error(err, trimmed, api_key));
+        }
 
         if let Some(usage) = chunk.usage {
             self.usage = TokenUsage {
@@ -547,6 +589,33 @@ impl ChatAccumulator {
             stop_reason,
             usage: self.usage,
         })
+    }
+}
+
+fn classify_wire_chat_error(
+    err: WireChatError,
+    fallback: &str,
+    api_key: &SecretString,
+) -> OopsError {
+    match err {
+        WireChatError::Object {
+            message,
+            kind,
+            code,
+        } => {
+            let code_str = code.and_then(|v| match v {
+                Value::String(s) => Some(s),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+            let raw_msg = message.as_deref().unwrap_or(fallback);
+            let safe_msg = truncate_utf8(&redact_secret(raw_msg, api_key), MAX_ERROR_BODY_BYTES);
+            classify_error_code(code_str.as_deref(), kind.as_deref(), &safe_msg)
+        }
+        WireChatError::Text(msg) => {
+            let safe_msg = truncate_utf8(&redact_secret(&msg, api_key), MAX_ERROR_BODY_BYTES);
+            OopsError::Protocol(safe_msg)
+        }
     }
 }
 
@@ -710,5 +779,72 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OopsError::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn handles_mid_stream_error_payload_and_event() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"quota exceeded sk-test\"}}\n\n",
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::RateLimited(_)));
+        assert!(!err.to_string().contains("sk-test"));
+        assert!(err.to_string().contains("[REDACTED]"));
+
+        let sse_event = "event: error\ndata: {\"error\":{\"code\":\"server_error\",\"message\":\"upstream fail\"}}\n\n";
+        let resp_event = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_event.len(),
+            sse_event
+        );
+        let client2 = test_client(serve_single_http(resp_event).await);
+        let err2 = client2
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, OopsError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn accepts_explicit_null_fields_in_chat_chunks() {
+        let sse = concat!(
+            "data: {\"choices\":null,\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"delta\":null,\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\",\"reasoning_content\":null,\"tool_calls\":null},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":null,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":null}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, _rx) = mpsc::channel(16);
+        let out = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.stop_reason, StopReason::EndTurn);
+        assert_eq!(out.usage.input_tokens, 0);
+        assert_eq!(out.usage.output_tokens, 5);
+        assert_eq!(out.usage.cache_read_input_tokens, 0);
+        assert_eq!(
+            out.message.content,
+            vec![ContentBlock::Text {
+                text: "hello".into()
+            }]
+        );
     }
 }

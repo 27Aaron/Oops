@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use oops_proto::{Event, OopsError, SecretString};
 use reqwest::StatusCode;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -328,6 +329,14 @@ pub(crate) fn classify_send_error(err: &reqwest::Error, api_key: &SecretString) 
     }
 }
 
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 pub(crate) fn classify_error_code(
     code: Option<&str>,
     kind: Option<&str>,
@@ -402,16 +411,20 @@ pub(crate) async fn validate_sse_response(
     Err(AttemptError::fatal(OopsError::Protocol(detail)))
 }
 
-fn parse_json_error_body(body: &str, api_key: &SecretString) -> Option<OopsError> {
+pub(crate) fn parse_json_error_body(body: &str, api_key: &SecretString) -> Option<OopsError> {
     let val: Value = serde_json::from_str(body).ok()?;
     let err_val = val.get("error")?;
     match err_val {
         Value::Object(map) => {
             let kind = map.get("type").and_then(Value::as_str);
-            let code = map.get("code").and_then(Value::as_str);
+            let code_owned = map.get("code").and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
             let raw_msg = map.get("message").and_then(Value::as_str).unwrap_or(body);
             let safe_msg = truncate_utf8(&redact_secret(raw_msg, api_key), MAX_ERROR_BODY_BYTES);
-            Some(classify_error_code(code, kind, &safe_msg))
+            Some(classify_error_code(code_owned.as_deref(), kind, &safe_msg))
         }
         Value::String(msg) => {
             let safe_msg = truncate_utf8(&redact_secret(msg, api_key), MAX_ERROR_BODY_BYTES);
