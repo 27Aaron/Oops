@@ -1,23 +1,24 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use futures_util::StreamExt;
 use oops_proto::{
     ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, SecretString,
     StopReason, TokenUsage, ToolCallId, ToolSpec,
 };
-use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::llm::http::{
+    AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
+    classify_http_error, classify_send_error, endpoint_with_v1, parse_retry_after, read_error_body,
+    run_with_retries,
+};
 use crate::llm::sse::SseParser;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const DEFAULT_RETRY_BASE_MS: u64 = 500;
-const MAX_RETRY_DELAY_MS: u64 = 16_000;
 
 pub struct AnthropicClient {
     http: reqwest::Client,
@@ -30,14 +31,9 @@ pub struct AnthropicClient {
 
 impl AnthropicClient {
     pub fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| OopsError::Network(format!("failed to build HTTP client: {err}")))?;
-
         Ok(Self {
-            http,
-            endpoint: messages_endpoint(&config.base_url),
+            http: build_http_client()?,
+            endpoint: endpoint_with_v1(&config.base_url, "messages"),
             model: config.model.clone(),
             api_key: config.api_key.clone(),
             max_retries: config.max_retries,
@@ -66,19 +62,22 @@ impl AnthropicClient {
                 .header("accept", "text/event-stream")
                 .json(body)
                 .send() => {
-                    res.map_err(|err| {
-                        let msg = redact_secret(&err.to_string(), &self.api_key);
-                        AttemptError::retryable(OopsError::Network(msg), None)
-                    })?
+                    res.map_err(|err| classify_send_error(&err, &self.api_key))?
                 }
         };
 
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
-            let body_text = response.text().await.unwrap_or_default();
-            let safe_body = redact_secret(body_text.trim(), &self.api_key);
-            return Err(classify_http_error(status, &safe_body, retry_after));
+            let body_text = read_error_body(response, cancel, &self.api_key, MAX_ERROR_BODY_BYTES)
+                .await
+                .map_err(AttemptError::fatal)?;
+            return Err(classify_http_error(
+                status,
+                &body_text,
+                &self.api_key,
+                retry_after,
+            ));
         }
 
         // 流式帧发出后不再重试，避免重复输出增量文本。
@@ -149,99 +148,15 @@ impl LlmProvider for AnthropicClient {
     ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
         Box::pin(async move {
             let wire_request = build_wire_request(&self.model, request)?;
-            let mut attempt = 0usize;
-
-            loop {
-                match self.stream_once(&wire_request, events, &cancel).await {
-                    Ok(resp) => return Ok(resp),
-                    Err(err) if err.retryable && attempt < self.max_retries => {
-                        attempt += 1;
-                        let delay_ms = err
-                            .retry_after_ms
-                            .unwrap_or_else(|| backoff_delay_ms(self.retry_base_ms, attempt));
-                        let _ = events
-                            .send(Event::RetryScheduled {
-                                attempt,
-                                max_attempts: self.max_retries,
-                                delay_ms,
-                                reason: err.error.to_string(),
-                            })
-                            .await;
-                        tokio::select! {
-                            _ = cancel.cancelled() => return Err(OopsError::Cancelled),
-                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
-                        }
-                    }
-                    Err(err) => return Err(err.error),
-                }
-            }
+            run_with_retries(
+                self.max_retries,
+                self.retry_base_ms,
+                events,
+                &cancel,
+                || self.stream_once(&wire_request, events, &cancel),
+            )
+            .await
         })
-    }
-}
-
-struct AttemptError {
-    error: OopsError,
-    retryable: bool,
-    retry_after_ms: Option<u64>,
-}
-
-impl AttemptError {
-    fn fatal(error: OopsError) -> Self {
-        Self {
-            error,
-            retryable: false,
-            retry_after_ms: None,
-        }
-    }
-
-    fn retryable(error: OopsError, retry_after_ms: Option<u64>) -> Self {
-        Self {
-            error,
-            retryable: true,
-            retry_after_ms,
-        }
-    }
-}
-
-fn messages_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim_end_matches('/');
-    if trimmed.ends_with("/v1") {
-        format!("{trimmed}/messages")
-    } else {
-        format!("{trimmed}/v1/messages")
-    }
-}
-
-fn backoff_delay_ms(base_ms: u64, attempt: usize) -> u64 {
-    let shift = attempt.saturating_sub(1).min(10) as u32;
-    base_ms
-        .saturating_mul(1u64 << shift)
-        .min(MAX_RETRY_DELAY_MS)
-}
-
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|secs| secs.saturating_mul(1000).min(MAX_RETRY_DELAY_MS))
-}
-
-fn classify_http_error(
-    status: StatusCode,
-    body: &str,
-    retry_after_ms: Option<u64>,
-) -> AttemptError {
-    let detail = if body.is_empty() {
-        format!("HTTP {status}")
-    } else {
-        format!("HTTP {status}: {body}")
-    };
-    match status.as_u16() {
-        401 | 403 => AttemptError::fatal(OopsError::Auth(detail)),
-        429 | 529 => AttemptError::retryable(OopsError::RateLimited(detail), retry_after_ms),
-        500..=599 => AttemptError::retryable(OopsError::Network(detail), retry_after_ms),
-        _ => AttemptError::fatal(OopsError::Protocol(detail)),
     }
 }
 

@@ -11,8 +11,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::http::{
-    AttemptError, DEFAULT_RETRY_BASE_MS, build_http_client, classify_http_error, endpoint_with_v1,
-    parse_retry_after, run_with_retries,
+    AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
+    classify_http_error, classify_send_error, endpoint_with_v1, parse_retry_after, read_error_body,
+    run_with_retries,
 };
 use crate::llm::sse::SseParser;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
@@ -52,19 +53,16 @@ impl OpenAiChatClient {
                 .header("accept", "text/event-stream")
                 .json(body)
                 .send() => {
-                    res.map_err(|err| {
-                        AttemptError::retryable(
-                            OopsError::Network(redact_secret(&err.to_string(), &self.api_key)),
-                            None,
-                        )
-                    })?
+                    res.map_err(|err| classify_send_error(&err, &self.api_key))?
                 }
         };
 
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = read_error_body(response, cancel, &self.api_key, MAX_ERROR_BODY_BYTES)
+                .await
+                .map_err(AttemptError::fatal)?;
             return Err(classify_http_error(
                 status,
                 &body_text,
