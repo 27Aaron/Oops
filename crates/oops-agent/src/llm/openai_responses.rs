@@ -95,7 +95,7 @@ impl OpenAiResponsesClient {
 
             match next_chunk {
                 Some(Ok(bytes)) => {
-                    for frame in parser.push(&bytes) {
+                    for frame in parser.push(&bytes)? {
                         acc.handle_frame(
                             frame.event.as_deref(),
                             &frame.data,
@@ -110,7 +110,7 @@ impl OpenAiResponsesClient {
                     return Err(OopsError::Network(format!("stream read error: {msg}")));
                 }
                 None => {
-                    for frame in parser.finish() {
+                    for frame in parser.finish()? {
                         acc.handle_frame(
                             frame.event.as_deref(),
                             &frame.data,
