@@ -232,12 +232,23 @@ fn build_wire_request<'a>(
         };
         let mut content = Vec::with_capacity(msg.content.len());
         for block in &msg.content {
-            content.push(match block {
-                ContentBlock::Text { text } => WireContentBlock::Text { text: text.clone() },
-                ContentBlock::Thinking { text, signature } => WireContentBlock::Thinking {
-                    thinking: text.clone(),
-                    signature: signature.clone(),
-                },
+            match block {
+                ContentBlock::Text { text } => {
+                    if !text.is_empty() {
+                        content.push(WireContentBlock::Text { text: text.clone() });
+                    }
+                }
+                ContentBlock::Thinking { text, signature } => {
+                    // Anthropic 要求历史 thinking 块必须附带非空 signature，跨 Provider 无签名块不能原样回传。
+                    if let Some(sig) = signature.as_deref()
+                        && !sig.is_empty()
+                    {
+                        content.push(WireContentBlock::Thinking {
+                            thinking: text.clone(),
+                            signature: Some(sig.to_owned()),
+                        });
+                    }
+                }
                 ContentBlock::ToolUse {
                     id,
                     name,
@@ -246,28 +257,38 @@ fn build_wire_request<'a>(
                     let input: Value = if input_json.trim().is_empty() {
                         Value::Object(Default::default())
                     } else {
-                        serde_json::from_str(input_json).map_err(|err| {
+                        let parsed: Value = serde_json::from_str(input_json).map_err(|err| {
                             OopsError::Protocol(format!("invalid tool_use input JSON: {err}"))
-                        })?
+                        })?;
+                        if !parsed.is_object() {
+                            return Err(OopsError::Protocol(
+                                "tool_use input JSON must be a JSON object".to_owned(),
+                            ));
+                        }
+                        parsed
                     };
-                    WireContentBlock::ToolUse {
+                    content.push(WireContentBlock::ToolUse {
                         id: id.as_str().to_owned(),
                         name: name.clone(),
                         input,
-                    }
+                    });
                 }
                 ContentBlock::ToolResult {
                     tool_use_id,
-                    content,
+                    content: body,
                     is_error,
-                } => WireContentBlock::ToolResult {
-                    tool_use_id: tool_use_id.as_str().to_owned(),
-                    content: content.clone(),
-                    is_error: *is_error,
-                },
-            });
+                } => {
+                    content.push(WireContentBlock::ToolResult {
+                        tool_use_id: tool_use_id.as_str().to_owned(),
+                        content: body.clone(),
+                        is_error: *is_error,
+                    });
+                }
+            }
         }
-        messages.push(WireMessage { role, content });
+        if !content.is_empty() {
+            messages.push(WireMessage { role, content });
+        }
     }
 
     let mut tools = Vec::with_capacity(request.tools.len());
@@ -1040,5 +1061,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OopsError::Protocol(_)));
+    }
+
+    #[test]
+    fn build_wire_request_filters_unsigned_thinking_and_empty_blocks() {
+        let req = CompletionRequest {
+            system_prompt: "sys".into(),
+            messages: vec![
+                Message::user_text("hi"),
+                // 仅含无签名思考与空文本的 assistant 消息会被整体过滤，不发空 content。
+                Message::assistant(vec![
+                    ContentBlock::Thinking {
+                        text: "unsigned".into(),
+                        signature: None,
+                    },
+                    ContentBlock::Thinking {
+                        text: "empty-sig".into(),
+                        signature: Some(String::new()),
+                    },
+                    ContentBlock::Text {
+                        text: String::new(),
+                    },
+                ]),
+                Message::assistant(vec![
+                    ContentBlock::Thinking {
+                        text: "signed".into(),
+                        signature: Some("sig_ok".into()),
+                    },
+                    ContentBlock::Text {
+                        text: String::new(),
+                    },
+                    ContentBlock::Text {
+                        text: "answer".into(),
+                    },
+                ]),
+            ],
+            tools: Vec::new(),
+            max_tokens: 256,
+            thinking: None,
+        };
+
+        let wire = build_wire_request("claude-test", &req).unwrap();
+        let json = serde_json::to_value(&wire).unwrap();
+        let msgs = json["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        let assistant_blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks.len(), 2);
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert_eq!(assistant_blocks[0]["signature"], "sig_ok");
+        assert_eq!(assistant_blocks[1]["type"], "text");
+        assert_eq!(assistant_blocks[1]["text"], "answer");
     }
 }

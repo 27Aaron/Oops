@@ -17,7 +17,10 @@ use crate::llm::http::{
     validate_sse_response, validate_tool_input_json,
 };
 use crate::llm::sse::SseParser;
-use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
+use crate::llm::{
+    BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, format_tool_result_content,
+    redact_secret,
+};
 
 pub struct OpenAiResponsesClient {
     http: reqwest::Client,
@@ -162,6 +165,13 @@ struct WireResponsesRequest<'a> {
     input: Vec<WireInputItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<WireResponsesTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<WireReasoning>,
+}
+
+#[derive(Serialize)]
+struct WireReasoning {
+    effort: &'static str,
 }
 
 #[derive(Serialize)]
@@ -204,7 +214,8 @@ fn build_wire_request<'a>(
         let mut text_parts = Vec::new();
         for block in &msg.content {
             match block {
-                ContentBlock::Text { text } => text_parts.push(text.as_str()),
+                ContentBlock::Text { text } if !text.is_empty() => text_parts.push(text.as_str()),
+                ContentBlock::Text { .. } => {}
                 ContentBlock::ToolUse {
                     id,
                     name,
@@ -230,11 +241,11 @@ fn build_wire_request<'a>(
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,
-                    ..
+                    is_error,
                 } => {
                     input.push(WireInputItem::FunctionCallOutput {
                         call_id: tool_use_id.as_str().to_owned(),
-                        output: content.clone(),
+                        output: format_tool_result_content(content, *is_error),
                     });
                 }
                 ContentBlock::Thinking { .. } => {}
@@ -272,6 +283,16 @@ fn build_wire_request<'a>(
         Some(request.system_prompt.as_str())
     };
 
+    let reasoning = request.thinking.map(|cfg| WireReasoning {
+        effort: if cfg.budget_tokens <= 4096 {
+            "low"
+        } else if cfg.budget_tokens <= 16_384 {
+            "medium"
+        } else {
+            "high"
+        },
+    });
+
     Ok(WireResponsesRequest {
         model,
         max_output_tokens: request.max_tokens,
@@ -279,6 +300,7 @@ fn build_wire_request<'a>(
         instructions,
         input,
         tools,
+        reasoning,
     })
 }
 
@@ -910,5 +932,57 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err2, OopsError::Network(_)));
+    }
+
+    #[test]
+    fn build_wire_request_maps_thinking_and_preserves_tool_error() {
+        let req = CompletionRequest {
+            system_prompt: "sys".into(),
+            messages: vec![
+                Message::user_text("run"),
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: ToolCallId::new("fc_1"),
+                        content: "command failed".into(),
+                        is_error: true,
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 1024,
+            thinking: Some(oops_proto::ThinkingConfig {
+                budget_tokens: 8192,
+            }),
+        };
+
+        let wire = build_wire_request("gpt-5", &req).unwrap();
+        let json = serde_json::to_value(&wire).unwrap();
+        assert_eq!(json["reasoning"]["effort"], "medium");
+        assert_eq!(json["input"][1]["output"], "[tool_error]\ncommand failed");
+
+        let low_req = CompletionRequest {
+            thinking: Some(oops_proto::ThinkingConfig {
+                budget_tokens: 2048,
+            }),
+            ..req.clone()
+        };
+        let low = build_wire_request("gpt-5", &low_req).unwrap();
+        assert_eq!(
+            serde_json::to_value(&low).unwrap()["reasoning"]["effort"],
+            "low"
+        );
+
+        let high_req = CompletionRequest {
+            thinking: Some(oops_proto::ThinkingConfig {
+                budget_tokens: 32_768,
+            }),
+            ..req
+        };
+        let high = build_wire_request("gpt-5", &high_req).unwrap();
+        assert_eq!(
+            serde_json::to_value(&high).unwrap()["reasoning"]["effort"],
+            "high"
+        );
     }
 }

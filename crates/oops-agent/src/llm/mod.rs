@@ -66,3 +66,14 @@ pub(crate) fn redact_secret(text: &str, secret: &SecretString) -> String {
     }
     text.replace(raw, REDACTED)
 }
+
+pub(crate) fn format_tool_result_content(content: &str, is_error: bool) -> String {
+    if !is_error {
+        return content.to_owned();
+    }
+    if content.is_empty() {
+        "[tool_error]".to_owned()
+    } else {
+        format!("[tool_error]\n{content}")
+    }
+}

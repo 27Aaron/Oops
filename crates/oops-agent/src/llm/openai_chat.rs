@@ -17,7 +17,10 @@ use crate::llm::http::{
     truncate_utf8, validate_sse_response, validate_tool_input_json,
 };
 use crate::llm::sse::SseParser;
-use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
+use crate::llm::{
+    BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, format_tool_result_content,
+    redact_secret,
+};
 
 pub struct OpenAiChatClient {
     http: reqwest::Client,
@@ -155,7 +158,10 @@ impl LlmProvider for OpenAiChatClient {
 #[derive(Serialize)]
 struct WireChatRequest<'a> {
     model: &'a str,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     stream: bool,
     stream_options: WireStreamOptions,
     messages: Vec<WireChatMessage>,
@@ -188,6 +194,8 @@ struct WireChatMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<WireOutToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
@@ -207,6 +215,20 @@ struct WireOutFunctionCall {
     arguments: String,
 }
 
+fn uses_max_completion_tokens(model: &str) -> bool {
+    let base = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    ["o1", "o3", "o4", "gpt-5"].iter().any(|prefix| {
+        base == *prefix
+            || base
+                .strip_prefix(prefix)
+                .is_some_and(|rest| matches!(rest.as_bytes().first(), Some(b'-' | b'_' | b'.')))
+    })
+}
+
 fn build_wire_request<'a>(
     model: &'a str,
     request: &'a CompletionRequest,
@@ -216,6 +238,7 @@ fn build_wire_request<'a>(
         messages.push(WireChatMessage {
             role: "system",
             content: Some(request.system_prompt.clone()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         });
@@ -230,16 +253,19 @@ fn build_wire_request<'a>(
                         ContentBlock::ToolResult {
                             tool_use_id,
                             content,
-                            ..
+                            is_error,
                         } => {
                             messages.push(WireChatMessage {
                                 role: "tool",
-                                content: Some(content.clone()),
+                                content: Some(format_tool_result_content(content, *is_error)),
+                                reasoning_content: None,
                                 tool_calls: None,
                                 tool_call_id: Some(tool_use_id.as_str().to_owned()),
                             });
                         }
-                        ContentBlock::Text { text } => text_parts.push(text.as_str()),
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            text_parts.push(text.as_str());
+                        }
                         _ => {}
                     }
                 }
@@ -247,6 +273,7 @@ fn build_wire_request<'a>(
                     messages.push(WireChatMessage {
                         role: "user",
                         content: Some(text_parts.join("\n")),
+                        reasoning_content: None,
                         tool_calls: None,
                         tool_call_id: None,
                     });
@@ -254,10 +281,16 @@ fn build_wire_request<'a>(
             }
             Role::Assistant => {
                 let mut text_parts = Vec::new();
+                let mut thinking_parts = Vec::new();
                 let mut tool_calls = Vec::new();
                 for block in &msg.content {
                     match block {
-                        ContentBlock::Text { text } => text_parts.push(text.as_str()),
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            text_parts.push(text.as_str());
+                        }
+                        ContentBlock::Thinking { text, .. } if !text.is_empty() => {
+                            thinking_parts.push(text.as_str());
+                        }
                         ContentBlock::ToolUse {
                             id,
                             name,
@@ -279,6 +312,15 @@ fn build_wire_request<'a>(
                         _ => {}
                     }
                 }
+                // 避免产出既无 content 又无 tool_calls 的空 assistant 消息触发 400。
+                if text_parts.is_empty() && tool_calls.is_empty() {
+                    continue;
+                }
+                let reasoning_content = if !tool_calls.is_empty() && !thinking_parts.is_empty() {
+                    Some(thinking_parts.join("\n"))
+                } else {
+                    None
+                };
                 messages.push(WireChatMessage {
                     role: "assistant",
                     content: if text_parts.is_empty() {
@@ -286,6 +328,7 @@ fn build_wire_request<'a>(
                     } else {
                         Some(text_parts.join(""))
                     },
+                    reasoning_content,
                     tool_calls: if tool_calls.is_empty() {
                         None
                     } else {
@@ -317,9 +360,16 @@ fn build_wire_request<'a>(
         });
     }
 
+    let (max_tokens, max_completion_tokens) = if uses_max_completion_tokens(model) {
+        (None, Some(request.max_tokens))
+    } else {
+        (Some(request.max_tokens), None)
+    };
+
     Ok(WireChatRequest {
         model,
-        max_tokens: request.max_tokens,
+        max_tokens,
+        max_completion_tokens,
         stream: true,
         stream_options: WireStreamOptions {
             include_usage: true,
@@ -846,5 +896,65 @@ mod tests {
                 text: "hello".into()
             }]
         );
+    }
+
+    #[test]
+    fn build_wire_request_handles_reasoning_models_empty_assistant_and_tool_error() {
+        let req = CompletionRequest {
+            system_prompt: "sys".into(),
+            messages: vec![
+                Message::user_text("hi"),
+                Message::assistant(vec![ContentBlock::Thinking {
+                    text: "only thought".into(),
+                    signature: None,
+                }]),
+                Message::assistant(vec![
+                    ContentBlock::Thinking {
+                        text: "need file".into(),
+                        signature: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_1"),
+                        name: "read".into(),
+                        input_json: r#"{"path":"a.rs"}"#.into(),
+                    },
+                ]),
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: ToolCallId::new("call_1"),
+                        content: "permission denied".into(),
+                        is_error: true,
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 512,
+            thinking: None,
+        };
+
+        let wire_o3 = build_wire_request("o3-mini", &req).unwrap();
+        let json_o3 = serde_json::to_value(&wire_o3).unwrap();
+        assert!(json_o3.get("max_tokens").is_none());
+        assert_eq!(json_o3["max_completion_tokens"], 512);
+
+        let wire_gpt5 = build_wire_request("openai/gpt-5", &req).unwrap();
+        let json_gpt5 = serde_json::to_value(&wire_gpt5).unwrap();
+        assert!(json_gpt5.get("max_tokens").is_none());
+        assert_eq!(json_gpt5["max_completion_tokens"], 512);
+
+        let wire_4o = build_wire_request("gpt-4o", &req).unwrap();
+        let json_4o = serde_json::to_value(&wire_4o).unwrap();
+        assert_eq!(json_4o["max_tokens"], 512);
+        assert!(json_4o.get("max_completion_tokens").is_none());
+
+        // system + user + assistant(tool_call + reasoning_content) + tool(error prefix)
+        let msgs = json_4o["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["reasoning_content"], "need file");
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["content"], "[tool_error]\npermission denied");
     }
 }
