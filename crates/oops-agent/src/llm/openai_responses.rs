@@ -12,9 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::llm::http::{
     AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
-    classify_http_error, classify_send_error, deserialize_null_default, endpoint_with_v1,
-    parse_retry_after, read_error_body, run_with_retries, validate_sse_response,
-    validate_tool_input_json,
+    classify_error_code, classify_http_error, classify_send_error, deserialize_null_default,
+    endpoint_with_v1, parse_retry_after, read_error_body, run_with_retries, truncate_utf8,
+    validate_sse_response, validate_tool_input_json,
 };
 use crate::llm::sse::SseParser;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
@@ -331,6 +331,44 @@ struct WireCompletedBody {
     status: Option<String>,
     #[serde(default)]
     usage: Option<WireResponsesUsage>,
+    #[serde(default)]
+    incomplete_details: Option<WireIncompleteDetails>,
+}
+
+#[derive(Deserialize)]
+struct WireIncompleteDetails {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireResponsesErrorEvent {
+    #[serde(default)]
+    code: Option<Value>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    error: Option<WireResponsesErrorObj>,
+    #[serde(default)]
+    response: Option<WireFailedResponseBody>,
+}
+
+#[derive(Deserialize)]
+struct WireFailedResponseBody {
+    #[serde(default)]
+    error: Option<WireResponsesErrorObj>,
+}
+
+#[derive(Deserialize)]
+struct WireResponsesErrorObj {
+    #[serde(default)]
+    code: Option<Value>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -463,9 +501,10 @@ impl ResponsesAccumulator {
                         .await;
                 }
             }
-            "response.completed" => {
+            "response.completed" | "response.incomplete" => {
                 self.completed_received = true;
                 let parsed: WireCompletedEvent = parse_json(trimmed, &kind)?;
+                let is_incomplete_event = kind == "response.incomplete";
                 if let Some(resp) = parsed.response {
                     if let Some(usage) = resp.usage {
                         self.usage = TokenUsage {
@@ -479,16 +518,19 @@ impl ResponsesAccumulator {
                         };
                         let _ = events.send(Event::UsageUpdated { usage: self.usage }).await;
                     }
-                    if resp.status.as_deref() == Some("incomplete") {
-                        self.stop_reason = Some(StopReason::MaxTokens);
+                    if is_incomplete_event || resp.status.as_deref() == Some("incomplete") {
+                        let reason = resp.incomplete_details.and_then(|d| d.reason);
+                        self.stop_reason = Some(match reason.as_deref() {
+                            Some("max_output_tokens") | None => StopReason::MaxTokens,
+                            Some(other) => StopReason::Unknown(other.to_owned()),
+                        });
                     }
+                } else if is_incomplete_event {
+                    self.stop_reason = Some(StopReason::MaxTokens);
                 }
             }
             "error" | "response.failed" => {
-                let msg = redact_secret(trimmed, api_key);
-                return Err(OopsError::Protocol(format!(
-                    "OpenAI responses error: {msg}"
-                )));
+                return Err(classify_responses_error(trimmed, api_key));
             }
             _ => {}
         }
@@ -543,6 +585,40 @@ impl ResponsesAccumulator {
 fn parse_json<T: for<'de> Deserialize<'de>>(data: &str, kind: &str) -> Result<T, OopsError> {
     serde_json::from_str(data)
         .map_err(|err| OopsError::Protocol(format!("invalid `{kind}` payload: {err}")))
+}
+
+fn value_to_code(val: Option<Value>) -> Option<String> {
+    val.and_then(|v| match v {
+        Value::String(s) if !s.is_empty() => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+fn classify_responses_error(raw: &str, api_key: &SecretString) -> OopsError {
+    if let Ok(parsed) = serde_json::from_str::<WireResponsesErrorEvent>(raw) {
+        let nested = parsed
+            .error
+            .or_else(|| parsed.response.and_then(|r| r.error));
+        if let Some(err_obj) = nested {
+            let code = value_to_code(err_obj.code);
+            let msg = err_obj.message.as_deref().unwrap_or(raw);
+            let safe_msg = truncate_utf8(&redact_secret(msg, api_key), MAX_ERROR_BODY_BYTES);
+            return classify_error_code(code.as_deref(), err_obj.kind.as_deref(), &safe_msg);
+        }
+        if parsed.code.is_some() || parsed.message.is_some() {
+            let code = value_to_code(parsed.code);
+            let kind = parsed
+                .kind
+                .as_deref()
+                .filter(|k| !matches!(*k, "error" | "response.failed"));
+            let msg = parsed.message.as_deref().unwrap_or(raw);
+            let safe_msg = truncate_utf8(&redact_secret(msg, api_key), MAX_ERROR_BODY_BYTES);
+            return classify_error_code(code.as_deref(), kind, &safe_msg);
+        }
+    }
+    let safe = truncate_utf8(&redact_secret(raw, api_key), MAX_ERROR_BODY_BYTES);
+    OopsError::Protocol(format!("OpenAI responses error: {safe}"))
 }
 
 #[cfg(test)]
@@ -752,5 +828,87 @@ mod tests {
             out.message.content,
             vec![ContentBlock::Text { text: "ok".into() }]
         );
+    }
+
+    #[tokio::test]
+    async fn handles_response_incomplete_reasons_and_preserves_usage() {
+        let sse_max = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"cut\"}\n\n",
+            "event: response.incomplete\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":40,\"output_tokens\":128}}}\n\n",
+        );
+        let resp_max = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_max.len(),
+            sse_max
+        );
+        let client = test_client(serve_single_http(resp_max).await);
+        let (tx, _rx) = mpsc::channel(16);
+        let out = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.stop_reason, StopReason::MaxTokens);
+        assert_eq!(out.usage.input_tokens, 40);
+        assert_eq!(out.usage.output_tokens, 128);
+
+        let sse_filter = concat!(
+            "event: response.incomplete\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":15,\"output_tokens\":2}}}\n\n",
+        );
+        let resp_filter = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_filter.len(),
+            sse_filter
+        );
+        let client2 = test_client(serve_single_http(resp_filter).await);
+        let out2 = client2
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            out2.stop_reason,
+            StopReason::Unknown("content_filter".into())
+        );
+        assert_eq!(out2.usage.input_tokens, 15);
+        assert_eq!(out2.usage.output_tokens, 2);
+    }
+
+    #[tokio::test]
+    async fn classifies_and_truncates_failed_and_error_events() {
+        let huge = "x".repeat(MAX_ERROR_BODY_BYTES + 2048);
+        let sse_failed = format!(
+            "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"rate_limit_exceeded\",\"message\":\"sk-test {huge}\"}}}}}}\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_failed.len(),
+            sse_failed
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, _rx) = mpsc::channel(8);
+        let err = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::RateLimited(_)));
+        let msg = err.to_string();
+        assert!(!msg.contains("sk-test"));
+        assert!(msg.contains("[REDACTED]"));
+        assert!(msg.len() <= MAX_ERROR_BODY_BYTES + 128);
+
+        let sse_err = "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"backend crashed\"}\n\n";
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_err.len(),
+            sse_err
+        );
+        let client2 = test_client(serve_single_http(resp2).await);
+        let err2 = client2
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, OopsError::Network(_)));
     }
 }
