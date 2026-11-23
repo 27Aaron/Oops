@@ -423,6 +423,7 @@ struct WireChatDelta {
 
 #[derive(Deserialize)]
 struct WireDeltaToolCall {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     index: usize,
     #[serde(default)]
     id: Option<String>,
@@ -459,6 +460,7 @@ struct PartialToolCall {
     name: String,
     arguments: String,
     started: bool,
+    pending_deltas: Vec<String>,
 }
 
 #[derive(Default)]
@@ -536,6 +538,7 @@ impl ChatAccumulator {
                         name: String::new(),
                         arguments: String::new(),
                         started: false,
+                        pending_deltas: Vec::new(),
                     });
                 if let Some(id) = tc.id
                     && !id.is_empty()
@@ -548,25 +551,45 @@ impl ChatAccumulator {
                     {
                         entry.name.push_str(&name);
                     }
-                    if !entry.started && !entry.name.is_empty() {
-                        entry.started = true;
-                        let _ = events
-                            .send(Event::ToolCallStarted {
-                                id: entry.id.clone(),
-                                name: entry.name.clone(),
-                            })
-                            .await;
-                    }
+                    // 延迟到参数开始到达或流结束再发 ToolCallStarted，避免分片 name 或晚到 id 失配。
                     if let Some(args) = func.arguments
                         && !args.is_empty()
                     {
                         entry.arguments.push_str(&args);
-                        let _ = events
-                            .send(Event::ToolCallDelta {
-                                id: entry.id.clone(),
-                                input_json_delta: args,
-                            })
-                            .await;
+                        if !entry.started {
+                            if !entry.name.is_empty() {
+                                entry.started = true;
+                                let _ = events
+                                    .send(Event::ToolCallStarted {
+                                        id: entry.id.clone(),
+                                        name: entry.name.clone(),
+                                    })
+                                    .await;
+                                for buffered in entry.pending_deltas.drain(..) {
+                                    let _ = events
+                                        .send(Event::ToolCallDelta {
+                                            id: entry.id.clone(),
+                                            input_json_delta: buffered,
+                                        })
+                                        .await;
+                                }
+                                let _ = events
+                                    .send(Event::ToolCallDelta {
+                                        id: entry.id.clone(),
+                                        input_json_delta: args,
+                                    })
+                                    .await;
+                            } else {
+                                entry.pending_deltas.push(args);
+                            }
+                        } else {
+                            let _ = events
+                                .send(Event::ToolCallDelta {
+                                    id: entry.id.clone(),
+                                    input_json_delta: args,
+                                })
+                                .await;
+                        }
                     }
                 }
             }
@@ -612,6 +635,14 @@ impl ChatAccumulator {
                         name: tc.name.clone(),
                     })
                     .await;
+                for buffered in tc.pending_deltas {
+                    let _ = events
+                        .send(Event::ToolCallDelta {
+                            id: tc.id.clone(),
+                            input_json_delta: buffered,
+                        })
+                        .await;
+                }
             }
             let _ = events
                 .send(Event::ToolCallCompleted {
@@ -956,5 +987,58 @@ mod tests {
         assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_1");
         assert_eq!(msgs[3]["role"], "tool");
         assert_eq!(msgs[3]["content"], "[tool_error]\npermission denied");
+    }
+
+    #[tokio::test]
+    async fn handles_missing_index_split_name_and_late_id_consistently() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"re\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_real\",\"function\":{\"name\":\"ad\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, mut rx) = mpsc::channel(32);
+        let out = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out.message.content,
+            vec![ContentBlock::ToolUse {
+                id: ToolCallId::new("call_real"),
+                name: "read".into(),
+                input_json: r#"{"path":"a.rs"}"#.into(),
+            }]
+        );
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                Event::ToolCallStarted {
+                    id: ToolCallId::new("call_real"),
+                    name: "read".into(),
+                },
+                Event::ToolCallDelta {
+                    id: ToolCallId::new("call_real"),
+                    input_json_delta: r#"{"path":"a.rs"}"#.into(),
+                },
+                Event::ToolCallCompleted {
+                    id: ToolCallId::new("call_real"),
+                    name: "read".into(),
+                    input_json: r#"{"path":"a.rs"}"#.into(),
+                },
+            ]
+        );
     }
 }

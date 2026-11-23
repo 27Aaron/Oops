@@ -130,7 +130,7 @@ impl OpenAiResponsesClient {
             }
         }
 
-        acc.finalize()
+        acc.finalize(events).await
     }
 }
 
@@ -342,6 +342,18 @@ struct WireArgDelta {
 }
 
 #[derive(Deserialize)]
+struct WireArgDone {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    output_index: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    arguments: String,
+    #[serde(default)]
+    call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct WireCompletedEvent {
     #[serde(default)]
     response: Option<WireCompletedBody>,
@@ -413,6 +425,8 @@ struct PartialFnCall {
     id: ToolCallId,
     name: String,
     arguments: String,
+    started: bool,
+    args_done: bool,
     completed: bool,
 }
 
@@ -485,6 +499,8 @@ impl ResponsesAccumulator {
                             id,
                             name,
                             arguments: parsed.item.arguments.unwrap_or_default(),
+                            started: true,
+                            args_done: false,
                             completed: false,
                         },
                     );
@@ -492,7 +508,9 @@ impl ResponsesAccumulator {
             }
             "response.function_call_arguments.delta" => {
                 let parsed: WireArgDelta = parse_json(trimmed, &kind)?;
-                if let Some(call) = self.calls.get_mut(&parsed.output_index) {
+                if let Some(call) = self.calls.get_mut(&parsed.output_index)
+                    && !parsed.delta.is_empty()
+                {
                     call.arguments.push_str(&parsed.delta);
                     let _ = events
                         .send(Event::ToolCallDelta {
@@ -502,25 +520,105 @@ impl ResponsesAccumulator {
                         .await;
                 }
             }
+            "response.function_call_arguments.done" => {
+                let parsed: WireArgDone = parse_json(trimmed, &kind)?;
+                let call = self
+                    .calls
+                    .entry(parsed.output_index)
+                    .or_insert_with(|| PartialFnCall {
+                        id: ToolCallId::new(
+                            parsed
+                                .call_id
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| format!("call_{}", parsed.output_index)),
+                        ),
+                        name: parsed.name.clone().unwrap_or_default(),
+                        arguments: String::new(),
+                        started: false,
+                        args_done: false,
+                        completed: false,
+                    });
+                if !call.started
+                    && let Some(cid) = parsed.call_id
+                    && !cid.is_empty()
+                {
+                    call.id = ToolCallId::new(cid);
+                }
+                if call.name.is_empty()
+                    && let Some(name) = parsed.name
+                    && !name.is_empty()
+                {
+                    call.name = name;
+                }
+                if !parsed.arguments.is_empty() {
+                    call.arguments = parsed.arguments;
+                }
+                call.args_done = true;
+            }
             "response.output_item.done" => {
                 let parsed: WireItemEvent = parse_json(trimmed, &kind)?;
-                if parsed.item.kind == "function_call"
-                    && let Some(call) = self.calls.get_mut(&parsed.output_index)
-                {
+                if parsed.item.kind == "function_call" {
+                    let call =
+                        self.calls
+                            .entry(parsed.output_index)
+                            .or_insert_with(|| PartialFnCall {
+                                id: ToolCallId::new(
+                                    parsed
+                                        .item
+                                        .call_id
+                                        .clone()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| format!("call_{}", parsed.output_index)),
+                                ),
+                                name: parsed.item.name.clone().unwrap_or_default(),
+                                arguments: String::new(),
+                                started: false,
+                                args_done: false,
+                                completed: false,
+                            });
+                    if !call.started
+                        && let Some(cid) = parsed.item.call_id
+                        && !cid.is_empty()
+                    {
+                        call.id = ToolCallId::new(cid);
+                    }
+                    if call.name.is_empty()
+                        && let Some(name) = parsed.item.name
+                        && !name.is_empty()
+                    {
+                        call.name = name;
+                    }
                     if let Some(args) = parsed.item.arguments
                         && !args.is_empty()
                     {
                         call.arguments = args;
                     }
+                    if call.name.trim().is_empty() {
+                        return Err(OopsError::Protocol(
+                            "incomplete function call: missing name".to_owned(),
+                        ));
+                    }
                     call.arguments = validate_tool_input_json(&call.arguments)?;
-                    call.completed = true;
-                    let _ = events
-                        .send(Event::ToolCallCompleted {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            input_json: call.arguments.clone(),
-                        })
-                        .await;
+                    if !call.started {
+                        call.started = true;
+                        let _ = events
+                            .send(Event::ToolCallStarted {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                            })
+                            .await;
+                    }
+                    if !call.completed {
+                        call.completed = true;
+                        let _ = events
+                            .send(Event::ToolCallCompleted {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                input_json: call.arguments.clone(),
+                            })
+                            .await;
+                    }
                 }
             }
             "response.completed" | "response.incomplete" => {
@@ -559,7 +657,7 @@ impl ResponsesAccumulator {
         Ok(())
     }
 
-    fn finalize(self) -> Result<CompletionResponse, OopsError> {
+    async fn finalize(self, events: &mpsc::Sender<Event>) -> Result<CompletionResponse, OopsError> {
         if !self.completed_received {
             return Err(OopsError::Network(
                 "incomplete OpenAI responses stream: missing response.completed".to_owned(),
@@ -576,12 +674,34 @@ impl ResponsesAccumulator {
             content.push(ContentBlock::Text { text: self.text });
         }
         for (_, call) in self.calls {
-            if !call.completed {
+            if !call.completed && !call.args_done {
                 return Err(OopsError::Network(
                     "incomplete OpenAI responses stream: unclosed function call".to_owned(),
                 ));
             }
+            if call.name.trim().is_empty() {
+                return Err(OopsError::Protocol(
+                    "incomplete function call: missing name".to_owned(),
+                ));
+            }
             let input_json = validate_tool_input_json(&call.arguments)?;
+            if !call.started {
+                let _ = events
+                    .send(Event::ToolCallStarted {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                    })
+                    .await;
+            }
+            if !call.completed {
+                let _ = events
+                    .send(Event::ToolCallCompleted {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        input_json: input_json.clone(),
+                    })
+                    .await;
+            }
             content.push(ContentBlock::ToolUse {
                 id: call.id,
                 name: call.name,
@@ -984,5 +1104,133 @@ mod tests {
             serde_json::to_value(&high).unwrap()["reasoning"]["effort"],
             "high"
         );
+    }
+
+    #[tokio::test]
+    async fn backfills_function_call_on_output_item_done_without_added() {
+        let sse = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_direct\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"lib.rs\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let client = test_client(serve_single_http(resp).await);
+        let (tx, mut rx) = mpsc::channel(16);
+        let out = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out.message.content,
+            vec![ContentBlock::ToolUse {
+                id: ToolCallId::new("fc_direct"),
+                name: "read".into(),
+                input_json: r#"{"path":"lib.rs"}"#.into(),
+            }]
+        );
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                Event::ToolCallStarted {
+                    id: ToolCallId::new("fc_direct"),
+                    name: "read".into(),
+                },
+                Event::ToolCallCompleted {
+                    id: ToolCallId::new("fc_direct"),
+                    name: "read".into(),
+                    input_json: r#"{"path":"lib.rs"}"#.into(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn supports_function_call_arguments_done_with_or_without_item_done() {
+        // 仅有 arguments.done 无 output_item.done
+        let sse_only_arg_done = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_2\",\"name\":\"glob\"}}\n\n",
+            "event: response.function_call_arguments.done\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{\\\"pattern\\\":\\\"*.toml\\\"}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        let resp1 = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_only_arg_done.len(),
+            sse_only_arg_done
+        );
+        let client1 = test_client(serve_single_http(resp1).await);
+        let (tx1, mut rx1) = mpsc::channel(16);
+        let out1 = client1
+            .stream_completion(&simple_req(), &tx1, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            out1.message.content,
+            vec![ContentBlock::ToolUse {
+                id: ToolCallId::new("fc_2"),
+                name: "glob".into(),
+                input_json: r#"{"pattern":"*.toml"}"#.into(),
+            }]
+        );
+        let mut events1 = Vec::new();
+        while let Ok(ev) = rx1.try_recv() {
+            events1.push(ev);
+        }
+        assert_eq!(
+            events1,
+            vec![
+                Event::ToolCallStarted {
+                    id: ToolCallId::new("fc_2"),
+                    name: "glob".into(),
+                },
+                Event::ToolCallCompleted {
+                    id: ToolCallId::new("fc_2"),
+                    name: "glob".into(),
+                    input_json: r#"{"pattern":"*.toml"}"#.into(),
+                },
+            ]
+        );
+
+        // 同时出现 arguments.done 与 output_item.done 时不得重复发射 ToolCallCompleted。
+        let sse_both = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_3\",\"name\":\"glob\"}}\n\n",
+            "event: response.function_call_arguments.done\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{\\\"pattern\\\":\\\"*.md\\\"}\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_3\",\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.md\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_both.len(),
+            sse_both
+        );
+        let client2 = test_client(serve_single_http(resp2).await);
+        let (tx2, mut rx2) = mpsc::channel(16);
+        let _ = client2
+            .stream_completion(&simple_req(), &tx2, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut completed_count = 0usize;
+        while let Ok(ev) = rx2.try_recv() {
+            if matches!(ev, Event::ToolCallCompleted { .. }) {
+                completed_count += 1;
+            }
+        }
+        assert_eq!(completed_count, 1);
     }
 }
