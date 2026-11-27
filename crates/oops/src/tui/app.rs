@@ -260,7 +260,8 @@ impl App {
                     is_error: true,
                 });
             }
-            Event::ToolCallStarted { .. } | Event::ToolCallDelta { .. } => {}
+            Event::ToolCallStarted { .. } | Event::ToolCallDelta { .. } | Event::Warning { .. } => {
+            }
         }
     }
 

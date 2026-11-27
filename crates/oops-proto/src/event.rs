@@ -75,6 +75,9 @@ pub enum Event {
         head: EntryId,
         message_count: usize,
     },
+    Warning {
+        message: String,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -142,6 +145,19 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Event>(&compacted_json).unwrap(),
             compacted
+        );
+
+        let warning = Event::Warning {
+            message: "auto compaction skipped".into(),
+        };
+        let warning_json = serde_json::to_string(&warning).unwrap();
+        assert_eq!(
+            warning_json,
+            r#"{"type":"warning","message":"auto compaction skipped"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Event>(&warning_json).unwrap(),
+            warning
         );
     }
 }

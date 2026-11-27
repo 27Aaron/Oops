@@ -9,7 +9,7 @@ pub mod tools;
 pub mod workspace;
 
 pub use config::{ConfigOverrides, load_provider_config};
-pub use instructions::load_workspace_instructions;
+pub use instructions::{load_workspace_instructions, try_load_workspace_instructions};
 pub use llm::{
     AnthropicClient, CompletionRequest, CompletionResponse, DEFAULT_SYSTEM_PROMPT, LlmProvider,
     OpenAiChatClient, OpenAiResponsesClient, build_provider,
