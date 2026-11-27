@@ -172,15 +172,17 @@ async fn run_once(
         }
     });
 
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
     let mut renderer = OutputRenderer::new(json_mode);
     let mut exit_code = ExitCode::SUCCESS;
 
     while let Some(event) = handle.events.recv().await {
-        let terminal = renderer
-            .render(&event, &mut stdout, &mut stderr)
-            .map_err(|err| err.to_string())?;
+        let terminal = {
+            let mut stdout = io::stdout().lock();
+            let mut stderr = io::stderr().lock();
+            renderer
+                .render(&event, &mut stdout, &mut stderr)
+                .map_err(|err| err.to_string())?
+        };
         match &event {
             Event::ApprovalRequired { tool_use_id, .. } => {
                 let _ = handle
@@ -598,7 +600,7 @@ fn compact_preview(raw: &str, max_chars: usize) -> String {
     let single_line = raw.lines().next().unwrap_or("").trim();
     let mut chars = single_line.chars();
     let preview: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() || raw.lines().count() > 1 {
+    if chars.next().is_some() || raw.lines().nth(1).is_some() {
         format!("{preview}...")
     } else {
         preview
