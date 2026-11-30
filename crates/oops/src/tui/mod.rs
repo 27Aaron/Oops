@@ -1,23 +1,53 @@
 mod app;
 mod ui;
 
-use std::io;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io::{self, Write as _};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use crossterm::event::{Event as TermEvent, EventStream};
+use crossterm::cursor::Show;
+use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use futures_util::StreamExt;
-use oops_agent::{LlmProvider, SessionConfig, spawn_session};
+use futures_util::{Stream, StreamExt};
+use oops_agent::{LlmProvider, SessionConfig, SessionHandle, spawn_session};
 use oops_proto::Command;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
+use tokio::time::MissedTickBehavior;
 
 use crate::tui::app::{App, UiAction};
+
+const MAX_PENDING_COMMANDS: usize = 64;
+const MAX_EVENT_BATCH: usize = 256;
+const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn restore_terminal_state() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen, Show);
+}
+
+fn install_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if TUI_ACTIVE.swap(false, Ordering::SeqCst) {
+                restore_terminal_state();
+            }
+            prev(info);
+        }));
+    });
+}
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
@@ -25,21 +55,63 @@ struct TerminalGuard {
 
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
+        install_panic_hook();
         enable_raw_mode()?;
+        TUI_ACTIVE.store(true, Ordering::SeqCst);
+
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+            TUI_ACTIVE.store(false, Ordering::SeqCst);
+            let _ = disable_raw_mode();
+            return Err(err);
+        }
+
         let backend = CrosstermBackend::new(stdout);
-        let terminal = Terminal::new(backend)?;
-        Ok(Self { terminal })
+        match Terminal::new(backend) {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(err) => {
+                TUI_ACTIVE.store(false, Ordering::SeqCst);
+                restore_terminal_state();
+                Err(err)
+            }
+        }
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        TUI_ACTIVE.store(false, Ordering::SeqCst);
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
-        let _ = self.terminal.show_cursor();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen, Show);
     }
+}
+
+#[cfg(unix)]
+async fn wait_termination_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sighup = signal(SignalKind::hangup()).ok();
+    match (sigterm.as_mut(), sighup.as_mut()) {
+        (Some(term), Some(hup)) => {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = hup.recv() => {}
+            }
+        }
+        (Some(term), None) => {
+            let _ = term.recv().await;
+        }
+        (None, Some(hup)) => {
+            let _ = hup.recv().await;
+        }
+        (None, None) => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_termination_signal() {
+    std::future::pending::<()>().await;
 }
 
 pub async fn run_tui(
@@ -54,62 +126,192 @@ pub async fn run_tui(
         config.permission_mode,
         &config.initial_history,
     );
-    let mut handle = spawn_session(provider, config);
+    let handle = spawn_session(provider, config);
     let mut guard = TerminalGuard::enter().map_err(|err| format!("failed to init TUI: {err}"))?;
-    let mut term_events = EventStream::new();
+    let term_events = EventStream::new();
+
+    let result = run_tui_loop(
+        &mut guard.terminal,
+        &mut app,
+        handle,
+        term_events,
+        wait_termination_signal(),
+    )
+    .await;
+
+    // 先恢复终端再向 stderr 输出错误，避免被 alternate screen 覆盖。
+    drop(guard);
+
+    match result? {
+        TuiExit::Clean => Ok(ExitCode::SUCCESS),
+        TuiExit::ActorClosed => {
+            let _ = writeln!(io::stderr(), "error: session actor terminated unexpectedly");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiExit {
+    Clean,
+    ActorClosed,
+}
+
+async fn run_tui_loop<B, S, F>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    mut handle: SessionHandle,
+    mut term_events: S,
+    term_signal: F,
+) -> Result<TuiExit, String>
+where
+    B: Backend,
+    S: Stream<Item = io::Result<TermEvent>> + Unpin,
+    F: Future<Output = ()>,
+{
     let mut tick = tokio::time::interval(Duration::from_millis(120));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut pending_cmds: VecDeque<Command> = VecDeque::new();
+    let mut dirty = true;
+    let mut clean_quit = false;
+    let mut actor_closed = false;
+    let mut shutdown_queued = false;
+
+    tokio::pin!(term_signal);
 
     loop {
-        guard
-            .terminal
-            .draw(|frame| ui::render(frame, &app))
-            .map_err(|err| format!("draw error: {err}"))?;
+        if dirty {
+            terminal
+                .draw(|frame| ui::render(frame, app))
+                .map_err(|err| format!("draw error: {err}"))?;
+            dirty = false;
+        }
+
+        let can_read_input = pending_cmds.len() < MAX_PENDING_COMMANDS;
 
         tokio::select! {
             _ = tick.tick() => {
-                app.on_tick();
+                if app.busy {
+                    app.on_tick();
+                    dirty = true;
+                }
+            }
+            permit = handle.commands.reserve(), if !pending_cmds.is_empty() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(cmd) = pending_cmds.pop_front() {
+                            permit.send(cmd);
+                        }
+                    }
+                    Err(_) => {
+                        actor_closed = true;
+                        break;
+                    }
+                }
             }
             maybe_ev = handle.events.recv() => {
                 match maybe_ev {
-                    Some(ev) => app.apply_event(ev),
-                    None => break,
+                    Some(ev) => {
+                        app.apply_event(ev);
+                        for _ in 0..MAX_EVENT_BATCH {
+                            match handle.events.try_recv() {
+                                Ok(next_ev) => app.apply_event(next_ev),
+                                Err(_) => break,
+                            }
+                        }
+                        dirty = true;
+                    }
+                    None => {
+                        actor_closed = true;
+                        break;
+                    }
                 }
             }
-            maybe_term = term_events.next() => {
+            maybe_term = term_events.next(), if can_read_input => {
                 match maybe_term {
                     Some(Ok(TermEvent::Key(key))) => {
+                        if key.kind == KeyEventKind::Release {
+                            continue;
+                        }
                         let actions = app.handle_key(key);
-                        let mut should_quit = false;
+                        dirty = true;
                         for action in actions {
                             match action {
                                 UiAction::Send(cmd) => {
-                                    let _ = handle.commands.send(cmd).await;
+                                    if matches!(cmd, Command::Shutdown) {
+                                        shutdown_queued = true;
+                                    }
+                                    pending_cmds.push_back(cmd);
                                 }
-                                UiAction::Quit => should_quit = true,
+                                UiAction::Quit => clean_quit = true,
                             }
                         }
-                        if should_quit {
+                        if clean_quit {
                             break;
                         }
                     }
+                    Some(Ok(TermEvent::Resize(_, _))) => {
+                        dirty = true;
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => return Err(format!("terminal input error: {err}")),
-                    None => break,
+                    None => {
+                        clean_quit = true;
+                        break;
+                    }
                 }
+            }
+            _ = &mut term_signal => {
+                clean_quit = true;
+                break;
             }
         }
     }
 
-    let _ = handle.commands.send(Command::Shutdown).await;
-    Ok(ExitCode::SUCCESS)
+    if !actor_closed {
+        if !shutdown_queued {
+            pending_cmds.push_back(Command::Shutdown);
+        }
+        let _ = tokio::time::timeout(SHUTDOWN_SEND_TIMEOUT, async {
+            while !pending_cmds.is_empty() {
+                tokio::select! {
+                    permit = handle.commands.reserve() => {
+                        match permit {
+                            Ok(permit) => {
+                                if let Some(cmd) = pending_cmds.pop_front() {
+                                    permit.send(cmd);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    maybe_ev = handle.events.recv() => {
+                        if maybe_ev.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    if actor_closed && !clean_quit {
+        Ok(TuiExit::ActorClosed)
+    } else {
+        Ok(TuiExit::Clean)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventState, KeyModifiers};
+    use futures_util::stream;
     use oops_proto::{ApprovalDecision, ApprovalPreview, Event, PermissionMode, ToolCallId};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc;
 
     use super::*;
 
@@ -215,5 +417,154 @@ mod tests {
             })]
         );
         assert!(app.pending_approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn ignores_key_release_events_and_handles_clean_quit() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let handle = SessionHandle {
+            commands: cmd_tx,
+            events: ev_rx,
+        };
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let press_a = KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let release_a = KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        };
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        let events = stream::iter(vec![
+            Ok(TermEvent::Key(press_a)),
+            Ok(TermEvent::Key(release_a)),
+            Ok(TermEvent::Key(quit)),
+        ]);
+
+        let exit = run_tui_loop(
+            &mut terminal,
+            &mut app,
+            handle,
+            events,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, TuiExit::Clean);
+        assert_eq!(app.input, "a");
+        assert_eq!(cmd_rx.recv().await, Some(Command::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn unexpected_actor_close_returns_actor_closed_status() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let handle = SessionHandle {
+            commands: cmd_tx,
+            events: ev_rx,
+        };
+        drop(ev_tx);
+
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let events = stream::pending::<io::Result<TermEvent>>();
+
+        let exit = run_tui_loop(
+            &mut terminal,
+            &mut app,
+            handle,
+            events,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, TuiExit::ActorClosed);
+    }
+
+    #[tokio::test]
+    async fn termination_signal_triggers_graceful_shutdown() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let handle = SessionHandle {
+            commands: cmd_tx,
+            events: ev_rx,
+        };
+
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let events = stream::pending::<io::Result<TermEvent>>();
+
+        let exit = run_tui_loop(&mut terminal, &mut app, handle, events, async {})
+            .await
+            .unwrap();
+        assert_eq!(exit, TuiExit::Clean);
+        assert_eq!(cmd_rx.recv().await, Some(Command::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn bounded_channels_do_not_deadlock_in_tui_loop() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(2);
+        let (ev_tx, ev_rx) = mpsc::channel(2);
+        let handle = SessionHandle {
+            commands: cmd_tx,
+            events: ev_rx,
+        };
+
+        let actor = tokio::spawn(async move {
+            for i in 0..16 {
+                ev_tx
+                    .send(Event::TextDelta {
+                        text: format!("chunk-{i} "),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let mut count = 0usize;
+            while let Some(cmd) = cmd_rx.recv().await {
+                if matches!(cmd, Command::Shutdown) {
+                    break;
+                }
+                count += 1;
+            }
+            count
+        });
+
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let mut keys = Vec::new();
+        for _ in 0..10 {
+            keys.push(Ok(TermEvent::Key(key(KeyCode::BackTab))));
+        }
+        keys.push(Ok(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ))));
+
+        let exit = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_tui_loop(
+                &mut terminal,
+                &mut app,
+                handle,
+                stream::iter(keys),
+                std::future::pending::<()>(),
+            ),
+        )
+        .await
+        .expect("tui loop should not deadlock")
+        .unwrap();
+
+        assert_eq!(exit, TuiExit::Clean);
+        assert_eq!(actor.await.unwrap(), 10);
     }
 }
