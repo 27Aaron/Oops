@@ -1,10 +1,15 @@
+use std::collections::VecDeque;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oops_proto::{
     ApprovalDecision, ApprovalPreview, Command, ContentBlock, EntryId, Event, Message,
     PermissionMode, Role, SessionId, StopReason, TokenUsage, ToolCallId,
 };
+
+/// 弹窗弹出后的短防误触窗口，避免 busy 态打字瞬间误授权。
+pub const APPROVAL_KEY_GUARD: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
@@ -38,6 +43,7 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub preview: ApprovalPreview,
     pub scroll: u16,
+    pub received_at: Instant,
 }
 
 pub struct App {
@@ -53,7 +59,7 @@ pub struct App {
     pub scroll_from_bottom: u16,
     pub input: String,
     pub cursor: usize,
-    pub pending_approval: Option<PendingApproval>,
+    pub pending_approvals: VecDeque<PendingApproval>,
 }
 
 impl App {
@@ -76,10 +82,14 @@ impl App {
             scroll_from_bottom: 0,
             input: String::new(),
             cursor: 0,
-            pending_approval: None,
+            pending_approvals: VecDeque::new(),
         };
         app.hydrate_history(initial_history);
         app
+    }
+
+    pub fn current_approval(&self) -> Option<&PendingApproval> {
+        self.pending_approvals.front()
     }
 
     fn hydrate_history(&mut self, history: &[Message]) {
@@ -155,11 +165,12 @@ impl App {
                 tool_name,
                 preview,
             } => {
-                self.pending_approval = Some(PendingApproval {
+                self.pending_approvals.push_back(PendingApproval {
                     tool_use_id,
                     tool_name,
                     preview,
                     scroll: 0,
+                    received_at: Instant::now(),
                 });
             }
             Event::ToolExecutionCompleted {
@@ -205,7 +216,7 @@ impl App {
                 stop_reason, usage, ..
             } => {
                 self.busy = false;
-                self.pending_approval = None;
+                self.pending_approvals.clear();
                 if usage.input_tokens > 0 || usage.output_tokens > 0 {
                     self.usage = usage;
                 }
@@ -254,7 +265,7 @@ impl App {
             }
             Event::Error { message, .. } => {
                 self.busy = false;
-                self.pending_approval = None;
+                self.pending_approvals.clear();
                 self.transcript.push(TranscriptItem::Notice {
                     text: message,
                     is_error: true,
@@ -266,8 +277,12 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<UiAction> {
-        if self.pending_approval.is_some() {
-            return self.handle_approval_key(key);
+        self.handle_key_at(key, Instant::now())
+    }
+
+    pub fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Vec<UiAction> {
+        if !self.pending_approvals.is_empty() {
+            return self.handle_approval_key_at(key, now);
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -345,52 +360,94 @@ impl App {
         Vec::new()
     }
 
-    fn handle_approval_key(&mut self, key: KeyEvent) -> Vec<UiAction> {
-        let Some(modal) = self.pending_approval.as_mut() else {
+    fn handle_approval_key_at(&mut self, key: KeyEvent, now: Instant) -> Vec<UiAction> {
+        let Some(received_at) = self.pending_approvals.front().map(|m| m.received_at) else {
             return Vec::new();
         };
 
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if key.kind != KeyEventKind::Press {
+                return Vec::new();
+            }
+            self.pending_approvals.clear();
+            return vec![UiAction::Send(Command::Cancel)];
+        }
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                modal.scroll = modal.scroll.saturating_sub(1);
+                if let Some(modal) = self.pending_approvals.front_mut() {
+                    modal.scroll = modal.scroll.saturating_sub(1);
+                }
                 Vec::new()
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                modal.scroll = modal.scroll.saturating_add(1);
+                if let Some(modal) = self.pending_approvals.front_mut() {
+                    modal.scroll = modal.scroll.saturating_add(1);
+                }
                 Vec::new()
             }
             KeyCode::PageUp => {
-                modal.scroll = modal.scroll.saturating_sub(8);
+                if let Some(modal) = self.pending_approvals.front_mut() {
+                    modal.scroll = modal.scroll.saturating_sub(8);
+                }
                 Vec::new()
             }
             KeyCode::PageDown => {
-                modal.scroll = modal.scroll.saturating_add(8);
+                if let Some(modal) = self.pending_approvals.front_mut() {
+                    modal.scroll = modal.scroll.saturating_add(8);
+                }
                 Vec::new()
             }
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let approval = self.pending_approval.take().unwrap();
-                vec![UiAction::Send(Command::ApproveTool {
-                    tool_use_id: approval.tool_use_id,
-                    decision: ApprovalDecision::AllowOnce,
-                })]
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc
+                if key.kind == KeyEventKind::Press
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(approval) = self.pending_approvals.pop_front() {
+                    vec![UiAction::Send(Command::ApproveTool {
+                        tool_use_id: approval.tool_use_id,
+                        decision: ApprovalDecision::Deny { reason: None },
+                    })]
+                } else {
+                    Vec::new()
+                }
             }
-            KeyCode::Char('a') | KeyCode::Char('A') => {
-                let approval = self.pending_approval.take().unwrap();
-                vec![UiAction::Send(Command::ApproveTool {
-                    tool_use_id: approval.tool_use_id,
-                    decision: ApprovalDecision::AllowSession,
-                })]
+            KeyCode::Char('y') | KeyCode::Char('Y')
+                if key.kind == KeyEventKind::Press
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if now.saturating_duration_since(received_at) < APPROVAL_KEY_GUARD {
+                    return Vec::new();
+                }
+                if let Some(approval) = self.pending_approvals.pop_front() {
+                    vec![UiAction::Send(Command::ApproveTool {
+                        tool_use_id: approval.tool_use_id,
+                        decision: ApprovalDecision::AllowOnce,
+                    })]
+                } else {
+                    Vec::new()
+                }
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                let approval = self.pending_approval.take().unwrap();
-                vec![UiAction::Send(Command::ApproveTool {
-                    tool_use_id: approval.tool_use_id,
-                    decision: ApprovalDecision::Deny { reason: None },
-                })]
-            }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.pending_approval = None;
-                vec![UiAction::Send(Command::Cancel)]
+            KeyCode::Char('A')
+                if key.kind == KeyEventKind::Press
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if now.saturating_duration_since(received_at) < APPROVAL_KEY_GUARD {
+                    return Vec::new();
+                }
+                if let Some(approval) = self.pending_approvals.pop_front() {
+                    vec![UiAction::Send(Command::ApproveTool {
+                        tool_use_id: approval.tool_use_id,
+                        decision: ApprovalDecision::AllowSession,
+                    })]
+                } else {
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         }

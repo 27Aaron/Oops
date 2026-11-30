@@ -26,8 +26,8 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_input(frame, chunks[2], app);
     render_footer(frame, chunks[3], app);
 
-    if let Some(approval) = app.pending_approval.as_ref() {
-        render_approval_modal(frame, approval);
+    if let Some(approval) = app.current_approval() {
+        render_approval_modal(frame, approval, app.pending_approvals.len());
     }
 }
 
@@ -215,7 +215,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
         .wrap(Wrap { trim: false });
     frame.render_widget(input, area);
 
-    if app.pending_approval.is_none() {
+    if app.current_approval().is_none() {
         let prefix = &app.input[..app.cursor];
         let row_offset = prefix.matches('\n').count() as u16;
         let last_line = prefix.rsplit('\n').next().unwrap_or("");
@@ -229,8 +229,8 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let hint = if app.pending_approval.is_some() {
-        " [y/Enter] Allow once   [a] Allow session   [n/Esc] Deny   [Up/Down] Scroll "
+    let hint = if app.current_approval().is_some() {
+        " [y] Allow once   [Shift+A] Allow session   [n/Esc] Deny   [Up/Down] Scroll "
     } else if app.busy {
         " [Enter] Steer   [Alt+Enter] Follow-up   [Esc/Ctrl-C] Cancel   [Shift+Tab] Mode "
     } else {
@@ -242,7 +242,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn render_approval_modal(frame: &mut Frame, approval: &PendingApproval) {
+fn render_approval_modal(frame: &mut Frame, approval: &PendingApproval, queue_len: usize) {
     let popup = centered_rect(82, 72, frame.area());
     frame.render_widget(Clear, popup);
 
@@ -288,13 +288,18 @@ fn render_approval_modal(frame: &mut Frame, approval: &PendingApproval) {
         }
     }
 
+    let queue_suffix = if queue_len > 1 {
+        format!(" (1/{queue_len})")
+    } else {
+        String::new()
+    };
     let modal = Paragraph::new(lines)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Yellow))
                 .title(format!(
-                    " Approval required: {} — [y] once | [a] session | [n] deny ",
+                    " Approval required: {}{queue_suffix} — [y] once | [Shift+A] session | [n/Esc] deny ",
                     approval.tool_name
                 )),
         )

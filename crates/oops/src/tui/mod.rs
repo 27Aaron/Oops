@@ -408,7 +408,32 @@ mod tests {
         assert!(rendered.contains("Approval required: edit"));
         assert!(rendered.contains("File: src/lib.rs"));
 
-        let actions = app.handle_key(key(KeyCode::Char('a')));
+        let now = app.current_approval().unwrap().received_at;
+        // 防误触：弹窗刚弹出 250ms 内忽略授权键，Enter 和小写 a 均不授权
+        assert!(
+            app.handle_key_at(key(KeyCode::Enter), now + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            app.handle_key_at(key(KeyCode::Char('a')), now + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            app.handle_key_at(key(KeyCode::Char('y')), now + Duration::from_millis(50))
+                .is_empty()
+        );
+        assert!(
+            app.handle_key_at(
+                KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+                now + Duration::from_millis(50),
+            )
+            .is_empty()
+        );
+
+        let actions = app.handle_key_at(
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            now + app::APPROVAL_KEY_GUARD + Duration::from_millis(10),
+        );
         assert_eq!(
             actions,
             vec![UiAction::Send(Command::ApproveTool {
@@ -416,7 +441,62 @@ mod tests {
                 decision: ApprovalDecision::AllowSession,
             })]
         );
-        assert!(app.pending_approval.is_none());
+        assert!(app.current_approval().is_none());
+    }
+
+    #[test]
+    fn approval_queue_is_fifo_and_only_accepts_press_for_decisions() {
+        let mut app = App::new("m".into(), "/repo".into(), PermissionMode::Default, &[]);
+        for id in ["c1", "c2"] {
+            app.apply_event(Event::ApprovalRequired {
+                tool_use_id: ToolCallId::new(id),
+                tool_name: "bash".into(),
+                preview: ApprovalPreview::Command {
+                    command: format!("echo {id}"),
+                    workdir: None,
+                },
+            });
+        }
+        assert_eq!(app.pending_approvals.len(), 2);
+
+        let after_guard = app.current_approval().unwrap().received_at
+            + app::APPROVAL_KEY_GUARD
+            + Duration::from_millis(10);
+
+        // Repeat 事件不应触发审批决策
+        let repeat_y = KeyEvent {
+            code: KeyCode::Char('y'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Repeat,
+            state: KeyEventState::NONE,
+        };
+        assert!(app.handle_key_at(repeat_y, after_guard).is_empty());
+        assert_eq!(app.pending_approvals.len(), 2);
+
+        // Press 'y' 放行队首 c1
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Char('y')), after_guard),
+            vec![UiAction::Send(Command::ApproveTool {
+                tool_use_id: ToolCallId::new("c1"),
+                decision: ApprovalDecision::AllowOnce,
+            })]
+        );
+        assert_eq!(app.pending_approvals.len(), 1);
+        assert_eq!(
+            app.current_approval().unwrap().tool_use_id,
+            ToolCallId::new("c2")
+        );
+
+        // 拒绝即使在防误触窗口内也立即生效
+        let immediate = app.current_approval().unwrap().received_at;
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Esc), immediate),
+            vec![UiAction::Send(Command::ApproveTool {
+                tool_use_id: ToolCallId::new("c2"),
+                decision: ApprovalDecision::Deny { reason: None },
+            })]
+        );
+        assert!(app.pending_approvals.is_empty());
     }
 
     #[tokio::test]
