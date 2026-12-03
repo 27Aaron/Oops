@@ -1048,4 +1048,412 @@ mod tests {
         assert!(lines[2].contains(r#""type":"warning""#));
         assert!(lines[4].contains(r#""type":"tool_execution_completed""#));
     }
+
+    fn make_temp_workspace(tag: &str) -> (std::path::PathBuf, WorkspaceRoot) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oops-cli-test-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = WorkspaceRoot::new(&dir).unwrap();
+        (dir, ws)
+    }
+
+    fn sse_http_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    fn sse_text_body(text: &str) -> String {
+        let escaped = serde_json::to_string(text).unwrap();
+        format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{escaped}}},\"finish_reason\":null}}]}}\n\n\
+             data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":4}}}}\n\n\
+             data: [DONE]\n\n"
+        )
+    }
+
+    fn sse_tool_call_body(call_id: &str, name: &str, args_json: &str) -> String {
+        let escaped_args = serde_json::to_string(args_json).unwrap();
+        format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{escaped_args}}}}}]}},\"finish_reason\":null}}]}}\n\n\
+             data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\n\
+             data: [DONE]\n\n"
+        )
+    }
+
+    async fn spawn_mock_provider(sse_bodies: Vec<String>) -> Arc<dyn LlmProvider> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in sse_bodies {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = vec![0u8; 8192];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = sse_http_response(&body);
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let cfg = oops_proto::ResolvedProviderConfig {
+            profile_name: None,
+            provider: ProviderKind::OpenAiChat,
+            base_url: format!("http://{addr}"),
+            model: "mock-model".into(),
+            max_tokens: 1024,
+            context_window: 200_000,
+            thinking: None,
+            api_key: SecretString::new("sk-mock"),
+            max_turns: 8,
+            max_retries: 0,
+        };
+        build_provider(&cfg).unwrap()
+    }
+
+    fn make_session_config(workspace: WorkspaceRoot, mode: PermissionMode) -> SessionConfig {
+        let cfg = oops_proto::ResolvedProviderConfig {
+            profile_name: None,
+            provider: ProviderKind::OpenAiChat,
+            base_url: "http://127.0.0.1:1".into(),
+            model: "mock-model".into(),
+            max_tokens: 1024,
+            context_window: 200_000,
+            thinking: None,
+            api_key: SecretString::new("sk-mock"),
+            max_turns: 8,
+            max_retries: 0,
+        };
+        let mut session_cfg = SessionConfig::from_provider_config(&cfg, workspace);
+        session_cfg.permission_mode = mode;
+        session_cfg
+    }
+
+    #[tokio::test]
+    async fn run_once_end_to_end_with_mock_provider_plain_and_json() {
+        let (dir, ws) = make_temp_workspace("run_once");
+        let provider = spawn_mock_provider(vec![
+            sse_text_body("hello from mock"),
+            sse_text_body("json reply"),
+        ])
+        .await;
+
+        let handle1 = spawn_session(
+            Arc::clone(&provider),
+            make_session_config(ws.clone(), PermissionMode::Default),
+        );
+        let (_tx1, rx1) = mpsc::channel(4);
+        let mut out1 = Vec::new();
+        let mut err1 = Vec::new();
+        let mut errs1 = Vec::new();
+        let code1 = run_once_on_handle(
+            handle1,
+            "say hi".into(),
+            false,
+            rx1,
+            |renderer, ev| renderer.render(ev, &mut out1, &mut err1),
+            |m| errs1.push(m.to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code1, ExitCode::SUCCESS);
+        assert_eq!(String::from_utf8(out1).unwrap(), "hello from mock\n");
+        assert!(String::from_utf8(err1).unwrap().contains("in=12 out=4"));
+        assert!(errs1.is_empty());
+
+        let handle2 = spawn_session(provider, make_session_config(ws, PermissionMode::Default));
+        let (_tx2, rx2) = mpsc::channel(4);
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = run_once_on_handle(
+            handle2,
+            "say json".into(),
+            true,
+            rx2,
+            |renderer, ev| renderer.render(ev, &mut out2, &mut err2),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, ExitCode::SUCCESS);
+        let ndjson = String::from_utf8(out2).unwrap();
+        assert!(ndjson.contains(r#""type":"text_delta""#));
+        assert!(ndjson.contains("json reply"));
+        assert!(ndjson.contains(r#""type":"turn_completed""#));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_once_denies_bash_approval_in_non_interactive_mode() {
+        let (dir, ws) = make_temp_workspace("run_once_deny");
+        let provider = spawn_mock_provider(vec![
+            sse_tool_call_body("call-1", "bash", r#"{"command":"echo hi"}"#),
+            sse_text_body("understood, denied"),
+        ])
+        .await;
+
+        let handle = spawn_session(provider, make_session_config(ws, PermissionMode::Default));
+        let (_tx, rx) = mpsc::channel(4);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_once_on_handle(
+            handle,
+            "run bash".into(),
+            false,
+            rx,
+            |renderer, ev| renderer.render(ev, &mut out, &mut err),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(String::from_utf8(out).unwrap(), "understood, denied\n");
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(err_str.contains("[approval required] bash"));
+        assert!(err_str.contains("[tool err] bash"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_once_double_ctrl_c_and_actor_drop_and_warning() {
+        // 1) 二次 Ctrl-C：首次发 Cancel，二次发 Shutdown 并以 130 强退
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let handle = SessionHandle {
+            commands: cmd_tx,
+            events: ev_rx,
+        };
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+        let errs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let errs_clone = Arc::clone(&errs);
+
+        let task = tokio::spawn(async move {
+            run_once_on_handle(
+                handle,
+                "stuck".into(),
+                false,
+                ctrl_rx,
+                |_, _| Ok(false),
+                move |m| errs_clone.lock().unwrap().push(m.to_owned()),
+            )
+            .await
+        });
+
+        assert_eq!(
+            cmd_rx.recv().await,
+            Some(Command::Prompt {
+                text: "stuck".into()
+            })
+        );
+        ctrl_tx.send(()).await.unwrap();
+        assert_eq!(cmd_rx.recv().await, Some(Command::Cancel));
+        ctrl_tx.send(()).await.unwrap();
+        assert_eq!(cmd_rx.recv().await, Some(Command::Shutdown));
+        assert_eq!(task.await.unwrap().unwrap(), ExitCode::from(130));
+        assert!(
+            errs.lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("press Ctrl-C again"))
+        );
+
+        // 2) 非预期 Actor 断链返回 FAILURE
+        let (cmd_tx2, _cmd_rx2) = mpsc::channel(8);
+        let (ev_tx2, ev_rx2) = mpsc::channel(8);
+        let handle2 = SessionHandle {
+            commands: cmd_tx2,
+            events: ev_rx2,
+        };
+        drop(ev_tx2);
+        let (_c2, rx2) = mpsc::channel(4);
+        let mut errs2 = Vec::new();
+        let code2 = run_once_on_handle(
+            handle2,
+            "hi".into(),
+            false,
+            rx2,
+            |_, _| Ok(false),
+            |m| errs2.push(m.to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, ExitCode::FAILURE);
+        assert!(errs2.iter().any(|m| m.contains("terminated unexpectedly")));
+
+        // 3) Warning 事件不终止 turn、不置 FAILURE
+        let (cmd_tx3, mut cmd_rx3) = mpsc::channel(8);
+        let (ev_tx3, ev_rx3) = mpsc::channel(8);
+        let handle3 = SessionHandle {
+            commands: cmd_tx3,
+            events: ev_rx3,
+        };
+        tokio::spawn(async move {
+            let _ = cmd_rx3.recv().await;
+            let _ = ev_tx3
+                .send(Event::Warning {
+                    message: "soft warn".into(),
+                })
+                .await;
+            let _ = ev_tx3.send(Event::TextDelta { text: "ok".into() }).await;
+            let _ = ev_tx3
+                .send(Event::TurnCompleted {
+                    turn_id: TurnId::new("t1"),
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                })
+                .await;
+        });
+        let (_c3, rx3) = mpsc::channel(4);
+        let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
+        let code3 = run_once_on_handle(
+            handle3,
+            "hi".into(),
+            false,
+            rx3,
+            |r, ev| r.render(ev, &mut out3, &mut err3),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(code3, ExitCode::SUCCESS);
+        assert_eq!(String::from_utf8(out3).unwrap(), "ok\n");
+        assert!(
+            String::from_utf8(err3)
+                .unwrap()
+                .contains("[warning] soft warn")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_serve_end_to_end_with_mock_provider_and_piped_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let (dir, ws) = make_temp_workspace("serve_e2e");
+        let provider = spawn_mock_provider(vec![sse_text_body("serve ok")]).await;
+        let handle = spawn_session(provider, make_session_config(ws, PermissionMode::Default));
+
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let (stdout_w, mut stdout_r) = tokio::io::duplex(16 * 1024);
+
+        let serve_task = tokio::spawn(async move {
+            serve::run_serve_with_io(
+                handle,
+                BufReader::new(stdin_r),
+                stdout_w,
+                std::future::pending::<()>(),
+            )
+            .await
+        });
+
+        stdin_w
+            .write_all(br#"{"jsonrpc":"2.0","id":42,"method":"prompt","params":{"text":"ping"}}"#)
+            .await
+            .unwrap();
+        stdin_w.write_all(b"\n").await.unwrap();
+        stdin_w.shutdown().await.unwrap();
+
+        let read_task = tokio::spawn(async move {
+            let mut out = String::new();
+            stdout_r.read_to_string(&mut out).await.unwrap();
+            out
+        });
+
+        let code = serve_task.await.unwrap().unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let out = read_task.await.unwrap();
+        assert!(out.contains(r#""id":42"#));
+        assert!(out.contains("serve ok"));
+        assert!(out.contains(r#""type":"turn_completed""#));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn repl_approval_ctrl_c_and_slash_op_handle_cancel_and_actor_close() {
+        let (_lines_tx, mut lines_rx) = mpsc::channel::<String>(4);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<()>(4);
+        let preview = ApprovalPreview::Generic {
+            summary: "test".into(),
+        };
+
+        ctrl_tx.send(()).await.unwrap();
+        let first = prompt_repl_approval("bash", &preview, &mut lines_rx, &mut ctrl_rx, false)
+            .await
+            .unwrap();
+        assert!(matches!(first, ReplApprovalOutcome::Cancelled));
+
+        ctrl_tx.send(()).await.unwrap();
+        let second = prompt_repl_approval("bash", &preview, &mut lines_rx, &mut ctrl_rx, true)
+            .await
+            .unwrap();
+        assert!(matches!(second, ReplApprovalOutcome::ForceQuit));
+
+        // slash op 遇 Warning 继续等待，遇 Compacted 完成
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        let mut handle = SessionHandle {
+            commands: cmd_tx,
+            events: ev_rx,
+        };
+        tokio::spawn(async move {
+            assert_eq!(cmd_rx.recv().await, Some(Command::Compact));
+            let _ = ev_tx
+                .send(Event::Warning {
+                    message: "warn".into(),
+                })
+                .await;
+            let _ = ev_tx
+                .send(Event::Compacted {
+                    entry_id: None,
+                    summary: "done".into(),
+                    kept_messages: 1,
+                })
+                .await;
+        });
+        let mut renderer = OutputRenderer::new(false);
+        let outcome = run_repl_slash_op(&mut handle, Command::Compact, &mut renderer, &mut ctrl_rx)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ReplOpOutcome::Done));
+
+        // slash op 遇 Actor 断链返回 ActorClosed
+        let (cmd_tx2, _cmd_rx2) = mpsc::channel(4);
+        let (ev_tx2, ev_rx2) = mpsc::channel(4);
+        let mut handle2 = SessionHandle {
+            commands: cmd_tx2,
+            events: ev_rx2,
+        };
+        drop(ev_tx2);
+        let closed = run_repl_slash_op(&mut handle2, Command::Tree, &mut renderer, &mut ctrl_rx)
+            .await
+            .unwrap();
+        assert!(matches!(closed, ReplOpOutcome::ActorClosed));
+    }
+
+    #[test]
+    fn try_load_workspace_instructions_surfaces_invalid_agents_md_error() {
+        let (dir, ws) = make_temp_workspace("agents_md_warn");
+        std::fs::write(dir.join("AGENTS.md"), [0xff, 0xfe]).unwrap();
+        assert!(try_load_workspace_instructions(&ws).is_err());
+
+        std::fs::write(dir.join("AGENTS.md"), "valid rules").unwrap();
+        assert_eq!(
+            try_load_workspace_instructions(&ws).unwrap().as_deref(),
+            Some("valid rules")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
