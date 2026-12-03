@@ -5,11 +5,12 @@ use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use oops_agent::{
-    ConfigOverrides, LlmProvider, SessionConfig, SessionStore, WorkspaceRoot, build_provider,
-    load_provider_config, spawn_session,
+    ConfigOverrides, LlmProvider, SessionConfig, SessionHandle, SessionStore, WorkspaceRoot,
+    build_provider, load_provider_config, spawn_session, try_load_workspace_instructions,
 };
 use oops_proto::{
     ApprovalDecision, ApprovalPreview, Command, EntryId, Event, PermissionMode, ProviderKind,
@@ -18,6 +19,11 @@ use oops_proto::{
 use tokio::sync::mpsc;
 
 const TOOL_PREVIEW_CHARS: usize = 120;
+const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
+
+fn parse_secret_string(raw: &str) -> Result<SecretString, std::convert::Infallible> {
+    Ok(SecretString::new(raw))
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "oops", version, about = "Minimal Rust coding agent")]
@@ -44,8 +50,8 @@ struct ProviderArgs {
     #[arg(long, global = true)]
     model: Option<String>,
 
-    #[arg(long, global = true)]
-    api_key: Option<String>,
+    #[arg(long, global = true, value_parser = parse_secret_string)]
+    api_key: Option<SecretString>,
 
     #[arg(long, global = true)]
     max_tokens: Option<u32>,
@@ -54,11 +60,11 @@ struct ProviderArgs {
     thinking_budget: Option<u32>,
 
     /// 按会话 ID 恢复已有会话
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "no_session")]
     resume: Option<String>,
 
     /// 禁用 JSONL 会话落盘
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "resume")]
     no_session: bool,
 
     /// 权限模式：default | auto-edit | yolo
@@ -115,7 +121,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
         provider: cli.provider.provider,
         base_url: cli.provider.base_url,
         model: cli.provider.model,
-        api_key: cli.provider.api_key.map(SecretString::new),
+        api_key: cli.provider.api_key,
         max_tokens: cli.provider.max_tokens,
         thinking_budget: cli.provider.thinking_budget,
     };
@@ -123,6 +129,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     let resolved = load_provider_config(&cwd, &overrides).map_err(|err| err.to_string())?;
     let provider = build_provider(&resolved).map_err(|err| err.to_string())?;
     let workspace = WorkspaceRoot::new(&cwd).map_err(|err| err.to_string())?;
+    if let Err(err) = try_load_workspace_instructions(&workspace) {
+        let _ = writeln!(io::stderr(), "warning: failed to load AGENTS.md: {err}");
+    }
     let mut session_cfg = SessionConfig::from_provider_config(&resolved, workspace.clone());
     session_cfg.permission_mode = permission_mode;
 
@@ -140,8 +149,6 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 .map_err(|err| err.to_string())?;
             session_cfg.journal = Some(journal);
         }
-    } else if cli.provider.resume.is_some() {
-        return Err("--resume cannot be combined with --no-session".to_owned());
     }
 
     match cli.command {
@@ -152,67 +159,238 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
+fn spawn_ctrl_c_listener() -> (mpsc::Receiver<()>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(4);
+    let task = tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if tx.send(()).await.is_err() {
+                break;
+            }
+        }
+    });
+    (rx, task)
+}
+
+async fn send_shutdown_best_effort(commands: &mpsc::Sender<Command>) {
+    let _ = tokio::time::timeout(SHUTDOWN_SEND_TIMEOUT, commands.send(Command::Shutdown)).await;
+}
+
 async fn run_once(
     provider: Arc<dyn LlmProvider>,
     config: SessionConfig,
     prompt: String,
     json_mode: bool,
 ) -> Result<ExitCode, String> {
-    let mut handle = spawn_session(provider, config);
-    handle
+    let handle = spawn_session(provider, config);
+    let (ctrl_c_rx, ctrl_c_task) = spawn_ctrl_c_listener();
+    let res = run_once_on_handle(
+        handle,
+        prompt,
+        json_mode,
+        ctrl_c_rx,
+        |renderer, event| {
+            let mut stdout = io::stdout().lock();
+            let mut stderr = io::stderr().lock();
+            renderer.render(event, &mut stdout, &mut stderr)
+        },
+        |msg| {
+            let _ = writeln!(io::stderr(), "{msg}");
+        },
+    )
+    .await;
+    ctrl_c_task.abort();
+    res
+}
+
+async fn run_once_on_handle<FRender, FErr>(
+    mut handle: SessionHandle,
+    prompt: String,
+    json_mode: bool,
+    mut ctrl_c_rx: mpsc::Receiver<()>,
+    mut render_event: FRender,
+    mut write_err: FErr,
+) -> Result<ExitCode, String>
+where
+    FRender: FnMut(&mut OutputRenderer, &Event) -> io::Result<bool>,
+    FErr: FnMut(&str),
+{
+    if handle
         .commands
         .send(Command::Prompt { text: prompt })
         .await
-        .map_err(|_| "session actor terminated unexpectedly".to_owned())?;
-
-    let cancel_tx = handle.commands.clone();
-    let ctrl_c_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = cancel_tx.send(Command::Cancel).await;
-        }
-    });
+        .is_err()
+    {
+        write_err("error: session actor terminated unexpectedly");
+        return Ok(ExitCode::FAILURE);
+    }
 
     let mut renderer = OutputRenderer::new(json_mode);
     let mut exit_code = ExitCode::SUCCESS;
+    let mut cancel_requested = false;
+    let mut saw_terminal = false;
 
-    while let Some(event) = handle.events.recv().await {
-        let terminal = {
-            let mut stdout = io::stdout().lock();
-            let mut stderr = io::stderr().lock();
-            renderer
-                .render(&event, &mut stdout, &mut stderr)
-                .map_err(|err| err.to_string())?
-        };
-        match &event {
-            Event::ApprovalRequired { tool_use_id, .. } => {
-                let _ = handle
-                    .commands
-                    .send(Command::ApproveTool {
-                        tool_use_id: tool_use_id.clone(),
-                        decision: ApprovalDecision::Deny {
-                            reason: Some(
-                                "non-interactive run; pass --yolo or --permission-mode auto-edit"
-                                    .into(),
-                            ),
-                        },
-                    })
-                    .await;
+    loop {
+        tokio::select! {
+            maybe_event = handle.events.recv() => {
+                let Some(event) = maybe_event else {
+                    write_err("error: session actor terminated unexpectedly");
+                    exit_code = ExitCode::FAILURE;
+                    break;
+                };
+                let terminal = render_event(&mut renderer, &event).map_err(|err| err.to_string())?;
+                match &event {
+                    Event::ApprovalRequired { tool_use_id, .. } => {
+                        if handle
+                            .commands
+                            .send(Command::ApproveTool {
+                                tool_use_id: tool_use_id.clone(),
+                                decision: ApprovalDecision::Deny {
+                                    reason: Some(
+                                        "non-interactive run; pass --yolo or --permission-mode auto-edit"
+                                            .into(),
+                                    ),
+                                },
+                            })
+                            .await
+                            .is_err()
+                        {
+                            write_err("error: session actor terminated unexpectedly");
+                            exit_code = ExitCode::FAILURE;
+                            break;
+                        }
+                    }
+                    Event::Error { .. } => exit_code = ExitCode::FAILURE,
+                    Event::TurnCompleted {
+                        stop_reason: StopReason::Cancelled,
+                        ..
+                    } => exit_code = ExitCode::from(130),
+                    _ => {}
+                }
+                if terminal {
+                    saw_terminal = true;
+                    break;
+                }
             }
-            Event::Error { .. } => exit_code = ExitCode::FAILURE,
-            Event::TurnCompleted {
-                stop_reason: StopReason::Cancelled,
-                ..
-            } => exit_code = ExitCode::from(130),
-            _ => {}
-        }
-        if terminal {
-            break;
+            Some(()) = ctrl_c_rx.recv() => {
+                if !cancel_requested {
+                    cancel_requested = true;
+                    write_err("\n[cancelling... press Ctrl-C again to force quit]");
+                    let _ = handle.commands.try_send(Command::Cancel);
+                } else {
+                    let _ = handle.commands.try_send(Command::Shutdown);
+                    exit_code = ExitCode::from(130);
+                    break;
+                }
+            }
         }
     }
 
-    ctrl_c_task.abort();
-    let _ = handle.commands.send(Command::Shutdown).await;
+    if saw_terminal {
+        send_shutdown_best_effort(&handle.commands).await;
+    }
     Ok(exit_code)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReplSlashCommand {
+    Exit,
+    Compact,
+    Tree,
+    Fork(EntryId),
+    Mode(PermissionMode),
+    Error(String),
+}
+
+fn parse_repl_slash_command(trimmed: &str) -> Option<ReplSlashCommand> {
+    let mut parts = trimmed.split_whitespace();
+    match parts.next()? {
+        "/exit" | "/quit" => {
+            if parts.next().is_some() {
+                Some(ReplSlashCommand::Error("usage: /exit".into()))
+            } else {
+                Some(ReplSlashCommand::Exit)
+            }
+        }
+        "/compact" => {
+            if parts.next().is_some() {
+                Some(ReplSlashCommand::Error("usage: /compact".into()))
+            } else {
+                Some(ReplSlashCommand::Compact)
+            }
+        }
+        "/tree" => {
+            if parts.next().is_some() {
+                Some(ReplSlashCommand::Error("usage: /tree".into()))
+            } else {
+                Some(ReplSlashCommand::Tree)
+            }
+        }
+        "/fork" => match (parts.next(), parts.next()) {
+            (Some(target), None) => Some(ReplSlashCommand::Fork(EntryId::new(target))),
+            _ => Some(ReplSlashCommand::Error("usage: /fork <entry_id>".into())),
+        },
+        "/mode" => match (parts.next(), parts.next()) {
+            (Some(arg), None) => match PermissionMode::from_str(arg) {
+                Ok(mode) => Some(ReplSlashCommand::Mode(mode)),
+                Err(err) => Some(ReplSlashCommand::Error(err)),
+            },
+            _ => Some(ReplSlashCommand::Error(
+                "usage: /mode <default|auto-edit|yolo>".into(),
+            )),
+        },
+        _ => None,
+    }
+}
+
+enum ReplOpOutcome {
+    Done,
+    ActorClosed,
+    ForceQuit,
+}
+
+async fn run_repl_slash_op(
+    handle: &mut SessionHandle,
+    cmd: Command,
+    renderer: &mut OutputRenderer,
+    ctrl_c_rx: &mut mpsc::Receiver<()>,
+) -> Result<ReplOpOutcome, String> {
+    if handle.commands.send(cmd).await.is_err() {
+        return Ok(ReplOpOutcome::ActorClosed);
+    }
+    let mut cancel_requested = false;
+    loop {
+        tokio::select! {
+            maybe_event = handle.events.recv() => {
+                let Some(event) = maybe_event else {
+                    return Ok(ReplOpOutcome::ActorClosed);
+                };
+                let is_non_terminal = matches!(
+                    event,
+                    Event::Warning { .. } | Event::RetryScheduled { .. }
+                );
+                {
+                    let mut stdout = io::stdout().lock();
+                    let mut stderr = io::stderr().lock();
+                    renderer
+                        .render(&event, &mut stdout, &mut stderr)
+                        .map_err(|err| err.to_string())?;
+                }
+                if !is_non_terminal {
+                    return Ok(ReplOpOutcome::Done);
+                }
+            }
+            Some(()) = ctrl_c_rx.recv() => {
+                if !cancel_requested {
+                    cancel_requested = true;
+                    let _ = writeln!(io::stderr(), "\n[cancelling... press Ctrl-C again to force quit]");
+                    let _ = handle.commands.try_send(Command::Cancel);
+                } else {
+                    let _ = handle.commands.try_send(Command::Shutdown);
+                    return Ok(ReplOpOutcome::ForceQuit);
+                }
+            }
+        }
+    }
 }
 
 async fn run_repl(
@@ -222,8 +400,24 @@ async fn run_repl(
     let has_journal = config.journal.is_some();
     let mut handle = spawn_session(provider, config);
     let mut renderer = OutputRenderer::new(false);
+    let (mut ctrl_c_rx, ctrl_c_task) = spawn_ctrl_c_listener();
 
-    if has_journal && let Some(event) = handle.events.recv().await {
+    let result = run_repl_inner(&mut handle, has_journal, &mut renderer, &mut ctrl_c_rx).await;
+    ctrl_c_task.abort();
+    result
+}
+
+async fn run_repl_inner(
+    handle: &mut SessionHandle,
+    has_journal: bool,
+    renderer: &mut OutputRenderer,
+    ctrl_c_rx: &mut mpsc::Receiver<()>,
+) -> Result<ExitCode, String> {
+    if has_journal {
+        let Some(event) = handle.events.recv().await else {
+            let _ = writeln!(io::stderr(), "error: session actor terminated unexpectedly");
+            return Ok(ExitCode::FAILURE);
+        };
         let mut stdout = io::stdout().lock();
         let mut stderr = io::stderr().lock();
         renderer
@@ -245,7 +439,7 @@ async fn run_repl(
                 Some(l) => l,
                 None => break,
             },
-            _ = tokio::signal::ctrl_c() => {
+            Some(()) = ctrl_c_rx.recv() => {
                 let _ = writeln!(io::stderr(), "\n(use /exit or Ctrl-D to quit)");
                 continue;
             }
@@ -255,80 +449,92 @@ async fn run_repl(
         if trimmed.is_empty() {
             continue;
         }
-        if matches!(trimmed, "/exit" | "/quit") {
-            break;
-        }
-        if trimmed == "/compact" {
-            let _ = handle.commands.send(Command::Compact).await;
-            if let Some(event) = handle.events.recv().await {
-                let mut stdout = io::stdout().lock();
-                let mut stderr = io::stderr().lock();
-                renderer
-                    .render(&event, &mut stdout, &mut stderr)
-                    .map_err(|err| err.to_string())?;
-            }
-            continue;
-        }
-        if trimmed == "/tree" {
-            let _ = handle.commands.send(Command::Tree).await;
-            if let Some(event) = handle.events.recv().await {
-                let mut stdout = io::stdout().lock();
-                let mut stderr = io::stderr().lock();
-                renderer
-                    .render(&event, &mut stdout, &mut stderr)
-                    .map_err(|err| err.to_string())?;
-            }
-            continue;
-        }
-        if let Some(arg) = trimmed.strip_prefix("/fork ") {
-            let target = arg.trim();
-            if !target.is_empty() {
-                let _ = handle
-                    .commands
-                    .send(Command::Fork {
-                        entry_id: EntryId::new(target),
-                    })
-                    .await;
-                if let Some(event) = handle.events.recv().await {
-                    let mut stdout = io::stdout().lock();
-                    let mut stderr = io::stderr().lock();
-                    renderer
-                        .render(&event, &mut stdout, &mut stderr)
-                        .map_err(|err| err.to_string())?;
+
+        if let Some(slash) = parse_repl_slash_command(trimmed) {
+            match slash {
+                ReplSlashCommand::Exit => break,
+                ReplSlashCommand::Error(err) => {
+                    let _ = writeln!(io::stderr(), "error: {err}");
+                    continue;
                 }
-            }
-            continue;
-        }
-        if let Some(arg) = trimmed.strip_prefix("/mode ") {
-            match PermissionMode::from_str(arg) {
-                Ok(mode) => {
-                    let _ = handle
+                ReplSlashCommand::Mode(mode) => {
+                    if handle
                         .commands
                         .send(Command::SetPermissionMode { mode })
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        let _ =
+                            writeln!(io::stderr(), "error: session actor terminated unexpectedly");
+                        return Ok(ExitCode::FAILURE);
+                    }
                     let _ = writeln!(io::stderr(), "[mode] {mode}");
+                    continue;
                 }
-                Err(err) => {
-                    let _ = writeln!(io::stderr(), "error: {err}");
+                ReplSlashCommand::Compact => {
+                    match run_repl_slash_op(handle, Command::Compact, renderer, ctrl_c_rx).await? {
+                        ReplOpOutcome::Done => continue,
+                        ReplOpOutcome::ActorClosed => {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "error: session actor terminated unexpectedly"
+                            );
+                            return Ok(ExitCode::FAILURE);
+                        }
+                        ReplOpOutcome::ForceQuit => return Ok(ExitCode::from(130)),
+                    }
+                }
+                ReplSlashCommand::Tree => {
+                    match run_repl_slash_op(handle, Command::Tree, renderer, ctrl_c_rx).await? {
+                        ReplOpOutcome::Done => continue,
+                        ReplOpOutcome::ActorClosed => {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "error: session actor terminated unexpectedly"
+                            );
+                            return Ok(ExitCode::FAILURE);
+                        }
+                        ReplOpOutcome::ForceQuit => return Ok(ExitCode::from(130)),
+                    }
+                }
+                ReplSlashCommand::Fork(entry_id) => {
+                    match run_repl_slash_op(handle, Command::Fork { entry_id }, renderer, ctrl_c_rx)
+                        .await?
+                    {
+                        ReplOpOutcome::Done => continue,
+                        ReplOpOutcome::ActorClosed => {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "error: session actor terminated unexpectedly"
+                            );
+                            return Ok(ExitCode::FAILURE);
+                        }
+                        ReplOpOutcome::ForceQuit => return Ok(ExitCode::from(130)),
+                    }
                 }
             }
-            continue;
         }
 
-        handle
+        if handle
             .commands
             .send(Command::Prompt {
                 text: trimmed.to_owned(),
             })
             .await
-            .map_err(|_| "session actor terminated unexpectedly".to_owned())?;
+            .is_err()
+        {
+            let _ = writeln!(io::stderr(), "error: session actor terminated unexpectedly");
+            return Ok(ExitCode::FAILURE);
+        }
 
         renderer.reset_turn();
+        let mut cancel_requested = false;
         loop {
             tokio::select! {
                 maybe_event = handle.events.recv() => {
                     let Some(event) = maybe_event else {
-                        return Ok(ExitCode::SUCCESS);
+                        let _ = writeln!(io::stderr(), "error: session actor terminated unexpectedly");
+                        return Ok(ExitCode::FAILURE);
                     };
                     if let Event::ApprovalRequired {
                         tool_use_id,
@@ -336,43 +542,93 @@ async fn run_repl(
                         preview,
                     } = event
                     {
-                        let decision = prompt_repl_approval(&tool_name, &preview, &mut lines_rx)
-                            .await
-                            .map_err(|err| err.to_string())?;
-                        let _ = handle
-                            .commands
-                            .send(Command::ApproveTool {
-                                tool_use_id,
-                                decision,
-                            })
-                            .await;
+                        match prompt_repl_approval(
+                            &tool_name,
+                            &preview,
+                            &mut lines_rx,
+                            ctrl_c_rx,
+                            cancel_requested,
+                        )
+                        .await
+                        .map_err(|err| err.to_string())?
+                        {
+                            ReplApprovalOutcome::Decision(decision) => {
+                                if handle
+                                    .commands
+                                    .send(Command::ApproveTool {
+                                        tool_use_id,
+                                        decision,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = writeln!(
+                                        io::stderr(),
+                                        "error: session actor terminated unexpectedly"
+                                    );
+                                    return Ok(ExitCode::FAILURE);
+                                }
+                            }
+                            ReplApprovalOutcome::Cancelled => {
+                                cancel_requested = true;
+                                let _ = writeln!(
+                                    io::stderr(),
+                                    "\n[cancelling... press Ctrl-C again to force quit]"
+                                );
+                                let _ = handle.commands.try_send(Command::Cancel);
+                            }
+                            ReplApprovalOutcome::ForceQuit => {
+                                let _ = handle.commands.try_send(Command::Shutdown);
+                                return Ok(ExitCode::from(130));
+                            }
+                        }
                         continue;
                     }
-                    let mut stdout = io::stdout().lock();
-                    let mut stderr = io::stderr().lock();
-                    let done = renderer
-                        .render(&event, &mut stdout, &mut stderr)
-                        .map_err(|err| err.to_string())?;
+                    let done = {
+                        let mut stdout = io::stdout().lock();
+                        let mut stderr = io::stderr().lock();
+                        renderer
+                            .render(&event, &mut stdout, &mut stderr)
+                            .map_err(|err| err.to_string())?
+                    };
                     if done {
                         break;
                     }
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    let _ = handle.commands.send(Command::Cancel).await;
+                Some(()) = ctrl_c_rx.recv() => {
+                    if !cancel_requested {
+                        cancel_requested = true;
+                        let _ = writeln!(
+                            io::stderr(),
+                            "\n[cancelling... press Ctrl-C again to force quit]"
+                        );
+                        let _ = handle.commands.try_send(Command::Cancel);
+                    } else {
+                        let _ = handle.commands.try_send(Command::Shutdown);
+                        return Ok(ExitCode::from(130));
+                    }
                 }
             }
         }
     }
 
-    let _ = handle.commands.send(Command::Shutdown).await;
+    send_shutdown_best_effort(&handle.commands).await;
     Ok(ExitCode::SUCCESS)
+}
+
+enum ReplApprovalOutcome {
+    Decision(ApprovalDecision),
+    Cancelled,
+    ForceQuit,
 }
 
 async fn prompt_repl_approval(
     tool_name: &str,
     preview: &ApprovalPreview,
     lines_rx: &mut mpsc::Receiver<String>,
-) -> io::Result<ApprovalDecision> {
+    ctrl_c_rx: &mut mpsc::Receiver<()>,
+    cancel_requested: bool,
+) -> io::Result<ReplApprovalOutcome> {
     {
         let mut stderr = io::stderr().lock();
         writeln!(stderr, "\n[approval required] {tool_name}")?;
@@ -395,11 +651,19 @@ async fn prompt_repl_approval(
         stderr.flush()?;
     }
 
-    let reply = tokio::select! {
-        line = lines_rx.recv() => line.unwrap_or_default(),
-        _ = tokio::signal::ctrl_c() => "n".to_owned(),
-    };
-    Ok(parse_approval_reply(&reply))
+    tokio::select! {
+        line = lines_rx.recv() => {
+            let reply = line.unwrap_or_default();
+            Ok(ReplApprovalOutcome::Decision(parse_approval_reply(&reply)))
+        }
+        Some(()) = ctrl_c_rx.recv() => {
+            if cancel_requested {
+                Ok(ReplApprovalOutcome::ForceQuit)
+            } else {
+                Ok(ReplApprovalOutcome::Cancelled)
+            }
+        }
+    }
 }
 
 fn parse_approval_reply(raw: &str) -> ApprovalDecision {
@@ -577,6 +841,11 @@ impl OutputRenderer {
                 writeln!(err, "[branch] head={head} messages={message_count}")?;
                 Ok(false)
             }
+            Event::Warning { message } => {
+                self.flush_line_break(out)?;
+                writeln!(err, "[warning] {message}")?;
+                Ok(false)
+            }
             Event::Error { message, .. } => {
                 self.flush_line_break(out)?;
                 writeln!(err, "error: {message}")?;
@@ -643,6 +912,63 @@ mod tests {
     }
 
     #[test]
+    fn rejects_conflicting_no_session_and_resume_and_redacts_api_key_debug() {
+        let conflict =
+            Cli::try_parse_from(["oops", "--no-session", "--resume", "sess-1", "run", "hi"]);
+        assert!(conflict.is_err());
+
+        let cli = Cli::try_parse_from(["oops", "--api-key", "sk-super-secret", "repl"]).unwrap();
+        let dbg = format!("{cli:?}");
+        assert!(!dbg.contains("sk-super-secret"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert_eq!(
+            cli.provider.api_key.as_ref().map(SecretString::expose),
+            Some("sk-super-secret")
+        );
+    }
+
+    #[test]
+    fn parses_repl_slash_commands_strictly() {
+        assert_eq!(
+            parse_repl_slash_command("/exit"),
+            Some(ReplSlashCommand::Exit)
+        );
+        assert_eq!(
+            parse_repl_slash_command("/quit"),
+            Some(ReplSlashCommand::Exit)
+        );
+        assert_eq!(
+            parse_repl_slash_command("/compact"),
+            Some(ReplSlashCommand::Compact)
+        );
+        assert_eq!(
+            parse_repl_slash_command("/tree"),
+            Some(ReplSlashCommand::Tree)
+        );
+        assert_eq!(
+            parse_repl_slash_command("/fork e42"),
+            Some(ReplSlashCommand::Fork(EntryId::new("e42")))
+        );
+        assert_eq!(
+            parse_repl_slash_command("/mode yolo"),
+            Some(ReplSlashCommand::Mode(PermissionMode::Yolo))
+        );
+        assert!(matches!(
+            parse_repl_slash_command("/fork"),
+            Some(ReplSlashCommand::Error(_))
+        ));
+        assert!(matches!(
+            parse_repl_slash_command("/mode"),
+            Some(ReplSlashCommand::Error(_))
+        ));
+        assert!(matches!(
+            parse_repl_slash_command("/fork a b"),
+            Some(ReplSlashCommand::Error(_))
+        ));
+        assert_eq!(parse_repl_slash_command("hello world"), None);
+    }
+
+    #[test]
     fn parses_repl_approval_replies() {
         assert_eq!(parse_approval_reply("y"), ApprovalDecision::AllowOnce);
         assert_eq!(parse_approval_reply("a"), ApprovalDecision::AllowSession);
@@ -659,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_plain_text_tools_and_ndjson_modes() {
+    fn renders_plain_text_tools_warnings_and_ndjson_modes() {
         let turn_id = TurnId::new("turn-1");
         let events = [
             Event::SessionOpened {
@@ -667,6 +993,9 @@ mod tests {
             },
             Event::TurnStarted {
                 turn_id: turn_id.clone(),
+            },
+            Event::Warning {
+                message: "auto compaction skipped".into(),
             },
             Event::ToolCallCompleted {
                 id: ToolCallId::new("c1"),
@@ -694,12 +1023,14 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut plain = OutputRenderer::new(false);
-        for ev in &events {
-            plain.render(ev, &mut out, &mut err).unwrap();
+        for (idx, ev) in events.iter().enumerate() {
+            let terminal = plain.render(ev, &mut out, &mut err).unwrap();
+            assert_eq!(terminal, idx + 1 == events.len());
         }
         assert_eq!(String::from_utf8(out).unwrap(), "hi\n");
         let err_text = String::from_utf8(err).unwrap();
         assert!(err_text.contains("[session] sess-1"));
+        assert!(err_text.contains("[warning] auto compaction skipped"));
         assert!(err_text.contains("[tool] read"));
         assert!(err_text.contains("[tool ok] read"));
         assert!(err_text.contains("in=10 out=2"));
@@ -707,12 +1038,14 @@ mod tests {
         let mut json_out = Vec::new();
         let mut json_err = Vec::new();
         let mut ndjson = OutputRenderer::new(true);
-        for ev in &events {
-            ndjson.render(ev, &mut json_out, &mut json_err).unwrap();
+        for (idx, ev) in events.iter().enumerate() {
+            let terminal = ndjson.render(ev, &mut json_out, &mut json_err).unwrap();
+            assert_eq!(terminal, idx + 1 == events.len());
         }
         let lines: Vec<&str> = std::str::from_utf8(&json_out).unwrap().lines().collect();
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
         assert!(lines[0].contains(r#""type":"session_opened""#));
-        assert!(lines[3].contains(r#""type":"tool_execution_completed""#));
+        assert!(lines[2].contains(r#""type":"warning""#));
+        assert!(lines[4].contains(r#""type":"tool_execution_completed""#));
     }
 }
