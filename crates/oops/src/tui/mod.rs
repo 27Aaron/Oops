@@ -395,7 +395,7 @@ mod tests {
 
         let backend = TestBackend::new(90, 26);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
 
         let rendered: String = terminal
             .backend()
