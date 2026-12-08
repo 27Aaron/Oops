@@ -302,6 +302,7 @@ async fn run_prompt_turn(
     let mut turn_usage = TokenUsage::default();
     let mut pending_steer: Option<String> = None;
     let mut shutdown = false;
+    let mut cmd_closed = false;
 
     for step in 0..max_turns {
         let request = CompletionRequest {
@@ -318,34 +319,40 @@ async fn run_prompt_turn(
 
         let llm_res = loop {
             tokio::select! {
-                            res = &mut stream_fut => break res,
-                            next_cmd = cmd_rx.recv() => {
-                                match next_cmd {
-                                    Some(Command::Cancel) => {
-                                        cancelled = true;
-                                        cancel.cancel();
-                                    }
-                                    Some(Command::Steer { text }) => {
-                                        pending_steer = Some(text);
-                                    }
-                                    Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
-                                        follow_ups.push_back(text);
-                                    }
-                                    Some(Command::SetPermissionMode { mode }) => {
-                                        policy.set_mode(mode);
-                                    }
-                                    Some(Command::Shutdown) | None => {
-                                        shutdown = true;
-                                        cancelled = true;
-                                        cancel.cancel();
-                                    }
-                                    Some(Command::ApproveTool { .. })
-            | Some(Command::Compact)
-            | Some(Command::Tree)
-            | Some(Command::Fork { .. }) => {}
-                                }
-                            }
+                res = &mut stream_fut => break res,
+                next_cmd = cmd_rx.recv(), if !cmd_closed => {
+                    match next_cmd {
+                        Some(Command::Cancel) => {
+                            cancelled = true;
+                            cancel.cancel();
                         }
+                        Some(Command::Steer { text }) => {
+                            pending_steer = Some(text);
+                        }
+                        Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
+                            follow_ups.push_back(text);
+                        }
+                        Some(Command::SetPermissionMode { mode }) => {
+                            policy.set_mode(mode);
+                        }
+                        Some(Command::Shutdown) => {
+                            shutdown = true;
+                            cancelled = true;
+                            cancel.cancel();
+                        }
+                        None => {
+                            cmd_closed = true;
+                            shutdown = true;
+                            cancelled = true;
+                            cancel.cancel();
+                        }
+                        Some(Command::ApproveTool { .. })
+                        | Some(Command::Compact)
+                        | Some(Command::Tree)
+                        | Some(Command::Fork { .. }) => {}
+                    }
+                }
+            }
         };
 
         let resp = match llm_res {
@@ -488,6 +495,7 @@ async fn run_prompt_turn(
                 policy,
                 &mut cancelled,
                 &mut shutdown,
+                &mut cmd_closed,
                 &mut pending_steer,
                 follow_ups,
             );
@@ -525,29 +533,35 @@ async fn run_prompt_turn(
 
                 let batch_results = loop {
                     tokio::select! {
-                                            results = &mut batch_fut => break results,
-                                            next_cmd = cmd_rx.recv() => {
-                                                match next_cmd {
-                                                    Some(Command::Cancel) => {
-                                                        cancelled = true;
-                                                        batch_cancel.cancel();
-                                                    }
-                                                    Some(Command::Steer { text }) => pending_steer = Some(text),
-                                                    Some(Command::FollowUp { text })
-                                                    | Some(Command::Prompt { text }) => follow_ups.push_back(text),
-                                                    Some(Command::SetPermissionMode { mode }) => policy.set_mode(mode),
-                                                    Some(Command::Shutdown) | None => {
-                                                        shutdown = true;
-                                                        cancelled = true;
-                                                        batch_cancel.cancel();
-                                                    }
-                                                    Some(Command::ApproveTool { .. })
-                    | Some(Command::Compact)
-                    | Some(Command::Tree)
-                    | Some(Command::Fork { .. }) => {}
-                                                }
-                                            }
-                                        }
+                        results = &mut batch_fut => break results,
+                        next_cmd = cmd_rx.recv(), if !cmd_closed => {
+                            match next_cmd {
+                                Some(Command::Cancel) => {
+                                    cancelled = true;
+                                    batch_cancel.cancel();
+                                }
+                                Some(Command::Steer { text }) => pending_steer = Some(text),
+                                Some(Command::FollowUp { text })
+                                | Some(Command::Prompt { text }) => follow_ups.push_back(text),
+                                Some(Command::SetPermissionMode { mode }) => policy.set_mode(mode),
+                                Some(Command::Shutdown) => {
+                                    shutdown = true;
+                                    cancelled = true;
+                                    batch_cancel.cancel();
+                                }
+                                None => {
+                                    cmd_closed = true;
+                                    shutdown = true;
+                                    cancelled = true;
+                                    batch_cancel.cancel();
+                                }
+                                Some(Command::ApproveTool { .. })
+                                | Some(Command::Compact)
+                                | Some(Command::Tree)
+                                | Some(Command::Fork { .. }) => {}
+                            }
+                        }
+                    }
                 };
 
                 for (call, res) in tool_calls.iter().zip(batch_results) {
@@ -581,6 +595,7 @@ async fn run_prompt_turn(
                     policy,
                     &mut cancelled,
                     &mut shutdown,
+                    &mut cmd_closed,
                     &mut pending_steer,
                     follow_ups,
                 );
@@ -628,6 +643,7 @@ async fn run_prompt_turn(
                             policy,
                             cmd_rx,
                             &mut shutdown,
+                            &mut cmd_closed,
                             &mut pending_steer,
                             follow_ups,
                         )
@@ -674,35 +690,41 @@ async fn run_prompt_turn(
 
                             let exec_res = loop {
                                 tokio::select! {
-                                                                    res = &mut exec_fut => break res,
-                                                                    next_cmd = cmd_rx.recv() => {
-                                                                        match next_cmd {
-                                                                            Some(Command::Cancel) => {
-                                                                                cancelled = true;
-                                                                                tool_cancel.cancel();
-                                                                            }
-                                                                            Some(Command::Steer { text }) => {
-                                                                                pending_steer = Some(text);
-                                                                            }
-                                                                            Some(Command::FollowUp { text })
-                                                                            | Some(Command::Prompt { text }) => {
-                                                                                follow_ups.push_back(text);
-                                                                            }
-                                                                            Some(Command::SetPermissionMode { mode }) => {
-                                                                                policy.set_mode(mode);
-                                                                            }
-                                                                            Some(Command::Shutdown) | None => {
-                                                                                shutdown = true;
-                                                                                cancelled = true;
-                                                                                tool_cancel.cancel();
-                                                                            }
-                                                                            Some(Command::ApproveTool { .. })
-                                | Some(Command::Compact)
-                                | Some(Command::Tree)
-                                | Some(Command::Fork { .. }) => {}
-                                                                        }
-                                                                    }
-                                                                }
+                                    res = &mut exec_fut => break res,
+                                    next_cmd = cmd_rx.recv(), if !cmd_closed => {
+                                        match next_cmd {
+                                            Some(Command::Cancel) => {
+                                                cancelled = true;
+                                                tool_cancel.cancel();
+                                            }
+                                            Some(Command::Steer { text }) => {
+                                                pending_steer = Some(text);
+                                            }
+                                            Some(Command::FollowUp { text })
+                                            | Some(Command::Prompt { text }) => {
+                                                follow_ups.push_back(text);
+                                            }
+                                            Some(Command::SetPermissionMode { mode }) => {
+                                                policy.set_mode(mode);
+                                            }
+                                            Some(Command::Shutdown) => {
+                                                shutdown = true;
+                                                cancelled = true;
+                                                tool_cancel.cancel();
+                                            }
+                                            None => {
+                                                cmd_closed = true;
+                                                shutdown = true;
+                                                cancelled = true;
+                                                tool_cancel.cancel();
+                                            }
+                                            Some(Command::ApproveTool { .. })
+                                            | Some(Command::Compact)
+                                            | Some(Command::Tree)
+                                            | Some(Command::Fork { .. }) => {}
+                                        }
+                                    }
+                                }
                             };
 
                             match exec_res {
@@ -786,14 +808,20 @@ async fn run_prompt_turn(
     shutdown
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_approval(
     request: &PermissionRequest,
     policy: &mut PermissionPolicy,
     cmd_rx: &mut mpsc::Receiver<Command>,
     shutdown: &mut bool,
+    cmd_closed: &mut bool,
     pending_steer: &mut Option<String>,
     follow_ups: &mut VecDeque<String>,
 ) -> ApprovalWaitResult {
+    if *cmd_closed {
+        *shutdown = true;
+        return ApprovalWaitResult::Cancelled;
+    }
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             Command::ApproveTool {
@@ -835,6 +863,7 @@ async fn wait_for_approval(
             | Command::Fork { .. } => {}
         }
     }
+    *cmd_closed = true;
     *shutdown = true;
     ApprovalWaitResult::Cancelled
 }
@@ -844,23 +873,38 @@ fn drain_pending_commands(
     policy: &mut PermissionPolicy,
     cancelled: &mut bool,
     shutdown: &mut bool,
+    cmd_closed: &mut bool,
     pending_steer: &mut Option<String>,
     follow_ups: &mut VecDeque<String>,
 ) {
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        match cmd {
-            Command::Cancel => *cancelled = true,
-            Command::Steer { text } => *pending_steer = Some(text),
-            Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
-            Command::SetPermissionMode { mode } => policy.set_mode(mode),
-            Command::Shutdown => {
+    if *cmd_closed {
+        *shutdown = true;
+        *cancelled = true;
+        return;
+    }
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(cmd) => match cmd {
+                Command::Cancel => *cancelled = true,
+                Command::Steer { text } => *pending_steer = Some(text),
+                Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
+                Command::SetPermissionMode { mode } => policy.set_mode(mode),
+                Command::Shutdown => {
+                    *shutdown = true;
+                    *cancelled = true;
+                }
+                Command::ApproveTool { .. }
+                | Command::Compact
+                | Command::Tree
+                | Command::Fork { .. } => {}
+            },
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *cmd_closed = true;
                 *shutdown = true;
                 *cancelled = true;
+                break;
             }
-            Command::ApproveTool { .. }
-            | Command::Compact
-            | Command::Tree
-            | Command::Fork { .. } => {}
         }
     }
 }
@@ -1641,6 +1685,266 @@ mod tests {
         );
 
         handle.commands.send(Command::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct CountingSleep {
+        sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::future::Future for CountingSleep {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.sleep.as_mut().poll(cx)
+        }
+    }
+
+    struct UncancelableSlowProvider {
+        delay_ms: u64,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl LlmProvider for UncancelableSlowProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: &'a CompletionRequest,
+            _events: &'a mpsc::Sender<Event>,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
+            let polls = Arc::clone(&self.polls);
+            let delay_ms = self.delay_ms;
+            Box::pin(async move {
+                CountingSleep {
+                    sleep: Box::pin(tokio::time::sleep(Duration::from_millis(delay_ms))),
+                    polls,
+                }
+                .await;
+                Ok(text_resp("finished after delay"))
+            })
+        }
+    }
+
+    struct UncancelableSlowTool {
+        name: &'static str,
+        read_only: bool,
+        delay_ms: u64,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Tool for UncancelableSlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: "ignores cancel briefly".into(),
+                input_schema_json: r#"{"type":"object"}"#.into(),
+            }
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input_json: &'a str,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
+            let polls = Arc::clone(&self.polls);
+            let delay_ms = self.delay_ms;
+            Box::pin(async move {
+                CountingSleep {
+                    sleep: Box::pin(tokio::time::sleep(Duration::from_millis(delay_ms))),
+                    polls,
+                }
+                .await;
+                Ok(ToolOutput::ok("done"))
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn closed_cmd_rx_does_not_busy_loop_in_stream_or_tools() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (dir, ws) = temp_ws("cmd_closed_no_spin");
+
+        // 1. LLM 流式读取期间关闭 cmd_rx：若出现紧循环，polls 会飙升至数万次。
+        let stream_polls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(UncancelableSlowProvider {
+            delay_ms: 60,
+            polls: Arc::clone(&stream_polls),
+        });
+        let handle = spawn_session(
+            provider,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 3,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        let SessionHandle {
+            commands,
+            mut events,
+        } = handle;
+        commands
+            .send(Command::Prompt { text: "hi".into() })
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::TurnStarted { .. })
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(commands);
+        let mut saw_completed = false;
+        while let Some(ev) = events.recv().await {
+            if matches!(
+                ev,
+                Event::TurnCompleted {
+                    stop_reason: StopReason::Cancelled,
+                    ..
+                }
+            ) {
+                saw_completed = true;
+            }
+        }
+        assert!(saw_completed);
+        assert!(
+            stream_polls.load(Ordering::SeqCst) < 20,
+            "stream select busy-looped: {} polls",
+            stream_polls.load(Ordering::SeqCst)
+        );
+
+        // 2. 并行只读工具批执行期间关闭 cmd_rx。
+        let batch_polls = Arc::new(AtomicUsize::new(0));
+        let provider2 = Arc::new(ScriptedProvider::new(vec![(
+            0,
+            tool_resp(vec![("c1", "read", "{}"), ("c2", "read", "{}")]),
+        )]));
+        let handle2 = spawn_session(
+            provider2,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 3,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(UncancelableSlowTool {
+                    name: "read",
+                    read_only: true,
+                    delay_ms: 60,
+                    polls: Arc::clone(&batch_polls),
+                })]),
+                permission_mode: PermissionMode::Default,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        let SessionHandle {
+            commands: cmd2,
+            events: mut ev2,
+        } = handle2;
+        cmd2.send(Command::Prompt {
+            text: "batch".into(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(ev2.recv().await, Some(Event::TurnStarted { .. })));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(cmd2);
+        let mut saw_batch_cancel = false;
+        while let Some(ev) = ev2.recv().await {
+            if matches!(
+                ev,
+                Event::TurnCompleted {
+                    stop_reason: StopReason::Cancelled,
+                    ..
+                }
+            ) {
+                saw_batch_cancel = true;
+            }
+        }
+        assert!(saw_batch_cancel);
+        assert!(
+            batch_polls.load(Ordering::SeqCst) < 40,
+            "batch select busy-looped: {} polls",
+            batch_polls.load(Ordering::SeqCst)
+        );
+
+        // 3. 单工具执行期间关闭 cmd_rx。
+        let single_polls = Arc::new(AtomicUsize::new(0));
+        let provider3 = Arc::new(ScriptedProvider::new(vec![(
+            0,
+            tool_resp(vec![("c1", "slow_single", "{}")]),
+        )]));
+        let handle3 = spawn_session(
+            provider3,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 3,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(UncancelableSlowTool {
+                    name: "slow_single",
+                    read_only: false,
+                    delay_ms: 60,
+                    polls: Arc::clone(&single_polls),
+                })]),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        let SessionHandle {
+            commands: cmd3,
+            events: mut ev3,
+        } = handle3;
+        cmd3.send(Command::Prompt {
+            text: "single".into(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(ev3.recv().await, Some(Event::TurnStarted { .. })));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(cmd3);
+        let mut saw_single_cancel = false;
+        while let Some(ev) = ev3.recv().await {
+            if matches!(
+                ev,
+                Event::TurnCompleted {
+                    stop_reason: StopReason::Cancelled,
+                    ..
+                }
+            ) {
+                saw_single_cancel = true;
+            }
+        }
+        assert!(saw_single_cancel);
+        assert!(
+            single_polls.load(Ordering::SeqCst) < 20,
+            "single tool select busy-looped: {} polls",
+            single_polls.load(Ordering::SeqCst)
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
