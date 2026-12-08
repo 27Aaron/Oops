@@ -42,10 +42,17 @@ impl PermissionPolicy {
     }
 
     pub fn set_mode(&mut self, mode: PermissionMode) {
+        if mode_rank(mode) < mode_rank(self.mode) || mode == PermissionMode::Default {
+            self.session_allowed.clear();
+        }
         self.mode = mode;
     }
 
+    /// 记录当前会话内放行的工具；禁止对 `bash` 授予全会话无差别放行。
     pub fn allow_for_session(&mut self, tool_name: &str) {
+        if tool_name == "bash" {
+            return;
+        }
         self.session_allowed.insert(tool_name.to_owned());
     }
 
@@ -53,7 +60,7 @@ impl PermissionPolicy {
         if self.mode == PermissionMode::Yolo || is_read_only_tool(&request.tool_name) {
             return PermissionOutcome::Allow;
         }
-        if self.session_allowed.contains(&request.tool_name) {
+        if request.tool_name != "bash" && self.session_allowed.contains(&request.tool_name) {
             return PermissionOutcome::Allow;
         }
         if self.mode == PermissionMode::AutoEdit && is_file_edit_tool(&request.tool_name) {
@@ -64,6 +71,14 @@ impl PermissionPolicy {
             &request.tool_name,
             &request.input_json,
         ))
+    }
+}
+
+fn mode_rank(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::Default => 0,
+        PermissionMode::AutoEdit => 1,
+        PermissionMode::Yolo => 2,
     }
 }
 
@@ -236,6 +251,15 @@ mod tests {
         policy.allow_for_session("bash");
         assert_eq!(
             policy.evaluate(&req("bash", r#"{"command":"ls"}"#)),
+            PermissionOutcome::NeedApproval(ApprovalPreview::Command {
+                command: "ls".into(),
+                workdir: None,
+            })
+        );
+
+        policy.allow_for_session("write");
+        assert_eq!(
+            policy.evaluate(&req("write", r#"{"path":"b.rs","content":"hi"}"#)),
             PermissionOutcome::Allow
         );
 
@@ -250,6 +274,52 @@ mod tests {
             policy.evaluate(&req("custom_tool", "{}")),
             PermissionOutcome::Allow
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_to_stricter_mode_clears_session_allowlist() {
+        let (dir, ws) = temp_ws("stricter_clears");
+        let mut policy = PermissionPolicy::new(PermissionMode::Default, ws);
+
+        policy.allow_for_session("write");
+        policy.allow_for_session("custom_tool");
+        assert_eq!(
+            policy.evaluate(&req("write", r#"{"path":"a.txt","content":"1"}"#)),
+            PermissionOutcome::Allow
+        );
+        assert_eq!(
+            policy.evaluate(&req("custom_tool", "{}")),
+            PermissionOutcome::Allow
+        );
+
+        // 放宽至 AutoEdit 时保留既有非 bash 放行。
+        policy.set_mode(PermissionMode::AutoEdit);
+        assert_eq!(
+            policy.evaluate(&req("custom_tool", "{}")),
+            PermissionOutcome::Allow
+        );
+
+        // 降回更严格的 Default 模式时清空 session_allowed。
+        policy.set_mode(PermissionMode::Default);
+        assert!(matches!(
+            policy.evaluate(&req("write", r#"{"path":"a.txt","content":"1"}"#)),
+            PermissionOutcome::NeedApproval(_)
+        ));
+        assert!(matches!(
+            policy.evaluate(&req("custom_tool", "{}")),
+            PermissionOutcome::NeedApproval(_)
+        ));
+
+        // 从 Yolo 切回 AutoEdit（更严格）同样清空。
+        policy.allow_for_session("custom_tool");
+        policy.set_mode(PermissionMode::Yolo);
+        policy.set_mode(PermissionMode::AutoEdit);
+        assert!(matches!(
+            policy.evaluate(&req("custom_tool", "{}")),
+            PermissionOutcome::NeedApproval(_)
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
