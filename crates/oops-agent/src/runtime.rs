@@ -627,7 +627,7 @@ async fn run_prompt_turn(
                     tool_name: call.name.clone(),
                     input_json: call.input_json.clone(),
                 };
-                let approved_to_run = match policy.evaluate(&perm_req) {
+                let approved_to_run = match policy.evaluate_async(&perm_req).await {
                     PermissionOutcome::Allow => Ok(()),
                     PermissionOutcome::Deny(reason) => Err(format!("permission denied: {reason}")),
                     PermissionOutcome::NeedApproval(preview) => {
@@ -843,7 +843,10 @@ async fn wait_for_approval(
             },
             Command::SetPermissionMode { mode } => {
                 policy.set_mode(mode);
-                if matches!(policy.evaluate(request), PermissionOutcome::Allow) {
+                if matches!(
+                    policy.evaluate_async(request).await,
+                    PermissionOutcome::Allow
+                ) {
                     return ApprovalWaitResult::Approved;
                 }
             }
