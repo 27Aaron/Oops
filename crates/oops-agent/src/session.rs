@@ -224,6 +224,14 @@ impl SessionJournal {
             .collect())
     }
 
+    /// 回放当前活动分支，保留每条消息对应的真实 `EntryId`（合成摘要消息为 `None`）。
+    pub fn replay_active_branch_with_ids(
+        &self,
+    ) -> Result<Vec<(Message, Option<EntryId>)>, OopsError> {
+        let entries = read_entries_from_path(&self.path)?;
+        Ok(replay_entries_with_ids(&entries, self.head.as_ref()))
+    }
+
     /// 切换活动分支头指针到 `target`，后续追加将从该节点分叉。
     pub fn checkout(
         &mut self,
@@ -233,9 +241,9 @@ impl SessionJournal {
         if !entries.iter().any(|e| &e.id == target) {
             return Err(OopsError::Config(format!("unknown entry id `{target}`")));
         }
+        let pairs = replay_entries_with_ids(&entries, Some(target));
         self.head = Some(target.clone());
-        let messages = replay_active_branch(&entries, Some(target));
-        let entry_ids = vec![None; messages.len()];
+        let (messages, entry_ids) = pairs.into_iter().unzip();
         Ok((messages, entry_ids))
     }
 
@@ -383,6 +391,16 @@ fn resolve_data_home(xdg: Option<&OsStr>, home: Option<PathBuf>) -> Result<PathB
 }
 
 fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec<Message> {
+    replay_entries_with_ids(entries, leaf)
+        .into_iter()
+        .map(|(msg, _)| msg)
+        .collect()
+}
+
+fn replay_entries_with_ids(
+    entries: &[SessionEntry],
+    leaf: Option<&EntryId>,
+) -> Vec<(Message, Option<EntryId>)> {
     let Some(mut cursor) = leaf.cloned() else {
         return Vec::new();
     };
@@ -410,7 +428,7 @@ fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec
         return branch
             .into_iter()
             .filter_map(|e| match &e.kind {
-                EntryKind::Message { message } => Some(message.clone()),
+                EntryKind::Message { message } => Some((message.clone(), Some(e.id.clone()))),
                 EntryKind::Compaction { .. } => None,
             })
             .collect();
@@ -424,23 +442,39 @@ fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec
         EntryKind::Message { .. } => unreachable!(),
     };
 
-    let mut kept_tail = Vec::new();
+    let mut tail_msgs = Vec::new();
+    let mut tail_ids = Vec::new();
     if let Some(kept_id) = kept_from
         && let Some(start_idx) = branch[..comp_idx].iter().position(|e| &e.id == kept_id)
     {
         for entry in &branch[start_idx..comp_idx] {
             if let EntryKind::Message { message } = &entry.kind {
-                kept_tail.push(message.clone());
+                tail_msgs.push(message.clone());
+                tail_ids.push(Some(entry.id.clone()));
             }
         }
     }
     for entry in &branch[comp_idx + 1..] {
         if let EntryKind::Message { message } = &entry.kind {
-            kept_tail.push(message.clone());
+            tail_msgs.push(message.clone());
+            tail_ids.push(Some(entry.id.clone()));
         }
     }
 
-    crate::compact::build_compacted_history(summary, kept_tail)
+    let kept_count = tail_ids.len();
+    let compacted = crate::compact::build_compacted_history(summary, tail_msgs);
+    let synthetic_prefix = compacted.len().saturating_sub(kept_count);
+    let mut out = Vec::with_capacity(compacted.len());
+    let mut msg_iter = compacted.into_iter();
+    for _ in 0..synthetic_prefix {
+        if let Some(msg) = msg_iter.next() {
+            out.push((msg, None));
+        }
+    }
+    for (msg, id) in msg_iter.zip(tail_ids) {
+        out.push((msg, id));
+    }
+    out
 }
 
 fn read_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>, OopsError> {
@@ -640,8 +674,9 @@ mod tests {
             }]))
             .unwrap();
 
-        let (fork_msgs, _) = journal.checkout(&e1).unwrap();
+        let (fork_msgs, fork_ids) = journal.checkout(&e1).unwrap();
         assert_eq!(fork_msgs, vec![Message::user_text("root")]);
+        assert_eq!(fork_ids, vec![Some(e1.clone())]);
         let e3 = journal
             .append_message(&Message::assistant(vec![ContentBlock::Text {
                 text: "branch B".into(),
@@ -787,6 +822,45 @@ mod tests {
             resolve_data_home(None, home).unwrap(),
             PathBuf::from("/home/tester/.local/share")
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replay_active_branch_with_ids_preserves_ids_across_compaction_and_checkout() {
+        let (base, ws, store) = temp_dirs("replay_ids");
+        let mut journal = store.create(&ws, "test-model").unwrap();
+        let e1 = journal.append_message(&Message::user_text("u1")).unwrap();
+        let _e2 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "a1".into(),
+            }]))
+            .unwrap();
+        let e3 = journal.append_message(&Message::user_text("u2")).unwrap();
+        let e4 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "a2".into(),
+            }]))
+            .unwrap();
+        let _c = journal.append_compaction("sum", Some(e3.clone())).unwrap();
+        let e6 = journal.append_message(&Message::user_text("u3")).unwrap();
+        let id = journal.session_id().clone();
+        drop(journal);
+
+        let (mut reopened, _) = store.open(&ws, &id).unwrap();
+        let pairs = reopened.replay_active_branch_with_ids().unwrap();
+        assert_eq!(pairs.len(), 5);
+        assert_eq!(pairs[0].1, None);
+        assert_eq!(pairs[1].1, None);
+        assert_eq!(pairs[2], (Message::user_text("u2"), Some(e3.clone())));
+        assert_eq!(pairs[3].1, Some(e4.clone()));
+        assert_eq!(pairs[4], (Message::user_text("u3"), Some(e6)));
+
+        let (msgs, ids) = reopened.checkout(&e4).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(ids[0], Some(e1));
+        assert_eq!(ids[2], Some(e3));
+        assert_eq!(ids[3], Some(e4));
 
         let _ = fs::remove_dir_all(&base);
     }

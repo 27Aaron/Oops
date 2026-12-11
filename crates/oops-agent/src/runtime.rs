@@ -111,6 +111,15 @@ impl HistoryState {
         }
     }
 
+    fn from_pairs(pairs: Vec<(Message, Option<EntryId>)>) -> Self {
+        let (messages, entry_ids) = pairs.into_iter().unzip();
+        Self {
+            messages,
+            entry_ids,
+            last_input_tokens: 0,
+        }
+    }
+
     fn push(&mut self, message: Message, entry_id: Option<EntryId>) {
         self.messages.push(message);
         self.entry_ids.push(entry_id);
@@ -128,8 +137,18 @@ async fn run_actor(
     mut cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<Event>,
 ) {
-    let mut history = HistoryState::from_initial(std::mem::take(&mut config.initial_history));
     let mut journal = config.journal.take();
+    let initial_fallback = std::mem::take(&mut config.initial_history);
+    // 优先从 journal 恢复带真实 EntryId 的活动分支，避免重开后压缩丢失 kept_from_entry_id。
+    let mut history = match journal
+        .as_ref()
+        .and_then(|j| j.replay_active_branch_with_ids().ok())
+    {
+        Some(pairs) if !pairs.is_empty() || initial_fallback.is_empty() => {
+            HistoryState::from_pairs(pairs)
+        }
+        _ => HistoryState::from_initial(initial_fallback),
+    };
     let mut policy = PermissionPolicy::new(config.permission_mode, config.workspace.clone());
     let tool_specs = config.tools.specs();
     let max_turns = config.max_turns.max(1);
@@ -1946,6 +1965,125 @@ mod tests {
             single_polls.load(Ordering::SeqCst) < 20,
             "single tool select busy-looped: {} polls",
             single_polls.load(Ordering::SeqCst)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reopen_and_fork_preserve_entry_ids_for_compaction_kept_tail() {
+        let (dir, ws) = temp_ws("reopen_fork_compact");
+        let store = SessionStore::new(dir.join("sessions"));
+        let mut journal = store.create(&ws, "test-model").unwrap();
+        let _e1 = journal
+            .append_message(&Message::user_text("turn 1"))
+            .unwrap();
+        let _e2 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "reply 1".into(),
+            }]))
+            .unwrap();
+        let _e3 = journal
+            .append_message(&Message::user_text("turn 2"))
+            .unwrap();
+        let e4 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "reply 2".into(),
+            }]))
+            .unwrap();
+        let _e5 = journal
+            .append_message(&Message::user_text("turn 3"))
+            .unwrap();
+        let _e6 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "reply 3".into(),
+            }]))
+            .unwrap();
+        let session_id = journal.session_id().clone();
+        drop(journal);
+
+        // 1. 重开会话后直接压缩，验证 kept_from_entry_id 未丢失，再次重开仍保留尾部。
+        let (reopened_journal, reopened_history) = store.open(&ws, &session_id).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (0, text_resp("summary after reopen")),
+            (0, text_resp("summary after fork")),
+        ]));
+        let mut handle = spawn_session(
+            provider,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: 8,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: Some(reopened_journal),
+                initial_history: reopened_history,
+            },
+        );
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::SessionOpened { .. })
+        ));
+
+        handle.commands.send(Command::Compact).await.unwrap();
+        let ev = handle.events.recv().await.unwrap();
+        assert!(matches!(
+            ev,
+            Event::Compacted {
+                entry_id: Some(_),
+                kept_messages: 2,
+                ..
+            }
+        ));
+
+        let (_, after_reopen_compact) = store.open(&ws, &session_id).unwrap();
+        assert!(
+            after_reopen_compact
+                .iter()
+                .any(|m| *m == Message::user_text("turn 3")),
+            "expected kept tail turn 3 after reopen+compact, got: {after_reopen_compact:?}"
+        );
+
+        // 2. 分叉到 e4 后压缩，验证分叉后的压缩同样保留 kept tail。
+        handle
+            .commands
+            .send(Command::Fork {
+                entry_id: e4.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::BranchSwitched {
+                message_count: 4,
+                ..
+            })
+        ));
+
+        handle.commands.send(Command::Compact).await.unwrap();
+        let ev2 = handle.events.recv().await.unwrap();
+        assert!(matches!(
+            ev2,
+            Event::Compacted {
+                entry_id: Some(_),
+                kept_messages: 2,
+                ..
+            }
+        ));
+
+        handle.commands.send(Command::Shutdown).await.unwrap();
+        while handle.events.recv().await.is_some() {}
+
+        let (_, after_fork_compact) = store.open(&ws, &session_id).unwrap();
+        assert!(
+            after_fork_compact
+                .iter()
+                .any(|m| *m == Message::user_text("turn 2")),
+            "expected kept tail turn 2 after fork+compact, got: {after_fork_compact:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);
