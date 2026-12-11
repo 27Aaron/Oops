@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -21,14 +22,8 @@ pub struct SessionStore {
 
 impl SessionStore {
     pub fn default_root() -> Result<Self, OopsError> {
-        let base = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            PathBuf::from(xdg)
-        } else {
-            dirs::home_dir()
-                .ok_or_else(|| OopsError::Io("failed to locate user home directory".into()))?
-                .join(".local")
-                .join("share")
-        };
+        let xdg = std::env::var_os("XDG_DATA_HOME");
+        let base = resolve_data_home(xdg.as_deref(), dirs::home_dir())?;
         Ok(Self {
             root_dir: base.join("oops").join("sessions"),
         })
@@ -52,8 +47,9 @@ impl SessionStore {
         })?;
 
         let now_ms = unix_millis();
+        let pid = std::process::id();
         let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let session_id = SessionId::new(format!("sess-{now_ms}-{seq}"));
+        let session_id = SessionId::new(format!("sess-{now_ms}-{pid}-{seq}"));
         let path = dir.join(format!("{}.jsonl", session_id.as_str()));
 
         let file = OpenOptions::new()
@@ -96,47 +92,34 @@ impl SessionStore {
             .workspace_dir(workspace)
             .join(format!("{}.jsonl", session_id.as_str()));
 
-        let read_file = File::open(&path).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                OopsError::Config(format!("session `{session_id}` not found"))
-            } else {
-                OopsError::Io(format!("failed to open {}: {err}", path.display()))
-            }
-        })?;
-
-        let mut header: Option<SessionHeader> = None;
-        let mut entries: Vec<SessionEntry> = Vec::new();
-
-        for (idx, line_res) in BufReader::new(read_file).lines().enumerate() {
-            let line = line_res.map_err(|err| {
-                OopsError::Io(format!("failed reading session line {}: {err}", idx + 1))
-            })?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let record: JournalRecord = serde_json::from_str(&line).map_err(|err| {
-                OopsError::Protocol(format!("corrupt session record at line {}: {err}", idx + 1))
-            })?;
-            match record {
-                JournalRecord::Header(h) => {
-                    if h.schema_version != SESSION_SCHEMA_VERSION {
-                        return Err(OopsError::Protocol(format!(
-                            "unsupported session schema version {}",
-                            h.schema_version
-                        )));
-                    }
-                    header = Some(h);
-                }
-                JournalRecord::Entry(entry) => entries.push(entry),
-            }
-        }
-
-        let header = header.ok_or_else(|| {
+        let parsed = parse_journal_file(&path, Some(session_id))?;
+        let header = parsed.header.ok_or_else(|| {
             OopsError::Protocol(format!("session `{session_id}` is missing header record"))
         })?;
-        let head = entries.last().map(|e| e.id.clone());
-        let next_entry_seq = (entries.len() as u64) + 1;
-        let messages = replay_active_branch(&entries, head.as_ref());
+        validate_session_id(&header.session_id)?;
+
+        // 若文件末尾存在崩溃截断的残行，截断回退到最后一条合法记录末尾，避免后续追加粘连。
+        if parsed.truncated_tail {
+            let repair_file = OpenOptions::new().write(true).open(&path).map_err(|err| {
+                OopsError::Io(format!(
+                    "failed to repair truncated session {}: {err}",
+                    path.display()
+                ))
+            })?;
+            repair_file
+                .set_len(parsed.valid_end_offset)
+                .and_then(|()| repair_file.sync_data())
+                .map_err(|err| {
+                    OopsError::Io(format!(
+                        "failed to truncate corrupt tail in {}: {err}",
+                        path.display()
+                    ))
+                })?;
+        }
+
+        let head = parsed.entries.last().map(|e| e.id.clone());
+        let next_entry_seq = compute_next_entry_seq(&parsed.entries);
+        let messages = replay_active_branch(&parsed.entries, head.as_ref());
 
         let append_file = OpenOptions::new().append(true).open(&path).map_err(|err| {
             OopsError::Io(format!(
@@ -257,11 +240,14 @@ impl SessionJournal {
     }
 
     fn write_record(&mut self, record: &JournalRecord) -> Result<(), OopsError> {
-        let line = serde_json::to_string(record).map_err(|err| {
+        let mut line = serde_json::to_string(record).map_err(|err| {
             OopsError::Internal(format!("failed to serialize session record: {err}"))
         })?;
-        writeln!(self.writer, "{line}")
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
             .and_then(|()| self.writer.flush())
+            .and_then(|()| self.writer.get_ref().sync_data())
             .map_err(|err| {
                 OopsError::Io(format!(
                     "failed to flush session {}: {err}",
@@ -271,6 +257,131 @@ impl SessionJournal {
     }
 }
 
+struct ParsedJournal {
+    header: Option<SessionHeader>,
+    entries: Vec<SessionEntry>,
+    valid_end_offset: u64,
+    truncated_tail: bool,
+}
+
+fn parse_journal_file(
+    path: &Path,
+    not_found_session_id: Option<&SessionId>,
+) -> Result<ParsedJournal, OopsError> {
+    let read_file = File::open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound
+            && let Some(id) = not_found_session_id
+        {
+            OopsError::Config(format!("session `{id}` not found"))
+        } else {
+            OopsError::Io(format!("failed to open {}: {err}", path.display()))
+        }
+    })?;
+
+    let mut reader = BufReader::new(read_file);
+    let mut header: Option<SessionHeader> = None;
+    let mut entries: Vec<SessionEntry> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut line_no: usize = 0;
+    let mut offset: u64 = 0;
+    let mut valid_end_offset: u64 = 0;
+    let mut pending_corrupt: Option<(usize, String)> = None;
+
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|err| {
+            OopsError::Io(format!(
+                "failed reading session line {}: {err}",
+                line_no + 1
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        let line_start = offset;
+        offset = offset.saturating_add(n as u64);
+
+        if buf.iter().all(|b| b.is_ascii_whitespace()) {
+            if pending_corrupt.is_none() {
+                valid_end_offset = offset;
+            }
+            continue;
+        }
+
+        let parsed_record = std::str::from_utf8(&buf)
+            .map_err(|err| err.to_string())
+            .and_then(|line| {
+                serde_json::from_str::<JournalRecord>(line).map_err(|err| err.to_string())
+            });
+
+        match parsed_record {
+            Ok(record) => {
+                if let Some((bad_line, bad_err)) = pending_corrupt {
+                    return Err(OopsError::Protocol(format!(
+                        "corrupt session record at line {bad_line}: {bad_err}"
+                    )));
+                }
+                match record {
+                    JournalRecord::Header(h) => {
+                        if h.schema_version != SESSION_SCHEMA_VERSION {
+                            return Err(OopsError::Protocol(format!(
+                                "unsupported session schema version {}",
+                                h.schema_version
+                            )));
+                        }
+                        validate_session_id(&h.session_id)?;
+                        header = Some(h);
+                    }
+                    JournalRecord::Entry(entry) => entries.push(entry),
+                }
+                valid_end_offset = offset;
+            }
+            Err(err_msg) => {
+                if let Some((bad_line, bad_err)) = pending_corrupt {
+                    return Err(OopsError::Protocol(format!(
+                        "corrupt session record at line {bad_line}: {bad_err}"
+                    )));
+                }
+                valid_end_offset = line_start;
+                pending_corrupt = Some((line_no, err_msg));
+            }
+        }
+    }
+
+    Ok(ParsedJournal {
+        header,
+        entries,
+        valid_end_offset,
+        truncated_tail: pending_corrupt.is_some(),
+    })
+}
+
+fn compute_next_entry_seq(entries: &[SessionEntry]) -> u64 {
+    let max_seq = entries
+        .iter()
+        .filter_map(|e| e.id.as_str().strip_prefix("e-")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    max_seq.max(entries.len() as u64).saturating_add(1)
+}
+
+fn resolve_data_home(xdg: Option<&OsStr>, home: Option<PathBuf>) -> Result<PathBuf, OopsError> {
+    if let Some(raw) = xdg
+        && let Some(s) = raw.to_str()
+    {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_absolute() {
+                return Ok(path);
+            }
+        }
+    }
+    home.ok_or_else(|| OopsError::Io("failed to locate user home directory".into()))
+        .map(|h| h.join(".local").join("share"))
+}
+
 fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec<Message> {
     let Some(mut cursor) = leaf.cloned() else {
         return Vec::new();
@@ -278,13 +389,12 @@ fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec
     let by_id: HashMap<&EntryId, &SessionEntry> = entries.iter().map(|e| (&e.id, e)).collect();
 
     let mut branch: Vec<&SessionEntry> = Vec::new();
-    let mut visited = 0usize;
+    let mut visited: HashSet<&EntryId> = HashSet::new();
     while let Some(entry) = by_id.get(&cursor).copied() {
-        branch.push(entry);
-        visited += 1;
-        if visited > entries.len() {
+        if !visited.insert(&entry.id) {
             break;
         }
+        branch.push(entry);
         match &entry.parent_id {
             Some(parent) => cursor = parent.clone(),
             None => break,
@@ -334,24 +444,7 @@ fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec
 }
 
 fn read_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>, OopsError> {
-    let file = File::open(path)
-        .map_err(|err| OopsError::Io(format!("failed to open {}: {err}", path.display())))?;
-    let mut entries = Vec::new();
-    for (idx, line_res) in BufReader::new(file).lines().enumerate() {
-        let line = line_res.map_err(|err| {
-            OopsError::Io(format!("failed reading session line {}: {err}", idx + 1))
-        })?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let record: JournalRecord = serde_json::from_str(&line).map_err(|err| {
-            OopsError::Protocol(format!("corrupt session record at line {}: {err}", idx + 1))
-        })?;
-        if let JournalRecord::Entry(entry) = record {
-            entries.push(entry);
-        }
-    }
-    Ok(entries)
+    Ok(parse_journal_file(path, None)?.entries)
 }
 
 fn summarize_message(message: &Message) -> String {
@@ -561,6 +654,139 @@ mod tests {
         assert_eq!(tree[2].parent_id, Some(e1));
         assert!(tree[2].is_head);
         assert_eq!(tree[2].id, e3);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tolerates_single_truncated_trailing_line_and_rejects_midfile_corruption() {
+        let (base, ws, store) = temp_dirs("truncated_tail");
+        let mut journal = store.create(&ws, "test-model").unwrap();
+        let e1 = journal.append_message(&Message::user_text("ok 1")).unwrap();
+        let id = journal.session_id().clone();
+        let path = journal.path().to_path_buf();
+        drop(journal);
+
+        // 追加半截残行（模拟崩溃中断，不含换行符）。
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(br#"{"record":"entry","id":"e-2","broken"#)
+            .unwrap();
+        drop(f);
+
+        let (mut reopened, msgs) = store.open(&ws, &id).unwrap();
+        assert_eq!(msgs, vec![Message::user_text("ok 1")]);
+        assert_eq!(reopened.head(), Some(&e1));
+
+        // 截断修复后继续追加应写入干净的新行并可再次重开。
+        let e2 = reopened
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "ok 2".into(),
+            }]))
+            .unwrap();
+        assert_eq!(e2, EntryId::new("e-2"));
+        drop(reopened);
+
+        let (_, msgs2) = store.open(&ws, &id).unwrap();
+        assert_eq!(msgs2.len(), 2);
+
+        // 文件中间损坏仍必须报错。
+        let mut raw = fs::read_to_string(&path).unwrap();
+        raw.push_str("{broken mid line\n");
+        raw.push_str(
+            r#"{"record":"entry","id":"e-3","parent_id":"e-2","timestamp_ms":1,"kind":{"type":"message","message":{"role":"user","content":[{"type":"text","text":"tail"}]}}}"#,
+        );
+        raw.push('\n');
+        fs::write(&path, raw).unwrap();
+        assert!(matches!(store.open(&ws, &id), Err(OopsError::Protocol(_))));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cycle_detection_stops_without_duplicating_messages() {
+        let entries = vec![
+            SessionEntry {
+                id: EntryId::new("e-1"),
+                parent_id: Some(EntryId::new("e-2")),
+                timestamp_ms: 1,
+                kind: EntryKind::Message {
+                    message: Message::user_text("a"),
+                },
+            },
+            SessionEntry {
+                id: EntryId::new("e-2"),
+                parent_id: Some(EntryId::new("e-1")),
+                timestamp_ms: 2,
+                kind: EntryKind::Message {
+                    message: Message::assistant(vec![ContentBlock::Text { text: "b".into() }]),
+                },
+            },
+        ];
+
+        let msgs = replay_active_branch(&entries, Some(&EntryId::new("e-2")));
+        assert_eq!(msgs.len(), 2);
+    }
+
+    #[test]
+    fn next_entry_seq_uses_max_existing_seq_plus_one() {
+        let (base, ws, store) = temp_dirs("seq_gap");
+        let journal = store.create(&ws, "test-model").unwrap();
+        let id = journal.session_id().clone();
+        let path = journal.path().to_path_buf();
+        drop(journal);
+
+        // 手动写入跳跃序号 e-10。
+        let gap_entry = JournalRecord::Entry(SessionEntry {
+            id: EntryId::new("e-10"),
+            parent_id: None,
+            timestamp_ms: 1,
+            kind: EntryKind::Message {
+                message: Message::user_text("jumped"),
+            },
+        });
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&gap_entry).unwrap()).unwrap();
+        drop(f);
+
+        let (mut reopened, _) = store.open(&ws, &id).unwrap();
+        let next = reopened
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "after gap".into(),
+            }]))
+            .unwrap();
+        assert_eq!(next, EntryId::new("e-11"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_id_includes_pid_and_xdg_data_home_requires_absolute_path() {
+        let (base, ws, store) = temp_dirs("pid_xdg");
+        let journal = store.create(&ws, "test-model").unwrap();
+        let pid_segment = format!("-{}-", std::process::id());
+        assert!(
+            journal.session_id().as_str().contains(&pid_segment),
+            "expected pid segment {pid_segment} in {}",
+            journal.session_id()
+        );
+
+        let home = Some(PathBuf::from("/home/tester"));
+        assert_eq!(
+            resolve_data_home(Some(OsStr::new("/var/data")), home.clone()).unwrap(),
+            PathBuf::from("/var/data")
+        );
+        assert_eq!(
+            resolve_data_home(Some(OsStr::new("   ")), home.clone()).unwrap(),
+            PathBuf::from("/home/tester/.local/share")
+        );
+        assert_eq!(
+            resolve_data_home(Some(OsStr::new("relative/path")), home.clone()).unwrap(),
+            PathBuf::from("/home/tester/.local/share")
+        );
+        assert_eq!(
+            resolve_data_home(None, home).unwrap(),
+            PathBuf::from("/home/tester/.local/share")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
