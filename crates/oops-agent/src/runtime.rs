@@ -312,7 +312,7 @@ async fn run_prompt_turn(
     )
     .await
     {
-        emit_error(event_tx, &err).await;
+        emit_warning(event_tx, format!("auto compaction failed: {err}")).await;
     }
 
     let initial_user_msg = Message::user_text(prompt_text);
@@ -398,13 +398,8 @@ async fn run_prompt_turn(
                 } else {
                     let _ = close_trailing_user(history, journal, "[turn aborted due to error]");
                 }
-                let _ = event_tx
-                    .send(Event::Error {
-                        code: err.code(),
-                        message: err.to_string(),
-                        retryable: err.is_retryable(),
-                    })
-                    .await;
+                follow_ups.clear();
+                emit_error(event_tx, &err).await;
                 return shutdown;
             }
         };
@@ -424,6 +419,7 @@ async fn run_prompt_turn(
                 }
                 Err(err) => {
                     history.pop();
+                    follow_ups.clear();
                     emit_error(event_tx, &err).await;
                     return shutdown;
                 }
@@ -444,6 +440,7 @@ async fn run_prompt_turn(
                         None,
                     );
                 }
+                follow_ups.clear();
                 emit_error(event_tx, &err).await;
                 return shutdown;
             }
@@ -493,6 +490,7 @@ async fn run_prompt_turn(
                 content: blocks,
             };
             if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+                follow_ups.clear();
                 emit_error(event_tx, &err).await;
                 return shutdown;
             }
@@ -501,6 +499,7 @@ async fn run_prompt_turn(
                 journal,
                 format!("[turn stopped: max_turns limit reached ({max_turns})]"),
             ) {
+                follow_ups.clear();
                 emit_error(event_tx, &err).await;
                 return shutdown;
             }
@@ -807,10 +806,12 @@ async fn run_prompt_turn(
                 content: result_blocks,
             };
             if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+                follow_ups.clear();
                 emit_error(event_tx, &err).await;
                 return shutdown;
             }
             if let Err(err) = close_trailing_user(history, journal, "[turn cancelled by user]") {
+                follow_ups.clear();
                 emit_error(event_tx, &err).await;
                 return shutdown;
             }
@@ -835,6 +836,7 @@ async fn run_prompt_turn(
             content: result_blocks,
         };
         if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+            follow_ups.clear();
             emit_error(event_tx, &err).await;
             return shutdown;
         }
@@ -1112,6 +1114,14 @@ async fn emit_error(event_tx: &mpsc::Sender<Event>, err: &OopsError) {
             code: err.code(),
             message: err.to_string(),
             retryable: err.is_retryable(),
+        })
+        .await;
+}
+
+async fn emit_warning(event_tx: &mpsc::Sender<Event>, message: impl Into<String>) {
+    let _ = event_tx
+        .send(Event::Warning {
+            message: message.into(),
         })
         .await;
 }
@@ -2385,6 +2395,131 @@ mod tests {
             }
         }
         handle2.commands.send(Command::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_compact_failure_emits_warning_and_fatal_error_clears_follow_ups() {
+        let (dir, ws) = temp_ws("h8_warning_and_followups");
+
+        // 1. 触发自动压缩但摘要请求失败：必须发 Warning 而非 Error，并继续正常完成 turn。
+        let provider = Arc::new(ResultScriptedProvider::new(vec![
+            (0, Err(OopsError::Network("summary timeout".into()))),
+            (0, Ok(text_resp("turn succeeded anyway"))),
+        ]));
+        let mut handle = spawn_session(
+            provider,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 3,
+                context_window: 100,
+                keep_recent_tokens: 10,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: vec![
+                    Message::user_text("a".repeat(200)),
+                    Message::assistant(vec![ContentBlock::Text {
+                        text: "b".repeat(200),
+                    }]),
+                    Message::user_text("recent u"),
+                    Message::assistant(vec![ContentBlock::Text {
+                        text: "recent a".into(),
+                    }]),
+                ],
+            },
+        );
+
+        handle
+            .commands
+            .send(Command::Prompt {
+                text: "next".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut saw_warning = false;
+        let mut saw_error = false;
+        let mut saw_completed = false;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                Event::Warning { message } => {
+                    assert!(message.contains("auto compaction failed"));
+                    saw_warning = true;
+                }
+                Event::Error { .. } => saw_error = true,
+                Event::TurnCompleted {
+                    stop_reason: StopReason::EndTurn,
+                    ..
+                } => {
+                    saw_completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_warning);
+        assert!(!saw_error);
+        assert!(saw_completed);
+        handle.commands.send(Command::Shutdown).await.unwrap();
+
+        // 2. 致命 Error 退出路径必须清空排队中的 follow_ups。
+        let provider2 = Arc::new(ResultScriptedProvider::new(vec![(
+            60,
+            Err(OopsError::Network("fatal llm failure".into())),
+        )]));
+        let mut handle2 = spawn_session(
+            Arc::clone(&provider2) as Arc<dyn LlmProvider>,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 3,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        handle2
+            .commands
+            .send(Command::Prompt {
+                text: "will fail".into(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        handle2
+            .commands
+            .send(Command::FollowUp {
+                text: "should be dropped".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut saw_fatal = false;
+        while let Some(ev) = handle2.events.recv().await {
+            if matches!(ev, Event::Error { .. }) {
+                saw_fatal = true;
+                break;
+            }
+        }
+        assert!(saw_fatal);
+        handle2.commands.send(Command::Shutdown).await.unwrap();
+        while let Some(ev) = handle2.events.recv().await {
+            assert!(
+                !matches!(ev, Event::TurnStarted { .. }),
+                "queued follow_up should have been cleared after fatal error"
+            );
+        }
+        assert_eq!(provider2.seen_requests.lock().unwrap().len(), 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
