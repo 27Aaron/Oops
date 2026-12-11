@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oops_proto::{
-    BranchNode, ContentBlock, EntryId, EntryKind, JournalRecord, Message, OopsError,
+    BranchNode, ContentBlock, EntryId, EntryKind, JournalRecord, Message, OopsError, Role,
     SESSION_SCHEMA_VERSION, SessionEntry, SessionHeader, SessionId,
 };
 
@@ -242,6 +242,15 @@ impl SessionJournal {
             return Err(OopsError::Config(format!("unknown entry id `{target}`")));
         }
         let pairs = replay_entries_with_ids(&entries, Some(target));
+        // 禁止停在未闭合的 Assistant(ToolUse) 节点，避免留下悬空工具调用。
+        if pairs
+            .last()
+            .is_some_and(|(msg, _)| has_unclosed_tool_use(msg))
+        {
+            return Err(OopsError::Config(format!(
+                "cannot checkout entry `{target}`: unclosed assistant tool_use without tool_result"
+            )));
+        }
         self.head = Some(target.clone());
         let (messages, entry_ids) = pairs.into_iter().unzip();
         Ok((messages, entry_ids))
@@ -388,6 +397,14 @@ fn resolve_data_home(xdg: Option<&OsStr>, home: Option<PathBuf>) -> Result<PathB
     }
     home.ok_or_else(|| OopsError::Io("failed to locate user home directory".into()))
         .map(|h| h.join(".local").join("share"))
+}
+
+fn has_unclosed_tool_use(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
 }
 
 fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec<Message> {
@@ -861,6 +878,47 @@ mod tests {
         assert_eq!(ids[0], Some(e1));
         assert_eq!(ids[2], Some(e3));
         assert_eq!(ids[3], Some(e4));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkout_rejects_unclosed_assistant_tool_use_entry() {
+        let (base, ws, store) = temp_dirs("checkout_tool_use");
+        let mut journal = store.create(&ws, "test-model").unwrap();
+        let _e1 = journal.append_message(&Message::user_text("run")).unwrap();
+        let e2 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::ToolUse {
+                id: oops_proto::ToolCallId::new("c1"),
+                name: "read".into(),
+                input_json: "{}".into(),
+            }]))
+            .unwrap();
+        let e3 = journal
+            .append_message(&Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: oops_proto::ToolCallId::new("c1"),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            })
+            .unwrap();
+        let e4 = journal
+            .append_message(&Message::assistant(vec![ContentBlock::Text {
+                text: "done".into(),
+            }]))
+            .unwrap();
+
+        let err = journal.checkout(&e2).unwrap_err();
+        assert!(matches!(err, OopsError::Config(_)));
+        assert_eq!(journal.head(), Some(&e4));
+
+        // 停在已闭合的最终文本节点允许 checkout。
+        assert!(journal.checkout(&e4).is_ok());
+        assert_eq!(journal.head(), Some(&e4));
+        // 停在 ToolResult 节点后的 e4 也正常，验证 e3 已使用。
+        assert_eq!(e3, EntryId::new("e-3"));
 
         let _ = fs::remove_dir_all(&base);
     }

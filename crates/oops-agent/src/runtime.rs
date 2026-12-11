@@ -379,6 +379,8 @@ async fn run_prompt_turn(
             Err(OopsError::Cancelled) => {
                 if !initial_user_persisted {
                     history.pop();
+                } else {
+                    let _ = close_trailing_user(history, journal, "[turn cancelled by user]");
                 }
                 follow_ups.clear();
                 let _ = event_tx
@@ -393,6 +395,8 @@ async fn run_prompt_turn(
             Err(err) => {
                 if !initial_user_persisted {
                     history.pop();
+                } else {
+                    let _ = close_trailing_user(history, journal, "[turn aborted due to error]");
                 }
                 let _ = event_tx
                     .send(Event::Error {
@@ -419,6 +423,7 @@ async fn run_prompt_turn(
                     }
                 }
                 Err(err) => {
+                    history.pop();
                     emit_error(event_tx, &err).await;
                     return shutdown;
                 }
@@ -428,6 +433,17 @@ async fn run_prompt_turn(
         let assistant_entry_id = match persist_message(journal, &resp.message) {
             Ok(id) => id,
             Err(err) => {
+                // 保持内存历史以 Assistant 结尾，避免后续 Prompt 触发连续 User。
+                if history
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == Role::User)
+                {
+                    history.push(
+                        synthetic_assistant_message("[turn aborted due to persistence error]"),
+                        None,
+                    );
+                }
                 emit_error(event_tx, &err).await;
                 return shutdown;
             }
@@ -453,7 +469,7 @@ async fn run_prompt_turn(
             return shutdown;
         }
 
-        // 达到轮次上限时补齐错误 ToolResult 并落盘，确保恢复会话时协议配对合法。
+        // 达到轮次上限时补齐错误 ToolResult 与合成 Assistant 并落盘，确保恢复会话时协议配对合法。
         if step + 1 >= max_turns {
             let mut blocks = Vec::with_capacity(tool_calls.len());
             for call in tool_calls {
@@ -476,14 +492,18 @@ async fn run_prompt_turn(
                 role: Role::User,
                 content: blocks,
             };
-            let entry_id = match persist_message(journal, &result_msg) {
-                Ok(id) => id,
-                Err(err) => {
-                    emit_error(event_tx, &err).await;
-                    return shutdown;
-                }
-            };
-            history.push(result_msg, entry_id);
+            if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
+            if let Err(err) = close_trailing_user(
+                history,
+                journal,
+                format!("[turn stopped: max_turns limit reached ({max_turns})]"),
+            ) {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
             let _ = event_tx
                 .send(Event::TurnCompleted {
                     turn_id: turn_id.clone(),
@@ -786,14 +806,14 @@ async fn run_prompt_turn(
                 role: Role::User,
                 content: result_blocks,
             };
-            let entry_id = match persist_message(journal, &result_msg) {
-                Ok(id) => id,
-                Err(err) => {
-                    emit_error(event_tx, &err).await;
-                    return shutdown;
-                }
-            };
-            history.push(result_msg, entry_id);
+            if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
+            if let Err(err) = close_trailing_user(history, journal, "[turn cancelled by user]") {
+                emit_error(event_tx, &err).await;
+                return shutdown;
+            }
             follow_ups.clear();
             let _ = event_tx
                 .send(Event::TurnCompleted {
@@ -814,14 +834,10 @@ async fn run_prompt_turn(
             role: Role::User,
             content: result_blocks,
         };
-        let entry_id = match persist_message(journal, &result_msg) {
-            Ok(id) => id,
-            Err(err) => {
-                emit_error(event_tx, &err).await;
-                return shutdown;
-            }
-        };
-        history.push(result_msg, entry_id);
+        if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+            emit_error(event_tx, &err).await;
+            return shutdown;
+        }
     }
 
     shutdown
@@ -1027,6 +1043,57 @@ async fn run_compaction(
         })
         .await;
     Ok(())
+}
+
+fn synthetic_assistant_message(text: impl Into<String>) -> Message {
+    Message::assistant(vec![ContentBlock::Text { text: text.into() }])
+}
+
+fn close_trailing_user(
+    history: &mut HistoryState,
+    journal: &mut Option<SessionJournal>,
+    note: impl Into<String>,
+) -> Result<(), OopsError> {
+    if !history
+        .messages
+        .last()
+        .is_some_and(|m| m.role == Role::User)
+    {
+        return Ok(());
+    }
+    let closing = synthetic_assistant_message(note);
+    match persist_message(journal, &closing) {
+        Ok(entry_id) => {
+            history.push(closing, entry_id);
+            Ok(())
+        }
+        Err(err) => {
+            history.push(closing, None);
+            Err(err)
+        }
+    }
+}
+
+fn persist_tool_result_and_close_on_err(
+    history: &mut HistoryState,
+    journal: &mut Option<SessionJournal>,
+    result_msg: Message,
+) -> Result<(), OopsError> {
+    match persist_message(journal, &result_msg) {
+        Ok(entry_id) => {
+            history.push(result_msg, entry_id);
+            Ok(())
+        }
+        Err(err) => {
+            // 落盘失败时在内存补齐 ToolResult 与合成 Assistant，防止残留悬空 ToolUse。
+            history.push(result_msg, None);
+            history.push(
+                synthetic_assistant_message("[turn aborted due to persistence error]"),
+                None,
+            );
+            Err(err)
+        }
+    }
 }
 
 fn persist_message(
@@ -2086,6 +2153,238 @@ mod tests {
             "expected kept tail turn 2 after fork+compact, got: {after_fork_compact:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct ResultScriptedProvider {
+        responses: Mutex<VecDeque<(u64, Result<CompletionResponse, OopsError>)>>,
+        seen_requests: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl ResultScriptedProvider {
+        fn new(items: Vec<(u64, Result<CompletionResponse, OopsError>)>) -> Self {
+            Self {
+                responses: Mutex::new(items.into()),
+                seen_requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LlmProvider for ResultScriptedProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: &'a CompletionRequest,
+            events: &'a mpsc::Sender<Event>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
+            Box::pin(async move {
+                self.seen_requests
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.clone());
+                let (delay_ms, item) = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected LLM call");
+                if delay_ms > 0 {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(OopsError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                }
+                if let Ok(ref resp) = item {
+                    for block in &resp.message.content {
+                        if let ContentBlock::Text { text } = block {
+                            let _ = events.send(Event::TextDelta { text: text.clone() }).await;
+                        }
+                    }
+                }
+                item
+            })
+        }
+    }
+
+    fn assert_strict_alternation_and_paired_tools(messages: &[Message]) {
+        assert!(!messages.is_empty());
+        assert_eq!(messages[0].role, Role::User);
+        for pair in messages.windows(2) {
+            assert_ne!(
+                pair[0].role, pair[1].role,
+                "consecutive messages with same role: {messages:?}"
+            );
+            let tool_uses: Vec<&ToolCallId> = pair[0]
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            if !tool_uses.is_empty() {
+                let tool_results: Vec<&ToolCallId> = pair[1]
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(tool_uses, tool_results, "unpaired tool_use: {messages:?}");
+            }
+        }
+        assert!(
+            !messages
+                .last()
+                .unwrap()
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { .. })),
+            "dangling tool_use at tail: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_turn_continuation_preserves_alternation_after_max_turns_cancel_and_step_error() {
+        let (dir, ws) = temp_ws("h7_alternation");
+        let store = SessionStore::new(dir.join("sessions"));
+        let journal = store.create(&ws, "test-model").unwrap();
+        let session_id = journal.session_id().clone();
+
+        // 1. max_turns 触发后继续下一轮 Prompt。
+        let provider = Arc::new(ResultScriptedProvider::new(vec![
+            (0, Ok(tool_resp(vec![("c1", "slow_echo", "{}")]))),
+            (0, Ok(text_resp("recovered after max_turns"))),
+        ]));
+        let mut handle = spawn_session(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 1,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 5 })]),
+                permission_mode: PermissionMode::Yolo,
+                journal: Some(journal),
+                initial_history: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::SessionOpened { .. })
+        ));
+        handle
+            .commands
+            .send(Command::Prompt { text: "t1".into() })
+            .await
+            .unwrap();
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        handle
+            .commands
+            .send(Command::Prompt { text: "t2".into() })
+            .await
+            .unwrap();
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        {
+            let reqs = provider.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_strict_alternation_and_paired_tools(&reqs[1]);
+        }
+        handle.commands.send(Command::Shutdown).await.unwrap();
+        while handle.events.recv().await.is_some() {}
+        let (_, reopened) = store.open(&ws, &session_id).unwrap();
+        assert_strict_alternation_and_paired_tools(&reopened);
+
+        // 2. step > 0 LLM 报错 + 工具期取消后继续下一轮 Prompt。
+        let provider2 = Arc::new(ResultScriptedProvider::new(vec![
+            // Turn 1: step 0 工具成功 -> step 1 LLM 报错。
+            (0, Ok(tool_resp(vec![("c2", "slow_echo", "{}")]))),
+            (0, Err(OopsError::Network("upstream failed".into()))),
+            // Turn 2: 工具执行期间取消。
+            (0, Ok(tool_resp(vec![("c3", "slow_echo", "{}")]))),
+            // Turn 3: 续聊恢复。
+            (0, Ok(text_resp("all good"))),
+        ]));
+        let mut handle2 = spawn_session(
+            Arc::clone(&provider2) as Arc<dyn LlmProvider>,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        handle2
+            .commands
+            .send(Command::Prompt {
+                text: "err turn".into(),
+            })
+            .await
+            .unwrap();
+        while let Some(ev) = handle2.events.recv().await {
+            if matches!(ev, Event::Error { .. }) {
+                break;
+            }
+        }
+        handle2
+            .commands
+            .send(Command::Prompt {
+                text: "cancel tool turn".into(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle2.commands.send(Command::Cancel).await.unwrap();
+        while let Some(ev) = handle2.events.recv().await {
+            if matches!(
+                ev,
+                Event::TurnCompleted {
+                    stop_reason: StopReason::Cancelled,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        handle2
+            .commands
+            .send(Command::Prompt {
+                text: "final continue".into(),
+            })
+            .await
+            .unwrap();
+        while let Some(ev) = handle2.events.recv().await {
+            if matches!(ev, Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        {
+            let reqs = provider2.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 4);
+            for req in reqs.iter() {
+                assert_strict_alternation_and_paired_tools(req);
+            }
+        }
+        handle2.commands.send(Command::Shutdown).await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

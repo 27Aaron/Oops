@@ -85,8 +85,8 @@ pub fn build_compacted_history(summary: &str, kept_tail: Vec<Message>) -> Vec<Me
         "[compacted conversation summary]\n{}",
         summary.trim()
     )));
-    // 保持 user/assistant 严格交替。
-    if kept_tail.first().is_some_and(|m| m.role == Role::User) {
+    // 保持 user/assistant 严格交替；kept_tail 为空时同样补齐合成 Assistant，避免下次 Prompt 连续 User。
+    if kept_tail.is_empty() || kept_tail.first().is_some_and(|m| m.role == Role::User) {
         out.push(Message::assistant(vec![ContentBlock::Text {
             text: "Understood. Continuing from the compacted summary.".into(),
         }]));
@@ -219,5 +219,10 @@ mod tests {
         assert_eq!(history[0].role, Role::User);
         assert_eq!(history[1].role, Role::Assistant);
         assert_eq!(history[2].role, Role::User);
+
+        let empty_tail = build_compacted_history("summary", Vec::new());
+        assert_eq!(empty_tail.len(), 2);
+        assert_eq!(empty_tail[0].role, Role::User);
+        assert_eq!(empty_tail[1].role, Role::Assistant);
     }
 }
