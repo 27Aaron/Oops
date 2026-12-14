@@ -156,21 +156,29 @@ async fn run_actor(
     let mut follow_ups: VecDeque<String> = VecDeque::new();
 
     if let Some(j) = journal.as_ref()
-        && event_tx
-            .send(Event::SessionOpened {
+        && !send_event(
+            &event_tx,
+            Event::SessionOpened {
                 session_id: j.session_id().clone(),
-            })
-            .await
-            .is_err()
+            },
+        )
+        .await
     {
         return;
     }
 
     loop {
+        if event_tx.is_closed() {
+            break;
+        }
         let prompt_text = if let Some(next) = follow_ups.pop_front() {
             next
         } else {
-            match cmd_rx.recv().await {
+            let next_cmd = tokio::select! {
+                _ = event_tx.closed() => break,
+                cmd = cmd_rx.recv() => cmd,
+            };
+            match next_cmd {
                 Some(Command::Prompt { text })
                 | Some(Command::FollowUp { text })
                 | Some(Command::Steer { text }) => text,
@@ -179,7 +187,7 @@ async fn run_actor(
                     continue;
                 }
                 Some(Command::Compact) => {
-                    if let Err(err) = run_compaction(
+                    match run_compaction(
                         &provider,
                         &mut history,
                         &mut journal,
@@ -189,21 +197,29 @@ async fn run_actor(
                     )
                     .await
                     {
-                        emit_error(&event_tx, &err).await;
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(err) => {
+                            if !emit_error(&event_tx, &err).await {
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
                 Some(Command::Tree) => {
-                    match journal.as_ref() {
+                    let ok = match journal.as_ref() {
                         Some(j) => match j.list_tree() {
                             Ok(nodes) => {
-                                let _ = event_tx
-                                    .send(Event::SessionTree {
+                                send_event(
+                                    &event_tx,
+                                    Event::SessionTree {
                                         session_id: j.session_id().clone(),
                                         head: j.head().cloned(),
                                         nodes,
-                                    })
-                                    .await;
+                                    },
+                                )
+                                .await
                             }
                             Err(err) => emit_error(&event_tx, &err).await,
                         },
@@ -212,25 +228,30 @@ async fn run_actor(
                                 &event_tx,
                                 &OopsError::Config("session persistence is disabled".into()),
                             )
-                            .await;
+                            .await
                         }
+                    };
+                    if !ok {
+                        break;
                     }
                     continue;
                 }
                 Some(Command::Fork { entry_id }) => {
-                    match journal.as_mut() {
+                    let ok = match journal.as_mut() {
                         Some(j) => match j.checkout(&entry_id) {
                             Ok((messages, entry_ids)) => {
                                 let count = messages.len();
                                 history.last_input_tokens = estimate_messages_tokens(&messages);
                                 history.messages = messages;
                                 history.entry_ids = entry_ids;
-                                let _ = event_tx
-                                    .send(Event::BranchSwitched {
+                                send_event(
+                                    &event_tx,
+                                    Event::BranchSwitched {
                                         head: entry_id,
                                         message_count: count,
-                                    })
-                                    .await;
+                                    },
+                                )
+                                .await
                             }
                             Err(err) => emit_error(&event_tx, &err).await,
                         },
@@ -239,8 +260,11 @@ async fn run_actor(
                                 &event_tx,
                                 &OopsError::Config("session persistence is disabled".into()),
                             )
-                            .await;
+                            .await
                         }
+                    };
+                    if !ok {
+                        break;
                     }
                     continue;
                 }
@@ -251,12 +275,13 @@ async fn run_actor(
 
         turn_seq += 1;
         let turn_id = TurnId::new(format!("turn-{turn_seq}"));
-        if event_tx
-            .send(Event::TurnStarted {
+        if !send_event(
+            &event_tx,
+            Event::TurnStarted {
                 turn_id: turn_id.clone(),
-            })
-            .await
-            .is_err()
+            },
+        )
+        .await
         {
             break;
         }
@@ -302,17 +327,25 @@ async fn run_prompt_turn(
         &history.messages,
         history.last_input_tokens,
         config.context_window,
-    ) && let Err(err) = run_compaction(
-        provider,
-        history,
-        journal,
-        config.keep_recent_tokens,
-        false,
-        event_tx,
-    )
-    .await
-    {
-        emit_warning(event_tx, format!("auto compaction failed: {err}")).await;
+    ) {
+        match run_compaction(
+            provider,
+            history,
+            journal,
+            config.keep_recent_tokens,
+            false,
+            event_tx,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(err) => {
+                if !emit_warning(event_tx, format!("auto compaction failed: {err}")).await {
+                    return true;
+                }
+            }
+        }
     }
 
     let initial_user_msg = Message::user_text(prompt_text);
@@ -322,8 +355,12 @@ async fn run_prompt_turn(
     let mut pending_steer: Option<String> = None;
     let mut shutdown = false;
     let mut cmd_closed = false;
+    let mut event_closed = false;
 
     for step in 0..max_turns {
+        if event_tx.is_closed() {
+            return true;
+        }
         let request = CompletionRequest {
             system_prompt: config.system_prompt.clone(),
             messages: history.messages.clone(),
@@ -339,6 +376,12 @@ async fn run_prompt_turn(
         let llm_res = loop {
             tokio::select! {
                 res = &mut stream_fut => break res,
+                _ = event_tx.closed(), if !event_closed => {
+                    event_closed = true;
+                    shutdown = true;
+                    cancelled = true;
+                    cancel.cancel();
+                }
                 next_cmd = cmd_rx.recv(), if !cmd_closed => {
                     match next_cmd {
                         Some(Command::Cancel) => {
@@ -383,13 +426,18 @@ async fn run_prompt_turn(
                     let _ = close_trailing_user(history, journal, "[turn cancelled by user]");
                 }
                 follow_ups.clear();
-                let _ = event_tx
-                    .send(Event::TurnCompleted {
+                if !send_event(
+                    event_tx,
+                    Event::TurnCompleted {
                         turn_id: turn_id.clone(),
                         stop_reason: StopReason::Cancelled,
                         usage: turn_usage,
-                    })
-                    .await;
+                    },
+                )
+                .await
+                {
+                    return true;
+                }
                 return shutdown;
             }
             Err(err) => {
@@ -399,7 +447,9 @@ async fn run_prompt_turn(
                     let _ = close_trailing_user(history, journal, "[turn aborted due to error]");
                 }
                 follow_ups.clear();
-                emit_error(event_tx, &err).await;
+                if !emit_error(event_tx, &err).await {
+                    return true;
+                }
                 return shutdown;
             }
         };
@@ -420,7 +470,9 @@ async fn run_prompt_turn(
                 Err(err) => {
                     history.pop();
                     follow_ups.clear();
-                    emit_error(event_tx, &err).await;
+                    if !emit_error(event_tx, &err).await {
+                        return true;
+                    }
                     return shutdown;
                 }
             }
@@ -441,7 +493,9 @@ async fn run_prompt_turn(
                     );
                 }
                 follow_ups.clear();
-                emit_error(event_tx, &err).await;
+                if !emit_error(event_tx, &err).await {
+                    return true;
+                }
                 return shutdown;
             }
         };
@@ -452,8 +506,9 @@ async fn run_prompt_turn(
             if let Some(steer_text) = pending_steer.take() {
                 follow_ups.push_front(steer_text);
             }
-            let _ = event_tx
-                .send(Event::TurnCompleted {
+            if !send_event(
+                event_tx,
+                Event::TurnCompleted {
                     turn_id: turn_id.clone(),
                     stop_reason: if cancelled {
                         StopReason::Cancelled
@@ -461,8 +516,12 @@ async fn run_prompt_turn(
                         resp.stop_reason
                     },
                     usage: turn_usage,
-                })
-                .await;
+                },
+            )
+            .await
+            {
+                return true;
+            }
             return shutdown;
         }
 
@@ -476,14 +535,19 @@ async fn run_prompt_turn(
                     content: msg.clone(),
                     is_error: true,
                 });
-                let _ = event_tx
-                    .send(Event::ToolExecutionCompleted {
+                if !send_event(
+                    event_tx,
+                    Event::ToolExecutionCompleted {
                         id: call.id,
                         name: call.name,
                         output: msg,
                         is_error: true,
-                    })
-                    .await;
+                    },
+                )
+                .await
+                {
+                    return true;
+                }
             }
             let result_msg = Message {
                 role: Role::User,
@@ -491,7 +555,9 @@ async fn run_prompt_turn(
             };
             if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
                 follow_ups.clear();
-                emit_error(event_tx, &err).await;
+                if !emit_error(event_tx, &err).await {
+                    return true;
+                }
                 return shutdown;
             }
             if let Err(err) = close_trailing_user(
@@ -500,16 +566,23 @@ async fn run_prompt_turn(
                 format!("[turn stopped: max_turns limit reached ({max_turns})]"),
             ) {
                 follow_ups.clear();
-                emit_error(event_tx, &err).await;
+                if !emit_error(event_tx, &err).await {
+                    return true;
+                }
                 return shutdown;
             }
-            let _ = event_tx
-                .send(Event::TurnCompleted {
+            if !send_event(
+                event_tx,
+                Event::TurnCompleted {
                     turn_id: turn_id.clone(),
                     stop_reason: StopReason::Unknown("max_turns".into()),
                     usage: turn_usage,
-                })
-                .await;
+                },
+            )
+            .await
+            {
+                return true;
+            }
             return shutdown;
         }
 
@@ -537,22 +610,31 @@ async fn run_prompt_turn(
                 &mut pending_steer,
                 follow_ups,
             );
+            if event_tx.is_closed() {
+                return true;
+            }
             if cancelled {
-                fill_skipped_tools(
+                if !fill_skipped_tools(
                     &tool_calls,
                     "cancelled by user",
                     &mut result_blocks,
                     event_tx,
                 )
-                .await;
+                .await
+                {
+                    return true;
+                }
             } else if pending_steer.is_some() {
-                fill_skipped_tools(
+                if !fill_skipped_tools(
                     &tool_calls,
                     "skipped due to user steering",
                     &mut result_blocks,
                     event_tx,
                 )
-                .await;
+                .await
+                {
+                    return true;
+                }
             } else {
                 let batch_cancel = CancellationToken::new();
                 let mut batch_fut = Box::pin(join_all(tool_calls.iter().map(|call| {
@@ -572,6 +654,12 @@ async fn run_prompt_turn(
                 let batch_results = loop {
                     tokio::select! {
                         results = &mut batch_fut => break results,
+                        _ = event_tx.closed(), if !event_closed => {
+                            event_closed = true;
+                            shutdown = true;
+                            cancelled = true;
+                            batch_cancel.cancel();
+                        }
                         next_cmd = cmd_rx.recv(), if !cmd_closed => {
                             match next_cmd {
                                 Some(Command::Cancel) => {
@@ -616,14 +704,19 @@ async fn run_prompt_turn(
                         content: out.content.clone(),
                         is_error: out.is_error,
                     });
-                    let _ = event_tx
-                        .send(Event::ToolExecutionCompleted {
+                    if !send_event(
+                        event_tx,
+                        Event::ToolExecutionCompleted {
                             id: call.id.clone(),
                             name: call.name.clone(),
                             output: out.content,
                             is_error: out.is_error,
-                        })
-                        .await;
+                        },
+                    )
+                    .await
+                    {
+                        return true;
+                    }
                 }
             }
         } else {
@@ -637,26 +730,35 @@ async fn run_prompt_turn(
                     &mut pending_steer,
                     follow_ups,
                 );
+                if event_tx.is_closed() {
+                    return true;
+                }
 
                 if cancelled {
-                    fill_skipped_tools(
+                    if !fill_skipped_tools(
                         &tool_calls[idx..],
                         "cancelled by user",
                         &mut result_blocks,
                         event_tx,
                     )
-                    .await;
+                    .await
+                    {
+                        return true;
+                    }
                     break;
                 }
 
                 if pending_steer.is_some() {
-                    fill_skipped_tools(
+                    if !fill_skipped_tools(
                         &tool_calls[idx..],
                         "skipped due to user steering",
                         &mut result_blocks,
                         event_tx,
                     )
-                    .await;
+                    .await
+                    {
+                        return true;
+                    }
                     break;
                 }
 
@@ -669,17 +771,23 @@ async fn run_prompt_turn(
                     PermissionOutcome::Allow => Ok(()),
                     PermissionOutcome::Deny(reason) => Err(format!("permission denied: {reason}")),
                     PermissionOutcome::NeedApproval(preview) => {
-                        let _ = event_tx
-                            .send(Event::ApprovalRequired {
+                        if !send_event(
+                            event_tx,
+                            Event::ApprovalRequired {
                                 tool_use_id: call.id.clone(),
                                 tool_name: call.name.clone(),
                                 preview,
-                            })
-                            .await;
+                            },
+                        )
+                        .await
+                        {
+                            return true;
+                        }
                         match wait_for_approval(
                             &perm_req,
                             policy,
                             cmd_rx,
+                            event_tx,
                             &mut shutdown,
                             &mut cmd_closed,
                             &mut pending_steer,
@@ -691,23 +799,32 @@ async fn run_prompt_turn(
                             ApprovalWaitResult::Denied(reason) => Err(reason),
                             ApprovalWaitResult::Cancelled => {
                                 cancelled = true;
-                                fill_skipped_tools(
+                                if event_tx.is_closed() {
+                                    return true;
+                                }
+                                if !fill_skipped_tools(
                                     &tool_calls[idx..],
                                     "cancelled by user",
                                     &mut result_blocks,
                                     event_tx,
                                 )
-                                .await;
+                                .await
+                                {
+                                    return true;
+                                }
                                 break;
                             }
                             ApprovalWaitResult::Steered => {
-                                fill_skipped_tools(
+                                if !fill_skipped_tools(
                                     &tool_calls[idx..],
                                     "skipped due to user steering",
                                     &mut result_blocks,
                                     event_tx,
                                 )
-                                .await;
+                                .await
+                                {
+                                    return true;
+                                }
                                 break;
                             }
                         }
@@ -729,6 +846,12 @@ async fn run_prompt_turn(
                             let exec_res = loop {
                                 tokio::select! {
                                     res = &mut exec_fut => break res,
+                                    _ = event_tx.closed(), if !event_closed => {
+                                        event_closed = true;
+                                        shutdown = true;
+                                        cancelled = true;
+                                        tool_cancel.cancel();
+                                    }
                                     next_cmd = cmd_rx.recv(), if !cmd_closed => {
                                         match next_cmd {
                                             Some(Command::Cancel) => {
@@ -769,13 +892,19 @@ async fn run_prompt_turn(
                                 Ok(out) => out,
                                 Err(OopsError::Cancelled) => {
                                     cancelled = true;
-                                    fill_skipped_tools(
+                                    if event_tx.is_closed() {
+                                        return true;
+                                    }
+                                    if !fill_skipped_tools(
                                         &tool_calls[idx..],
                                         "cancelled by user",
                                         &mut result_blocks,
                                         event_tx,
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        return true;
+                                    }
                                     break;
                                 }
                                 Err(err) => ToolOutput::err(err.to_string()),
@@ -789,14 +918,19 @@ async fn run_prompt_turn(
                     content: tool_output.content.clone(),
                     is_error: tool_output.is_error,
                 });
-                let _ = event_tx
-                    .send(Event::ToolExecutionCompleted {
+                if !send_event(
+                    event_tx,
+                    Event::ToolExecutionCompleted {
                         id: call.id.clone(),
                         name: call.name.clone(),
                         output: tool_output.content,
                         is_error: tool_output.is_error,
-                    })
-                    .await;
+                    },
+                )
+                .await
+                {
+                    return true;
+                }
             }
         }
 
@@ -807,22 +941,27 @@ async fn run_prompt_turn(
             };
             if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
                 follow_ups.clear();
-                emit_error(event_tx, &err).await;
-                return shutdown;
+                let _ = emit_error(event_tx, &err).await;
+                return true;
             }
             if let Err(err) = close_trailing_user(history, journal, "[turn cancelled by user]") {
                 follow_ups.clear();
-                emit_error(event_tx, &err).await;
-                return shutdown;
+                let _ = emit_error(event_tx, &err).await;
+                return true;
             }
             follow_ups.clear();
-            let _ = event_tx
-                .send(Event::TurnCompleted {
+            if !send_event(
+                event_tx,
+                Event::TurnCompleted {
                     turn_id: turn_id.clone(),
                     stop_reason: StopReason::Cancelled,
                     usage: turn_usage,
-                })
-                .await;
+                },
+            )
+            .await
+            {
+                return true;
+            }
             return shutdown;
         }
 
@@ -837,7 +976,9 @@ async fn run_prompt_turn(
         };
         if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
             follow_ups.clear();
-            emit_error(event_tx, &err).await;
+            if !emit_error(event_tx, &err).await {
+                return true;
+            }
             return shutdown;
         }
     }
@@ -850,16 +991,29 @@ async fn wait_for_approval(
     request: &PermissionRequest,
     policy: &mut PermissionPolicy,
     cmd_rx: &mut mpsc::Receiver<Command>,
+    event_tx: &mpsc::Sender<Event>,
     shutdown: &mut bool,
     cmd_closed: &mut bool,
     pending_steer: &mut Option<String>,
     follow_ups: &mut VecDeque<String>,
 ) -> ApprovalWaitResult {
-    if *cmd_closed {
+    if *cmd_closed || event_tx.is_closed() {
         *shutdown = true;
         return ApprovalWaitResult::Cancelled;
     }
-    while let Some(cmd) = cmd_rx.recv().await {
+    loop {
+        let next_cmd = tokio::select! {
+            _ = event_tx.closed() => {
+                *shutdown = true;
+                return ApprovalWaitResult::Cancelled;
+            }
+            cmd = cmd_rx.recv() => cmd,
+        };
+        let Some(cmd) = next_cmd else {
+            *cmd_closed = true;
+            *shutdown = true;
+            return ApprovalWaitResult::Cancelled;
+        };
         match cmd {
             Command::ApproveTool {
                 tool_use_id,
@@ -903,9 +1057,6 @@ async fn wait_for_approval(
             | Command::Fork { .. } => {}
         }
     }
-    *cmd_closed = true;
-    *shutdown = true;
-    ApprovalWaitResult::Cancelled
 }
 
 fn drain_pending_commands(
@@ -954,22 +1105,28 @@ async fn fill_skipped_tools(
     reason: &str,
     out_blocks: &mut Vec<ContentBlock>,
     event_tx: &mpsc::Sender<Event>,
-) {
+) -> bool {
     for call in calls {
         out_blocks.push(ContentBlock::ToolResult {
             tool_use_id: call.id.clone(),
             content: reason.to_owned(),
             is_error: true,
         });
-        let _ = event_tx
-            .send(Event::ToolExecutionCompleted {
+        if !send_event(
+            event_tx,
+            Event::ToolExecutionCompleted {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 output: reason.to_owned(),
                 is_error: true,
-            })
-            .await;
+            },
+        )
+        .await
+        {
+            return false;
+        }
     }
+    true
 }
 
 fn extract_tool_calls(message: &Message) -> Vec<PendingToolCall> {
@@ -998,18 +1155,20 @@ async fn run_compaction(
     keep_recent_tokens: u64,
     emit_noop: bool,
     event_tx: &mpsc::Sender<Event>,
-) -> Result<(), OopsError> {
+) -> Result<bool, OopsError> {
     let Some(split) = select_compaction_split(&history.messages, keep_recent_tokens) else {
         if emit_noop {
-            let _ = event_tx
-                .send(Event::Compacted {
+            return Ok(send_event(
+                event_tx,
+                Event::Compacted {
                     entry_id: None,
                     summary: "nothing to compact yet".into(),
                     kept_messages: history.messages.len(),
-                })
-                .await;
+                },
+            )
+            .await);
         }
-        return Ok(());
+        return Ok(!event_tx.is_closed());
     };
 
     let summary = summarize_messages(
@@ -1037,14 +1196,15 @@ async fn run_compaction(
     history.messages = compacted_msgs;
     history.entry_ids = new_ids;
 
-    let _ = event_tx
-        .send(Event::Compacted {
+    Ok(send_event(
+        event_tx,
+        Event::Compacted {
             entry_id,
             summary,
             kept_messages: kept_count,
-        })
-        .await;
-    Ok(())
+        },
+    )
+    .await)
 }
 
 fn synthetic_assistant_message(text: impl Into<String>) -> Message {
@@ -1108,22 +1268,30 @@ fn persist_message(
     Ok(None)
 }
 
-async fn emit_error(event_tx: &mpsc::Sender<Event>, err: &OopsError) {
-    let _ = event_tx
-        .send(Event::Error {
+async fn send_event(event_tx: &mpsc::Sender<Event>, event: Event) -> bool {
+    event_tx.send(event).await.is_ok()
+}
+
+async fn emit_error(event_tx: &mpsc::Sender<Event>, err: &OopsError) -> bool {
+    send_event(
+        event_tx,
+        Event::Error {
             code: err.code(),
             message: err.to_string(),
             retryable: err.is_retryable(),
-        })
-        .await;
+        },
+    )
+    .await
 }
 
-async fn emit_warning(event_tx: &mpsc::Sender<Event>, message: impl Into<String>) {
-    let _ = event_tx
-        .send(Event::Warning {
+async fn emit_warning(event_tx: &mpsc::Sender<Event>, message: impl Into<String>) -> bool {
+    send_event(
+        event_tx,
+        Event::Warning {
             message: message.into(),
-        })
-        .await;
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2518,6 +2686,101 @@ mod tests {
                 "queued follow_up should have been cleared after fatal error"
             );
         }
+        assert_eq!(provider2.seen_requests.lock().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closing_event_rx_aborts_approval_wait_and_tool_loop_immediately() {
+        let (dir, ws) = temp_ws("h9_event_rx_closed");
+
+        // 1. 保留 commands 存活但关闭 events：ApprovalRequired 失败后必须立即退出 Actor，不卡在审批也不执行写入。
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (
+                30,
+                tool_resp(vec![(
+                    "c1",
+                    "write",
+                    r#"{"path":"never.txt","content":"no"}"#,
+                )]),
+            ),
+            (0, text_resp("should never run")),
+        ]));
+        let handle = spawn_session(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: default_tools(),
+                permission_mode: PermissionMode::Default,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        let SessionHandle {
+            commands,
+            mut events,
+        } = handle;
+        commands
+            .send(Command::Prompt {
+                text: "write file".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::TurnStarted { .. })
+        ));
+        // 丢弃事件接收端但保留 commands，Actor 应在短时间内退出并关闭 cmd_rx。
+        drop(events);
+        tokio::time::timeout(Duration::from_secs(2), commands.closed())
+            .await
+            .expect("actor should exit promptly when event_rx is dropped");
+        assert!(!dir.join("never.txt").exists());
+        assert_eq!(provider.seen_requests.lock().unwrap().len(), 1);
+
+        // 2. 多步工具循环中途丢弃 event_rx：必须立即中止循环，不再发起下一步 LLM 调用。
+        let provider2 = Arc::new(ScriptedProvider::new(vec![
+            (0, tool_resp(vec![("c1", "slow_echo", r#"{"step":1}"#)])),
+            (0, text_resp("step 2 must not be called")),
+        ]));
+        let handle2 = spawn_session(
+            Arc::clone(&provider2) as Arc<dyn LlmProvider>,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        let SessionHandle {
+            commands: cmd2,
+            events: mut ev2,
+        } = handle2;
+        cmd2.send(Command::Prompt {
+            text: "loop".into(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(ev2.recv().await, Some(Event::TurnStarted { .. })));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(ev2);
+        tokio::time::timeout(Duration::from_secs(2), cmd2.closed())
+            .await
+            .expect("actor should abort tool loop promptly when event_rx closes");
         assert_eq!(provider2.seen_requests.lock().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
