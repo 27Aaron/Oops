@@ -8,6 +8,7 @@ use oops_proto::{
     TokenUsage, ToolCallId, TurnId,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::compact::{
@@ -67,6 +68,17 @@ impl SessionConfig {
 pub struct SessionHandle {
     pub commands: mpsc::Sender<Command>,
     pub events: mpsc::Receiver<Event>,
+    task: JoinHandle<()>,
+}
+
+impl SessionHandle {
+    /// 发送关机指令并等待 Session Actor 任务优雅退出。
+    pub async fn shutdown(self) {
+        let _ = self.commands.send(Command::Shutdown).await;
+        drop(self.commands);
+        drop(self.events);
+        let _ = self.task.await;
+    }
 }
 
 /// 启动独占会话状态的 Tokio Actor。
@@ -74,11 +86,12 @@ pub fn spawn_session(provider: Arc<dyn LlmProvider>, config: SessionConfig) -> S
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
-    tokio::spawn(run_actor(provider, config, cmd_rx, event_tx));
+    let task = tokio::spawn(run_actor(provider, config, cmd_rx, event_tx));
 
     SessionHandle {
         commands: cmd_tx,
         events: event_rx,
+        task,
     }
 }
 
@@ -2372,6 +2385,7 @@ mod tests {
         let SessionHandle {
             commands,
             mut events,
+            ..
         } = handle;
         commands
             .send(Command::Prompt { text: "hi".into() })
@@ -2432,6 +2446,7 @@ mod tests {
         let SessionHandle {
             commands: cmd2,
             events: mut ev2,
+            ..
         } = handle2;
         cmd2.send(Command::Prompt {
             text: "batch".into(),
@@ -2490,6 +2505,7 @@ mod tests {
         let SessionHandle {
             commands: cmd3,
             events: mut ev3,
+            ..
         } = handle3;
         cmd3.send(Command::Prompt {
             text: "single".into(),
@@ -3032,6 +3048,7 @@ mod tests {
         let SessionHandle {
             commands,
             mut events,
+            ..
         } = handle;
         commands
             .send(Command::Prompt {
@@ -3075,6 +3092,7 @@ mod tests {
         let SessionHandle {
             commands: cmd2,
             events: mut ev2,
+            ..
         } = handle2;
         cmd2.send(Command::Prompt {
             text: "loop".into(),
@@ -3396,6 +3414,96 @@ mod tests {
         })
         .await
         .expect("compact shutdown should exit promptly");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct CleanupSignalProvider {
+        cleaned: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LlmProvider for CleanupSignalProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: &'a CompletionRequest,
+            _events: &'a mpsc::Sender<Event>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
+            let cleaned = Arc::clone(&self.cleaned);
+            Box::pin(async move {
+                cancel.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                cleaned.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(OopsError::Cancelled)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn session_handle_shutdown_waits_for_actor_task_completion() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (dir, ws) = temp_ws("l11_shutdown");
+
+        // 1. 空闲态关机应正常退出。
+        let idle_handle = spawn_session(
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 2,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), idle_handle.shutdown())
+            .await
+            .expect("idle shutdown should complete promptly");
+
+        // 2. 运行中关机应等待 Actor 完成取消清理后再返回。
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let mut active_handle = spawn_session(
+            Arc::new(CleanupSignalProvider {
+                cleaned: Arc::clone(&cleaned),
+            }),
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 2,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        active_handle
+            .commands
+            .send(Command::Prompt {
+                text: "wait".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            active_handle.events.recv().await,
+            Some(Event::TurnStarted { .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(2), active_handle.shutdown())
+            .await
+            .expect("active shutdown should finish cleanly");
+        assert!(
+            cleaned.load(Ordering::SeqCst),
+            "shutdown must await actor task completion"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
