@@ -95,6 +95,12 @@ enum ApprovalWaitResult {
     Steered,
 }
 
+enum CompactionOutcome {
+    Completed,
+    Cancelled,
+    Shutdown,
+}
+
 struct HistoryState {
     messages: Vec<Message>,
     entry_ids: Vec<Option<EntryId>>,
@@ -187,23 +193,38 @@ async fn run_actor(
                     continue;
                 }
                 Some(Command::Compact) => {
+                    let mut cmd_closed = false;
                     match run_compaction(
                         &provider,
                         &mut history,
                         &mut journal,
                         config.keep_recent_tokens,
                         true,
+                        &mut cmd_rx,
                         &event_tx,
+                        &mut policy,
+                        &mut follow_ups,
+                        &mut cmd_closed,
+                        None,
                     )
                     .await
                     {
-                        Ok(true) => {}
-                        Ok(false) => break,
+                        Ok(CompactionOutcome::Completed) => {}
+                        Ok(CompactionOutcome::Cancelled) => {
+                            follow_ups.clear();
+                            if !emit_warning(&event_tx, "compaction cancelled").await {
+                                break;
+                            }
+                        }
+                        Ok(CompactionOutcome::Shutdown) => break,
                         Err(err) => {
                             if !emit_error(&event_tx, &err).await {
                                 break;
                             }
                         }
+                    }
+                    if cmd_closed {
+                        break;
                     }
                     continue;
                 }
@@ -323,6 +344,12 @@ async fn run_prompt_turn(
     cmd_rx: &mut mpsc::Receiver<Command>,
     event_tx: &mpsc::Sender<Event>,
 ) -> bool {
+    let mut turn_usage = TokenUsage::default();
+    let mut pending_steer: Option<String> = None;
+    let mut shutdown = false;
+    let mut cmd_closed = false;
+    let mut event_closed = false;
+
     if should_auto_compact(
         &history.messages,
         history.last_input_tokens,
@@ -334,12 +361,49 @@ async fn run_prompt_turn(
             journal,
             config.keep_recent_tokens,
             false,
+            cmd_rx,
             event_tx,
+            policy,
+            follow_ups,
+            &mut cmd_closed,
+            Some(&mut pending_steer),
         )
         .await
         {
-            Ok(true) => {}
-            Ok(false) => return true,
+            Ok(CompactionOutcome::Completed) => {}
+            Ok(CompactionOutcome::Cancelled) => {
+                follow_ups.clear();
+                let _ = pending_steer.take();
+                if !send_event(
+                    event_tx,
+                    Event::TurnCompleted {
+                        turn_id: turn_id.clone(),
+                        stop_reason: StopReason::Cancelled,
+                        usage: turn_usage,
+                    },
+                )
+                .await
+                {
+                    return true;
+                }
+                return shutdown || cmd_closed;
+            }
+            Ok(CompactionOutcome::Shutdown) => {
+                follow_ups.clear();
+                let _ = pending_steer.take();
+                if !event_tx.is_closed() {
+                    let _ = send_event(
+                        event_tx,
+                        Event::TurnCompleted {
+                            turn_id: turn_id.clone(),
+                            stop_reason: StopReason::Cancelled,
+                            usage: turn_usage,
+                        },
+                    )
+                    .await;
+                }
+                return true;
+            }
             Err(err) => {
                 if !emit_warning(event_tx, format!("auto compaction failed: {err}")).await {
                     return true;
@@ -351,15 +415,76 @@ async fn run_prompt_turn(
     let initial_user_msg = Message::user_text(prompt_text);
     history.push(initial_user_msg.clone(), None);
     let mut initial_user_persisted = false;
-    let mut turn_usage = TokenUsage::default();
-    let mut pending_steer: Option<String> = None;
-    let mut shutdown = false;
-    let mut cmd_closed = false;
-    let mut event_closed = false;
 
     for step in 0..max_turns {
         if event_tx.is_closed() {
             return true;
+        }
+        // 多步工具循环中每步前检查是否达到自动压缩阈值。
+        if step > 0
+            && should_auto_compact(
+                &history.messages,
+                history.last_input_tokens,
+                config.context_window,
+            )
+        {
+            match run_compaction(
+                provider,
+                history,
+                journal,
+                config.keep_recent_tokens,
+                false,
+                cmd_rx,
+                event_tx,
+                policy,
+                follow_ups,
+                &mut cmd_closed,
+                Some(&mut pending_steer),
+            )
+            .await
+            {
+                Ok(CompactionOutcome::Completed) => {}
+                Ok(CompactionOutcome::Cancelled) => {
+                    let _ = close_trailing_user(history, journal, "[turn cancelled by user]");
+                    follow_ups.clear();
+                    let _ = pending_steer.take();
+                    if !send_event(
+                        event_tx,
+                        Event::TurnCompleted {
+                            turn_id: turn_id.clone(),
+                            stop_reason: StopReason::Cancelled,
+                            usage: turn_usage,
+                        },
+                    )
+                    .await
+                    {
+                        return true;
+                    }
+                    return shutdown || cmd_closed;
+                }
+                Ok(CompactionOutcome::Shutdown) => {
+                    let _ = close_trailing_user(history, journal, "[turn cancelled by user]");
+                    follow_ups.clear();
+                    let _ = pending_steer.take();
+                    if !event_tx.is_closed() {
+                        let _ = send_event(
+                            event_tx,
+                            Event::TurnCompleted {
+                                turn_id: turn_id.clone(),
+                                stop_reason: StopReason::Cancelled,
+                                usage: turn_usage,
+                            },
+                        )
+                        .await;
+                    }
+                    return true;
+                }
+                Err(err) => {
+                    if !emit_warning(event_tx, format!("auto compaction failed: {err}")).await {
+                        return true;
+                    }
+                }
+            }
         }
         let request = CompletionRequest {
             system_prompt: config.system_prompt.clone(),
@@ -1232,17 +1357,26 @@ fn extract_tool_calls(message: &Message) -> Vec<PendingToolCall> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_compaction(
     provider: &Arc<dyn LlmProvider>,
     history: &mut HistoryState,
     journal: &mut Option<SessionJournal>,
     keep_recent_tokens: u64,
     emit_noop: bool,
+    cmd_rx: &mut mpsc::Receiver<Command>,
     event_tx: &mpsc::Sender<Event>,
-) -> Result<bool, OopsError> {
+    policy: &mut PermissionPolicy,
+    follow_ups: &mut VecDeque<String>,
+    cmd_closed: &mut bool,
+    mut pending_steer: Option<&mut Option<String>>,
+) -> Result<CompactionOutcome, OopsError> {
+    if event_tx.is_closed() {
+        return Ok(CompactionOutcome::Shutdown);
+    }
     let Some(split) = select_compaction_split(&history.messages, keep_recent_tokens) else {
-        if emit_noop {
-            return Ok(send_event(
+        if emit_noop
+            && !send_event(
                 event_tx,
                 Event::Compacted {
                     entry_id: None,
@@ -1250,17 +1384,101 @@ async fn run_compaction(
                     kept_messages: history.messages.len(),
                 },
             )
-            .await);
+            .await
+        {
+            return Ok(CompactionOutcome::Shutdown);
         }
-        return Ok(!event_tx.is_closed());
+        return Ok(CompactionOutcome::Completed);
     };
 
-    let summary = summarize_messages(
-        provider,
-        &history.messages[..split],
-        CancellationToken::new(),
-    )
-    .await?;
+    let cancel = CancellationToken::new();
+    let mut cancelled = false;
+    let mut shutdown = false;
+    let mut event_closed = false;
+
+    let sum_res = {
+        let mut sum_fut = Box::pin(summarize_messages(
+            provider,
+            &history.messages[..split],
+            cancel.clone(),
+        ));
+        loop {
+            tokio::select! {
+                res = &mut sum_fut => break res,
+                _ = event_tx.closed(), if !event_closed => {
+                    event_closed = true;
+                    shutdown = true;
+                    cancelled = true;
+                    cancel.cancel();
+                }
+                next_cmd = cmd_rx.recv(), if !*cmd_closed => {
+                    match next_cmd {
+                        Some(Command::Cancel) => {
+                            cancelled = true;
+                            cancel.cancel();
+                        }
+                        Some(Command::Shutdown) => {
+                            shutdown = true;
+                            cancelled = true;
+                            cancel.cancel();
+                        }
+                        None => {
+                            *cmd_closed = true;
+                            shutdown = true;
+                            cancelled = true;
+                            cancel.cancel();
+                        }
+                        Some(Command::SetPermissionMode { mode }) => {
+                            policy.set_mode(mode);
+                        }
+                        Some(Command::Steer { text }) => {
+                            if let Some(slot) = pending_steer.as_deref_mut() {
+                                append_steer(slot, text);
+                            } else {
+                                follow_ups.push_back(text);
+                            }
+                        }
+                        Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
+                            follow_ups.push_back(text);
+                        }
+                        Some(cmd @ (Command::ApproveTool { .. }
+                        | Command::Compact
+                        | Command::Tree
+                        | Command::Fork { .. })) => {
+                            if let Some(msg) = active_turn_ignored_warning(&cmd)
+                                && !emit_warning(event_tx, msg).await
+                            {
+                                event_closed = true;
+                                shutdown = true;
+                                cancelled = true;
+                                cancel.cancel();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let summary = match sum_res {
+        Ok(_) if shutdown => return Ok(CompactionOutcome::Shutdown),
+        Ok(_) if cancelled => return Ok(CompactionOutcome::Cancelled),
+        Ok(summary) => summary,
+        Err(OopsError::Cancelled) => {
+            return Ok(if shutdown {
+                CompactionOutcome::Shutdown
+            } else {
+                CompactionOutcome::Cancelled
+            });
+        }
+        Err(err) => {
+            if shutdown {
+                return Ok(CompactionOutcome::Shutdown);
+            }
+            return Err(err);
+        }
+    };
+
     let kept_from = history.entry_ids.get(split).cloned().flatten();
     let entry_id = if let Some(j) = journal.as_mut() {
         Some(j.append_compaction(&summary, kept_from)?)
@@ -1280,7 +1498,7 @@ async fn run_compaction(
     history.messages = compacted_msgs;
     history.entry_ids = new_ids;
 
-    Ok(send_event(
+    if !send_event(
         event_tx,
         Event::Compacted {
             entry_id,
@@ -1288,7 +1506,11 @@ async fn run_compaction(
             kept_messages: kept_count,
         },
     )
-    .await)
+    .await
+    {
+        return Ok(CompactionOutcome::Shutdown);
+    }
+    Ok(CompactionOutcome::Completed)
 }
 
 fn synthetic_assistant_message(text: impl Into<String>) -> Message {
@@ -3032,6 +3254,148 @@ mod tests {
                 "cancelled text turn must clear follow_ups and discard pending_steer"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct LargeOutputTool;
+
+    impl Tool for LargeOutputTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "big_out".into(),
+                description: "returns large tool output".into(),
+                input_schema_json: r#"{"type":"object"}"#.into(),
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input_json: &'a str,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
+            Box::pin(async move { Ok(ToolOutput::ok("x".repeat(400))) })
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_triggers_mid_tool_loop_and_manual_compact_is_cancelable() {
+        let (dir, ws) = temp_ws("m9_mid_loop_and_cancel");
+
+        // 1. 初始历史低于阈值，但第 1 步工具返回大输出后超过阈值，在第 2 步 LLM 调用前触发自动压缩。
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (0, tool_resp(vec![("c1", "big_out", "{}")])),
+            (0, text_resp("mid-loop summary")),
+            (0, text_resp("final answer after compact")),
+        ]));
+        let mut handle = spawn_session(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                context_window: 120,
+                keep_recent_tokens: 10,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(LargeOutputTool)]),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: vec![
+                    Message::user_text("old turn"),
+                    Message::assistant(vec![ContentBlock::Text {
+                        text: "old reply".into(),
+                    }]),
+                ],
+            },
+        );
+
+        handle
+            .commands
+            .send(Command::Prompt {
+                text: "trigger big tool".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut saw_compacted = false;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                Event::Compacted { summary, .. } => {
+                    assert_eq!(summary, "mid-loop summary");
+                    saw_compacted = true;
+                }
+                Event::TurnCompleted {
+                    stop_reason: StopReason::EndTurn,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_compacted,
+            "expected auto-compaction to trigger before step 2 in tool loop"
+        );
+        {
+            let reqs = provider.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            // 第 3 次请求（step 1 的正式 LLM 请求）应以压缩摘要开头并保留工具配对。
+            assert!(matches!(
+                &reqs[2][0].content[0],
+                ContentBlock::Text { text } if text.contains("mid-loop summary")
+            ));
+            assert_strict_alternation_and_paired_tools(&reqs[2]);
+        }
+        handle.commands.send(Command::Shutdown).await.unwrap();
+
+        // 2. 手动 Command::Compact 期间可响应 Command::Cancel 与 Command::Shutdown。
+        let provider2 = Arc::new(ScriptedProvider::new(vec![
+            (5_000, text_resp("slow summary")),
+            (5_000, text_resp("slow summary 2")),
+        ]));
+        let mut handle2 = spawn_session(
+            provider2,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 3,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: 8,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: vec![
+                    Message::user_text("u1"),
+                    Message::assistant(vec![ContentBlock::Text { text: "a1".into() }]),
+                    Message::user_text("u2"),
+                    Message::assistant(vec![ContentBlock::Text { text: "a2".into() }]),
+                ],
+            },
+        );
+
+        handle2.commands.send(Command::Compact).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle2.commands.send(Command::Cancel).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), handle2.events.recv())
+            .await
+            .expect("compact cancel should not hang")
+            .unwrap();
+        assert!(matches!(
+            ev,
+            Event::Warning { message } if message.contains("cancelled")
+        ));
+
+        // 再次发起 Compact 期间发 Shutdown，Actor 应立即退出。
+        handle2.commands.send(Command::Compact).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle2.commands.send(Command::Shutdown).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle2.events.recv().await.is_some() {}
+        })
+        .await
+        .expect("compact shutdown should exit promptly");
 
         let _ = fs::remove_dir_all(&dir);
     }

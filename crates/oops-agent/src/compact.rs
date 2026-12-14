@@ -12,20 +12,32 @@ Preserve: user goals, key architectural decisions, modified file paths, unresolv
 Do not invent facts or omit concrete file paths and identifiers.";
 
 const COMPACT_MAX_TOKENS: u32 = 2048;
+const MAX_SUMMARY_TEXT_BYTES: usize = 4_000;
+const MAX_SUMMARY_TOOL_INPUT_BYTES: usize = 1_000;
+const MAX_SUMMARY_TOOL_RESULT_BYTES: usize = 1_000;
+const MAX_SUMMARY_TRANSCRIPT_BYTES: usize = 32_000;
 
 pub fn estimate_message_tokens(msg: &Message) -> u64 {
-    let chars: usize = msg
+    let weighted_bytes: usize = msg
         .content
         .iter()
         .map(|b| match b {
-            ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => text.len(),
+            ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => {
+                weighted_byte_len(text)
+            }
             ContentBlock::ToolUse {
                 name, input_json, ..
-            } => name.len() + input_json.len(),
-            ContentBlock::ToolResult { content, .. } => content.len(),
+            } => weighted_byte_len(name).saturating_add(weighted_byte_len(input_json)),
+            ContentBlock::ToolResult { content, .. } => weighted_byte_len(content),
         })
         .sum();
-    ((chars / 4) as u64).max(1) + 8
+    ((weighted_bytes / 4) as u64).max(1) + 8
+}
+
+/// ASCII 按 1x 字节、非 ASCII（如 CJK）按 2x 字节加权，避免低估中文 token 占用。
+fn weighted_byte_len(text: &str) -> usize {
+    let non_ascii = text.bytes().filter(|b| !b.is_ascii()).count();
+    text.len().saturating_add(non_ascii)
 }
 
 pub fn estimate_messages_tokens(messages: &[Message]) -> u64 {
@@ -147,32 +159,62 @@ fn format_transcript_for_summary(messages: &[Message]) -> String {
             Role::User => "USER",
             Role::Assistant => "ASSISTANT",
         };
-        out.push_str(role);
-        out.push_str(":\n");
+        if !push_within_budget(&mut out, &format!("{role}:\n")) {
+            return out;
+        }
         for block in &msg.content {
-            match block {
+            let chunk = match block {
                 ContentBlock::Text { text } => {
-                    out.push_str(text);
-                    out.push('\n');
+                    let preview = truncate_utf8(text, MAX_SUMMARY_TEXT_BYTES);
+                    format!("{preview}\n")
                 }
-                ContentBlock::Thinking { .. } => {}
+                ContentBlock::Thinking { .. } => continue,
                 ContentBlock::ToolUse {
                     name, input_json, ..
                 } => {
-                    out.push_str(&format!("[tool_use {name}] {input_json}\n"));
+                    let preview = truncate_utf8(input_json, MAX_SUMMARY_TOOL_INPUT_BYTES);
+                    format!("[tool_use {name}] {preview}\n")
                 }
                 ContentBlock::ToolResult {
                     content, is_error, ..
                 } => {
-                    let preview: String = content.chars().take(400).collect();
+                    let preview = truncate_utf8(content, MAX_SUMMARY_TOOL_RESULT_BYTES);
                     let tag = if *is_error { "tool_err" } else { "tool_ok" };
-                    out.push_str(&format!("[{tag}] {preview}\n"));
+                    format!("[{tag}] {preview}\n")
                 }
+            };
+            if !push_within_budget(&mut out, &chunk) {
+                return out;
             }
         }
-        out.push('\n');
+        if !push_within_budget(&mut out, "\n") {
+            return out;
+        }
     }
     out
+}
+
+fn push_within_budget(out: &mut String, chunk: &str) -> bool {
+    const TRUNC_MARKER: &str = "\n...[transcript truncated]\n";
+    if out.len().saturating_add(chunk.len()) <= MAX_SUMMARY_TRANSCRIPT_BYTES {
+        out.push_str(chunk);
+        return true;
+    }
+    let remaining = MAX_SUMMARY_TRANSCRIPT_BYTES.saturating_sub(out.len());
+    if remaining > 0 {
+        let cut = chunk.floor_char_boundary(remaining);
+        out.push_str(&chunk[..cut]);
+    }
+    out.push_str(TRUNC_MARKER);
+    false
+}
+
+fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let cut = raw.floor_char_boundary(max_bytes);
+    format!("{}...[truncated]", &raw[..cut])
 }
 
 #[cfg(test)]
@@ -224,5 +266,39 @@ mod tests {
         assert_eq!(empty_tail.len(), 2);
         assert_eq!(empty_tail[0].role, Role::User);
         assert_eq!(empty_tail[1].role, Role::Assistant);
+    }
+
+    #[test]
+    fn non_ascii_token_estimation_weights_cjk_higher_than_ascii_byte_div_4() {
+        let ascii_msg = Message::user_text("a".repeat(300));
+        let cjk_msg = Message::user_text("中".repeat(100)); // 300 UTF-8 bytes
+        let ascii_tokens = estimate_message_tokens(&ascii_msg);
+        let cjk_tokens = estimate_message_tokens(&cjk_msg);
+        assert_eq!(ascii_tokens, 75 + 8);
+        assert_eq!(cjk_tokens, 150 + 8);
+        assert!(cjk_tokens > ascii_tokens);
+    }
+
+    #[test]
+    fn format_transcript_caps_text_tool_input_and_total_length_utf8_safely() {
+        let huge_text = "你好世界".repeat(2_000);
+        let huge_json = format!(r#"{{"code":"{}"}}"#, "x".repeat(3_000));
+        let msgs: Vec<Message> = (0..20)
+            .flat_map(|_| {
+                vec![
+                    Message::user_text(huge_text.clone()),
+                    Message::assistant(vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("c1"),
+                        name: "write".into(),
+                        input_json: huge_json.clone(),
+                    }]),
+                ]
+            })
+            .collect();
+
+        let transcript = format_transcript_for_summary(&msgs);
+        assert!(transcript.contains("...[truncated]"));
+        assert!(transcript.contains("...[transcript truncated]"));
+        assert!(transcript.len() <= MAX_SUMMARY_TRANSCRIPT_BYTES + 64);
     }
 }
