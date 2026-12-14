@@ -389,7 +389,7 @@ async fn run_prompt_turn(
                             cancel.cancel();
                         }
                         Some(Command::Steer { text }) => {
-                            pending_steer = Some(text);
+                            append_steer(&mut pending_steer, text);
                         }
                         Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
                             follow_ups.push_back(text);
@@ -408,10 +408,19 @@ async fn run_prompt_turn(
                             cancelled = true;
                             cancel.cancel();
                         }
-                        Some(Command::ApproveTool { .. })
-                        | Some(Command::Compact)
-                        | Some(Command::Tree)
-                        | Some(Command::Fork { .. }) => {}
+                        Some(cmd @ (Command::ApproveTool { .. }
+                        | Command::Compact
+                        | Command::Tree
+                        | Command::Fork { .. })) => {
+                            if let Some(msg) = active_turn_ignored_warning(&cmd)
+                                && !emit_warning(event_tx, msg).await
+                            {
+                                event_closed = true;
+                                shutdown = true;
+                                cancelled = true;
+                                cancel.cancel();
+                            }
+                        }
                     }
                 }
             }
@@ -503,7 +512,10 @@ async fn run_prompt_turn(
 
         let tool_calls = extract_tool_calls(&resp.message);
         if tool_calls.is_empty() {
-            if let Some(steer_text) = pending_steer.take() {
+            if cancelled {
+                follow_ups.clear();
+                let _ = pending_steer.take();
+            } else if let Some(steer_text) = pending_steer.take() {
                 follow_ups.push_front(steer_text);
             }
             if !send_event(
@@ -601,15 +613,20 @@ async fn run_prompt_turn(
             });
 
         if all_read_only {
-            drain_pending_commands(
+            if !drain_pending_commands(
                 cmd_rx,
+                event_tx,
                 policy,
                 &mut cancelled,
                 &mut shutdown,
                 &mut cmd_closed,
                 &mut pending_steer,
                 follow_ups,
-            );
+            )
+            .await
+            {
+                return true;
+            }
             if event_tx.is_closed() {
                 return true;
             }
@@ -666,7 +683,9 @@ async fn run_prompt_turn(
                                     cancelled = true;
                                     batch_cancel.cancel();
                                 }
-                                Some(Command::Steer { text }) => pending_steer = Some(text),
+                                Some(Command::Steer { text }) => {
+                                    append_steer(&mut pending_steer, text);
+                                }
                                 Some(Command::FollowUp { text })
                                 | Some(Command::Prompt { text }) => follow_ups.push_back(text),
                                 Some(Command::SetPermissionMode { mode }) => policy.set_mode(mode),
@@ -681,10 +700,19 @@ async fn run_prompt_turn(
                                     cancelled = true;
                                     batch_cancel.cancel();
                                 }
-                                Some(Command::ApproveTool { .. })
-                                | Some(Command::Compact)
-                                | Some(Command::Tree)
-                                | Some(Command::Fork { .. }) => {}
+                                Some(cmd @ (Command::ApproveTool { .. }
+                                | Command::Compact
+                                | Command::Tree
+                                | Command::Fork { .. })) => {
+                                    if let Some(msg) = active_turn_ignored_warning(&cmd)
+                                        && !emit_warning(event_tx, msg).await
+                                    {
+                                        event_closed = true;
+                                        shutdown = true;
+                                        cancelled = true;
+                                        batch_cancel.cancel();
+                                    }
+                                }
                             }
                         }
                     }
@@ -721,15 +749,20 @@ async fn run_prompt_turn(
             }
         } else {
             for (idx, call) in tool_calls.iter().enumerate() {
-                drain_pending_commands(
+                if !drain_pending_commands(
                     cmd_rx,
+                    event_tx,
                     policy,
                     &mut cancelled,
                     &mut shutdown,
                     &mut cmd_closed,
                     &mut pending_steer,
                     follow_ups,
-                );
+                )
+                .await
+                {
+                    return true;
+                }
                 if event_tx.is_closed() {
                     return true;
                 }
@@ -859,7 +892,7 @@ async fn run_prompt_turn(
                                                 tool_cancel.cancel();
                                             }
                                             Some(Command::Steer { text }) => {
-                                                pending_steer = Some(text);
+                                                append_steer(&mut pending_steer, text);
                                             }
                                             Some(Command::FollowUp { text })
                                             | Some(Command::Prompt { text }) => {
@@ -879,10 +912,19 @@ async fn run_prompt_turn(
                                                 cancelled = true;
                                                 tool_cancel.cancel();
                                             }
-                                            Some(Command::ApproveTool { .. })
-                                            | Some(Command::Compact)
-                                            | Some(Command::Tree)
-                                            | Some(Command::Fork { .. }) => {}
+                                            Some(cmd @ (Command::ApproveTool { .. }
+                                            | Command::Compact
+                                            | Command::Tree
+                                            | Command::Fork { .. })) => {
+                                                if let Some(msg) = active_turn_ignored_warning(&cmd)
+                                                    && !emit_warning(event_tx, msg).await
+                                                {
+                                                    event_closed = true;
+                                                    shutdown = true;
+                                                    cancelled = true;
+                                                    tool_cancel.cancel();
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1043,7 +1085,7 @@ async fn wait_for_approval(
             }
             Command::Cancel => return ApprovalWaitResult::Cancelled,
             Command::Steer { text } => {
-                *pending_steer = Some(text);
+                append_steer(pending_steer, text);
                 return ApprovalWaitResult::Steered;
             }
             Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
@@ -1051,43 +1093,60 @@ async fn wait_for_approval(
                 *shutdown = true;
                 return ApprovalWaitResult::Cancelled;
             }
-            Command::ApproveTool { .. }
+            cmd @ (Command::ApproveTool { .. }
             | Command::Compact
             | Command::Tree
-            | Command::Fork { .. } => {}
+            | Command::Fork { .. }) => {
+                if let Some(msg) = active_turn_ignored_warning(&cmd)
+                    && !emit_warning(event_tx, msg).await
+                {
+                    *shutdown = true;
+                    return ApprovalWaitResult::Cancelled;
+                }
+            }
         }
     }
 }
 
-fn drain_pending_commands(
+#[allow(clippy::too_many_arguments)]
+async fn drain_pending_commands(
     cmd_rx: &mut mpsc::Receiver<Command>,
+    event_tx: &mpsc::Sender<Event>,
     policy: &mut PermissionPolicy,
     cancelled: &mut bool,
     shutdown: &mut bool,
     cmd_closed: &mut bool,
     pending_steer: &mut Option<String>,
     follow_ups: &mut VecDeque<String>,
-) {
+) -> bool {
     if *cmd_closed {
         *shutdown = true;
         *cancelled = true;
-        return;
+        return !event_tx.is_closed();
     }
     loop {
         match cmd_rx.try_recv() {
             Ok(cmd) => match cmd {
                 Command::Cancel => *cancelled = true,
-                Command::Steer { text } => *pending_steer = Some(text),
+                Command::Steer { text } => append_steer(pending_steer, text),
                 Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
                 Command::SetPermissionMode { mode } => policy.set_mode(mode),
                 Command::Shutdown => {
                     *shutdown = true;
                     *cancelled = true;
                 }
-                Command::ApproveTool { .. }
+                cmd @ (Command::ApproveTool { .. }
                 | Command::Compact
                 | Command::Tree
-                | Command::Fork { .. } => {}
+                | Command::Fork { .. }) => {
+                    if let Some(msg) = active_turn_ignored_warning(&cmd)
+                        && !emit_warning(event_tx, msg).await
+                    {
+                        *shutdown = true;
+                        *cancelled = true;
+                        return false;
+                    }
+                }
             },
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -1097,6 +1156,31 @@ fn drain_pending_commands(
                 break;
             }
         }
+    }
+    !event_tx.is_closed()
+}
+
+fn append_steer(pending_steer: &mut Option<String>, text: String) {
+    match pending_steer {
+        Some(existing) => {
+            if !existing.is_empty() && !text.is_empty() {
+                existing.push('\n');
+            }
+            existing.push_str(&text);
+        }
+        None => *pending_steer = Some(text),
+    }
+}
+
+fn active_turn_ignored_warning(cmd: &Command) -> Option<&'static str> {
+    match cmd {
+        Command::Compact => Some("cannot run compact while a turn is active"),
+        Command::Tree => Some("cannot list session tree while a turn is active"),
+        Command::Fork { .. } => Some("cannot fork branch while a turn is active"),
+        Command::ApproveTool { .. } => {
+            Some("ignored approval command: no matching pending approval")
+        }
+        _ => None,
     }
 }
 
@@ -2782,6 +2866,172 @@ mod tests {
             .await
             .expect("actor should abort tool loop promptly when event_rx closes");
         assert_eq!(provider2.seen_requests.lock().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_turn_warns_on_blocked_cmds_concatenates_steers_and_clears_on_cancel() {
+        let (dir, ws) = temp_ws("m8_active_turn_cmds");
+
+        // 1. 活动 turn 中发送 Compact/Tree/Fork/错配 ApproveTool 发 Warning，多条 Steer 追加拼接。
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (
+                0,
+                tool_resp(vec![
+                    ("c1", "slow_echo", r#"{"n":1}"#),
+                    ("c2", "slow_echo", r#"{"n":2}"#),
+                ]),
+            ),
+            (0, text_resp("steered reply")),
+        ]));
+        let mut handle = spawn_session(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 5,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+
+        handle
+            .commands
+            .send(Command::Prompt { text: "go".into() })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle.commands.send(Command::Compact).await.unwrap();
+        handle.commands.send(Command::Tree).await.unwrap();
+        handle
+            .commands
+            .send(Command::Fork {
+                entry_id: EntryId::new("e-1"),
+            })
+            .await
+            .unwrap();
+        handle
+            .commands
+            .send(Command::ApproveTool {
+                tool_use_id: ToolCallId::new("mismatch"),
+                decision: ApprovalDecision::AllowOnce,
+            })
+            .await
+            .unwrap();
+        handle
+            .commands
+            .send(Command::Steer {
+                text: "first steer".into(),
+            })
+            .await
+            .unwrap();
+        handle
+            .commands
+            .send(Command::Steer {
+                text: "second steer".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut warnings = Vec::new();
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                Event::Warning { message } => warnings.push(message),
+                Event::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(warnings.len(), 4, "expected 4 warnings, got {warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("compact")));
+        assert!(warnings.iter().any(|w| w.contains("tree")));
+        assert!(warnings.iter().any(|w| w.contains("fork")));
+        assert!(warnings.iter().any(|w| w.contains("approval")));
+
+        {
+            let reqs = provider.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            let steer_msg = reqs[1].last().unwrap();
+            assert!(matches!(
+                steer_msg.content.last(),
+                Some(ContentBlock::Text { text }) if text == "first steer\nsecond steer"
+            ));
+        }
+        handle.commands.send(Command::Shutdown).await.unwrap();
+
+        // 2. tool_calls.is_empty() 且 cancelled == true 时清空 follow_ups 并丢弃 pending_steer。
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider2 = Arc::new(UncancelableSlowProvider {
+            delay_ms: 60,
+            polls,
+        });
+        let mut handle2 = spawn_session(
+            provider2,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 3,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                journal: None,
+                initial_history: Vec::new(),
+            },
+        );
+        handle2
+            .commands
+            .send(Command::Prompt {
+                text: "slow text".into(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        handle2
+            .commands
+            .send(Command::Steer {
+                text: "discarded steer".into(),
+            })
+            .await
+            .unwrap();
+        handle2
+            .commands
+            .send(Command::FollowUp {
+                text: "discarded follow up".into(),
+            })
+            .await
+            .unwrap();
+        handle2.commands.send(Command::Cancel).await.unwrap();
+
+        let mut saw_cancelled = false;
+        while let Some(ev) = handle2.events.recv().await {
+            if matches!(
+                ev,
+                Event::TurnCompleted {
+                    stop_reason: StopReason::Cancelled,
+                    ..
+                }
+            ) {
+                saw_cancelled = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled);
+        handle2.commands.send(Command::Shutdown).await.unwrap();
+        while let Some(ev) = handle2.events.recv().await {
+            assert!(
+                !matches!(ev, Event::TurnStarted { .. }),
+                "cancelled text turn must clear follow_ups and discard pending_steer"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
