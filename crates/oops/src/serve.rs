@@ -774,10 +774,7 @@ mod tests {
     async fn invalid_utf8_and_oversize_return_parse_error_and_keep_serving() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let (event_tx, event_rx) = mpsc::channel(8);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: event_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, event_rx);
 
         let (mut stdin_writer, stdin_reader) = tokio::io::duplex(2 * 1024 * 1024);
         let (stdout_writer, mut stdout_reader) = tokio::io::duplex(64 * 1024);
@@ -849,10 +846,7 @@ mod tests {
     async fn stdin_eof_waits_for_active_turn_and_drains_tail_events() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let (event_tx, event_rx) = mpsc::channel(8);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: event_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, event_rx);
 
         let (mut stdin_writer, stdin_reader) = tokio::io::duplex(64 * 1024);
         let (stdout_writer, mut stdout_reader) = tokio::io::duplex(64 * 1024);
@@ -936,10 +930,7 @@ mod tests {
     async fn unexpected_actor_close_returns_failure_exit_code() {
         let (cmd_tx, _cmd_rx) = mpsc::channel(8);
         let (event_tx, event_rx) = mpsc::channel(8);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: event_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, event_rx);
         drop(event_tx);
 
         let (_stdin_writer, stdin_reader) = tokio::io::duplex(64);
@@ -960,10 +951,7 @@ mod tests {
     async fn bounded_channels_do_not_deadlock_under_bidirectional_backpressure() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(2);
         let (event_tx, event_rx) = mpsc::channel(2);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: event_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, event_rx);
 
         let (mut stdin_writer, stdin_reader) = tokio::io::duplex(64 * 1024);
         let (stdout_writer, mut stdout_reader) = tokio::io::duplex(64 * 1024);

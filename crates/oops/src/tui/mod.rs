@@ -503,10 +503,7 @@ mod tests {
     async fn ignores_key_release_events_and_handles_clean_quit() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let (_ev_tx, ev_rx) = mpsc::channel(8);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: ev_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, ev_rx);
         let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
 
@@ -548,10 +545,7 @@ mod tests {
     async fn unexpected_actor_close_returns_actor_closed_status() {
         let (cmd_tx, _cmd_rx) = mpsc::channel(8);
         let (ev_tx, ev_rx) = mpsc::channel(8);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: ev_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, ev_rx);
         drop(ev_tx);
 
         let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
@@ -574,10 +568,7 @@ mod tests {
     async fn termination_signal_triggers_graceful_shutdown() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let (_ev_tx, ev_rx) = mpsc::channel(8);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: ev_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, ev_rx);
 
         let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -594,10 +585,7 @@ mod tests {
     async fn bounded_channels_do_not_deadlock_in_tui_loop() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(2);
         let (ev_tx, ev_rx) = mpsc::channel(2);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: ev_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, ev_rx);
 
         let actor = tokio::spawn(async move {
             for i in 0..16 {

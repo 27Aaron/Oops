@@ -1231,10 +1231,7 @@ mod tests {
         // 1) 二次 Ctrl-C：首次发 Cancel，二次发 Shutdown 并以 130 强退
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let (_ev_tx, ev_rx) = mpsc::channel(8);
-        let handle = SessionHandle {
-            commands: cmd_tx,
-            events: ev_rx,
-        };
+        let handle = SessionHandle::from_channels(cmd_tx, ev_rx);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
         let errs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let errs_clone = Arc::clone(&errs);
@@ -1272,10 +1269,7 @@ mod tests {
         // 2) 非预期 Actor 断链返回 FAILURE
         let (cmd_tx2, _cmd_rx2) = mpsc::channel(8);
         let (ev_tx2, ev_rx2) = mpsc::channel(8);
-        let handle2 = SessionHandle {
-            commands: cmd_tx2,
-            events: ev_rx2,
-        };
+        let handle2 = SessionHandle::from_channels(cmd_tx2, ev_rx2);
         drop(ev_tx2);
         let (_c2, rx2) = mpsc::channel(4);
         let mut errs2 = Vec::new();
@@ -1295,10 +1289,7 @@ mod tests {
         // 3) Warning 事件不终止 turn、不置 FAILURE
         let (cmd_tx3, mut cmd_rx3) = mpsc::channel(8);
         let (ev_tx3, ev_rx3) = mpsc::channel(8);
-        let handle3 = SessionHandle {
-            commands: cmd_tx3,
-            events: ev_rx3,
-        };
+        let handle3 = SessionHandle::from_channels(cmd_tx3, ev_rx3);
         tokio::spawn(async move {
             let _ = cmd_rx3.recv().await;
             let _ = ev_tx3
@@ -1404,10 +1395,7 @@ mod tests {
         // slash op 遇 Warning 继续等待，遇 Compacted 完成
         let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
         let (ev_tx, ev_rx) = mpsc::channel(4);
-        let mut handle = SessionHandle {
-            commands: cmd_tx,
-            events: ev_rx,
-        };
+        let mut handle = SessionHandle::from_channels(cmd_tx, ev_rx);
         tokio::spawn(async move {
             assert_eq!(cmd_rx.recv().await, Some(Command::Compact));
             let _ = ev_tx
@@ -1432,10 +1420,7 @@ mod tests {
         // slash op 遇 Actor 断链返回 ActorClosed
         let (cmd_tx2, _cmd_rx2) = mpsc::channel(4);
         let (ev_tx2, ev_rx2) = mpsc::channel(4);
-        let mut handle2 = SessionHandle {
-            commands: cmd_tx2,
-            events: ev_rx2,
-        };
+        let mut handle2 = SessionHandle::from_channels(cmd_tx2, ev_rx2);
         drop(ev_tx2);
         let closed = run_repl_slash_op(&mut handle2, Command::Tree, &mut renderer, &mut ctrl_rx)
             .await

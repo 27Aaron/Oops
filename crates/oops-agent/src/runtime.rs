@@ -68,16 +68,27 @@ impl SessionConfig {
 pub struct SessionHandle {
     pub commands: mpsc::Sender<Command>,
     pub events: mpsc::Receiver<Event>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl SessionHandle {
+    /// 由通道对构造句柄（用于测试与外部桩实现）。
+    pub fn from_channels(commands: mpsc::Sender<Command>, events: mpsc::Receiver<Event>) -> Self {
+        Self {
+            commands,
+            events,
+            task: None,
+        }
+    }
+
     /// 发送关机指令并等待 Session Actor 任务优雅退出。
     pub async fn shutdown(self) {
         let _ = self.commands.send(Command::Shutdown).await;
         drop(self.commands);
         drop(self.events);
-        let _ = self.task.await;
+        if let Some(task) = self.task {
+            let _ = task.await;
+        }
     }
 }
 
@@ -91,7 +102,7 @@ pub fn spawn_session(provider: Arc<dyn LlmProvider>, config: SessionConfig) -> S
     SessionHandle {
         commands: cmd_tx,
         events: event_rx,
-        task,
+        task: Some(task),
     }
 }
 
