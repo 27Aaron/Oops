@@ -11,7 +11,10 @@ workspace = true
 
 [dependencies]
 futures-util.workspace = true
+globset.workspace = true
+ignore.workspace = true
 oops-proto.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

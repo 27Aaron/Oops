@@ -18,6 +18,8 @@ mod tests_bash;
 #[cfg(test)]
 mod tests_instructions;
 #[cfg(test)]
+mod tests_search;
+#[cfg(test)]
 mod tests_session;
 #[cfg(test)]
 mod tests_tools;
@@ -38,6 +40,7 @@ use journal::SessionJournal;
 pub use journal::{default_sessions_dir, journal_path};
 use llm::Provider;
 use permission::PermissionGate;
+pub use tools::list_workspace_files;
 use workspace::Workspace;
 
 const COMMAND_CHANNEL_CAPACITY: usize = 32;

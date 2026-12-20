@@ -452,12 +452,22 @@ mod tests {
         assert!(raw_req.contains("\"stream\":true"));
         assert!(raw_req.contains("\"role\":\"system\",\"content\":\"system prefix\""));
 
-        // Verify static tool ordering: read -> write -> edit -> bash.
+        // Verify static tool ordering: read -> ls -> glob -> grep -> write -> edit -> bash.
         let read_pos = raw_req.find("\"name\":\"read\"").expect("read tool");
+        let ls_pos = raw_req.find("\"name\":\"ls\"").expect("ls tool");
+        let glob_pos = raw_req.find("\"name\":\"glob\"").expect("glob tool");
+        let grep_pos = raw_req.find("\"name\":\"grep\"").expect("grep tool");
         let write_pos = raw_req.find("\"name\":\"write\"").expect("write tool");
         let edit_pos = raw_req.find("\"name\":\"edit\"").expect("edit tool");
         let bash_pos = raw_req.find("\"name\":\"bash\"").expect("bash tool");
-        assert!(read_pos < write_pos && write_pos < edit_pos && edit_pos < bash_pos);
+        assert!(
+            read_pos < ls_pos
+                && ls_pos < glob_pos
+                && glob_pos < grep_pos
+                && grep_pos < write_pos
+                && write_pos < edit_pos
+                && edit_pos < bash_pos
+        );
     }
 
     #[tokio::test]

@@ -1,7 +1,11 @@
 mod bash;
 mod edit;
 mod read;
+mod search;
 mod write;
+
+pub(crate) use search::PreparedSearch;
+pub use search::list_workspace_files;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -33,6 +37,21 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
         name: "read",
         description: "Read a file inside the workspace with optional 1-based line offset and line limit.",
         parameters_schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative file path to read."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"required":["path"],"additionalProperties":false}"#,
+    },
+    ToolDefinition {
+        name: "ls",
+        description: "List direct entries of a directory inside the workspace.",
+        parameters_schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Optional workspace-relative directory path (defaults to workspace root)."},"include_hidden":{"type":"boolean","description":"Include dotfiles when true (defaults to false)."}},"additionalProperties":false}"#,
+    },
+    ToolDefinition {
+        name: "glob",
+        description: "Find workspace files matching a glob pattern (respects .gitignore by default).",
+        parameters_schema: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern such as **/*.rs or src/*.toml."},"path":{"type":"string","description":"Optional workspace-relative directory to scope the search."},"include_ignored":{"type":"boolean","description":"Include gitignored and hidden files when true (defaults to false)."}},"required":["pattern"],"additionalProperties":false}"#,
+    },
+    ToolDefinition {
+        name: "grep",
+        description: "Search UTF-8 text files inside the workspace using regex or literal matching.",
+        parameters_schema: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression (or literal text when literal=true) to search for."},"path":{"type":"string","description":"Optional workspace-relative file or directory path to scope the search."},"glob":{"type":"string","description":"Optional file glob filter such as *.rs or crates/**/*.toml."},"case_sensitive":{"type":"boolean","description":"Case-sensitive matching when true (defaults to true)."},"literal":{"type":"boolean","description":"Treat pattern as a literal string instead of a regex (defaults to false)."},"include_ignored":{"type":"boolean","description":"Include gitignored and hidden files when true (defaults to false)."}},"required":["pattern"],"additionalProperties":false}"#,
     },
     ToolDefinition {
         name: "write",
@@ -128,6 +147,8 @@ pub(crate) enum PreparedTool {
         summary: String,
         outcome: ToolOutcome,
     },
+    /// Validated read-only search/list task executed asynchronously with cancellation.
+    Search(PreparedSearch),
     /// File mutation validated against the workspace with a precomputed diff preview.
     Mutation(PreparedMutation),
     /// Shell command validated and ready for approval and bounded execution.
@@ -143,6 +164,9 @@ pub(crate) async fn prepare_tool_call(
 ) -> PreparedTool {
     match name {
         "read" => read::execute(workspace, arguments_json).await,
+        "ls" => search::prepare_ls(workspace, arguments_json).await,
+        "glob" => search::prepare_glob(workspace, arguments_json).await,
+        "grep" => search::prepare_grep(workspace, arguments_json).await,
         "write" => write::prepare(workspace, arguments_json).await,
         "edit" => edit::prepare(workspace, arguments_json).await,
         "bash" => bash::prepare(
@@ -252,6 +276,15 @@ pub(crate) async fn execute_command(
     cancel: CancellationToken,
 ) -> ToolOutcome {
     bash::execute(workspace_root, command, cancel).await
+}
+
+/// Executes a validated read-only [`PreparedSearch`] inside `workspace_root` with cancellation.
+pub(crate) async fn execute_search(
+    workspace_root: PathBuf,
+    task: PreparedSearch,
+    cancel: CancellationToken,
+) -> ToolOutcome {
+    search::execute(workspace_root, task, cancel).await
 }
 
 /// Computes a bounded unified diff preview off the async executor thread.

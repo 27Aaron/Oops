@@ -20,9 +20,12 @@ anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false }
+globset = "0.4"
+ignore = "0.4"
 oops-agent = { path = "crates/agent" }
 oops-proto = { path = "crates/proto" }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1.0", features = ["derive"] }
