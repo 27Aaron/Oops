@@ -499,6 +499,7 @@ fn parse_and_replay(
             } => {
                 let keep: HashSet<TurnId> = preserved_turn_ids.into_iter().collect();
                 active_turns.retain(|turn| keep.contains(&turn.turn_id));
+                strip_provider_specific_signatures(&mut active_turns);
                 compaction_summary = Some(summary.clone());
                 transcript.push(HistoryItem::Compacted { summary });
             }

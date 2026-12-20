@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{PROVIDER_CHANNEL_CAPACITY, SessionActor};
 use crate::AgentError;
+use crate::journal::strip_provider_specific_signatures;
 use crate::llm::{CompletionRequest, Message, ProviderEvent};
 use crate::tools;
 
@@ -152,6 +153,7 @@ impl SessionActor {
 
                 self.compaction_summary = Some(summary.clone());
                 self.active_turns = self.active_turns.split_off(step.split_index);
+                strip_provider_specific_signatures(&mut self.active_turns);
                 self.latest_context_tokens = 0;
 
                 self.emit(Event::ContextCompacted { summary }).await
