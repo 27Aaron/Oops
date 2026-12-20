@@ -13,7 +13,7 @@ use crate::tui::slash::{SlashAction, help_text, parse_slash_command};
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppEffect {
+pub(super) enum AppEffect {
     SendCommand(Command),
     ClearSession,
     OpenSessionsPicker,
@@ -22,14 +22,14 @@ pub enum AppEffect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolStatus {
+pub(super) enum ToolStatus {
     Running,
     Succeeded,
     Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TranscriptItem {
+pub(super) enum TranscriptItem {
     User(String),
     Thinking {
         content: String,
@@ -53,39 +53,39 @@ pub enum TranscriptItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionsModal {
-    pub sessions: Vec<SessionSummary>,
-    pub selected: usize,
+pub(super) struct SessionsModal {
+    pub(super) sessions: Vec<SessionSummary>,
+    pub(super) selected: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalModal {
-    pub request: ApprovalRequest,
-    pub scroll: u16,
-    pub max_scroll: u16,
-    pub feedback_mode: bool,
-    pub feedback_input: String,
+pub(super) struct ApprovalModal {
+    pub(super) request: ApprovalRequest,
+    pub(super) scroll: u16,
+    pub(super) max_scroll: u16,
+    pub(super) feedback_mode: bool,
+    pub(super) feedback_input: String,
 }
 
 #[derive(Debug)]
-pub struct AppState {
-    pub provider_label: String,
-    pub model: String,
-    pub workspace_label: String,
-    pub yolo: bool,
-    pub session_id: Option<SessionId>,
-    pub active_turn_id: Option<TurnId>,
-    pub busy: bool,
-    pub retry_status: Option<String>,
-    pub latest_step_usage: Option<TokenUsage>,
-    pub transcript: Vec<TranscriptItem>,
-    pub composer: Composer,
-    pub approval_modal: Option<ApprovalModal>,
-    pub sessions_modal: Option<SessionsModal>,
-    pub mention_popup: Option<MentionPopup>,
-    pub scroll_offset: usize,
-    pub max_scroll: usize,
-    pub follow_tail: bool,
+pub(super) struct AppState {
+    pub(super) provider_label: String,
+    pub(super) model: String,
+    pub(super) workspace_label: String,
+    pub(super) yolo: bool,
+    pub(super) session_id: Option<SessionId>,
+    pub(super) active_turn_id: Option<TurnId>,
+    pub(super) busy: bool,
+    pub(super) retry_status: Option<String>,
+    pub(super) latest_step_usage: Option<TokenUsage>,
+    pub(super) transcript: Vec<TranscriptItem>,
+    pub(super) composer: Composer,
+    pub(super) approval_modal: Option<ApprovalModal>,
+    pub(super) sessions_modal: Option<SessionsModal>,
+    pub(super) mention_popup: Option<MentionPopup>,
+    pub(super) scroll_offset: usize,
+    pub(super) max_scroll: usize,
+    pub(super) follow_tail: bool,
     workspace_files: Vec<String>,
     dismissed_mention_at: Option<usize>,
     pending_approvals: Vec<(ToolCallId, String, Option<String>)>,
@@ -93,7 +93,12 @@ pub struct AppState {
 
 impl AppState {
     #[must_use]
-    pub fn new(provider: ProviderKind, model: String, workspace_root: &Path, yolo: bool) -> Self {
+    pub(super) fn new(
+        provider: ProviderKind,
+        model: String,
+        workspace_root: &Path,
+        yolo: bool,
+    ) -> Self {
         let workspace_label = workspace_root
             .file_name()
             .and_then(|name| name.to_str())
@@ -125,12 +130,12 @@ impl AppState {
         }
     }
 
-    pub fn set_workspace_files(&mut self, files: Vec<String>) {
+    pub(super) fn set_workspace_files(&mut self, files: Vec<String>) {
         self.workspace_files = files;
         self.sync_mention_popup();
     }
 
-    pub fn reset_for_new_session(&mut self, initial_notice: Option<String>) {
+    pub(super) fn reset_for_new_session(&mut self, initial_notice: Option<String>) {
         self.session_id = None;
         self.active_turn_id = None;
         self.busy = false;
@@ -150,7 +155,7 @@ impl AppState {
         }
     }
 
-    pub fn open_sessions_modal(&mut self, sessions: Vec<SessionSummary>) {
+    pub(super) fn open_sessions_modal(&mut self, sessions: Vec<SessionSummary>) {
         if sessions.is_empty() {
             self.push_notice("No saved sessions found for this workspace.".to_string());
             return;
@@ -161,17 +166,17 @@ impl AppState {
         });
     }
 
-    pub fn push_notice(&mut self, notice: String) {
+    pub(super) fn push_notice(&mut self, notice: String) {
         self.transcript.push(TranscriptItem::Notice(notice));
         self.follow_tail = true;
     }
 
-    pub fn push_error(&mut self, error: String) {
+    pub(super) fn push_error(&mut self, error: String) {
         self.transcript.push(TranscriptItem::Error(error));
         self.follow_tail = true;
     }
 
-    pub fn apply_agent_event(&mut self, event: Event) {
+    pub(super) fn apply_agent_event(&mut self, event: Event) {
         match event {
             Event::SessionStarted { session_id } => {
                 self.session_id = Some(session_id);
@@ -407,7 +412,7 @@ impl AppState {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
+    pub(super) fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
@@ -656,7 +661,7 @@ impl AppState {
         Vec::new()
     }
 
-    pub fn handle_paste(&mut self, text: &str) {
+    pub(super) fn handle_paste(&mut self, text: &str) {
         if self.sessions_modal.is_some() {
             return;
         }
@@ -712,7 +717,7 @@ impl AppState {
         });
     }
 
-    pub fn toggle_collapsible_items(&mut self) {
+    fn toggle_collapsible_items(&mut self) {
         let any_collapsed = self.transcript.iter().any(|item| {
             matches!(
                 item,
@@ -740,12 +745,12 @@ impl AppState {
         }
     }
 
-    pub fn scroll_up(&mut self, lines: usize) {
+    fn scroll_up(&mut self, lines: usize) {
         self.follow_tail = false;
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
     }
 
-    pub fn scroll_down(&mut self, lines: usize) {
+    fn scroll_down(&mut self, lines: usize) {
         let next = self.scroll_offset.saturating_add(lines);
         if next >= self.max_scroll {
             self.scroll_offset = self.max_scroll;

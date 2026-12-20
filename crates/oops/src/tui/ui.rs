@@ -14,7 +14,7 @@ const MAX_EXPANDED_TOOL_OUTPUT_LINES: usize = 40;
 const MAX_RUNNING_TOOL_TAIL_LINES: usize = 8;
 const MAX_COMPOSER_VISIBLE_LINES: usize = 4;
 
-pub fn render(frame: &mut Frame, app: &mut AppState) {
+pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     if area.width < 10 || area.height < 6 {
         let msg = Paragraph::new("Terminal too small for Oops TUI");
@@ -442,13 +442,13 @@ pub(super) fn style_diff_line(line: &str) -> Line<'_> {
     Line::from(vec![Span::raw("  "), Span::styled(clean, style)])
 }
 
-pub(crate) struct ComposerLayout<'a> {
-    pub(crate) lines: Vec<&'a str>,
-    pub(crate) cursor_row: usize,
-    pub(crate) cursor_col: usize,
+pub(super) struct ComposerLayout<'a> {
+    pub(super) lines: Vec<&'a str>,
+    pub(super) cursor_row: usize,
+    pub(super) cursor_col: usize,
 }
 
-pub(crate) fn layout_composer(text: &str, cursor_byte: usize, width: usize) -> ComposerLayout<'_> {
+pub(super) fn layout_composer(text: &str, cursor_byte: usize, width: usize) -> ComposerLayout<'_> {
     let max_w = width.max(1);
     let clamped_cursor = cursor_byte.min(text.len());
     let mut lines: Vec<&str> = Vec::new();
@@ -565,7 +565,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(footer, area);
 }
 
-pub(crate) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
+pub(super) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
     if !input.contains('\x1b') && !input.contains('\t') {
         return Cow::Borrowed(input);
     }
