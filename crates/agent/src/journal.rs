@@ -76,9 +76,17 @@ pub(crate) struct SessionJournal {
     fail_on_tool_result: bool,
 }
 
+/// A single completed conversation turn grouped with its durable [`TurnId`].
+#[derive(Debug, Clone)]
+pub(crate) struct CompletedTurn {
+    pub(crate) turn_id: TurnId,
+    pub(crate) messages: Vec<Message>,
+}
+
 /// Reconstructed state returned when opening an existing session journal.
 pub(crate) struct JournalReplay {
-    pub(crate) history: Vec<Message>,
+    pub(crate) compaction_summary: Option<String>,
+    pub(crate) active_turns: Vec<CompletedTurn>,
     pub(crate) transcript: Vec<HistoryItem>,
     pub(crate) last_config_change: Option<(ProviderKind, String)>,
 }
@@ -236,7 +244,8 @@ fn parse_and_replay(
     let mut seen_ids: HashSet<EntryId> = HashSet::new();
     let mut head_id: Option<EntryId> = None;
     let mut pending: HashMap<TurnId, (Vec<Message>, Vec<HistoryItem>)> = HashMap::new();
-    let mut history: Vec<Message> = Vec::new();
+    let mut compaction_summary: Option<String> = None;
+    let mut active_turns: Vec<CompletedTurn> = Vec::new();
     let mut transcript: Vec<HistoryItem> = Vec::new();
     let mut active_provider: Option<ProviderKind> = None;
     let mut last_config_change: Option<(ProviderKind, String)> = None;
@@ -396,7 +405,7 @@ fn parse_and_replay(
             }
             JournalPayload::TurnCompleted { turn_id } => {
                 if let Some((messages, items)) = pending.remove(&turn_id) {
-                    history.extend(messages);
+                    active_turns.push(CompletedTurn { turn_id, messages });
                     transcript.extend(items);
                 }
             }
@@ -405,20 +414,31 @@ fn parse_and_replay(
             }
             JournalPayload::ConfigChanged { provider, model } => {
                 if active_provider != Some(provider) {
-                    for msg in &mut history {
-                        if let Message::Assistant {
-                            thinking_signature,
-                            redacted_thinking,
-                            ..
-                        } = msg
-                        {
-                            *thinking_signature = None;
-                            redacted_thinking.clear();
+                    for turn in &mut active_turns {
+                        for msg in &mut turn.messages {
+                            if let Message::Assistant {
+                                thinking_signature,
+                                redacted_thinking,
+                                ..
+                            } = msg
+                            {
+                                *thinking_signature = None;
+                                redacted_thinking.clear();
+                            }
                         }
                     }
                     active_provider = Some(provider);
                 }
                 last_config_change = Some((provider, model));
+            }
+            JournalPayload::ContextCompacted {
+                summary,
+                preserved_turn_ids,
+            } => {
+                let keep: HashSet<TurnId> = preserved_turn_ids.into_iter().collect();
+                active_turns.retain(|turn| keep.contains(&turn.turn_id));
+                compaction_summary = Some(summary.clone());
+                transcript.push(HistoryItem::Compacted { summary });
             }
         }
 
@@ -437,7 +457,8 @@ fn parse_and_replay(
     Ok((
         last_id,
         JournalReplay {
-            history,
+            compaction_summary,
+            active_turns,
             transcript,
             last_config_change,
         },
@@ -645,7 +666,8 @@ fn summarize_journal_content(
             }
             JournalPayload::AssistantMessage { .. }
             | JournalPayload::ToolResult { .. }
-            | JournalPayload::TurnFailed { .. } => {}
+            | JournalPayload::TurnFailed { .. }
+            | JournalPayload::ContextCompacted { .. } => {}
         }
     }
 

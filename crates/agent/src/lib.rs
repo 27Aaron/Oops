@@ -16,6 +16,8 @@ mod workspace;
 #[cfg(test)]
 mod tests_bash;
 #[cfg(test)]
+mod tests_compaction;
+#[cfg(test)]
 mod tests_hot_switch;
 #[cfg(test)]
 mod tests_instructions;
@@ -107,41 +109,48 @@ impl AgentRuntime {
             None => default_sessions_dir()?,
         };
 
-        let (session_id, journal, history, replayed_items, resumed_config_notice) =
-            match config.resume_session.clone() {
-                Some(existing_id) => {
-                    let (journal, replay) =
-                        SessionJournal::open_existing(&sessions_dir, &existing_id).await?;
-                    let mut config_notice = None;
-                    if let Some((saved_provider, saved_model)) = replay.last_config_change
-                        && config
-                            .config
-                            .switch_provider(saved_provider, Some(saved_model))
-                            .is_ok()
-                    {
-                        config_notice = Some((config.config.provider, config.config.model.clone()));
-                    }
-                    (
-                        existing_id,
-                        journal,
-                        replay.history,
-                        replay.transcript,
-                        config_notice,
-                    )
+        let (
+            session_id,
+            journal,
+            compaction_summary,
+            active_turns,
+            replayed_items,
+            resumed_config_notice,
+        ) = match config.resume_session.clone() {
+            Some(existing_id) => {
+                let (journal, replay) =
+                    SessionJournal::open_existing(&sessions_dir, &existing_id).await?;
+                let mut config_notice = None;
+                if let Some((saved_provider, saved_model)) = replay.last_config_change
+                    && config
+                        .config
+                        .switch_provider(saved_provider, Some(saved_model))
+                        .is_ok()
+                {
+                    config_notice = Some((config.config.provider, config.config.model.clone()));
                 }
-                None => {
-                    let new_id = SessionId::generate();
-                    let journal = SessionJournal::create(
-                        &sessions_dir,
-                        &new_id,
-                        config.config.provider,
-                        &config.config.model,
-                        workspace.root(),
-                    )
-                    .await?;
-                    (new_id, journal, Vec::new(), Vec::new(), None)
-                }
-            };
+                (
+                    existing_id,
+                    journal,
+                    replay.compaction_summary,
+                    replay.active_turns,
+                    replay.transcript,
+                    config_notice,
+                )
+            }
+            None => {
+                let new_id = SessionId::generate();
+                let journal = SessionJournal::create(
+                    &sessions_dir,
+                    &new_id,
+                    config.config.provider,
+                    &config.config.model,
+                    workspace.root(),
+                )
+                .await?;
+                (new_id, journal, None, Vec::new(), Vec::new(), None)
+            }
+        };
 
         let provider = match injected_provider {
             Some(p) => p,
@@ -162,10 +171,12 @@ impl AgentRuntime {
             provider,
             provider_factory,
             journal,
-            history,
+            compaction_summary,
+            active_turns,
             replayed_items,
             resumed_config_notice,
             session_usage: TokenUsage::default(),
+            latest_context_tokens: 0,
             cmd_rx,
             event_tx,
             cancel: cancel.clone(),

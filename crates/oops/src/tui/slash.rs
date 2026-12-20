@@ -16,6 +16,8 @@ pub enum SlashAction {
         provider: ProviderKind,
         model: Option<String>,
     },
+    /// Compact older conversation turns into a structured summary with optional focus hint.
+    Compact(Option<String>),
     /// Malformed or unrecognized slash command with actionable usage text.
     Invalid(String),
 }
@@ -36,6 +38,10 @@ pub fn parse_slash_command(input: &str) -> Option<SlashAction> {
         "/help" => SlashAction::Help,
         "/clear" => SlashAction::Clear,
         "/sessions" | "/resume" => SlashAction::Sessions,
+        "/compact" => {
+            let focus = trimmed["/compact".len()..].trim();
+            SlashAction::Compact((!focus.is_empty()).then(|| focus.to_string()))
+        }
         "/model" => match rest.as_slice() {
             [model] if !model.trim().is_empty() => SlashAction::SwitchModel((*model).to_string()),
             _ => SlashAction::Invalid("Usage: /model <model-name>".to_string()),
@@ -82,6 +88,7 @@ pub fn help_text() -> String {
         "  /model <name>                          Switch active model in place\n",
         "  /provider <kind> [model]               Switch provider (openai_chat | openai_responses | anthropic)\n",
         "  /sessions                              Pick and switch to a saved workspace session\n",
+        "  /compact [focus]                       Compact older turns into a summary\n",
         "  /clear                                 Start a fresh session (preserves prior session)\n",
         "Shortcuts:\n",
         "  Enter submit | Shift+Enter / Ctrl+J newline | Ctrl+T toggle tools/thinking | Ctrl+C cancel/quit"

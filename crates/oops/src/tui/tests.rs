@@ -603,6 +603,67 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
     assert!(app.sessions_modal.is_none());
 }
 
+#[test]
+fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_history() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiResponses,
+        "gpt-5".to_string(),
+        Path::new("/ws"),
+        false,
+    );
+
+    // Earlier history plus a replayed compaction divider stay visible together.
+    app.apply_agent_event(Event::SessionHistory {
+        items: vec![
+            HistoryItem::User {
+                content: "earlier question".to_string(),
+            },
+            HistoryItem::Assistant {
+                content: "earlier answer".to_string(),
+            },
+            HistoryItem::Compacted {
+                summary: "Prior summary line".to_string(),
+            },
+        ],
+    });
+
+    // `/compact <focus>` dispatches Command::Compact with focus hint and marks busy.
+    app.handle_paste("/compact keep API paths");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        vec![AppEffect::SendCommand(Command::Compact {
+            focus: Some("keep API paths".to_string()),
+        })]
+    );
+    assert!(app.busy);
+
+    // Ctrl+C while compacting emits CancelTurn rather than Quit.
+    assert_eq!(
+        app.handle_key(ctrl('c')),
+        vec![AppEffect::SendCommand(Command::CancelTurn)]
+    );
+
+    app.apply_agent_event(Event::ContextCompacted {
+        summary: "Fresh compacted summary".to_string(),
+    });
+    assert!(!app.busy);
+
+    let mut term = Terminal::new(TestBackend::new(90, 20)).expect("term");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw collapsed divider");
+    let collapsed = buffer_to_string(term.backend().buffer());
+    assert!(collapsed.contains("earlier question"));
+    assert!(collapsed.contains("[context compacted]"));
+    assert!(!collapsed.contains("Fresh compacted summary"));
+
+    // Ctrl+T expands compaction summaries for inspection.
+    app.handle_key(ctrl('t'));
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw expanded divider");
+    let expanded = buffer_to_string(term.backend().buffer());
+    assert!(expanded.contains("Fresh compacted summary"));
+}
+
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
     let mut out = String::new();
     for y in 0..buf.area.height {
