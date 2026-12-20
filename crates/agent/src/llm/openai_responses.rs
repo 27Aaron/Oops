@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
 use crate::llm::http_support::{
-    SseDecoder, SseLineOutcome, build_http_client, cached_tool_schemas, send_and_stream_sse,
-    send_event,
+    SseDecoder, SseLineOutcome, SseRequestOptions, build_http_client, cached_tool_schemas,
+    send_and_stream_sse, send_event,
 };
 use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
@@ -22,24 +22,37 @@ pub struct OpenAiResponsesProvider {
     endpoint: String,
     api_key: Option<SecretString>,
     timeout: Duration,
+    max_retries: u32,
     max_response_bytes: usize,
 }
 
 impl OpenAiResponsesProvider {
     /// Creates a provider configured from validated [`Config`].
     pub fn new(config: &Config) -> Result<Self, AgentError> {
-        Self::with_timeout(
+        Self::with_options(
             format!("{}/responses", config.base_url),
             config.api_key.clone(),
             Duration::from_secs(config.timeout_secs),
+            config.max_retries,
             config.max_response_bytes,
         )
     }
 
+    #[cfg(test)]
     fn with_timeout(
         endpoint: String,
         api_key: Option<SecretString>,
         timeout: Duration,
+        max_response_bytes: usize,
+    ) -> Result<Self, AgentError> {
+        Self::with_options(endpoint, api_key, timeout, 0, max_response_bytes)
+    }
+
+    fn with_options(
+        endpoint: String,
+        api_key: Option<SecretString>,
+        timeout: Duration,
+        max_retries: u32,
         max_response_bytes: usize,
     ) -> Result<Self, AgentError> {
         let client = build_http_client(timeout)?;
@@ -48,6 +61,7 @@ impl OpenAiResponsesProvider {
             endpoint,
             api_key,
             timeout,
+            max_retries,
             max_response_bytes,
         })
     }
@@ -59,24 +73,37 @@ impl OpenAiResponsesProvider {
         cancel: CancellationToken,
     ) -> Result<(), AgentError> {
         let payload = build_wire_request(&request)?;
-        let mut req = self.client.post(&self.endpoint).json(&payload);
-        if let Some(key) = &self.api_key {
-            req = req.bearer_auth(key.expose());
-        }
+        let body_bytes = serde_json::to_vec(&payload).map_err(|err| AgentError::Provider {
+            message: format!("failed to serialize request payload: {err}"),
+        })?;
 
         let decoder = ResponsesSseDecoder {
-            tx,
+            tx: tx.clone(),
             cancel: cancel.clone(),
             partial_calls: BTreeMap::new(),
         };
 
         send_and_stream_sse(
-            req,
-            self.timeout,
-            self.max_response_bytes,
-            self.api_key.as_ref(),
+            || {
+                let mut req = self
+                    .client
+                    .post(&self.endpoint)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body_bytes.clone());
+                if let Some(key) = &self.api_key {
+                    req = req.bearer_auth(key.expose());
+                }
+                req
+            },
+            SseRequestOptions {
+                timeout: self.timeout,
+                max_retries: self.max_retries,
+                max_response_bytes: self.max_response_bytes,
+                api_key: self.api_key.as_ref(),
+                eof_message: "unexpected EOF before response completion",
+            },
+            &tx,
             &cancel,
-            "unexpected EOF before response completion",
             decoder,
         )
         .await

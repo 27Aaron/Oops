@@ -118,6 +118,23 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                         stdout.flush()?;
                         wrote_output = true;
                     }
+                    Event::RetryScheduled {
+                        attempt,
+                        max_attempts,
+                        delay_ms,
+                        reason,
+                        ..
+                    } => {
+                        if wrote_output {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                            wrote_output = false;
+                        }
+                        eprintln!(
+                            "[retry {attempt}/{max_attempts} in {:.1}s] {reason}",
+                            delay_ms as f64 / 1000.0
+                        );
+                    }
                     Event::ToolCallStarted { summary, .. } => {
                         if wrote_output {
                             writeln!(stdout)?;

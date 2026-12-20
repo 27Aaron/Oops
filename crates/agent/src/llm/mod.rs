@@ -75,6 +75,17 @@ pub enum ProviderEvent {
     TextDelta(String),
     /// Completed tool call decoded from the assistant response stream.
     ToolCall(ToolCallRequest),
+    /// Ephemeral notice emitted before waiting to retry a transient pre-stream failure.
+    RetryScheduled {
+        /// 1-based retry attempt number.
+        attempt: u32,
+        /// Maximum configured retry attempts.
+        max_attempts: u32,
+        /// Scheduled backoff delay in milliseconds.
+        delay_ms: u64,
+        /// Sanitized transient failure reason.
+        reason: String,
+    },
 }
 
 /// Boxed future returned by [`Provider::stream_completion`].

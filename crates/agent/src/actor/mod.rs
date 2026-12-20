@@ -164,6 +164,29 @@ impl SessionActor {
                                         turn.phase = TurnPhase::Streaming(step);
                                         active_turn = Some(turn);
                                     }
+                                    Some(ProviderEvent::RetryScheduled {
+                                        attempt,
+                                        max_attempts,
+                                        delay_ms,
+                                        reason,
+                                    }) => {
+                                        let turn_id = turn.turn_id.clone();
+                                        if !self
+                                            .emit(Event::RetryScheduled {
+                                                turn_id,
+                                                attempt,
+                                                max_attempts,
+                                                delay_ms,
+                                                reason,
+                                            })
+                                            .await
+                                        {
+                                            Self::abort_stream(step).await;
+                                            break;
+                                        }
+                                        turn.phase = TurnPhase::Streaming(step);
+                                        active_turn = Some(turn);
+                                    }
                                     None => {
                                         match self.finish_streaming_step(turn.turn_id, turn.step_count, turn.turn_messages, step).await {
                                             TurnStepOutcome::Continue(next_turn) => active_turn = Some(*next_turn),

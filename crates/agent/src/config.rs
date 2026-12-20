@@ -145,6 +145,18 @@ fn read_env_layer(
         None => None,
     };
 
+    let max_retries = match env_non_empty("OOPS_MAX_RETRIES") {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<u32>()
+                .map_err(|_| ProtoError::InvalidConfig {
+                    field: "max_retries",
+                    reason: "must be a non-negative integer",
+                })?,
+        ),
+        None => None,
+    };
+
     let max_response_bytes = match env_non_empty("OOPS_MAX_RESPONSE_BYTES") {
         Some(raw) => Some(
             raw.trim()
@@ -187,6 +199,7 @@ fn read_env_layer(
         model,
         api_key,
         timeout_secs,
+        max_retries,
         max_response_bytes,
         bash_timeout_secs,
         bash_max_output_bytes,
