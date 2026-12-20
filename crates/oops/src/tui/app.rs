@@ -397,6 +397,7 @@ impl AppState {
                 if self.active_turn_id.is_none() {
                     self.busy = false;
                 }
+                self.latest_step_usage = None;
                 self.transcript.push(TranscriptItem::Compacted {
                     summary,
                     expanded: false,

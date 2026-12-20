@@ -522,3 +522,35 @@ fn bracketed_paste_is_ignored_while_sessions_modal_is_open() {
     assert!(app.composer.text().is_empty());
     assert!(app.mention_popup.is_none());
 }
+
+#[test]
+fn context_compacted_clears_stale_step_usage_from_status_bar() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-compact-usage"),
+        false,
+    );
+    app.apply_agent_event(Event::UsageUpdated {
+        turn_id: TurnId::parse("turn-u").expect("turn id"),
+        step_usage: oops_proto::TokenUsage {
+            input_tokens: 120_000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        session_usage: oops_proto::TokenUsage::default(),
+    });
+    let before = render_to_string(&mut app, 100, 12);
+    assert!(before.contains("ctx 120.5k"));
+
+    app.apply_agent_event(Event::ContextCompacted {
+        summary: "compacted summary".to_string(),
+    });
+    assert!(app.latest_step_usage.is_none());
+    let after = render_to_string(&mut app, 100, 12);
+    assert!(
+        !after.contains("ctx 120.5k"),
+        "stale pre-compaction context usage remained in status bar:\n{after}"
+    );
+}
