@@ -438,3 +438,71 @@ async fn cancel_turn_unblocks_when_background_child_keeps_stdio_open() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn bash_streams_live_output_deltas_and_persists_single_tool_result_in_journal() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![bash_call(
+            "b-stream",
+            r#"{"command":"printf 'alpha-line\\n'; sleep 0.05; printf 'beta-line\\n' >&2"}"#,
+        )],
+        vec![ProviderEvent::TextDelta("streamed".to_string())],
+    ]);
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        cfg(&ws, &sessions, true, Config::default()),
+        provider,
+    )
+    .await
+    .expect("start");
+    let session_id = handle.session_id().clone();
+    let _ = handle.next_event().await; // SessionStarted
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "stream bash".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut live_chunks = String::new();
+    let mut saw_delta_before_completed = false;
+    let mut completed_output = None;
+
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ToolOutputDelta { delta, .. } => {
+                if completed_output.is_none() {
+                    saw_delta_before_completed = true;
+                }
+                live_chunks.push_str(&delta);
+            }
+            Event::ToolCallCompleted { ok, output, .. } => {
+                assert!(ok);
+                completed_output = Some(output);
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert!(saw_delta_before_completed);
+    assert!(live_chunks.contains("alpha-line"));
+    assert!(live_chunks.contains("beta-line"));
+    let final_out = completed_output.expect("completed output");
+    assert!(final_out.contains("alpha-line"));
+    assert!(final_out.contains("beta-line"));
+
+    // Journal must contain exactly one `tool_result` entry (never per-delta lines).
+    let raw = std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
+    let tool_result_count = raw
+        .lines()
+        .filter(|line| line.contains("\"type\":\"tool_result\""))
+        .count();
+    assert_eq!(tool_result_count, 1);
+}

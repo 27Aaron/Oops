@@ -118,6 +118,15 @@ pub enum Event {
         /// Concise human-readable action summary.
         summary: String,
     },
+    /// Ephemeral live output chunk streamed while a tool (such as `bash`) is executing.
+    ToolOutputDelta {
+        /// Identifier of the active turn.
+        turn_id: TurnId,
+        /// Identifier of the running tool invocation.
+        tool_call_id: ToolCallId,
+        /// Incremental bounded UTF-8 output fragment.
+        delta: String,
+    },
     /// Emitted when a tool invocation finishes (or is denied/rejected).
     ToolCallCompleted {
         /// Identifier of the active turn.

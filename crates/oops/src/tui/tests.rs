@@ -398,6 +398,73 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
     assert_eq!(app.retry_status, None);
 }
 
+#[test]
+fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
+    let mut app = sample_app();
+    let turn_id = TurnId::parse("turn-bash-stream").expect("turn");
+    let call_id = ToolCallId::parse("call-bash-stream").expect("call");
+
+    app.apply_agent_event(Event::ToolCallStarted {
+        turn_id: turn_id.clone(),
+        tool_call_id: call_id.clone(),
+        tool: ToolKind::Bash,
+        summary: "bash: cargo test".to_string(),
+    });
+    let mut live_lines = String::new();
+    for i in 1..=12 {
+        live_lines.push_str(&format!("\x1b[32mline-{i:02}\x1b[0m\n"));
+    }
+    app.apply_agent_event(Event::ToolOutputDelta {
+        turn_id: turn_id.clone(),
+        tool_call_id: call_id.clone(),
+        delta: live_lines,
+    });
+
+    let mut term = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw running tail");
+    let running_screen = buffer_to_string(term.backend().buffer());
+    assert!(running_screen.contains("[4 earlier lines]"));
+    assert!(running_screen.contains("line-05"));
+    assert!(running_screen.contains("line-12"));
+    assert!(!running_screen.contains("line-01"));
+    assert!(!running_screen.contains("[32m"));
+
+    // Completing with ok=true auto-collapses the bash block cleanly.
+    app.apply_agent_event(Event::ToolCallCompleted {
+        turn_id: turn_id.clone(),
+        tool_call_id: call_id.clone(),
+        tool: ToolKind::Bash,
+        ok: true,
+        output: "exit_code: 0\nline-12\n".to_string(),
+    });
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw collapsed ok");
+    let ok_screen = buffer_to_string(term.backend().buffer());
+    assert!(ok_screen.contains("[ok] bash: cargo test"));
+    assert!(!ok_screen.contains("line-12"));
+
+    // A failing bash tool stays expanded automatically.
+    let fail_id = ToolCallId::parse("call-bash-fail").expect("fail id");
+    app.apply_agent_event(Event::ToolCallStarted {
+        turn_id: turn_id.clone(),
+        tool_call_id: fail_id.clone(),
+        tool: ToolKind::Bash,
+        summary: "bash: false".to_string(),
+    });
+    app.apply_agent_event(Event::ToolCallCompleted {
+        turn_id,
+        tool_call_id: fail_id,
+        tool: ToolKind::Bash,
+        ok: false,
+        output: "exit_code: 1\nFAILED_BOOM\n".to_string(),
+    });
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw expanded fail");
+    let fail_screen = buffer_to_string(term.backend().buffer());
+    assert!(fail_screen.contains("FAILED_BOOM"));
+}
+
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
     let mut out = String::new();
     for y in 0..buf.area.height {

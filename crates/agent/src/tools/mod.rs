@@ -13,6 +13,7 @@ use std::time::Duration;
 use oops_proto::{Config, ToolKind};
 use similar::TextDiff;
 use tokio::fs;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::workspace::Workspace;
@@ -269,13 +270,15 @@ pub(crate) async fn apply_mutation(
     }
 }
 
-/// Executes an approved [`PreparedCommand`] inside `workspace_root` with timeout and cancellation.
+/// Executes an approved [`PreparedCommand`] inside `workspace_root` with live output streaming,
+/// timeout, and cancellation.
 pub(crate) async fn execute_command(
     workspace_root: PathBuf,
     command: PreparedCommand,
+    output_tx: mpsc::Sender<String>,
     cancel: CancellationToken,
 ) -> ToolOutcome {
-    bash::execute(workspace_root, command, cancel).await
+    bash::execute(workspace_root, command, output_tx, cancel).await
 }
 
 /// Executes a validated read-only [`PreparedSearch`] inside `workspace_root` with cancellation.
