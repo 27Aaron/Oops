@@ -48,6 +48,8 @@ pub enum Message {
     Tool {
         /// Identifier matching the originating [`ToolCallRequest`].
         tool_call_id: ToolCallId,
+        /// Whether the tool invocation succeeded.
+        ok: bool,
         /// Bounded UTF-8 tool result or error message.
         content: String,
     },

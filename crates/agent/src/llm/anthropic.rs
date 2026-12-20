@@ -75,6 +75,7 @@ impl AnthropicProvider {
             tx,
             cancel: cancel.clone(),
             current_event: None,
+            stop_reason: None,
             partial_calls: BTreeMap::new(),
         };
 
@@ -114,6 +115,7 @@ struct AnthropicSseDecoder {
     tx: mpsc::Sender<ProviderEvent>,
     cancel: CancellationToken,
     current_event: Option<String>,
+    stop_reason: Option<String>,
     partial_calls: BTreeMap<usize, PartialToolUse>,
 }
 
@@ -207,6 +209,11 @@ impl SseDecoder for AnthropicSseDecoder {
                     }
                 }
             }
+            "message_delta" => {
+                if let Some(reason) = event.delta.and_then(|d| d.stop_reason) {
+                    self.stop_reason = Some(reason);
+                }
+            }
             "message_stop" => return Ok(SseLineOutcome::Done),
             "error" => {
                 let message = event
@@ -222,6 +229,14 @@ impl SseDecoder for AnthropicSseDecoder {
     }
 
     async fn finish(self) -> Result<(), AgentError> {
+        if let Some(reason) = self.stop_reason.as_deref()
+            && matches!(reason, "max_tokens" | "refusal")
+        {
+            return Err(AgentError::Provider {
+                message: format!("response incomplete: stop_reason={reason}"),
+            });
+        }
+
         for (_, partial) in self.partial_calls {
             if partial.name.trim().is_empty() {
                 return Err(AgentError::Provider {
@@ -261,11 +276,17 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
     for msg in &request.messages {
         match msg {
             Message::User { content } => {
+                let text = if content.trim().is_empty() {
+                    "(empty message)".to_string()
+                } else {
+                    content.clone()
+                };
                 push_block(
                     &mut wire_messages,
                     "user",
                     WireContentBlock::Text {
-                        text: content.clone(),
+                        text,
+                        cache_control: None,
                     },
                 );
             }
@@ -274,18 +295,29 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
                 tool_calls,
             } => {
                 let mut blocks = Vec::new();
-                if !content.is_empty() || tool_calls.is_empty() {
+                if !content.trim().is_empty() {
                     blocks.push(WireContentBlock::Text {
                         text: content.clone(),
+                        cache_control: None,
                     });
                 }
                 for tc in tool_calls {
-                    let input: serde_json::Value = serde_json::from_str(&tc.arguments_json)
-                        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+                    let input = match serde_json::from_str::<serde_json::Value>(&tc.arguments_json)
+                    {
+                        Ok(val) if val.is_object() => val,
+                        _ => serde_json::Value::Object(serde_json::Map::new()),
+                    };
                     blocks.push(WireContentBlock::ToolUse {
                         id: tc.id.as_str().to_string(),
                         name: tc.name.clone(),
                         input,
+                        cache_control: None,
+                    });
+                }
+                if blocks.is_empty() {
+                    blocks.push(WireContentBlock::Text {
+                        text: "(empty response)".to_string(),
+                        cache_control: None,
                     });
                 }
                 wire_messages.push(WireMessage {
@@ -295,6 +327,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
             }
             Message::Tool {
                 tool_call_id,
+                ok,
                 content,
             } => {
                 // Consecutive tool results must be grouped into a single `user` message.
@@ -304,25 +337,43 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
                     WireContentBlock::ToolResult {
                         tool_use_id: tool_call_id.as_str().to_string(),
                         content: content.clone(),
+                        is_error: !ok,
+                        cache_control: None,
                     },
                 );
             }
         }
     }
 
-    let tools = cached_tool_schemas(request.tools)?
+    // Place an incremental cache breakpoint on the latest user/tool block so
+    // growing multi-turn history reuses Anthropic's prompt cache.
+    if let Some(last_msg) = wire_messages.last_mut()
+        && let Some(last_block) = last_msg.content.last_mut()
+    {
+        last_block.set_cache_control(CacheControl::ephemeral());
+    }
+
+    let mut tools: Vec<WireTool<'_>> = cached_tool_schemas(request.tools)?
         .into_iter()
         .map(|(def, input_schema)| WireTool {
             name: def.name,
             description: def.description,
             input_schema,
+            cache_control: None,
         })
         .collect();
+    if let Some(last_tool) = tools.last_mut() {
+        last_tool.cache_control = Some(CacheControl::ephemeral());
+    }
 
-    let system = if request.system_prompt.is_empty() {
-        None
+    let system = if request.system_prompt.trim().is_empty() {
+        Vec::new()
     } else {
-        Some(request.system_prompt.as_str())
+        vec![WireSystemBlock {
+            kind: "text",
+            text: request.system_prompt.as_str(),
+            cache_control: Some(CacheControl::ephemeral()),
+        }]
     };
 
     Ok(WireMessagesRequest {
@@ -349,12 +400,33 @@ fn push_block(messages: &mut Vec<WireMessage>, role: &'static str, block: WireCo
 }
 
 #[derive(Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+impl CacheControl {
+    const fn ephemeral() -> Self {
+        Self { kind: "ephemeral" }
+    }
+}
+
+#[derive(Serialize)]
+struct WireSystemBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+#[derive(Serialize)]
 struct WireMessagesRequest<'a> {
     model: &'a str,
     max_tokens: u32,
     stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    system: Vec<WireSystemBlock<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<WireTool<'a>>,
     messages: Vec<WireMessage>,
@@ -371,16 +443,34 @@ struct WireMessage {
 enum WireContentBlock {
     Text {
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     ToolUse {
         id: String,
         name: String,
         input: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     ToolResult {
         tool_use_id: String,
         content: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
+}
+
+impl WireContentBlock {
+    fn set_cache_control(&mut self, control: CacheControl) {
+        match self {
+            Self::Text { cache_control, .. }
+            | Self::ToolUse { cache_control, .. }
+            | Self::ToolResult { cache_control, .. } => *cache_control = Some(control),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -388,6 +478,8 @@ struct WireTool<'a> {
     name: &'a str,
     description: &'a str,
     input_schema: Cow<'static, serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
 }
 
 #[derive(Deserialize)]
@@ -415,6 +507,7 @@ struct WireDelta {
     kind: Option<String>,
     text: Option<String>,
     partial_json: Option<String>,
+    stop_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -458,11 +551,13 @@ mod tests {
                 },
                 Message::Tool {
                     tool_call_id: ToolCallId::parse("toolu_1").expect("id"),
+                    ok: true,
                     content: "1| a\n".to_string(),
                 },
                 Message::Tool {
                     tool_call_id: ToolCallId::parse("toolu_2").expect("id"),
-                    content: "1| b\n".to_string(),
+                    ok: false,
+                    content: "file not found".to_string(),
                 },
             ],
         }
@@ -526,7 +621,6 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("anthropic-version: 2023-06-01")
         );
-        assert!(raw_req.contains("\"system\":\"stable system prefix\""));
         assert!(raw_req.contains("\"input_schema\""));
 
         // Verify static tool ordering: read -> write -> edit -> bash.
@@ -536,13 +630,95 @@ mod tests {
         let bash_pos = raw_req.find("\"name\":\"bash\"").expect("bash");
         assert!(read_pos < write_pos && write_pos < edit_pos && edit_pos < bash_pos);
 
-        // Consecutive Tool messages must be grouped into a single user message.
+        // Verify structured system prompt caching, last-tool caching, grouped tool results,
+        // and `is_error` forwarding.
         let body = raw_req.split_once("\r\n\r\n").expect("http body").1;
         let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(parsed["system"][0]["text"], "stable system prefix");
+        assert_eq!(parsed["system"][0]["cache_control"]["type"], "ephemeral");
+
+        let tools_arr = parsed["tools"].as_array().expect("tools array");
+        assert_eq!(
+            tools_arr.last().expect("last tool")["cache_control"]["type"],
+            "ephemeral"
+        );
+
         let messages = parsed["messages"].as_array().expect("messages array");
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[2]["role"], "user");
-        assert_eq!(messages[2]["content"].as_array().expect("blocks").len(), 2);
+        let tool_blocks = messages[2]["content"].as_array().expect("blocks");
+        assert_eq!(tool_blocks.len(), 2);
+        assert!(tool_blocks[0].get("is_error").is_none());
+        assert_eq!(tool_blocks[1]["is_error"], serde_json::Value::Bool(true));
+        assert_eq!(tool_blocks[1]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[tokio::test]
+    async fn coerces_non_object_tool_input_avoids_empty_text_and_errors_on_max_tokens() {
+        let req = CompletionRequest {
+            model: "anthropic-sonnet".to_string(),
+            system_prompt: String::new(),
+            tools: tools::catalog(),
+            messages: vec![
+                Message::User {
+                    content: "hi".to_string(),
+                },
+                Message::Assistant {
+                    content: String::new(),
+                    tool_calls: Vec::new(),
+                },
+                Message::User {
+                    content: "retry".to_string(),
+                },
+                Message::Assistant {
+                    content: String::new(),
+                    tool_calls: vec![ToolCallRequest {
+                        id: ToolCallId::parse("toolu_bad").expect("id"),
+                        name: "read".to_string(),
+                        arguments_json: "null".to_string(),
+                    }],
+                },
+                Message::Tool {
+                    tool_call_id: ToolCallId::parse("toolu_bad").expect("id"),
+                    ok: false,
+                    content: "invalid arguments".to_string(),
+                },
+            ],
+        };
+
+        let wire = build_wire_request(&req).expect("build wire request");
+        let json: serde_json::Value = serde_json::to_value(&wire).expect("serialize wire request");
+        // Empty assistant turn must never emit an empty text block.
+        let asst_text = json["messages"][1]["content"][0]["text"]
+            .as_str()
+            .expect("assistant text");
+        assert!(!asst_text.trim().is_empty());
+        // Non-object JSON arguments ("null") must coerce to `{}` object for Anthropic.
+        assert!(json["messages"][3]["content"][0]["input"].is_object());
+
+        // `message_delta` with `stop_reason: "max_tokens"` must surface as an error.
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cut\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let (ep, _, srv) =
+            spawn_single_response_server("/v1/messages", vec![sse], false, None).await;
+        let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build");
+        let (tx, _rx) = mpsc::channel(4);
+        let err = provider
+            .stream_completion(sample_request(), tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("max_tokens"));
+        srv.await.expect("join");
     }
 
     #[tokio::test]

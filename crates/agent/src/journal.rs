@@ -306,11 +306,13 @@ fn parse_and_replay(
             JournalPayload::ToolResult {
                 turn_id,
                 tool_call_id,
+                ok,
                 output,
                 ..
             } => {
                 pending.entry(turn_id).or_default().push(Message::Tool {
                     tool_call_id,
+                    ok,
                     content: output,
                 });
             }

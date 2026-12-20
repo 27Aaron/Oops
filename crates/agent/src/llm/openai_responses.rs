@@ -272,6 +272,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
             Message::Tool {
                 tool_call_id,
                 content,
+                ..
             } => {
                 input.push(WireInputItem::FunctionCallOutput {
                     call_id: tool_call_id.as_str(),
@@ -288,6 +289,9 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
             name: def.name,
             description: def.description,
             parameters,
+            // Responses API defaults `strict` to `true`, which rejects optional
+            // tool parameters omitted from `required` and keywords like `minimum`.
+            strict: false,
         })
         .collect();
 
@@ -344,6 +348,7 @@ struct WireTool<'a> {
     name: &'a str,
     description: &'a str,
     parameters: Cow<'static, serde_json::Value>,
+    strict: bool,
 }
 
 #[derive(Deserialize)]
@@ -413,6 +418,7 @@ mod tests {
                 },
                 Message::Tool {
                     tool_call_id: ToolCallId::parse("call_1").expect("id"),
+                    ok: true,
                     content: "1| [workspace]\n".to_string(),
                 },
             ],
@@ -469,6 +475,14 @@ mod tests {
         assert!(!raw_req.contains("previous_response_id"));
         assert!(raw_req.contains("\"type\":\"function_call\""));
         assert!(raw_req.contains("\"type\":\"function_call_output\""));
+
+        let body = raw_req.split_once("\r\n\r\n").expect("http body").1;
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
+        let tools_arr = parsed["tools"].as_array().expect("tools array");
+        assert_eq!(tools_arr.len(), 4);
+        for tool in tools_arr {
+            assert_eq!(tool["strict"], serde_json::Value::Bool(false));
+        }
 
         let read_pos = raw_req.find("\"name\":\"read\"").expect("read");
         let write_pos = raw_req.find("\"name\":\"write\"").expect("write");
