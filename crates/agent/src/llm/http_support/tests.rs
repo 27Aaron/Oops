@@ -493,3 +493,177 @@ async fn sse_parser_handles_bom_multiline_data_empty_keepalives_and_cr_endings()
     }
     assert_eq!(deltas, vec!["line1\nline2", "cr-only", "split-crlf"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn retries_pre_stream_connection_reset_and_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut first, _)) = listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = first.read(&mut buf).await;
+            drop(first);
+        }
+        if let Ok((mut second, _)) = listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = second.read(&mut buf).await;
+            let _ = second
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: recovered\n\ndata: [DONE]\n\n",
+                )
+                .await;
+            let _ = second.flush().await;
+            let _ = second.shutdown().await;
+        }
+    });
+
+    let client = build_http_client(Duration::from_secs(10)).expect("client");
+    let url = format!("http://{addr}/v1/test");
+    let (tx, mut rx) = mpsc::channel(8);
+
+    send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: Duration::from_secs(10),
+            max_retries: 2,
+            max_response_bytes: 64 * 1024,
+            api_key: None,
+            eof_message: "eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        DoneOnDataDecoder { tx: tx.clone() },
+    )
+    .await
+    .expect("pre-stream connection reset should retry and recover");
+    drop(tx);
+    srv.await.expect("join");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        events[0],
+        ProviderEvent::RetryScheduled {
+            attempt: 1,
+            max_attempts: 2,
+            ..
+        }
+    ));
+    assert_eq!(events[1], ProviderEvent::TextDelta("recovered".to_string()));
+}
+
+#[tokio::test]
+async fn never_retries_non_retryable_4xx_statuses() {
+    for (code, reason) in [
+        (400u16, "Bad Request"),
+        (403, "Forbidden"),
+        (404, "Not Found"),
+        (422, "Unprocessable Entity"),
+    ] {
+        let resp = format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"error\":{{\"message\":\"client error {code}\"}}}}"
+        )
+        .into_bytes();
+        let (url, hits, srv) = spawn_sequence_server(vec![resp]).await;
+        let client = build_http_client(Duration::from_secs(5)).expect("client");
+        let (tx, mut rx) = mpsc::channel(8);
+
+        let err = send_and_stream_sse(
+            || client.post(&url),
+            SseRequestOptions {
+                timeout: Duration::from_secs(5),
+                max_retries: 3,
+                max_response_bytes: 64 * 1024,
+                api_key: None,
+                eof_message: "eof",
+            },
+            &tx,
+            &CancellationToken::new(),
+            NoopDecoder,
+        )
+        .await
+        .unwrap_err();
+        drop(tx);
+        srv.await.expect("join");
+
+        assert!(err.to_string().contains(&code.to_string()));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(rx.recv().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn never_retries_mid_stream_failure_after_emitting_deltas() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let stop = Arc::new(Notify::new());
+    let stop_clone = Arc::clone(&stop);
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut first, _)) = listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = first.read(&mut buf).await;
+            let _ = first
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: partial\n\n",
+                )
+                .await;
+            let _ = first.flush().await;
+            let _ = first.shutdown().await;
+        }
+        tokio::select! {
+            () = stop_clone.notified() => {}
+            accepted = listener.accept() => {
+                if accepted.is_ok() {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+
+    let client = build_http_client(Duration::from_secs(5)).expect("client");
+    let url = format!("http://{addr}/v1/test");
+    let (tx, mut rx) = mpsc::channel(8);
+
+    let err = send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: Duration::from_secs(5),
+            max_retries: 3,
+            max_response_bytes: 64 * 1024,
+            api_key: None,
+            eof_message: "mid-stream eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        DoneOnDataDecoder { tx: tx.clone() },
+    )
+    .await
+    .unwrap_err();
+    drop(tx);
+    stop.notify_one();
+    srv.await.expect("join");
+
+    assert!(err.to_string().contains("mid-stream eof"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert_eq!(
+        events,
+        vec![ProviderEvent::TextDelta("partial".to_string())]
+    );
+}
