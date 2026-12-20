@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ProtoError;
 
-/// Default base URL for OpenAI Chat Completions-compatible endpoints.
+/// Default base URL for OpenAI Chat Completions and Responses endpoints.
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+/// Default base URL for Anthropic Messages API endpoints.
+pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 /// Default model identifier when none is configured.
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 /// Default HTTP request timeout in seconds.
@@ -70,7 +73,9 @@ impl<'de> Deserialize<'de> for SecretString {
 }
 
 /// Supported model wire protocols.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     /// OpenAI Chat Completions (and compatible endpoints).
@@ -97,6 +102,18 @@ impl ProviderKind {
     }
 }
 
+/// Per-provider connection overrides under `[providers.<kind>]` in `config.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderProfileLayer {
+    /// Base URL for this provider protocol (must use `http://` or `https://`).
+    pub base_url: Option<String>,
+    /// Target model identifier for this provider.
+    pub model: Option<String>,
+    /// Optional API key for this provider (redacted in debug/display output).
+    pub api_key: Option<SecretString>,
+}
+
 /// Partial configuration layer loaded from a config file or environment variables.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +136,9 @@ pub struct ConfigLayer {
     pub bash_max_output_bytes: Option<usize>,
     /// Stable system prompt prefix for the session.
     pub system_prompt: Option<String>,
+    /// Per-provider overrides keyed by [`ProviderKind`].
+    #[serde(default)]
+    pub providers: BTreeMap<ProviderKind, ProviderProfileLayer>,
 }
 
 /// Validated, fully resolved runtime configuration for Oops.
@@ -164,14 +184,23 @@ impl Config {
     /// Merges ordered configuration layers (later layers override earlier ones)
     /// and validates all domain invariants.
     pub fn resolve(layers: impl IntoIterator<Item = ConfigLayer>) -> Result<Self, ProtoError> {
-        let mut resolved = Self::default();
+        let layers: Vec<ConfigLayer> = layers.into_iter().collect();
+        let active_provider = layers
+            .iter()
+            .rev()
+            .find_map(|layer| layer.provider)
+            .unwrap_or_default();
+
+        let mut resolved = Self {
+            provider: active_provider,
+            ..Self::default()
+        };
+        let mut base_url_overridden = false;
 
         for layer in layers {
-            if let Some(provider) = layer.provider {
-                resolved.provider = provider;
-            }
             if let Some(base_url) = layer.base_url {
                 resolved.base_url = base_url;
+                base_url_overridden = true;
             }
             if let Some(model) = layer.model {
                 resolved.model = model;
@@ -194,6 +223,23 @@ impl Config {
             if let Some(system_prompt) = layer.system_prompt {
                 resolved.system_prompt = system_prompt;
             }
+
+            if let Some(profile) = layer.providers.get(&active_provider) {
+                if let Some(base_url) = &profile.base_url {
+                    resolved.base_url = base_url.clone();
+                    base_url_overridden = true;
+                }
+                if let Some(model) = &profile.model {
+                    resolved.model = model.clone();
+                }
+                if let Some(api_key) = &profile.api_key {
+                    resolved.api_key = Some(api_key.clone());
+                }
+            }
+        }
+
+        if !base_url_overridden && resolved.provider == ProviderKind::Anthropic {
+            resolved.base_url = DEFAULT_ANTHROPIC_BASE_URL.to_string();
         }
 
         resolved.validate()?;
@@ -354,5 +400,55 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn multi_provider_profiles_select_active_provider_and_reject_unknown_keys() {
+        let toml_text = r#"
+provider = "openai_chat"
+
+[providers.openai_chat]
+base_url = "http://127.0.0.1:8000/v1"
+model = "chat-model"
+api_key = "sk-chat"
+
+[providers.anthropic]
+base_url = "http://127.0.0.1:8000/v1"
+model = "ant-model"
+api_key = "sk-ant"
+"#;
+
+        let file_layer: ConfigLayer = toml::from_str(toml_text).expect("parse multi-provider toml");
+
+        // Default selects openai_chat profile
+        let chat_cfg = Config::resolve([file_layer.clone()]).expect("resolve chat");
+        assert_eq!(chat_cfg.provider, ProviderKind::OpenaiChat);
+        assert_eq!(chat_cfg.model, "chat-model");
+        assert_eq!(
+            chat_cfg.api_key.as_ref().map(SecretString::expose),
+            Some("sk-chat")
+        );
+
+        // Overriding provider in a later layer switches to the anthropic profile
+        let ant_cfg = Config::resolve([
+            file_layer,
+            ConfigLayer {
+                provider: Some(ProviderKind::Anthropic),
+                ..ConfigLayer::default()
+            },
+        ])
+        .expect("resolve anthropic");
+        assert_eq!(ant_cfg.provider, ProviderKind::Anthropic);
+        assert_eq!(ant_cfg.model, "ant-model");
+        assert_eq!(
+            ant_cfg.api_key.as_ref().map(SecretString::expose),
+            Some("sk-ant")
+        );
+
+        // Unknown key inside a provider profile must still be rejected
+        let bad = toml::from_str::<ConfigLayer>(
+            "[providers.anthropic]\nmodel = \"m\"\nunknown_field = true\n",
+        );
+        assert!(bad.is_err());
     }
 }
