@@ -689,6 +689,95 @@ async fn preserves_redacted_before_thinking_and_multiple_thinking_blocks_without
 }
 
 #[tokio::test]
+async fn preserves_signed_empty_thinking_block_for_tool_replay_and_skips_unsigned_empty() {
+    let sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_omitted_123\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_empty_t\",\"name\":\"read\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![sse], false, None).await;
+    let provider =
+        AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024).expect("p");
+    let (tx, mut rx) = mpsc::channel(16);
+    provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .expect("stream empty signed thinking");
+    srv.await.expect("join");
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::ThinkingBlock(ThinkingBlock::Thinking {
+                text: String::new(),
+                signature: Some("sig_omitted_123".to_string()),
+            }),
+            ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("toolu_empty_t").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"a.rs"}"#.to_string(),
+            }),
+        ]
+    );
+
+    let replay_req = CompletionRequest {
+        model: "claude-sonnet-4".to_string(),
+        system_prompt: "stable".to_string(),
+        tools: tools::catalog(),
+        reasoning_effort: Some(ReasoningEffort::Medium),
+        messages: vec![
+            Message::User {
+                content: "inspect".to_string(),
+            },
+            Message::Assistant {
+                content: String::new(),
+                thinking_blocks: vec![ThinkingBlock::Thinking {
+                    text: String::new(),
+                    signature: Some("sig_omitted_123".to_string()),
+                }],
+                tool_calls: vec![ToolCallRequest {
+                    id: ToolCallId::parse("toolu_empty_t").expect("id"),
+                    name: "read".to_string(),
+                    arguments_json: r#"{"path":"a.rs"}"#.to_string(),
+                }],
+            },
+            Message::Tool {
+                tool_call_id: ToolCallId::parse("toolu_empty_t").expect("id"),
+                ok: true,
+                content: "1| ok\n".to_string(),
+            },
+        ],
+    };
+    let wire = build_wire_request(&replay_req).expect("wire");
+    let json = serde_json::to_value(&wire).expect("json");
+    let blocks = json["messages"][1]["content"]
+        .as_array()
+        .expect("assistant blocks");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "thinking");
+    assert_eq!(blocks[0]["thinking"], "");
+    assert_eq!(blocks[0]["signature"], "sig_omitted_123");
+    assert_eq!(blocks[1]["type"], "tool_use");
+}
+
+#[tokio::test]
 async fn redacts_api_key_echoed_in_in_band_sse_error() {
     let raw_key = "sk-ant-sse-secret-do-not-leak";
     let sse = format!(

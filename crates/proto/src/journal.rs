@@ -177,10 +177,12 @@ impl From<RawJournalPayload> for JournalPayload {
                     thinking_blocks
                 } else {
                     let mut migrated = Vec::new();
-                    if let Some(text) = thinking.filter(|t| !t.is_empty()) {
+                    let text = thinking.unwrap_or_default();
+                    let sig = thinking_signature.filter(|s| !s.is_empty());
+                    if !text.is_empty() || sig.is_some() {
                         migrated.push(ThinkingBlock::Thinking {
                             text,
-                            signature: thinking_signature.filter(|s| !s.is_empty()),
+                            signature: sig,
                         });
                     }
                     for data in redacted_thinking {
@@ -322,6 +324,21 @@ mod tests {
                         data: "blob-b".to_string(),
                     },
                 ],
+                tool_calls: Vec::new(),
+            }
+        );
+        let legacy_empty_signed = r#"{"id":"e4","parent_id":"e3","payload":{"type":"assistant_message","turn_id":"t1","content":"","thinking_signature":"sig-only","tool_calls":[]}}"#;
+        let decoded_empty: JournalEntry = serde_json::from_str(legacy_empty_signed)
+            .expect("deserialize legacy signed empty thinking");
+        assert_eq!(
+            decoded_empty.payload,
+            JournalPayload::AssistantMessage {
+                turn_id: TurnId::parse("t1").expect("turn id"),
+                content: String::new(),
+                thinking_blocks: vec![ThinkingBlock::Thinking {
+                    text: String::new(),
+                    signature: Some("sig-only".to_string()),
+                }],
                 tool_calls: Vec::new(),
             }
         );
