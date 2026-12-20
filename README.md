@@ -1,21 +1,26 @@
 <div align="center">
 
-<h1>Oops</h1>
+<p><img src="docs/assets/oops-logo.svg" width="240" alt="Oops" /></p>
 
 **Single-binary terminal coding agent written in Rust**
 
-Interactive TUI & Headless CLI · 3 Native LLM Protocols · Fixed 7-Tool Catalog · Zero `unsafe`
-
 [![CI][badge-ci]][link-ci]&nbsp;
-[![Release][badge-release]][link-release]&nbsp;
-[![Downloads][badge-downloads]][link-downloads]&nbsp;
-[![Rust 2024][badge-rust]][link-rust]&nbsp;
 [![Platforms][badge-platforms]][link-downloads]&nbsp;
 [![License][badge-license]][link-license]
 
-[Quick Start](#quick-start) &nbsp;·&nbsp; [Capabilities](#capabilities) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [Configuration](#configuration) &nbsp;·&nbsp; [Architecture](#architecture) &nbsp;·&nbsp; [Changelog](CHANGELOG.md)
+[Preview](#preview) &nbsp;·&nbsp; [Quick Start](#quick-start) &nbsp;·&nbsp; [Capabilities](#capabilities) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [Configuration](#configuration) &nbsp;·&nbsp; [Architecture](#architecture) &nbsp;·&nbsp; [Changelog](CHANGELOG.md)
 
 </div>
+
+## Preview
+
+<p align="center">
+  <img src="docs/assets/oops-tui.svg" width="820" alt="Oops TUI showing live context usage and cache hit rate, collapsible thinking block, inline edit diff, and @path completion popup" />
+</p>
+
+<p align="center">
+  <sub>Status bar tracks context fill and prompt-cache hit rate; read/search tools run automatically inside the workspace, edits expand inline diffs, and <code>@path</code> completes <code>.gitignore</code>-aware files.</sub>
+</p>
 
 ## Quick Start
 
@@ -179,8 +184,16 @@ Engine-first three-crate Rust workspace with strict one-way dependencies and wor
 
 ```mermaid
 flowchart LR
-    oops["oops (CLI & TUI)"] --> agent["oops-agent (Actor, LLM, Tools, Journal)"]
-    agent --> proto["oops-proto (IDs, Events, Commands, Config)"]
+    oops["oops (CLI & TUI)"]
+    agent["oops-agent (Actor · 3 Protocols · 7 Tools · JSONL)"]
+    proto["oops-proto (IDs · Events · Commands · Config)"]
+
+    oops -->|Command / Event| agent
+    agent --> proto
+
+    style oops fill:#0F172A,stroke:#22D3EE,color:#F8FAFC
+    style agent fill:#0F172A,stroke:#34D399,color:#F8FAFC
+    style proto fill:#0F172A,stroke:#60A5FA,color:#F8FAFC
 ```
 
 | Crate | Path | Owns |
@@ -212,14 +225,10 @@ cargo test --locked --workspace
 Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 [badge-ci]:        https://img.shields.io/github/actions/workflow/status/27Aaron/Oops/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=fff&label=ci&labelColor=000000
-[badge-release]:   https://img.shields.io/github/v/release/27Aaron/Oops?style=for-the-badge&logo=github&logoColor=fff&label=release&labelColor=000000&color=D85A30
-[badge-downloads]: https://img.shields.io/github/downloads/27Aaron/Oops/total?style=for-the-badge&logo=github&logoColor=fff&label=downloads&labelColor=000000&color=D85A30
-[badge-rust]:      https://img.shields.io/badge/Rust_2024-fff?style=for-the-badge&logo=rust&logoColor=fff&label=lang&labelColor=000000&color=CE422B
 [badge-platforms]: https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-fff?style=for-the-badge&logo=gnubash&logoColor=378ADD&label=platforms&labelColor=000000&color=378ADD
 [badge-license]:   https://img.shields.io/badge/GPL--3.0-fff?style=for-the-badge&logo=opensourceinitiative&logoColor=fff&label=license&labelColor=000000&color=1D9E75
 
 [link-ci]:         https://github.com/27Aaron/Oops/actions/workflows/ci.yml
 [link-release]:    https://github.com/27Aaron/Oops/releases/latest
 [link-downloads]:  https://github.com/27Aaron/Oops/releases
-[link-rust]:       Cargo.toml
 [link-license]:    LICENSE
