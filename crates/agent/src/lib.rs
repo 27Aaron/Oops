@@ -5,25 +5,28 @@
 
 mod config;
 mod error;
+mod journal;
 pub mod llm;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use oops_proto::{Command, Config, Event, SessionId, TurnId};
+use oops_proto::{Command, Config, Event, JournalPayload, SessionId, TurnId};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use config::{load_config, load_config_with};
 pub use error::AgentError;
+use journal::SessionJournal;
+pub use journal::{default_sessions_dir, journal_path};
 use llm::{CompletionRequest, Message, Provider, ProviderEvent, Role};
 
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 const PROVIDER_CHANNEL_CAPACITY: usize = 64;
 
-/// Configuration required to start an [`AgentRuntime`] session.
+/// Configuration required to start or resume an [`AgentRuntime`] session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     /// Bounded project directory root for workspace operations.
@@ -32,24 +35,28 @@ pub struct SessionConfig {
     pub yolo: bool,
     /// Resolved model and runtime configuration.
     pub config: Config,
+    /// Directory where session JSONL journals are stored (defaults to XDG data dir).
+    pub sessions_dir: Option<PathBuf>,
+    /// Existing session identifier to resume, or `None` to start a fresh session.
+    pub resume_session: Option<SessionId>,
 }
 
-/// Entry point for creating Oops agent sessions.
+/// Entry point for creating or resuming Oops agent sessions.
 #[derive(Debug, Default)]
 pub struct AgentRuntime;
 
 impl AgentRuntime {
-    /// Starts an actor-owned session using the provider specified by `config.config`.
-    pub fn start_session(config: SessionConfig) -> Result<SessionHandle, AgentError> {
+    /// Starts or resumes an actor-owned session using the provider specified by `config.config`.
+    pub async fn start_session(config: SessionConfig) -> Result<SessionHandle, AgentError> {
         let provider = llm::build_provider(&config.config)?;
-        Self::start_session_with_provider(config, provider)
+        Self::start_session_with_provider(config, provider).await
     }
 
-    /// Starts an actor-owned session with an explicit [`Provider`] implementation.
+    /// Starts or resumes an actor-owned session with an explicit [`Provider`] implementation.
     ///
     /// This is the primary seam for injecting deterministic mock providers in tests
     /// or custom provider adapters.
-    pub fn start_session_with_provider(
+    pub async fn start_session_with_provider(
         config: SessionConfig,
         provider: Arc<dyn Provider>,
     ) -> Result<SessionHandle, AgentError> {
@@ -59,7 +66,25 @@ impl AgentRuntime {
             });
         }
 
-        let session_id = SessionId::generate();
+        let sessions_dir = match config.sessions_dir.clone() {
+            Some(dir) => dir,
+            None => default_sessions_dir()?,
+        };
+
+        let (session_id, journal, history) = match config.resume_session.clone() {
+            Some(existing_id) => {
+                let (journal, history) =
+                    SessionJournal::open_existing(&sessions_dir, &existing_id).await?;
+                (existing_id, journal, history)
+            }
+            None => {
+                let new_id = SessionId::generate();
+                let journal =
+                    SessionJournal::create(&sessions_dir, &new_id, &config.config.model).await?;
+                (new_id, journal, Vec::new())
+            }
+        };
+
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
@@ -68,7 +93,8 @@ impl AgentRuntime {
             session_id: session_id.clone(),
             config,
             provider,
-            history: Vec::new(),
+            journal,
+            history,
             cmd_rx,
             event_tx,
             cancel: cancel.clone(),
@@ -146,6 +172,7 @@ struct SessionActor {
     session_id: SessionId,
     config: SessionConfig,
     provider: Arc<dyn Provider>,
+    journal: SessionJournal,
     history: Vec<Message>,
     cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<Event>,
@@ -181,10 +208,15 @@ impl SessionActor {
                             Some(Command::CancelTurn) => {
                                 let turn_id = turn.turn_id.clone();
                                 Self::abort_turn(turn).await;
-                                if !self.emit(Event::TurnFailed {
-                                    turn_id,
-                                    reason: "turn cancelled".to_string(),
-                                }).await {
+                                let reason = "turn cancelled".to_string();
+                                let _ = self
+                                    .journal
+                                    .append(JournalPayload::TurnFailed {
+                                        turn_id: turn_id.clone(),
+                                        reason: reason.clone(),
+                                    })
+                                    .await;
+                                if !self.emit(Event::TurnFailed { turn_id, reason }).await {
                                     break;
                                 }
                             }
@@ -243,20 +275,20 @@ impl SessionActor {
         }
     }
 
-    async fn handle_idle_command(&self, command: Command) -> IdleOutcome {
+    async fn handle_idle_command(&mut self, command: Command) -> IdleOutcome {
         match command {
             Command::SubmitPrompt { prompt } => {
                 let turn_id = TurnId::generate();
-                if !self
-                    .emit(Event::TurnStarted {
-                        turn_id: turn_id.clone(),
-                    })
-                    .await
-                {
-                    return IdleOutcome::Stop;
-                }
 
                 if prompt.trim().is_empty() {
+                    if !self
+                        .emit(Event::TurnStarted {
+                            turn_id: turn_id.clone(),
+                        })
+                        .await
+                    {
+                        return IdleOutcome::Stop;
+                    }
                     let ok = self
                         .emit(Event::TurnFailed {
                             turn_id,
@@ -268,6 +300,37 @@ impl SessionActor {
                     } else {
                         IdleOutcome::Stop
                     };
+                }
+
+                // Durability ordering: persist the user turn before emitting `TurnStarted`.
+                if let Err(err) = self
+                    .journal
+                    .append(JournalPayload::UserMessage {
+                        turn_id: turn_id.clone(),
+                        content: prompt.clone(),
+                    })
+                    .await
+                {
+                    let ok = self
+                        .emit(Event::TurnFailed {
+                            turn_id,
+                            reason: err.to_string(),
+                        })
+                        .await;
+                    return if ok {
+                        IdleOutcome::Continue
+                    } else {
+                        IdleOutcome::Stop
+                    };
+                }
+
+                if !self
+                    .emit(Event::TurnStarted {
+                        turn_id: turn_id.clone(),
+                    })
+                    .await
+                {
+                    return IdleOutcome::Stop;
                 }
 
                 let mut messages = self.history.clone();
@@ -310,6 +373,37 @@ impl SessionActor {
         let turn_id = turn.turn_id;
         match turn.task.await {
             Ok(Ok(())) => {
+                // Durability ordering: flush assistant output and completion marker before emitting `TurnCompleted`.
+                if let Err(err) = self
+                    .journal
+                    .append(JournalPayload::AssistantMessage {
+                        turn_id: turn_id.clone(),
+                        content: turn.assistant_buf.clone(),
+                    })
+                    .await
+                {
+                    return self
+                        .emit(Event::TurnFailed {
+                            turn_id,
+                            reason: err.to_string(),
+                        })
+                        .await;
+                }
+                if let Err(err) = self
+                    .journal
+                    .append(JournalPayload::TurnCompleted {
+                        turn_id: turn_id.clone(),
+                    })
+                    .await
+                {
+                    return self
+                        .emit(Event::TurnFailed {
+                            turn_id,
+                            reason: err.to_string(),
+                        })
+                        .await;
+                }
+
                 self.history.push(Message {
                     role: Role::User,
                     content: turn.user_prompt,
@@ -321,18 +415,26 @@ impl SessionActor {
                 self.emit(Event::TurnCompleted { turn_id }).await
             }
             Ok(Err(err)) => {
-                self.emit(Event::TurnFailed {
-                    turn_id,
-                    reason: err.to_string(),
-                })
-                .await
+                let reason = err.to_string();
+                let _ = self
+                    .journal
+                    .append(JournalPayload::TurnFailed {
+                        turn_id: turn_id.clone(),
+                        reason: reason.clone(),
+                    })
+                    .await;
+                self.emit(Event::TurnFailed { turn_id, reason }).await
             }
             Err(_) => {
-                self.emit(Event::TurnFailed {
-                    turn_id,
-                    reason: "provider task terminated unexpectedly".to_string(),
-                })
-                .await
+                let reason = "provider task terminated unexpectedly".to_string();
+                let _ = self
+                    .journal
+                    .append(JournalPayload::TurnFailed {
+                        turn_id: turn_id.clone(),
+                        reason: reason.clone(),
+                    })
+                    .await;
+                self.emit(Event::TurnFailed { turn_id, reason }).await
             }
         }
     }
@@ -359,8 +461,11 @@ enum IdleOutcome {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Mutex;
 
+    use oops_proto::JournalEntry;
+    use tempfile::TempDir;
     use tokio::sync::Notify;
 
     use super::*;
@@ -449,25 +554,40 @@ mod tests {
         }
     }
 
-    fn test_session_config() -> SessionConfig {
+    fn test_session_config(sessions_dir: &Path) -> SessionConfig {
         SessionConfig {
             workspace_root: std::env::temp_dir(),
             yolo: false,
             config: Config::default(),
+            sessions_dir: Some(sessions_dir.to_path_buf()),
+            resume_session: None,
         }
+    }
+
+    fn read_journal_entries(sessions_dir: &Path, session_id: &SessionId) -> Vec<JournalEntry> {
+        let raw = std::fs::read_to_string(journal_path(sessions_dir, session_id))
+            .expect("journal file must already exist on disk");
+        raw.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<JournalEntry>(line).expect("valid journal entry"))
+            .collect()
     }
 
     #[tokio::test]
     async fn start_session_rejects_missing_workspace_root() {
-        let missing = std::env::temp_dir().join("oops-nonexistent-workspace-root-test");
+        let dir = TempDir::new().expect("temp dir");
+        let missing = dir.path().join("nonexistent-workspace-root");
         let err = AgentRuntime::start_session_with_provider(
             SessionConfig {
                 workspace_root: missing.clone(),
                 yolo: false,
                 config: Config::default(),
+                sessions_dir: Some(dir.path().to_path_buf()),
+                resume_session: None,
             },
             ScriptedProvider::ok(&[]),
         )
+        .await
         .err()
         .expect("missing directory should fail");
 
@@ -478,18 +598,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_streams_deltas_completes_and_preserves_multi_turn_history() {
-        let provider = ScriptedProvider::ok(&["Hello", ", ", "Oops!"]);
-        let mut handle =
-            AgentRuntime::start_session_with_provider(test_session_config(), provider.clone())
-                .expect("start session");
+    async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
+        let dir = TempDir::new().expect("temp dir");
+        let provider1 = ScriptedProvider::ok(&["Hello", ", ", "Oops!"]);
+        let mut handle = AgentRuntime::start_session_with_provider(
+            test_session_config(dir.path()),
+            provider1.clone(),
+        )
+        .await
+        .expect("start session");
 
+        let session_id = handle.session_id().clone();
         assert_eq!(
             handle.next_event().await,
             Some(Event::SessionStarted {
-                session_id: handle.session_id().clone(),
+                session_id: session_id.clone(),
             })
         );
+
+        // Durability check 1: root `SessionCreated` is already on disk on `SessionStarted`.
+        let entries = read_journal_entries(dir.path(), &session_id);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].parent_id.is_none());
+        assert!(matches!(
+            &entries[0].payload,
+            JournalPayload::SessionCreated { session_id: id, .. } if id == &session_id
+        ));
 
         handle
             .send(Command::SubmitPrompt {
@@ -502,6 +636,15 @@ mod tests {
             Some(Event::TurnStarted { turn_id }) => turn_id,
             other => panic!("expected TurnStarted, got {other:?}"),
         };
+
+        // Durability check 2: `UserMessage` is already on disk on `TurnStarted`.
+        let entries = read_journal_entries(dir.path(), &session_id);
+        assert!(entries.len() >= 2);
+        assert_eq!(entries[1].parent_id.as_ref(), Some(&entries[0].id));
+        assert!(matches!(
+            &entries[1].payload,
+            JournalPayload::UserMessage { turn_id, content } if turn_id == &turn1 && content == "first"
+        ));
 
         let mut collected = String::new();
         loop {
@@ -519,25 +662,15 @@ mod tests {
         }
         assert_eq!(collected, "Hello, Oops!");
 
-        handle
-            .send(Command::SubmitPrompt {
-                prompt: "second".to_string(),
-            })
-            .await
-            .expect("send second");
-
-        while let Some(ev) = handle.next_event().await {
-            if matches!(ev, Event::TurnCompleted { .. }) {
-                break;
-            }
-        }
-
-        let requests = provider.seen_requests.lock().expect("lock").clone();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].messages.len(), 3);
-        assert_eq!(requests[1].messages[0].content, "first");
-        assert_eq!(requests[1].messages[1].content, "Hello, Oops!");
-        assert_eq!(requests[1].messages[2].content, "second");
+        // Durability check 3: `AssistantMessage` + `TurnCompleted` are already on disk on `TurnCompleted`.
+        let entries = read_journal_entries(dir.path(), &session_id);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[2].parent_id.as_ref(), Some(&entries[1].id));
+        assert_eq!(entries[3].parent_id.as_ref(), Some(&entries[2].id));
+        assert!(matches!(
+            &entries[3].payload,
+            JournalPayload::TurnCompleted { turn_id } if turn_id == &turn1
+        ));
 
         handle.shutdown().await.expect("first shutdown");
         handle.shutdown().await.expect("idempotent second shutdown");
@@ -545,14 +678,63 @@ mod tests {
             handle.send(Command::CancelTurn).await,
             Err(AgentError::SessionClosed)
         ));
+
+        // Restart and resume the persisted session in a brand-new actor.
+        let provider2 = ScriptedProvider::ok(&["Resumed!"]);
+        let mut resume_cfg = test_session_config(dir.path());
+        resume_cfg.resume_session = Some(session_id.clone());
+
+        let mut resumed = AgentRuntime::start_session_with_provider(resume_cfg, provider2.clone())
+            .await
+            .expect("resume session");
+
+        assert_eq!(
+            resumed.next_event().await,
+            Some(Event::SessionStarted {
+                session_id: session_id.clone(),
+            })
+        );
+
+        resumed
+            .send(Command::SubmitPrompt {
+                prompt: "second".to_string(),
+            })
+            .await
+            .expect("send second");
+
+        while let Some(ev) = resumed.next_event().await {
+            if matches!(ev, Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+
+        let requests = provider2.seen_requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages.len(), 3);
+        assert_eq!(requests[0].messages[0].content, "first");
+        assert_eq!(requests[0].messages[1].content, "Hello, Oops!");
+        assert_eq!(requests[0].messages[2].content, "second");
+
+        // Verify continuous parent_id chain across the restart boundary.
+        let all_entries = read_journal_entries(dir.path(), &session_id);
+        assert_eq!(all_entries.len(), 7);
+        for pair in all_entries.windows(2) {
+            assert_eq!(pair[1].parent_id.as_ref(), Some(&pair[0].id));
+        }
+
+        resumed.shutdown().await.expect("resumed shutdown");
     }
 
     #[tokio::test]
-    async fn provider_error_emits_turn_failed_without_turn_completed() {
+    async fn provider_error_journals_turn_failed_and_does_not_pollute_resumed_history() {
+        let dir = TempDir::new().expect("temp dir");
         let provider = ScriptedProvider::failing_after(&["hi"], "upstream closed");
-        let mut handle = AgentRuntime::start_session_with_provider(test_session_config(), provider)
-            .expect("start session");
+        let mut handle =
+            AgentRuntime::start_session_with_provider(test_session_config(dir.path()), provider)
+                .await
+                .expect("start session");
 
+        let session_id = handle.session_id().clone();
         let _ = handle.next_event().await;
         handle
             .send(Command::SubmitPrompt {
@@ -585,11 +767,46 @@ mod tests {
             other => panic!("expected TurnFailed, got {other:?}"),
         }
 
+        let entries = read_journal_entries(dir.path(), &session_id);
+        assert!(matches!(
+            entries.last().map(|e| &e.payload),
+            Some(JournalPayload::TurnFailed { turn_id: id, .. }) if id == &turn_id
+        ));
+
         handle.shutdown().await.expect("shutdown");
+
+        // Resuming after a failed turn should not include the unanswered prompt in history.
+        let ok_provider = ScriptedProvider::ok(&["fresh"]);
+        let mut resume_cfg = test_session_config(dir.path());
+        resume_cfg.resume_session = Some(session_id);
+
+        let mut resumed =
+            AgentRuntime::start_session_with_provider(resume_cfg, ok_provider.clone())
+                .await
+                .expect("resume session");
+        let _ = resumed.next_event().await;
+        resumed
+            .send(Command::SubmitPrompt {
+                prompt: "retry".to_string(),
+            })
+            .await
+            .expect("send retry");
+        while let Some(ev) = resumed.next_event().await {
+            if matches!(ev, Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+
+        let requests = ok_provider.seen_requests.lock().expect("lock").clone();
+        assert_eq!(requests[0].messages.len(), 1);
+        assert_eq!(requests[0].messages[0].content, "retry");
+
+        resumed.shutdown().await.expect("shutdown resumed");
     }
 
     #[tokio::test]
-    async fn cancel_turn_aborts_in_flight_provider_and_emits_turn_failed() {
+    async fn cancel_turn_aborts_in_flight_provider_and_journals_turn_failed() {
+        let dir = TempDir::new().expect("temp dir");
         let started = Arc::new(Notify::new());
         let cancelled = Arc::new(Notify::new());
         let provider = Arc::new(BlockingProvider {
@@ -597,9 +814,12 @@ mod tests {
             cancelled: Arc::clone(&cancelled),
         });
 
-        let mut handle = AgentRuntime::start_session_with_provider(test_session_config(), provider)
-            .expect("start session");
+        let mut handle =
+            AgentRuntime::start_session_with_provider(test_session_config(dir.path()), provider)
+                .await
+                .expect("start session");
 
+        let session_id = handle.session_id().clone();
         let _ = handle.next_event().await;
         handle
             .send(Command::SubmitPrompt {
@@ -628,11 +848,77 @@ mod tests {
         assert_eq!(
             handle.next_event().await,
             Some(Event::TurnFailed {
-                turn_id,
+                turn_id: turn_id.clone(),
                 reason: "turn cancelled".to_string(),
             })
         );
 
+        let entries = read_journal_entries(dir.path(), &session_id);
+        assert!(matches!(
+            entries.last().map(|e| &e.payload),
+            Some(JournalPayload::TurnFailed { turn_id: id, reason })
+                if id == &turn_id && reason == "turn cancelled"
+        ));
+
         handle.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data() {
+        let dir = TempDir::new().expect("temp dir");
+        let missing_id = SessionId::parse("sess-missing").expect("valid id");
+        let mut missing_cfg = test_session_config(dir.path());
+        missing_cfg.resume_session = Some(missing_id.clone());
+
+        let err = AgentRuntime::start_session_with_provider(missing_cfg, ScriptedProvider::ok(&[]))
+            .await
+            .err()
+            .expect("missing session must fail");
+        assert!(matches!(
+            err,
+            AgentError::SessionNotFound { session_id } if session_id == missing_id
+        ));
+
+        // Corrupted JSONL must fail closed and preserve exact original bytes on disk.
+        let corrupt_id = SessionId::parse("sess-corrupt").expect("valid id");
+        let corrupt_path = journal_path(dir.path(), &corrupt_id);
+        let original_bytes = "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"sess-corrupt\",\"model\":\"m\"}}\n{not-json\n";
+        std::fs::write(&corrupt_path, original_bytes).expect("write corrupt journal");
+
+        let mut corrupt_cfg = test_session_config(dir.path());
+        corrupt_cfg.resume_session = Some(corrupt_id.clone());
+
+        let err = AgentRuntime::start_session_with_provider(corrupt_cfg, ScriptedProvider::ok(&[]))
+            .await
+            .err()
+            .expect("corrupted journal must fail");
+        assert!(matches!(
+            err,
+            AgentError::CorruptedJournal { session_id, line: 2, .. } if session_id == corrupt_id
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_path).expect("re-read corrupt journal"),
+            original_bytes
+        );
+
+        // Broken parent_id reference must also be detected.
+        let broken_id = SessionId::parse("sess-broken-parent").expect("valid id");
+        let broken_path = journal_path(dir.path(), &broken_id);
+        let broken_bytes = concat!(
+            "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"sess-broken-parent\",\"model\":\"m\"}}\n",
+            "{\"id\":\"e2\",\"parent_id\":\"ghost-parent\",\"payload\":{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}\n"
+        );
+        std::fs::write(&broken_path, broken_bytes).expect("write broken parent journal");
+
+        let mut broken_cfg = test_session_config(dir.path());
+        broken_cfg.resume_session = Some(broken_id.clone());
+        let err = AgentRuntime::start_session_with_provider(broken_cfg, ScriptedProvider::ok(&[]))
+            .await
+            .err()
+            .expect("broken parent_id must fail");
+        assert!(matches!(
+            err,
+            AgentError::CorruptedJournal { session_id, line: 2, .. } if session_id == broken_id
+        ));
     }
 }
