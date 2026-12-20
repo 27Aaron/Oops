@@ -554,3 +554,220 @@ async fn cross_provider_resume_without_config_changed_strips_thinking_signatures
         }
     );
 }
+
+#[tokio::test]
+async fn mention_expanded_turn_keeps_raw_journal_and_strips_affected_signatures_on_resume() {
+    use oops_proto::HistoryItem;
+
+    struct NumberedSignedProvider {
+        seen: Mutex<Vec<CompletionRequest>>,
+        step: Mutex<usize>,
+    }
+
+    impl Provider for NumberedSignedProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let n = {
+                self.seen.lock().expect("lock").push(request);
+                let mut s = self.step.lock().expect("lock");
+                *s += 1;
+                *s
+            };
+            Box::pin(async move {
+                let thought = format!("thought-{n}");
+                let _ = tx.send(ProviderEvent::ThinkingDelta(thought.clone())).await;
+                let _ = tx
+                    .send(ProviderEvent::ThinkingBlock(ThinkingBlock::Thinking {
+                        text: thought,
+                        signature: Some(format!("sig-{n}")),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::ThinkingBlock(ThinkingBlock::Redacted {
+                        data: format!("blob-{n}"),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(ProviderEvent::TextDelta(format!("reply-{n}")))
+                    .await;
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+    std::fs::write(ws.path().join("src/lib.rs"), "pub fn demo() -> u32 { 7 }\n").expect("write");
+
+    let cfg = Config::resolve([ConfigLayer {
+        provider: Some(ProviderKind::Anthropic),
+        model: Some("claude-sonnet-4".to_string()),
+        ..ConfigLayer::default()
+    }])
+    .expect("resolve config");
+
+    let p1 = Arc::new(NumberedSignedProvider {
+        seen: Mutex::new(Vec::new()),
+        step: Mutex::new(0),
+    });
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: true,
+            config: cfg.clone(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::clone(&p1) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start");
+    let session_id = handle.session_id().clone();
+    let _ = handle.next_event().await;
+
+    for prompt in ["baseline turn", "inspect @src/lib.rs", "follow up"] {
+        handle
+            .send(Command::SubmitPrompt {
+                prompt: prompt.to_string(),
+            })
+            .await
+            .expect("send turn");
+        while let Some(ev) = handle.next_event().await {
+            if matches!(ev, Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    // Live session retains expanded prompt and intact signatures through turn 3.
+    {
+        let seen = p1.seen.lock().expect("lock");
+        assert_eq!(seen.len(), 3);
+        assert!(matches!(
+            &seen[2].messages[2],
+            Message::User { content }
+                if content.contains("[Referenced workspace context]")
+                    && content.contains("pub fn demo() -> u32 { 7 }")
+        ));
+        assert_eq!(
+            seen[2].messages[3],
+            Message::Assistant {
+                content: "reply-2".to_string(),
+                thinking_blocks: vec![
+                    ThinkingBlock::Thinking {
+                        text: "thought-2".to_string(),
+                        signature: Some("sig-2".to_string()),
+                    },
+                    ThinkingBlock::Redacted {
+                        data: "blob-2".to_string(),
+                    },
+                ],
+                tool_calls: Vec::new(),
+            }
+        );
+    }
+
+    // Journal stores raw prompt without inlined file bytes (ADR-0002 §6) plus metadata flag.
+    let raw_journal =
+        std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
+    assert!(raw_journal.contains("inspect @src/lib.rs"));
+    assert!(raw_journal.contains("\"mentions_expanded\":true"));
+    assert!(!raw_journal.contains("pub fn demo() -> u32 { 7 }"));
+    assert!(!raw_journal.contains("[Referenced workspace context]"));
+
+    let p2 = Arc::new(NumberedSignedProvider {
+        seen: Mutex::new(Vec::new()),
+        step: Mutex::new(10),
+    });
+    let mut resumed = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: true,
+            config: cfg,
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: Some(session_id),
+            global_instructions_path: None,
+        },
+        Arc::clone(&p2) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("resume");
+    let _ = resumed.next_event().await;
+    let Some(Event::SessionHistory { items }) = resumed.next_event().await else {
+        panic!("expected SessionHistory");
+    };
+    assert!(items.iter().any(|item| matches!(
+        item,
+        HistoryItem::User { content } if content == "inspect @src/lib.rs"
+    )));
+
+    resumed
+        .send(Command::SubmitPrompt {
+            prompt: "resumed turn".to_string(),
+        })
+        .await
+        .expect("send turn 4");
+    while let Some(ev) = resumed.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    resumed.shutdown().await.expect("shutdown resumed");
+
+    let seen2 = p2.seen.lock().expect("lock");
+    assert_eq!(seen2.len(), 1);
+    let msgs = &seen2[0].messages;
+    // Turn 1 preceded any @path expansion and keeps its signature & redacted block.
+    assert_eq!(
+        msgs[1],
+        Message::Assistant {
+            content: "reply-1".to_string(),
+            thinking_blocks: vec![
+                ThinkingBlock::Thinking {
+                    text: "thought-1".to_string(),
+                    signature: Some("sig-1".to_string()),
+                },
+                ThinkingBlock::Redacted {
+                    data: "blob-1".to_string(),
+                },
+            ],
+            tool_calls: Vec::new(),
+        }
+    );
+    // Turn 2 replays raw prompt; turn 2 and downstream turn 3 have prefix-bound signatures stripped.
+    assert_eq!(
+        msgs[2],
+        Message::User {
+            content: "inspect @src/lib.rs".to_string(),
+        }
+    );
+    assert_eq!(
+        msgs[3],
+        Message::Assistant {
+            content: "reply-2".to_string(),
+            thinking_blocks: vec![ThinkingBlock::Thinking {
+                text: "thought-2".to_string(),
+                signature: None,
+            }],
+            tool_calls: Vec::new(),
+        }
+    );
+    assert_eq!(
+        msgs[5],
+        Message::Assistant {
+            content: "reply-3".to_string(),
+            thinking_blocks: vec![ThinkingBlock::Thinking {
+                text: "thought-3".to_string(),
+                signature: None,
+            }],
+            tool_calls: Vec::new(),
+        }
+    );
+}

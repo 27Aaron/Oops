@@ -52,6 +52,9 @@ pub enum JournalPayload {
     UserMessage {
         turn_id: TurnId,
         content: String,
+        /// True when runtime `@path` pre-injection expanded the outbound user prompt beyond raw `content`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mentions_expanded: bool,
     },
     /// Persisted before continuing with tools or completing the turn.
     AssistantMessage {
@@ -105,6 +108,8 @@ enum RawJournalPayload {
     UserMessage {
         turn_id: TurnId,
         content: String,
+        #[serde(default)]
+        mentions_expanded: bool,
     },
     AssistantMessage {
         turn_id: TurnId,
@@ -161,9 +166,15 @@ impl From<RawJournalPayload> for JournalPayload {
                 workspace_root,
                 created_at_epoch_secs,
             },
-            RawJournalPayload::UserMessage { turn_id, content } => {
-                Self::UserMessage { turn_id, content }
-            }
+            RawJournalPayload::UserMessage {
+                turn_id,
+                content,
+                mentions_expanded,
+            } => Self::UserMessage {
+                turn_id,
+                content,
+                mentions_expanded,
+            },
             RawJournalPayload::AssistantMessage {
                 turn_id,
                 content,
@@ -341,6 +352,37 @@ mod tests {
                 }],
                 tool_calls: Vec::new(),
             }
+        );
+        let legacy_user = r#"{"id":"e5","parent_id":"e4","payload":{"type":"user_message","turn_id":"t2","content":"plain"}}"#;
+        let decoded_user: JournalEntry =
+            serde_json::from_str(legacy_user).expect("deserialize legacy user_message");
+        assert_eq!(
+            decoded_user.payload,
+            JournalPayload::UserMessage {
+                turn_id: TurnId::parse("t2").expect("turn id"),
+                content: "plain".to_string(),
+                mentions_expanded: false,
+            }
+        );
+        let serialized_plain = serde_json::to_string(&decoded_user).expect("serialize plain user");
+        assert!(!serialized_plain.contains("mentions_expanded"));
+
+        let expanded_user = JournalEntry {
+            id: EntryId::parse("e6").expect("id"),
+            parent_id: Some(EntryId::parse("e5").expect("parent")),
+            payload: JournalPayload::UserMessage {
+                turn_id: TurnId::parse("t3").expect("turn id"),
+                content: "check @README.md".to_string(),
+                mentions_expanded: true,
+            },
+        };
+        let serialized_expanded =
+            serde_json::to_string(&expanded_user).expect("serialize expanded user");
+        assert!(serialized_expanded.contains("\"mentions_expanded\":true"));
+        assert_eq!(
+            serde_json::from_str::<JournalEntry>(&serialized_expanded)
+                .expect("round-trip expanded user"),
+            expanded_user
         );
     }
 
