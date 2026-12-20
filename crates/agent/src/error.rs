@@ -15,6 +15,7 @@ pub enum AgentError {
         source: std::io::Error,
     },
 
+    /// Raw TOML source input is stripped from `source` so secrets are never exposed.
     #[error("failed to parse config file `{path}`")]
     ConfigParse {
         path: PathBuf,
