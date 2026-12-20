@@ -496,3 +496,29 @@ fn multiline_errors_split_onto_separate_rows_and_tabs_expand_in_output_and_diffs
         "double tab in diff must expand:\n{modal_rendered}"
     );
 }
+
+#[test]
+fn bracketed_paste_is_ignored_while_sessions_modal_is_open() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-paste-modal"),
+        false,
+    );
+    app.set_workspace_files(vec!["Cargo.toml".to_string()]);
+    app.open_sessions_modal(vec![oops_agent::SessionSummary {
+        session_id: SessionId::parse("sess-modal").expect("id"),
+        provider: Some(ProviderKind::OpenaiChat),
+        model: "test-model".to_string(),
+        workspace_root: None,
+        created_at_epoch_secs: None,
+        updated_at_epoch_secs: 100,
+        completed_turns: 1,
+        first_prompt: Some("hello".to_string()),
+    }]);
+    assert!(app.sessions_modal.is_some());
+
+    app.handle_paste("@Cargo.toml leaked paste");
+    assert!(app.composer.text().is_empty());
+    assert!(app.mention_popup.is_none());
+}

@@ -656,6 +656,9 @@ impl AppState {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.sessions_modal.is_some() {
+            return;
+        }
         if let Some(modal) = &mut self.approval_modal {
             if modal.feedback_mode {
                 for ch in text.chars() {
