@@ -15,4 +15,4 @@ pub use config::{
 pub use error::ProtoError;
 pub use event::{ApprovalRequest, Event, ToolKind};
 pub use id::{EntryId, SessionId, ToolCallId, TurnId};
-pub use journal::{JournalEntry, JournalPayload};
+pub use journal::{JournalEntry, JournalPayload, RecordedToolCall};

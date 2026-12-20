@@ -1,14 +1,17 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use oops_proto::{Config, SecretString};
+use oops_proto::{Config, SecretString, ToolCallId};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
-use crate::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture, Role};
+use crate::llm::{
+    CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
+};
 
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 
@@ -60,7 +63,7 @@ impl OpenAiChatProvider {
         tx: mpsc::Sender<ProviderEvent>,
         cancel: CancellationToken,
     ) -> Result<(), AgentError> {
-        let payload = build_wire_request(&request);
+        let payload = build_wire_request(&request)?;
         let mut req = self.client.post(&self.endpoint).json(&payload);
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key.expose());
@@ -88,6 +91,7 @@ impl OpenAiChatProvider {
         let mut stream = response.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut total_bytes: usize = 0;
+        let mut partial_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
 
         loop {
             let next_chunk = tokio::select! {
@@ -103,7 +107,10 @@ impl OpenAiChatProvider {
                 // Flush any trailing unterminated line before checking EOF.
                 if !line_buf.is_empty() {
                     let line = std::mem::take(&mut line_buf);
-                    if handle_sse_line(&line, &tx, &cancel).await? == StreamAction::Done {
+                    if handle_sse_line(&line, &tx, &cancel, &mut partial_calls).await?
+                        == StreamAction::Done
+                    {
+                        flush_tool_calls(partial_calls, &tx, &cancel).await?;
                         return Ok(());
                     }
                 }
@@ -135,7 +142,10 @@ impl OpenAiChatProvider {
                     raw_line.pop();
                 }
 
-                if handle_sse_line(&raw_line, &tx, &cancel).await? == StreamAction::Done {
+                if handle_sse_line(&raw_line, &tx, &cancel, &mut partial_calls).await?
+                    == StreamAction::Done
+                {
+                    flush_tool_calls(partial_calls, &tx, &cancel).await?;
                     return Ok(());
                 }
             }
@@ -162,16 +172,67 @@ impl Provider for OpenAiChatProvider {
     }
 }
 
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments_json: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum StreamAction {
     Continue,
     Done,
 }
 
+async fn flush_tool_calls(
+    partial_calls: BTreeMap<usize, PartialToolCall>,
+    tx: &mpsc::Sender<ProviderEvent>,
+    cancel: &CancellationToken,
+) -> Result<(), AgentError> {
+    for (_, partial) in partial_calls {
+        if partial.name.trim().is_empty() {
+            return Err(AgentError::Provider {
+                message: "received tool call without a function name".to_string(),
+            });
+        }
+        let id = if partial.id.is_empty() {
+            ToolCallId::generate()
+        } else {
+            ToolCallId::parse(partial.id).map_err(|_| AgentError::Provider {
+                message: "received invalid tool_call id from provider".to_string(),
+            })?
+        };
+        let call = ToolCallRequest {
+            id,
+            name: partial.name,
+            arguments_json: if partial.arguments_json.is_empty() {
+                "{}".to_string()
+            } else {
+                partial.arguments_json
+            },
+        };
+        tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(AgentError::Provider {
+                    message: "stream cancelled".to_string(),
+                });
+            }
+            res = tx.send(ProviderEvent::ToolCall(call)) => {
+                if res.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_sse_line(
     raw_line: &[u8],
     tx: &mpsc::Sender<ProviderEvent>,
     cancel: &CancellationToken,
+    partial_calls: &mut BTreeMap<usize, PartialToolCall>,
 ) -> Result<StreamAction, AgentError> {
     if raw_line.is_empty() || raw_line[0] == b':' {
         return Ok(StreamAction::Continue);
@@ -217,6 +278,21 @@ async fn handle_sse_line(
                 }
             }
         }
+
+        for tc in choice.delta.tool_calls {
+            let entry = partial_calls.entry(tc.index).or_default();
+            if let Some(id) = tc.id {
+                entry.id.push_str(&id);
+            }
+            if let Some(func) = tc.function {
+                if let Some(name) = func.name {
+                    entry.name.push_str(&name);
+                }
+                if let Some(args) = func.arguments {
+                    entry.arguments_json.push_str(&args);
+                }
+            }
+        }
     }
 
     Ok(StreamAction::Continue)
@@ -247,29 +323,85 @@ async fn read_sanitized_error_body(response: reqwest::Response, status: StatusCo
     }
 }
 
-fn build_wire_request(request: &CompletionRequest) -> WireChatRequest<'_> {
+fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>, AgentError> {
     let mut messages = Vec::with_capacity(request.messages.len() + 1);
     if !request.system_prompt.is_empty() {
         messages.push(WireMessage {
             role: "system",
-            content: &request.system_prompt,
+            content: Some(&request.system_prompt),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         });
     }
     for msg in &request.messages {
-        messages.push(WireMessage {
-            role: match msg.role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
+        match msg {
+            Message::User { content } => messages.push(WireMessage {
+                role: "user",
+                content: Some(content),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }),
+            Message::Assistant {
+                content,
+                tool_calls,
+            } => {
+                let wire_calls = tool_calls
+                    .iter()
+                    .map(|tc| WireOutgoingToolCall {
+                        id: tc.id.as_str(),
+                        kind: "function",
+                        function: WireOutgoingFunction {
+                            name: &tc.name,
+                            arguments: &tc.arguments_json,
+                        },
+                    })
+                    .collect();
+                let content_opt = if content.is_empty() && !tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(content.as_str())
+                };
+                messages.push(WireMessage {
+                    role: "assistant",
+                    content: content_opt,
+                    tool_calls: wire_calls,
+                    tool_call_id: None,
+                });
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+            } => messages.push(WireMessage {
+                role: "tool",
+                content: Some(content),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(tool_call_id.as_str()),
+            }),
+        }
+    }
+
+    let mut tools = Vec::with_capacity(request.tools.len());
+    for def in request.tools {
+        let parameters: serde_json::Value =
+            serde_json::from_str(def.parameters_schema).map_err(|err| AgentError::Provider {
+                message: format!("invalid static schema for tool `{}`: {err}", def.name),
+            })?;
+        tools.push(WireTool {
+            kind: "function",
+            function: WireToolFunction {
+                name: def.name,
+                description: def.description,
+                parameters,
             },
-            content: &msg.content,
         });
     }
 
-    WireChatRequest {
+    Ok(WireChatRequest {
         model: &request.model,
         stream: true,
         messages,
-    }
+        tools,
+    })
 }
 
 #[derive(Serialize)]
@@ -277,12 +409,47 @@ struct WireChatRequest<'a> {
     model: &'a str,
     stream: bool,
     messages: Vec<WireMessage<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireTool<'a>>,
 }
 
 #[derive(Serialize)]
 struct WireMessage<'a> {
     role: &'static str,
-    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<WireOutgoingToolCall<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct WireOutgoingToolCall<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireOutgoingFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct WireOutgoingFunction<'a> {
+    name: &'a str,
+    arguments: &'a str,
+}
+
+#[derive(Serialize)]
+struct WireTool<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireToolFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct WireToolFunction<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +468,21 @@ struct WireChoice {
 #[derive(Default, Deserialize)]
 struct WireDelta {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<WireToolCallDelta>,
+}
+
+#[derive(Deserialize)]
+struct WireToolCallDelta {
+    index: usize,
+    id: Option<String>,
+    function: Option<WireFunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct WireFunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -322,14 +504,14 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::llm::Message;
+    use crate::tools;
 
     fn sample_request() -> CompletionRequest {
         CompletionRequest {
             model: "test-model".to_string(),
             system_prompt: "system prefix".to_string(),
-            messages: vec![Message {
-                role: Role::User,
+            tools: tools::catalog(),
+            messages: vec![Message::User {
                 content: "hello".to_string(),
             }],
         }
@@ -401,7 +583,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streams_fragmented_multibyte_utf8_sse_and_sends_stable_prefix() {
+    async fn streams_fragmented_multibyte_utf8_sse_and_sends_stable_prefix_and_tools() {
         let sse_event =
             "data: {\"choices\":[{\"delta\":{\"content\":\"你好Oops\"}}]}\n\ndata: [DONE]\n\n";
         let raw_bytes = sse_event.as_bytes();
@@ -444,6 +626,45 @@ mod tests {
         );
         assert!(raw_req.contains("\"stream\":true"));
         assert!(raw_req.contains("\"role\":\"system\",\"content\":\"system prefix\""));
+
+        // Verify static tool ordering: read -> write -> edit.
+        let read_pos = raw_req.find("\"name\":\"read\"").expect("read tool");
+        let write_pos = raw_req.find("\"name\":\"write\"").expect("write tool");
+        let edit_pos = raw_req.find("\"name\":\"edit\"").expect("edit tool");
+        assert!(read_pos < write_pos && write_pos < edit_pos);
+    }
+
+    #[tokio::test]
+    async fn reassembles_fragmented_streamed_tool_calls_in_index_order() {
+        let body = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Cargo.toml\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .as_bytes()
+        .to_vec();
+
+        let (endpoint, _, server) = spawn_single_response_server(vec![body], false, None).await;
+        let provider =
+            OpenAiChatProvider::with_timeout(endpoint, None, Duration::from_secs(5), 64 * 1024)
+                .expect("build provider");
+
+        let (tx, mut rx) = mpsc::channel(8);
+        provider
+            .stream_completion(sample_request(), tx, CancellationToken::new())
+            .await
+            .expect("stream tool call");
+
+        assert_eq!(
+            rx.recv().await,
+            Some(ProviderEvent::ToolCall(ToolCallRequest {
+                id: ToolCallId::parse("call_a").expect("id"),
+                name: "read".to_string(),
+                arguments_json: r#"{"path":"Cargo.toml"}"#.to_string(),
+            }))
+        );
+        server.await.expect("server join");
     }
 
     #[tokio::test]
