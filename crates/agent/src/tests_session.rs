@@ -260,9 +260,7 @@ async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
         requests[0].messages[1],
         Message::Assistant {
             content: "Hello, Oops!".to_string(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
+            thinking_blocks: Vec::new(),
             tool_calls: Vec::new()
         }
     );
@@ -794,10 +792,19 @@ async fn session_persists_and_replays_signed_thinking_blocks_across_resume() {
                     .send(ProviderEvent::ThinkingDelta("deep reasoning".to_string()))
                     .await;
                 let _ = tx
-                    .send(ProviderEvent::ThinkingSignature("sig-xyz".to_string()))
+                    .send(ProviderEvent::ThinkingBlock(
+                        oops_proto::ThinkingBlock::Thinking {
+                            text: "deep reasoning".to_string(),
+                            signature: Some("sig-xyz".to_string()),
+                        },
+                    ))
                     .await;
                 let _ = tx
-                    .send(ProviderEvent::RedactedThinking("enc-1".to_string()))
+                    .send(ProviderEvent::ThinkingBlock(
+                        oops_proto::ThinkingBlock::Redacted {
+                            data: "enc-1".to_string(),
+                        },
+                    ))
                     .await;
                 let _ = tx.send(ProviderEvent::TextDelta("final".to_string())).await;
                 Ok(())
@@ -871,9 +878,15 @@ async fn session_persists_and_replays_signed_thinking_blocks_across_resume() {
         reqs[0].messages[1],
         Message::Assistant {
             content: "final".to_string(),
-            thinking: Some("deep reasoning".to_string()),
-            thinking_signature: Some("sig-xyz".to_string()),
-            redacted_thinking: vec!["enc-1".to_string()],
+            thinking_blocks: vec![
+                oops_proto::ThinkingBlock::Thinking {
+                    text: "deep reasoning".to_string(),
+                    signature: Some("sig-xyz".to_string()),
+                },
+                oops_proto::ThinkingBlock::Redacted {
+                    data: "enc-1".to_string(),
+                },
+            ],
             tool_calls: Vec::new(),
         }
     );

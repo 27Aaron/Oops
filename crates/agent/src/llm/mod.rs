@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use oops_proto::{Config, ProviderKind, ReasoningEffort, TokenUsage, ToolCallId};
+use oops_proto::{Config, ProviderKind, ReasoningEffort, ThinkingBlock, TokenUsage, ToolCallId};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -32,11 +32,8 @@ pub enum Message {
     },
     Assistant {
         content: String,
-        thinking: Option<String>,
-        /// Provider cryptographic signature authenticating `thinking` for replay.
-        thinking_signature: Option<String>,
-        /// Opaque redacted thinking blocks preserved for signed provider replay.
-        redacted_thinking: Vec<String>,
+        /// Ordered thinking and redacted thinking blocks preserved for signed provider replay.
+        thinking_blocks: Vec<ThinkingBlock>,
         tool_calls: Vec<ToolCallRequest>,
     },
     Tool {
@@ -60,8 +57,8 @@ pub struct CompletionRequest {
 pub enum ProviderEvent {
     TextDelta(String),
     ThinkingDelta(String),
-    ThinkingSignature(String),
-    RedactedThinking(String),
+    /// Completed ordered thinking or redacted-thinking block for signed provider replay.
+    ThinkingBlock(ThinkingBlock),
     ToolCall(ToolCallRequest),
     Usage(TokenUsage),
     /// Ephemeral notice emitted before sleeping for a pre-stream retry.
@@ -72,6 +69,25 @@ pub enum ProviderEvent {
         delay_ms: u64,
         reason: String,
     },
+}
+
+/// Strips provider-specific cryptographic signatures and opaque redacted blocks from
+/// assistant messages while retaining human-readable thinking text.
+pub(crate) fn strip_thinking_signatures(messages: &mut [Message]) {
+    for msg in messages {
+        if let Message::Assistant {
+            thinking_blocks, ..
+        } = msg
+        {
+            thinking_blocks.retain_mut(|block| match block {
+                ThinkingBlock::Thinking { text, signature } => {
+                    *signature = None;
+                    !text.is_empty()
+                }
+                ThinkingBlock::Redacted { .. } => false,
+            });
+        }
+    }
 }
 
 pub type ProviderFuture<'a> = Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>>;

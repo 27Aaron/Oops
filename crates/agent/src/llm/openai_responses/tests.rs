@@ -18,9 +18,7 @@ fn sample_request() -> CompletionRequest {
             },
             Message::Assistant {
                 content: String::new(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
+                thinking_blocks: Vec::new(),
                 tool_calls: vec![ToolCallRequest {
                     id: ToolCallId::parse("call_1").expect("id"),
                     name: "read".to_string(),

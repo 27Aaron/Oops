@@ -6,14 +6,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use oops_proto::{
-    Command, Config, Event, HistoryItem, JournalPayload, ProviderKind, SessionId, TokenUsage,
-    TurnId,
+    Command, Config, Event, HistoryItem, JournalPayload, ProviderKind, SessionId, ThinkingBlock,
+    TokenUsage, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::journal::{CompletedTurn, SessionJournal};
+use crate::journal::{CompletedTurn, SessionJournal, strip_provider_specific_signatures};
 use crate::llm::{Message, Provider, ProviderEvent, ToolCallRequest};
 use crate::permission::PermissionGate;
 use crate::tools::{PendingAction, ToolOutcome};
@@ -30,8 +30,7 @@ struct StreamingStep {
     task: JoinHandle<Result<(), AgentError>>,
     text_buf: String,
     thinking_buf: String,
-    thinking_signature_buf: String,
-    redacted_thinking: Vec<String>,
+    thinking_blocks: Vec<ThinkingBlock>,
     tool_calls: Vec<ToolCallRequest>,
 }
 
@@ -200,14 +199,15 @@ impl SessionActor {
                                         turn.phase = TurnPhase::Streaming(step);
                                         active_work = Some(ActiveWork::Turn(turn));
                                     }
-                                    Some(ProviderEvent::ThinkingSignature(sig)) => {
-                                        step.thinking_signature_buf.push_str(&sig);
-                                        turn.phase = TurnPhase::Streaming(step);
-                                        active_work = Some(ActiveWork::Turn(turn));
-                                    }
-                                    Some(ProviderEvent::RedactedThinking(data)) => {
-                                        if !data.is_empty() {
-                                            step.redacted_thinking.push(data);
+                                    Some(ProviderEvent::ThinkingBlock(block)) => {
+                                        let keep = match &block {
+                                            ThinkingBlock::Thinking { text, .. } => {
+                                                !text.is_empty()
+                                            }
+                                            ThinkingBlock::Redacted { data } => !data.is_empty(),
+                                        };
+                                        if keep {
+                                            step.thinking_blocks.push(block);
                                         }
                                         turn.phase = TurnPhase::Streaming(step);
                                         active_work = Some(ActiveWork::Turn(turn));
@@ -753,21 +753,5 @@ async fn recv_optional_output(rx: &mut Option<mpsc::Receiver<String>>) -> Option
     match rx {
         Some(receiver) => receiver.recv().await,
         None => None,
-    }
-}
-
-fn strip_provider_specific_signatures(turns: &mut [CompletedTurn]) {
-    for turn in turns {
-        for msg in &mut turn.messages {
-            if let Message::Assistant {
-                thinking_signature,
-                redacted_thinking,
-                ..
-            } = msg
-            {
-                *thinking_signature = None;
-                redacted_thinking.clear();
-            }
-        }
     }
 }
