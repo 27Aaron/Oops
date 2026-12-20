@@ -453,3 +453,120 @@ async fn failed_and_cancelled_turns_restore_latest_context_tokens_preventing_spu
     assert!(saw_compacted);
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn active_turn_rejects_concurrent_commands_with_command_specific_reasons() {
+    use oops_proto::ProviderKind;
+    use tokio::sync::Notify;
+
+    struct HoldingProvider {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl Provider for HoldingProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                let _ = tx
+                    .send(ProviderEvent::TextDelta("working".to_string()))
+                    .await;
+                started.notify_one();
+                tokio::select! {
+                    () = cancel.cancelled() => {}
+                    () = release.notified() => {}
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: true,
+            config: Config::default(),
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(HoldingProvider {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        }),
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "active".to_string(),
+        })
+        .await
+        .expect("submit");
+    let active_turn_id = match handle.next_event().await {
+        Some(Event::TurnStarted { turn_id }) => turn_id,
+        other => panic!("expected TurnStarted, got {other:?}"),
+    };
+    let _ = handle.next_event().await;
+    started.notified().await;
+
+    let cases = [
+        (
+            Command::SubmitPrompt {
+                prompt: "second".to_string(),
+            },
+            "another turn is already in progress",
+        ),
+        (
+            Command::SwitchModel {
+                model: "gpt-5".to_string(),
+            },
+            "cannot switch model while a turn is in progress",
+        ),
+        (
+            Command::SwitchProvider {
+                provider: ProviderKind::Anthropic,
+                model: None,
+            },
+            "cannot switch provider while a turn is in progress",
+        ),
+        (
+            Command::Compact { focus: None },
+            "cannot compact context while a turn is in progress",
+        ),
+    ];
+
+    for (cmd, expected_reason) in cases {
+        handle.send(cmd).await.expect("send concurrent command");
+        assert_eq!(
+            handle.next_event().await,
+            Some(Event::CommandRejected {
+                reason: expected_reason.to_string(),
+            })
+        );
+    }
+
+    release.notify_one();
+    assert_eq!(
+        handle.next_event().await,
+        Some(Event::TurnCompleted {
+            turn_id: active_turn_id,
+            auto_compacting: false,
+        })
+    );
+    handle.shutdown().await.expect("shutdown");
+}
