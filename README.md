@@ -33,25 +33,25 @@ oops -c
 oops --session <session-id>
 oops --session <session-id> run "Inspect Cargo.toml"
 
-# List, inspect, or delete saved sessions
-oops sessions list [--all]
+# List, inspect, or delete saved sessions (`oops sessions` defaults to `list`)
+oops sessions [list [--all]]
 oops sessions show <session-id>
 oops sessions rm <session-id>
 ```
 
 ## Capabilities
 
-- **Three native model protocols**: OpenAI Chat Completions (`openai_chat`), OpenAI Responses (`openai_responses`, `store = false`), and Anthropic Messages (`anthropic`, with ephemeral prompt-cache breakpoints), with pre-stream retries and optional reasoning effort.
+- **Three native model protocols**: OpenAI Chat Completions (`openai_chat`), OpenAI Responses (`openai_responses`, `store = false`), and Anthropic Messages (`anthropic`, with ephemeral prompt-cache breakpoints), with automatic HTTP redirects disabled, pre-stream retries, and optional reasoning effort with ordered signed replay.
 - **Fixed seven-tool catalog**: `read`, `ls`, `glob`, `grep`, `write`, `edit`, and `bash`, sent in a constant order across turns to preserve prompt/KV cache reuse.
-- **Workspace boundary and tiered approvals**: Workspace-bounded read-only tools (`read`, `ls`, `glob`, `grep`) run automatically; `write`, `edit`, and `bash` require approval (`Allow once`, `Allow session`, `Deny` with optional guidance) unless `--yolo` is set, failing closed on non-interactive stdin. File operations reject `..` traversal, symlink escapes, special files (such as FIFOs), and edits whose target changed during approval.
-- **Context & instructions**: Loads immutable `AGENTS.md` instruction layers at session start (`$XDG_CONFIG_HOME/oops/AGENTS.md`, `<workspace>/AGENTS.md`, `<workspace>/.oops/AGENTS.md`), expands `@path` workspace file mentions within a per-turn byte budget, and supports manual (`/compact`) and token-threshold auto-compaction.
-- **Bounded shell execution**: `bash` runs in the workspace root with closed stdin, live output streaming, timeouts, per-stream byte caps, and Unix process-group cleanup on timeout or cancellation.
-- **Append-only JSONL sessions**: Records flush durably to `$XDG_DATA_HOME/oops/sessions/<id>.jsonl` before observable events are emitted, supporting resume, in-place provider/model hot switching, and full transcript replay.
+- **Workspace boundary and tiered approvals**: Workspace-bounded read-only tools (`read`, `ls`, `glob`, `grep`) run automatically; `write`, `edit`, and `bash` require approval (`Allow once`, `Allow session`, `Deny` with optional guidance) unless `--yolo` is set, failing closed on non-interactive stdin. File operations reject lexical and canonical `..` traversal, symlink escapes, special files (such as FIFOs), and `write`/`edit` mutations whose target changed during approval.
+- **Context & instructions**: Loads immutable `AGENTS.md` instruction layers at session start (`$XDG_CONFIG_HOME/oops/AGENTS.md`, `<workspace>/AGENTS.md`, `<workspace>/.oops/AGENTS.md`), expands `@path` workspace file mentions within a 24 KiB per-turn byte budget, and supports manual (`/compact`) and token-threshold auto-compaction.
+- **Bounded shell execution**: `bash` runs in the workspace root with closed stdin, provider API keys stripped from the subprocess environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OOPS_API_KEY`), full-command approval previews, live output streaming, timeouts, per-stream byte caps, and Unix process-group cleanup on timeout or cancellation.
+- **Append-only JSONL sessions**: Records flush durably to `$XDG_DATA_HOME/oops/sessions/<id>.jsonl` before observable events are emitted, supporting hash-chain validation, resume, in-place provider/model hot switching, and full transcript replay.
 
 <details>
 <summary>Configuration reference and environment variables</summary>
 
-Precedence: built-in defaults -> `$XDG_CONFIG_HOME/oops/config.toml` -> `<workspace>/.oops/config.toml` -> environment variables -> CLI `--provider` / `--model`. Unknown keys are rejected (`deny_unknown_fields`). Repository-local `.oops/config.toml` rejects `base_url` and `api_key`.
+Precedence: built-in defaults -> `$XDG_CONFIG_HOME/oops/config.toml` -> `<workspace>/.oops/config.toml` -> environment variables -> CLI `--provider` / `--model` (explicit CLI flags also beat saved session switches on resume). Unknown keys are rejected (`deny_unknown_fields`), all `[providers.<kind>]` profiles are validated eagerly, and top-level `base_url`/`model`/`api_key` apply only to each layer's effective provider. Repository-local `.oops/config.toml` is constrained to regular files inside the workspace (max 64 KiB) and rejects `base_url` and `api_key`.
 
 Multi-provider `~/.config/oops/config.toml` example:
 
@@ -110,14 +110,16 @@ TUI keys (bracketed paste enabled; ANSI escapes stripped from tool/model output)
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Send prompt (or insert selected `@path` when completion popup is open) |
+| `Enter` | Send prompt (or insert selected `@path` / switch selected session when popup/modal is open) |
 | `Ctrl+J` / `Shift+Enter` / `Alt+Enter` | Insert newline in composer |
-| `Up` / `Down` | Move across composer lines and prompt history (or navigate open modals/popups) |
-| `Tab` / `Esc` | Complete or dismiss `@path` popup |
+| `Up` / `Down` | Move across composer lines and prompt history (or navigate open modals/popups; `j`/`k` also work in `/sessions`) |
+| `Tab` / `Esc` | Complete or dismiss `@path` popup (`Esc`/`q` closes `/sessions`) |
 | `Alt+Up` / `Alt+Down` / `PgUp` / `PgDn` | Scroll transcript |
 | `Ctrl+T` | Expand or collapse tool, thinking, and compaction blocks |
-| `a` / `s` / `d` (or `Esc`) / `r` | In approval modal: allow once, allow session, deny, or deny with reason |
+| `a` / `s` / `d` (or `Esc`) / `r` | In approval modal: allow once, allow session, deny, or deny with reason (`Up`/`Down`/`PgUp`/`PgDn` scrolls diff/command) |
 | `Ctrl+C` | Cancel active turn/compaction/modal; quit when idle |
+
+In headless `oops run`, interactive approvals accept `a`/`y`/`once`, `s`/`session`, `d`/`n`/`deny`, or `n <reason>` / `d <reason>` (defaulting to deny on empty input or EOF).
 
 TUI slash commands: `/help`, `/model <name>`, `/provider <kind> [model]`, `/sessions` (or `/resume`), `/compact [focus]`, `/clear`.
 
