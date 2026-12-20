@@ -62,6 +62,7 @@ fn cfg(workspace: &TempDir, sessions: &TempDir, yolo: bool, config: Config) -> S
         config,
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: None,
+        global_instructions_path: None,
     }
 }
 

@@ -78,6 +78,7 @@ enum ToolRecordOutcome {
 pub(crate) struct SessionActor {
     pub(crate) session_id: SessionId,
     pub(crate) config: SessionConfig,
+    pub(crate) system_prompt: String,
     pub(crate) workspace: Workspace,
     pub(crate) permissions: PermissionGate,
     pub(crate) provider: Arc<dyn Provider>,

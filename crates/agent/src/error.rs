@@ -37,6 +37,15 @@ pub enum AgentError {
     #[error(transparent)]
     ConfigValidation(#[from] ProtoError),
 
+    /// An `AGENTS.md` instruction file violated workspace safety, UTF-8, or file-type constraints.
+    #[error("invalid instructions file `{label}`: {reason}")]
+    InvalidInstructions {
+        /// Stable non-sensitive label identifying the instruction layer.
+        label: &'static str,
+        /// Sanitized explanation without local machine paths.
+        reason: String,
+    },
+
     /// Requested session journal does not exist.
     #[error("session `{session_id}` not found")]
     SessionNotFound {

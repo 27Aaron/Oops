@@ -271,7 +271,7 @@ impl SessionActor {
 
         let request = CompletionRequest {
             model: self.config.config.model.clone(),
-            system_prompt: self.config.config.system_prompt.clone(),
+            system_prompt: self.system_prompt.clone(),
             tools: tools::catalog(),
             messages,
         };
