@@ -203,6 +203,50 @@ fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> {
                 }
                 lines.push(Line::from(""));
             }
+            TranscriptItem::Thinking { content, expanded } => {
+                let arrow = if *expanded { "▾ " } else { "▸ " };
+                let line_count = content.lines().count().max(1);
+                lines.push(Line::from(vec![
+                    Span::styled(arrow, Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "[thinking] ",
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{line_count} lines (Ctrl+T to toggle)"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+                if *expanded {
+                    let mut shown = 0usize;
+                    let mut total = 0usize;
+                    for thought_line in content.lines() {
+                        total += 1;
+                        if shown < MAX_EXPANDED_TOOL_OUTPUT_LINES {
+                            lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(
+                                    strip_ansi_escapes(thought_line),
+                                    Style::default()
+                                        .fg(Color::DarkGray)
+                                        .add_modifier(Modifier::ITALIC),
+                                ),
+                            ]));
+                            shown += 1;
+                        }
+                    }
+                    let omitted = total.saturating_sub(shown);
+                    if omitted > 0 {
+                        lines.push(Line::from(Span::styled(
+                            format!("  ... [{omitted} more lines omitted]"),
+                            Style::default().fg(Color::Yellow),
+                        )));
+                    }
+                }
+                lines.push(Line::from(""));
+            }
             TranscriptItem::Assistant(text) => {
                 lines.push(Line::from(Span::styled(
                     "Oops",

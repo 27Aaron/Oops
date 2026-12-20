@@ -169,6 +169,15 @@ impl SseDecoder for ResponsesSseDecoder {
                     return Ok(SseLineOutcome::Done);
                 }
             }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(delta) = event.delta
+                    && !delta.is_empty()
+                    && !send_event(&self.tx, &self.cancel, ProviderEvent::ThinkingDelta(delta))
+                        .await?
+                {
+                    return Ok(SseLineOutcome::Done);
+                }
+            }
             "response.output_item.added" | "response.output_item.done" => {
                 if let Some(item) = event.item
                     && item.kind == "function_call"
@@ -302,6 +311,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
             Message::Assistant {
                 content,
                 tool_calls,
+                ..
             } => {
                 if !content.is_empty() || tool_calls.is_empty() {
                     input.push(WireInputItem::Message {
@@ -349,10 +359,16 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
         Some(request.system_prompt.as_str())
     };
 
+    let reasoning = request.reasoning_effort.map(|effort| WireReasoningConfig {
+        effort: effort.as_str(),
+        summary: "auto",
+    });
+
     Ok(WireResponsesRequest {
         model: &request.model,
         stream: true,
         store: false,
+        reasoning,
         instructions,
         tools,
         input,
@@ -360,10 +376,18 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireResponsesReques
 }
 
 #[derive(Serialize)]
+struct WireReasoningConfig {
+    effort: &'static str,
+    summary: &'static str,
+}
+
+#[derive(Serialize)]
 struct WireResponsesRequest<'a> {
     model: &'a str,
     stream: bool,
     store: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<WireReasoningConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -465,12 +489,16 @@ mod tests {
             model: "gpt-4.1".to_string(),
             system_prompt: "stable instructions".to_string(),
             tools: tools::catalog(),
+            reasoning_effort: None,
             messages: vec![
                 Message::User {
                     content: "inspect".to_string(),
                 },
                 Message::Assistant {
                     content: String::new(),
+                    thinking: None,
+                    thinking_signature: None,
+                    redacted_thinking: Vec::new(),
                     tool_calls: vec![ToolCallRequest {
                         id: ToolCallId::parse("call_1").expect("id"),
                         name: "read".to_string(),
@@ -489,6 +517,8 @@ mod tests {
     #[tokio::test]
     async fn enforces_store_false_stable_tools_and_streams_multibyte_text() {
         let sse = concat!(
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"reasoning summary\"}\n\n",
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好Responses\"}\n\n",
             "event: response.completed\n",
@@ -517,20 +547,25 @@ mod tests {
         .expect("build provider");
 
         let (tx, mut rx) = mpsc::channel(8);
+        let mut req = sample_request();
+        req.reasoning_effort = Some(oops_proto::ReasoningEffort::Low);
         provider
-            .stream_completion(sample_request(), tx, CancellationToken::new())
+            .stream_completion(req, tx, CancellationToken::new())
             .await
             .expect("stream responses");
 
         let mut text = String::new();
+        let mut thinking = String::new();
         let mut usage = None;
         while let Some(ev) = rx.recv().await {
             match ev {
                 ProviderEvent::TextDelta(delta) => text.push_str(&delta),
+                ProviderEvent::ThinkingDelta(delta) => thinking.push_str(&delta),
                 ProviderEvent::Usage(u) => usage = Some(u),
                 _ => {}
             }
         }
+        assert_eq!(thinking, "reasoning summary");
         assert_eq!(text, "你好Responses");
         assert_eq!(
             usage,
@@ -546,6 +581,7 @@ mod tests {
         let raw_req = captured.lock().expect("lock").clone();
         assert!(raw_req.contains("\"store\":false"));
         assert!(raw_req.contains("\"stream\":true"));
+        assert!(raw_req.contains("\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}"));
         assert!(raw_req.contains("\"instructions\":\"stable instructions\""));
         assert!(!raw_req.contains("previous_response_id"));
         assert!(raw_req.contains("\"type\":\"function_call\""));

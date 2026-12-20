@@ -487,6 +487,26 @@ fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
     let wide_screen = buffer_to_string(wide_term.backend().buffer());
     assert!(wide_screen.contains("ctx 12.4k"));
     assert!(wide_screen.contains("(80% hit)"));
+
+    // ThinkingDelta renders collapsed by default and expands on Ctrl+T.
+    let think_turn = TurnId::parse("turn-think").expect("turn");
+    app.apply_agent_event(Event::ThinkingDelta {
+        turn_id: think_turn,
+        delta: "hidden reasoning detail".to_string(),
+    });
+    wide_term
+        .draw(|frame| ui::render(frame, &mut app))
+        .expect("draw collapsed thinking");
+    let collapsed_think = buffer_to_string(wide_term.backend().buffer());
+    assert!(collapsed_think.contains("[thinking]"));
+    assert!(!collapsed_think.contains("hidden reasoning detail"));
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    wide_term
+        .draw(|frame| ui::render(frame, &mut app))
+        .expect("draw expanded thinking");
+    let expanded_think = buffer_to_string(wide_term.backend().buffer());
+    assert!(expanded_think.contains("hidden reasoning detail"));
 }
 
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {

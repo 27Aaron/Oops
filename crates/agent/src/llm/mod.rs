@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use oops_proto::{Config, ProviderKind, TokenUsage, ToolCallId};
+use oops_proto::{Config, ProviderKind, ReasoningEffort, TokenUsage, ToolCallId};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -37,10 +37,16 @@ pub enum Message {
         /// UTF-8 prompt content.
         content: String,
     },
-    /// Assistant step output with optional text and tool calls.
+    /// Assistant step output with optional text, reasoning/thinking blocks, and tool calls.
     Assistant {
         /// UTF-8 assistant text (may be empty when invoking tools).
         content: String,
+        /// Optional reasoning/thinking text produced in this step.
+        thinking: Option<String>,
+        /// Optional cryptographic signature authenticating `thinking` for signed replay.
+        thinking_signature: Option<String>,
+        /// Optional opaque redacted thinking payloads for signed provider replay.
+        redacted_thinking: Vec<String>,
         /// Ordered tool calls emitted in this assistant step.
         tool_calls: Vec<ToolCallRequest>,
     },
@@ -64,6 +70,8 @@ pub struct CompletionRequest {
     pub system_prompt: String,
     /// Static, deterministically ordered tool catalog for prompt/KV cache stability.
     pub tools: &'static [ToolDefinition],
+    /// Optional reasoning/extended-thinking effort tier.
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Ordered conversation history ending with the active turn state.
     pub messages: Vec<Message>,
 }
@@ -73,6 +81,12 @@ pub struct CompletionRequest {
 pub enum ProviderEvent {
     /// Incremental assistant text fragment.
     TextDelta(String),
+    /// Incremental assistant reasoning/thinking fragment.
+    ThinkingDelta(String),
+    /// Incremental cryptographic signature authenticating a thinking block.
+    ThinkingSignature(String),
+    /// Opaque redacted thinking payload received from a provider.
+    RedactedThinking(String),
     /// Completed tool call decoded from the assistant response stream.
     ToolCall(ToolCallRequest),
     /// Normalized token and prompt-cache usage decoded from the provider stream.

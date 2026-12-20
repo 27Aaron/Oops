@@ -289,6 +289,9 @@ fn parse_and_replay(
             JournalPayload::AssistantMessage {
                 turn_id,
                 content,
+                thinking,
+                thinking_signature,
+                redacted_thinking,
                 tool_calls,
             } => {
                 let calls = tool_calls
@@ -300,6 +303,11 @@ fn parse_and_replay(
                     })
                     .collect();
                 let (msgs, items) = pending.entry(turn_id).or_default();
+                if let Some(thought) = thinking.as_ref().filter(|s| !s.is_empty()) {
+                    items.push(HistoryItem::Thinking {
+                        content: thought.clone(),
+                    });
+                }
                 if !content.is_empty() {
                     items.push(HistoryItem::Assistant {
                         content: content.clone(),
@@ -307,6 +315,9 @@ fn parse_and_replay(
                 }
                 msgs.push(Message::Assistant {
                     content,
+                    thinking,
+                    thinking_signature,
+                    redacted_thinking,
                     tool_calls: calls,
                 });
             }

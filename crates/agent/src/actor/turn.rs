@@ -34,11 +34,18 @@ impl SessionActor {
                     })
                     .collect();
 
+                let thinking = (!step.thinking_buf.is_empty()).then_some(step.thinking_buf);
+                let thinking_signature = (!step.thinking_signature_buf.is_empty())
+                    .then_some(step.thinking_signature_buf);
+
                 if let Err(err) = self
                     .journal
                     .append(JournalPayload::AssistantMessage {
                         turn_id: turn_id.clone(),
                         content: step.text_buf.clone(),
+                        thinking: thinking.clone(),
+                        thinking_signature: thinking_signature.clone(),
+                        redacted_thinking: step.redacted_thinking.clone(),
                         tool_calls: recorded_calls,
                     })
                     .await
@@ -48,6 +55,9 @@ impl SessionActor {
 
                 turn_messages.push(Message::Assistant {
                     content: step.text_buf,
+                    thinking,
+                    thinking_signature,
+                    redacted_thinking: step.redacted_thinking,
                     tool_calls: step.tool_calls.clone(),
                 });
 
@@ -323,6 +333,7 @@ impl SessionActor {
             model: self.config.config.model.clone(),
             system_prompt: self.system_prompt.clone(),
             tools: tools::catalog(),
+            reasoning_effort: self.config.config.reasoning_effort,
             messages,
         };
 
@@ -342,6 +353,9 @@ impl SessionActor {
             delta_rx,
             task,
             text_buf: String::new(),
+            thinking_buf: String::new(),
+            thinking_signature_buf: String::new(),
+            redacted_thinking: Vec::new(),
             tool_calls: Vec::new(),
         }
     }
