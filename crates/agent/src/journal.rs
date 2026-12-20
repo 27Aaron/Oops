@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oops_proto::{
     EntryId, HistoryItem, JournalEntry, JournalPayload, ProviderKind, SessionId, ToolKind, TurnId,
@@ -580,7 +580,7 @@ pub async fn list_sessions(
         let Ok(session_id) = SessionId::parse(stem) else {
             continue;
         };
-        let Ok(summary) = read_session_summary(&path, &session_id).await else {
+        let Ok((summary, updated_at)) = read_session_summary(&path, &session_id).await else {
             continue;
         };
         if let Some(expected_ws) = &canonical_filter
@@ -588,16 +588,16 @@ pub async fn list_sessions(
         {
             continue;
         }
-        summaries.push(summary);
+        summaries.push((summary, updated_at));
     }
 
-    summaries.sort_by(|a, b| {
-        b.updated_at_epoch_secs
-            .cmp(&a.updated_at_epoch_secs)
+    summaries.sort_by(|(a, a_mtime), (b, b_mtime)| {
+        b_mtime
+            .cmp(a_mtime)
             .then_with(|| b.session_id.as_str().cmp(a.session_id.as_str()))
     });
 
-    Ok(summaries)
+    Ok(summaries.into_iter().map(|(summary, _)| summary).collect())
 }
 
 pub async fn inspect_session(
@@ -605,7 +605,9 @@ pub async fn inspect_session(
     session_id: &SessionId,
 ) -> Result<SessionSummary, AgentError> {
     let path = journal_path(sessions_dir, session_id);
-    read_session_summary(&path, session_id).await
+    read_session_summary(&path, session_id)
+        .await
+        .map(|(summary, _)| summary)
 }
 
 pub async fn latest_session_for_workspace(
@@ -631,7 +633,7 @@ pub async fn delete_session(sessions_dir: &Path, session_id: &SessionId) -> Resu
 async fn read_session_summary(
     path: &Path,
     expected_id: &SessionId,
-) -> Result<SessionSummary, AgentError> {
+) -> Result<(SessionSummary, Duration), AgentError> {
     let meta = match fs::metadata(path).await {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -646,12 +648,11 @@ async fn read_session_summary(
             });
         }
     };
-    let updated_at_epoch_secs = meta
+    let modified_since_epoch = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or(Duration::ZERO);
 
     let content = fs::read_to_string(path)
         .await
@@ -660,14 +661,14 @@ async fn read_session_summary(
             source,
         })?;
 
-    summarize_journal_content(expected_id, &content, updated_at_epoch_secs)
+    summarize_journal_content(expected_id, &content, modified_since_epoch)
 }
 
 fn summarize_journal_content(
     expected_id: &SessionId,
     content: &str,
-    modified_epoch_secs: u64,
-) -> Result<SessionSummary, AgentError> {
+    modified_since_epoch: Duration,
+) -> Result<(SessionSummary, Duration), AgentError> {
     let mut validator = JournalChainValidator::new();
     let mut provider: Option<ProviderKind> = None;
     let mut model: Option<String> = None;
@@ -737,20 +738,25 @@ fn summarize_journal_content(
         });
     };
 
-    Ok(SessionSummary {
-        session_id: expected_id.clone(),
-        provider,
-        model,
-        workspace_root,
-        created_at_epoch_secs,
-        updated_at_epoch_secs: if modified_epoch_secs > 0 {
-            modified_epoch_secs
-        } else {
-            created_at_epoch_secs.unwrap_or(0)
+    let effective_mtime = if !modified_since_epoch.is_zero() {
+        modified_since_epoch
+    } else {
+        Duration::from_secs(created_at_epoch_secs.unwrap_or(0))
+    };
+
+    Ok((
+        SessionSummary {
+            session_id: expected_id.clone(),
+            provider,
+            model,
+            workspace_root,
+            created_at_epoch_secs,
+            updated_at_epoch_secs: effective_mtime.as_secs(),
+            completed_turns,
+            first_prompt,
         },
-        completed_turns,
-        first_prompt,
-    })
+        effective_mtime,
+    ))
 }
 
 fn sanitize_prompt_preview(raw: &str) -> String {
