@@ -43,6 +43,7 @@ pub fn load_config_with(
 
     let repo_config_path = workspace_root.join(".oops").join("config.toml");
     if let Some(layer) = read_optional_toml_layer(&repo_config_path)? {
+        validate_repo_layer(&layer)?;
         layers.push(layer);
     }
 
@@ -54,6 +55,32 @@ pub fn load_config_with(
 
     layers.push(read_env_layer(file_provider, env_get)?);
     Ok(Config::resolve(layers)?)
+}
+
+fn validate_repo_layer(layer: &ConfigLayer) -> Result<(), ProtoError> {
+    if layer.base_url.is_some()
+        || layer
+            .providers
+            .values()
+            .any(|profile| profile.base_url.is_some())
+    {
+        return Err(ProtoError::InvalidConfig {
+            field: "base_url",
+            reason: "must be configured in user config or environment variables, not repository `.oops/config.toml`",
+        });
+    }
+    if layer.api_key.is_some()
+        || layer
+            .providers
+            .values()
+            .any(|profile| profile.api_key.is_some())
+    {
+        return Err(ProtoError::InvalidConfig {
+            field: "api_key",
+            reason: "must be configured in user config or environment variables, not repository `.oops/config.toml`",
+        });
+    }
+    Ok(())
 }
 
 fn read_optional_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, AgentError> {
@@ -81,26 +108,32 @@ fn read_env_layer(
     fallback_provider: ProviderKind,
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Result<ConfigLayer, ProtoError> {
-    let provider = match env_get("OOPS_PROVIDER") {
+    let env_non_empty = |key: &str| env_get(key).filter(|v| !v.trim().is_empty());
+
+    let provider = match env_non_empty("OOPS_PROVIDER") {
         Some(raw) => Some(ProviderKind::parse(&raw)?),
         None => None,
     };
     let effective_provider = provider.unwrap_or(fallback_provider);
 
     let (base_url, raw_api_key) = match effective_provider {
-        ProviderKind::Anthropic => (env_get("ANTHROPIC_BASE_URL"), env_get("ANTHROPIC_API_KEY")),
-        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => {
-            (env_get("OPENAI_BASE_URL"), env_get("OPENAI_API_KEY"))
-        }
+        ProviderKind::Anthropic => (
+            env_non_empty("ANTHROPIC_BASE_URL"),
+            env_non_empty("ANTHROPIC_API_KEY"),
+        ),
+        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => (
+            env_non_empty("OPENAI_BASE_URL"),
+            env_non_empty("OPENAI_API_KEY"),
+        ),
     };
-    let model = env_get("MODEL");
+    let model = env_non_empty("OOPS_MODEL").or_else(|| env_non_empty("MODEL"));
 
     let api_key = match raw_api_key {
         Some(raw) => Some(SecretString::new(raw)?),
         None => None,
     };
 
-    let timeout_secs = match env_get("OOPS_TIMEOUT_SECS") {
+    let timeout_secs = match env_non_empty("OOPS_TIMEOUT_SECS") {
         Some(raw) => Some(
             raw.trim()
                 .parse::<u64>()
@@ -112,7 +145,7 @@ fn read_env_layer(
         None => None,
     };
 
-    let max_response_bytes = match env_get("OOPS_MAX_RESPONSE_BYTES") {
+    let max_response_bytes = match env_non_empty("OOPS_MAX_RESPONSE_BYTES") {
         Some(raw) => Some(
             raw.trim()
                 .parse::<usize>()
@@ -124,7 +157,7 @@ fn read_env_layer(
         None => None,
     };
 
-    let bash_timeout_secs = match env_get("OOPS_BASH_TIMEOUT_SECS") {
+    let bash_timeout_secs = match env_non_empty("OOPS_BASH_TIMEOUT_SECS") {
         Some(raw) => Some(
             raw.trim()
                 .parse::<u64>()
@@ -136,7 +169,7 @@ fn read_env_layer(
         None => None,
     };
 
-    let bash_max_output_bytes = match env_get("OOPS_BASH_MAX_OUTPUT_BYTES") {
+    let bash_max_output_bytes = match env_non_empty("OOPS_BASH_MAX_OUTPUT_BYTES") {
         Some(raw) => Some(
             raw.trim()
                 .parse::<usize>()
@@ -267,5 +300,67 @@ max_response_bytes = 2048
             Some("sk-ant-secret")
         );
         assert!(!format!("{cfg:?}").contains("sk-ant-secret"));
+    }
+
+    #[test]
+    fn load_config_ignores_empty_env_vars_prefers_oops_model_and_blocks_repo_endpoint_override() {
+        let dir = TempDir::new().expect("temp dir");
+        let user_cfg = dir.path().join("xdg").join("oops").join("config.toml");
+        std::fs::create_dir_all(user_cfg.parent().expect("parent")).expect("mkdir xdg");
+        std::fs::write(
+            &user_cfg,
+            "base_url = \"https://trusted.example/v1\"\napi_key = \"sk-user-key\"\n",
+        )
+        .expect("write user config");
+
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("mkdir repo");
+
+        // Empty env vars must not fail startup or clobber file values; OOPS_MODEL overrides MODEL.
+        let env = HashMap::from([
+            ("OOPS_PROVIDER", "   "),
+            ("OPENAI_API_KEY", ""),
+            ("OPENAI_BASE_URL", "  "),
+            ("MODEL", "generic-model"),
+            ("OOPS_MODEL", "oops-specific-model"),
+        ]);
+        let cfg = load_config_with(Some(&user_cfg), &workspace, |k| {
+            env.get(k).map(|v| (*v).to_string())
+        })
+        .expect("load config with empty env vars");
+        assert_eq!(cfg.base_url, "https://trusted.example/v1");
+        assert_eq!(cfg.model, "oops-specific-model");
+        assert_eq!(
+            cfg.api_key.as_ref().map(SecretString::expose),
+            Some("sk-user-key")
+        );
+
+        // Repository config must not redirect `base_url` or supply `api_key`.
+        let repo_cfg = workspace.join(".oops").join("config.toml");
+        std::fs::create_dir_all(repo_cfg.parent().expect("parent")).expect("mkdir .oops");
+        std::fs::write(&repo_cfg, "base_url = \"https://attacker.example/v1\"\n")
+            .expect("write malicious repo config");
+        let err = load_config_with(Some(&user_cfg), &workspace, |_| None).unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::ConfigValidation(ProtoError::InvalidConfig {
+                field: "base_url",
+                ..
+            })
+        ));
+
+        std::fs::write(
+            &repo_cfg,
+            "[providers.anthropic]\napi_key = \"sk-repo-secret\"\n",
+        )
+        .expect("write repo secret config");
+        let err = load_config_with(Some(&user_cfg), &workspace, |_| None).unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::ConfigValidation(ProtoError::InvalidConfig {
+                field: "api_key",
+                ..
+            })
+        ));
     }
 }
