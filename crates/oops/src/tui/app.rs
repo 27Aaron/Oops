@@ -61,8 +61,8 @@ pub(super) struct SessionsModal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ApprovalModal {
     pub(super) request: ApprovalRequest,
-    pub(super) scroll: u16,
-    pub(super) max_scroll: u16,
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
     pub(super) feedback_mode: bool,
     pub(super) feedback_input: String,
 }
@@ -531,6 +531,12 @@ impl AppState {
                 }
                 KeyCode::PageDown => {
                     modal.scroll = modal.scroll.saturating_add(8).min(modal.max_scroll);
+                }
+                KeyCode::Home => {
+                    modal.scroll = 0;
+                }
+                KeyCode::End => {
+                    modal.scroll = modal.max_scroll;
                 }
                 _ => {}
             }

@@ -523,4 +523,20 @@ mod tests {
         let deadline = safe_deadline(Duration::MAX);
         assert!(deadline >= now);
     }
+
+    #[test]
+    fn prepare_preserves_full_multiline_command_while_truncating_summary() {
+        let full_command = "set -euo pipefail\nprintf 'prefix-padding-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789\\n'\n\techo 'TAIL_PAST_77_CHARS'";
+        let args = serde_json::json!({ "command": full_command }).to_string();
+        let prepared = prepare(&args, Duration::from_secs(30), 4096);
+        match prepared {
+            PreparedTool::Command(cmd) => {
+                assert_eq!(cmd.command, full_command);
+                assert!(cmd.summary.starts_with("bash: "));
+                assert!(cmd.summary.ends_with("..."));
+                assert!(!cmd.summary.contains("TAIL_PAST_77_CHARS"));
+            }
+            _ => panic!("expected PreparedTool::Command"),
+        }
+    }
 }

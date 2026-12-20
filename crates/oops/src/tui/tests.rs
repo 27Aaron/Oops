@@ -131,6 +131,7 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
             tool: ToolKind::Edit,
             summary: "edit src/main.rs".to_string(),
             diff_preview: Some("--- a/src/main.rs\n+++ b/src/main.rs\n-old\n+new\n".to_string()),
+            command: None,
         },
     });
     assert!(app.approval_modal.is_some());
@@ -160,6 +161,7 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
             tool: ToolKind::Bash,
             summary: "bash: rm -rf tmp".to_string(),
             diff_preview: None,
+            command: Some("rm -rf tmp".to_string()),
         },
     });
     assert!(app.handle_key(key(KeyCode::Char('r'))).is_empty());
@@ -232,6 +234,7 @@ fn renders_cleanly_on_standard_and_narrow_terminals_including_approval_modal() {
             tool: ToolKind::Write,
             summary: "write hello.txt".to_string(),
             diff_preview: Some("--- a/hello.txt\n+++ b/hello.txt\n+hi\n".to_string()),
+            command: None,
         },
     });
     let mut narrow = Terminal::new(TestBackend::new(28, 10)).expect("narrow terminal");
@@ -333,6 +336,7 @@ fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summ
             diff_preview: Some(
                 "--- a/src/important.rs\n+++ b/src/important.rs\n-a\n+b\n".to_string(),
             ),
+            command: None,
         },
     });
     term.draw(|frame| ui::render(frame, &mut app))

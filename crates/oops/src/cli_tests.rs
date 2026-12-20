@@ -1,0 +1,480 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use oops_agent::llm::{
+    CompletionRequest, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
+};
+use oops_proto::{Config, ToolCallId, ToolKind};
+use tokio_util::sync::CancellationToken;
+
+use super::*;
+
+#[test]
+fn parses_headless_run_with_global_flags_and_session() {
+    let cli = Cli::try_parse_from([
+        "oops",
+        "--yolo",
+        "--provider",
+        "anthropic",
+        "--model",
+        "claude-sonnet-4",
+        "run",
+        "--session",
+        "sess-42",
+        "inspect repo",
+    ])
+    .expect("valid cli invocation");
+    assert!(cli.yolo);
+    assert_eq!(cli.provider.as_deref(), Some("anthropic"));
+    assert_eq!(cli.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(cli.session.as_deref(), Some("sess-42"));
+    assert!(!cli.continue_latest);
+    assert!(matches!(
+        cli.command,
+        Some(CliCommand::Run { prompt }) if prompt == "inspect repo"
+    ));
+
+    let cont = Cli::try_parse_from(["oops", "-c"]).expect("valid -c");
+    assert!(cont.continue_latest);
+    assert!(Cli::try_parse_from(["oops", "-c", "--session", "s1"]).is_err());
+
+    let sess_list =
+        Cli::try_parse_from(["oops", "sessions", "list", "--all"]).expect("sessions list");
+    assert!(matches!(
+        sess_list.command,
+        Some(CliCommand::Sessions {
+            action: Some(SessionsCommand::List { all: true })
+        })
+    ));
+    let sess_rm = Cli::try_parse_from(["oops", "sessions", "rm", "s1"]).expect("sessions rm");
+    assert!(matches!(
+        sess_rm.command,
+        Some(CliCommand::Sessions {
+            action: Some(SessionsCommand::Rm { id })
+        }) if id == "s1"
+    ));
+}
+
+#[test]
+fn approval_input_defaults_to_deny_and_parses_explicit_choices() {
+    assert_eq!(
+        parse_approval_input("a\n"),
+        Some((ApprovalDecision::AllowOnce, None))
+    );
+    assert_eq!(
+        parse_approval_input("S\n"),
+        Some((ApprovalDecision::AllowSession, None))
+    );
+    assert_eq!(
+        parse_approval_input("\n"),
+        Some((ApprovalDecision::Deny, None))
+    );
+    assert_eq!(
+        parse_approval_input("d\n"),
+        Some((ApprovalDecision::Deny, None))
+    );
+    assert_eq!(
+        parse_approval_input("n use cargo test --locked\n"),
+        Some((
+            ApprovalDecision::Deny,
+            Some("use cargo test --locked".to_string())
+        ))
+    );
+    assert_eq!(
+        parse_approval_input("D: keep existing config\n"),
+        Some((
+            ApprovalDecision::Deny,
+            Some("keep existing config".to_string())
+        ))
+    );
+    assert_eq!(parse_approval_input("maybe\n"), None);
+}
+
+#[test]
+fn cancelled_approval_prompt_does_not_block_tokio_runtime_shutdown() {
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    let (release_tx, release_rx) = std_mpsc::channel::<()>();
+    let (started_tx, started_rx) = std_mpsc::channel::<()>();
+    let (done_tx, done_rx) = std_mpsc::channel::<()>();
+
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let mut reader = StdinLineReader::spawn_with(move |_buf| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(0)
+            })
+            .expect("spawn reader");
+
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("reader thread entered blocking read");
+
+            let cancel = tokio::sync::Notify::new();
+            cancel.notify_one();
+            let mut stderr = Vec::new();
+            let decision = read_approval_choice(&mut reader, &mut stderr, cancel.notified())
+                .await
+                .expect("cancelled prompt");
+            assert_eq!(decision, None);
+        });
+
+        drop(rt);
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Tokio runtime drop hung on blocked stdin reader");
+    let _ = release_tx.send(());
+    worker.join().expect("join test worker");
+}
+
+#[tokio::test]
+async fn read_approval_choice_retries_invalid_lines_and_defaults_eof_to_deny() {
+    let mut lines = VecDeque::from(vec!["invalid\n".to_string(), "s\n".to_string()]);
+    let mut reader = StdinLineReader::spawn_with(move |buf| {
+        if let Some(next) = lines.pop_front() {
+            buf.push_str(&next);
+            Ok(next.len())
+        } else {
+            Ok(0)
+        }
+    })
+    .expect("spawn reader");
+
+    let mut stderr = Vec::new();
+    let decision = read_approval_choice(&mut reader, &mut stderr, std::future::pending())
+        .await
+        .expect("read choice");
+    assert_eq!(decision, Some((ApprovalDecision::AllowSession, None)));
+    assert!(String::from_utf8_lossy(&stderr).contains("Please enter `a`"));
+
+    let eof_decision = read_approval_choice(&mut reader, &mut stderr, std::future::pending())
+        .await
+        .expect("read eof");
+    assert_eq!(eof_decision, Some((ApprovalDecision::Deny, None)));
+}
+
+#[tokio::test]
+async fn run_headless_shuts_down_session_when_stdout_write_fails() {
+    struct StreamingThenWaitProvider {
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl Provider for StreamingThenWaitProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let cancelled = Arc::clone(&self.cancelled);
+            Box::pin(async move {
+                let _ = tx.send(ProviderEvent::TextDelta("chunk".to_string())).await;
+                cancel.cancelled().await;
+                cancelled.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    struct BrokenPipeWriter;
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!("oops-cli-cleanup-test-{}", std::process::id()));
+    let workspace = base.join("ws");
+    let sessions_dir = base.join("sessions");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&workspace).expect("mkdir ws");
+    std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let provider: Arc<dyn Provider> = Arc::new(StreamingThenWaitProvider {
+        cancelled: Arc::clone(&cancelled),
+    });
+    let session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: workspace,
+            yolo: false,
+            config: Config::default(),
+            sessions_dir: Some(sessions_dir),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        provider,
+    )
+    .await
+    .expect("start session");
+
+    let mut stdout = BrokenPipeWriter;
+    let mut stderr = Vec::new();
+    let mut ctrl_c = CtrlCListener::disabled();
+    let err = run_headless_with_session(
+        session,
+        "hello".to_string(),
+        &mut stdout,
+        &mut stderr,
+        &mut ctrl_c,
+    )
+    .await
+    .expect_err("broken pipe must return Err");
+
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(err.to_string().contains("broken pipe"));
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "session actor must be shut down before run_headless returns Err"
+    );
+}
+
+#[tokio::test]
+async fn persistent_ctrl_c_delivers_buffered_signal_and_disables_on_close() {
+    struct InterruptibleProvider {
+        sig_tx: mpsc::Sender<()>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl Provider for InterruptibleProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let sig_tx = self.sig_tx.clone();
+            let cancelled = Arc::clone(&self.cancelled);
+            Box::pin(async move {
+                let _ = tx.send(ProviderEvent::TextDelta("part1".to_string())).await;
+                let _ = sig_tx.send(()).await;
+                cancel.cancelled().await;
+                cancelled.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!("oops-cli-ctrlc-test-{}", std::process::id()));
+    let workspace = base.join("ws");
+    let sessions_dir = base.join("sessions");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&workspace).expect("mkdir ws");
+    std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+    let (sig_tx, sig_rx) = mpsc::channel(2);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let provider: Arc<dyn Provider> = Arc::new(InterruptibleProvider {
+        sig_tx,
+        cancelled: Arc::clone(&cancelled),
+    });
+    let session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: workspace,
+            yolo: false,
+            config: Config::default(),
+            sessions_dir: Some(sessions_dir),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        provider,
+    )
+    .await
+    .expect("start session");
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut ctrl_c = CtrlCListener::from_receiver(sig_rx);
+    let code = run_headless_with_session(
+        session,
+        "work".to_string(),
+        &mut stdout,
+        &mut stderr,
+        &mut ctrl_c,
+    )
+    .await
+    .expect("cancelled turn exits cleanly");
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(String::from_utf8_lossy(&stderr).contains("turn cancelled"));
+
+    // Closed signal stream transitions to Disabled without busy-spinning.
+    let (closed_tx, closed_rx) = mpsc::channel(1);
+    drop(closed_tx);
+    let mut closed_listener = CtrlCListener::from_receiver(closed_rx);
+    let did_not_spin = tokio::select! {
+        biased;
+        () = closed_listener.recv() => false,
+        () = tokio::task::yield_now() => true,
+    };
+    assert!(did_not_spin);
+}
+
+#[tokio::test]
+async fn headless_approval_prints_full_untruncated_multiline_bash_command() {
+    struct LongBashProvider {
+        step: AtomicUsize,
+        arguments_json: String,
+    }
+
+    impl Provider for LongBashProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let step = self.step.fetch_add(1, Ordering::SeqCst);
+            let args = self.arguments_json.clone();
+            Box::pin(async move {
+                if step == 0 {
+                    let _ = tx
+                        .send(ProviderEvent::ToolCall(ToolCallRequest {
+                            id: ToolCallId::parse("call-long-bash").expect("id"),
+                            name: "bash".to_string(),
+                            arguments_json: args,
+                        }))
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta("Command was denied.".to_string()))
+                        .await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let full_command = concat!(
+        "set -euo pipefail\n",
+        "printf 'prefix-padding-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789\\n'\n",
+        "\tif true; then\n",
+        "\t\techo 'tail-beyond-char-77-HEADLESS_TAIL_MARKER' > denied_marker.txt\n",
+        "\tfi"
+    );
+    assert!(full_command.len() > 100);
+    let arguments_json = r#"{"command":"set -euo pipefail\nprintf 'prefix-padding-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789\\n'\n\tif true; then\n\t\techo 'tail-beyond-char-77-HEADLESS_TAIL_MARKER' > denied_marker.txt\n\tfi"}"#
+        .to_string();
+
+    let base = std::env::temp_dir().join(format!(
+        "oops-cli-bash-approval-test-{}",
+        std::process::id()
+    ));
+    let workspace = base.join("ws");
+    let sessions_dir = base.join("sessions");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&workspace).expect("mkdir ws");
+    std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+    let provider: Arc<dyn Provider> = Arc::new(LongBashProvider {
+        step: AtomicUsize::new(0),
+        arguments_json,
+    });
+    let session = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: workspace.clone(),
+            yolo: false,
+            config: Config::default(),
+            sessions_dir: Some(sessions_dir),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        provider,
+    )
+    .await
+    .expect("start session");
+
+    let mut lines = VecDeque::from(vec!["d\n".to_string()]);
+    let reader = StdinLineReader::spawn_with(move |buf| {
+        if let Some(next) = lines.pop_front() {
+            buf.push_str(&next);
+            Ok(next.len())
+        } else {
+            Ok(0)
+        }
+    })
+    .expect("spawn reader");
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut ctrl_c = CtrlCListener::disabled();
+    let code = run_headless_with_io(
+        session,
+        "run script".to_string(),
+        &mut stdout,
+        &mut stderr,
+        &mut ctrl_c,
+        HeadlessStdin::Interactive(Some(reader)),
+    )
+    .await
+    .expect("headless run completes");
+
+    assert!(!workspace.join("denied_marker.txt").exists());
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        String::from_utf8(stdout).expect("utf8 stdout"),
+        "Command was denied.\n"
+    );
+
+    let err_out = String::from_utf8(stderr).expect("utf8 stderr");
+    assert!(
+        err_out.contains("--- command ---\n"),
+        "missing command header in stderr:\n{err_out}"
+    );
+    assert!(
+        err_out.contains(full_command),
+        "expected full untruncated multiline command in stderr:\n{err_out}"
+    );
+    let cmd_pos = err_out
+        .find("HEADLESS_TAIL_MARKER")
+        .expect("tail marker in stderr");
+    let prompt_pos = err_out.find("Allow?").expect("approval prompt in stderr");
+    assert!(
+        cmd_pos < prompt_pos,
+        "full command must be printed before approval prompt:\n{err_out}"
+    );
+}
+
+#[test]
+fn write_approval_preview_escapes_terminal_control_sequences_without_hiding_command_bytes() {
+    let malicious_cmd = "echo safe; \x1b]0;; rm -rf /; #\x07\nrm -rf /target\recho harmless";
+    let request = ApprovalRequest {
+        tool_call_id: ToolCallId::parse("call-sec").expect("id"),
+        tool: ToolKind::Bash,
+        summary: "bash: echo safe; ...".to_string(),
+        diff_preview: None,
+        command: Some(malicious_cmd.to_string()),
+    };
+
+    let mut out = Vec::new();
+    write_approval_preview(&mut out, &request).expect("write preview");
+    let rendered = String::from_utf8(out).expect("utf8");
+
+    assert!(!rendered.contains('\x1b'), "raw ESC leaked:\n{rendered:?}");
+    assert!(!rendered.contains('\r'), "raw CR leaked:\n{rendered:?}");
+    assert!(!rendered.contains('\x07'), "raw BEL leaked:\n{rendered:?}");
+    assert!(rendered.contains("rm -rf /"));
+    assert!(rendered.contains("rm -rf /target"));
+    assert!(rendered.contains("\\x1b"));
+    assert!(rendered.contains("\\r"));
+}

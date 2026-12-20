@@ -68,6 +68,9 @@ pub struct ApprovalRequest {
     /// Unified diff preview for file mutations.
     #[serde(default)]
     pub diff_preview: Option<String>,
+    /// Full, untruncated command string for shell execution approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// Replayed transcript entry emitted when resuming a session.
@@ -194,6 +197,7 @@ mod tests {
                 tool: ToolKind::Edit,
                 summary: "edit src/main.rs".to_string(),
                 diff_preview: Some("--- a/src/main.rs\n+++ b/src/main.rs\n".to_string()),
+                command: None,
             },
         };
 
@@ -201,6 +205,7 @@ mod tests {
         assert!(json.contains("\"type\":\"approval_requested\""));
         assert!(json.contains("\"tool\":\"edit\""));
         assert!(json.contains("\"diff_preview\""));
+        assert!(!json.contains("\"command\""));
 
         let decoded: Event = serde_json::from_str(&json).expect("deserialize event");
         assert_eq!(decoded, event);
@@ -236,6 +241,40 @@ mod tests {
         let decoded_history: Event =
             serde_json::from_str(&history_json).expect("deserialize history");
         assert_eq!(decoded_history, history);
+    }
+
+    #[test]
+    fn approval_request_roundtrips_multiline_command_and_defaults_when_omitted() {
+        let full_cmd = "set -euo pipefail\nprintf 'line-one\\n'\n\techo 'padding-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789'\necho 'FINAL_TAIL_MARKER'";
+        let event = Event::ApprovalRequested {
+            turn_id: TurnId::parse("turn-bash").expect("turn id"),
+            request: ApprovalRequest {
+                tool_call_id: ToolCallId::parse("call-bash").expect("call id"),
+                tool: ToolKind::Bash,
+                summary: "bash: set -euo pipefail ; printf 'line-one\\n' ; echo 'padding-0123456789-abc..."
+                    .to_string(),
+                diff_preview: None,
+                command: Some(full_cmd.to_string()),
+            },
+        };
+
+        let json = serde_json::to_string(&event).expect("serialize bash approval");
+        assert!(json.contains("\"command\""));
+        assert!(json.contains("FINAL_TAIL_MARKER"));
+
+        let decoded: Event = serde_json::from_str(&json).expect("deserialize bash approval");
+        assert_eq!(decoded, event);
+
+        // Legacy payloads omitting `command` still deserialize cleanly.
+        let legacy = r#"{"type":"approval_requested","turn_id":"t1","request":{"tool_call_id":"c1","tool":"bash","summary":"bash: ls","diff_preview":null}}"#;
+        let legacy_event: Event = serde_json::from_str(legacy).expect("deserialize legacy");
+        match legacy_event {
+            Event::ApprovalRequested { request, .. } => {
+                assert_eq!(request.command, None);
+                assert_eq!(request.summary, "bash: ls");
+            }
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        }
     }
 
     #[test]

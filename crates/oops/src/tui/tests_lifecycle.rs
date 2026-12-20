@@ -270,6 +270,7 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
             tool: ToolKind::Bash,
             summary: "bash: cargo test".to_string(),
             diff_preview: None,
+            command: Some("cargo test".to_string()),
         },
     });
 
@@ -318,6 +319,7 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
             tool: ToolKind::Write,
             summary: "write out.txt".to_string(),
             diff_preview: None,
+            command: None,
         },
     });
     let allow_session = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
@@ -488,6 +490,7 @@ fn multiline_errors_split_onto_separate_rows_and_tabs_expand_in_output_and_diffs
             tool: ToolKind::Edit,
             summary: "edit Makefile".to_string(),
             diff_preview: Some("-\told_cmd\n+\t\tnew_cmd\n".to_string()),
+            command: None,
         },
     });
     let modal_rendered = render_to_string(&mut app, 80, 20);
@@ -620,6 +623,7 @@ fn approval_feedback_mode_horizontally_scrolls_long_ascii_and_cjk_input() {
             tool: ToolKind::Bash,
             summary: "bash: rm -rf build".to_string(),
             diff_preview: None,
+            command: Some("rm -rf build".to_string()),
         },
     });
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
@@ -675,4 +679,114 @@ fn footer_shows_sessions_modal_hints_when_sessions_modal_is_open() {
     );
     assert!(!footer_line.contains("Insert @path"));
     assert!(!footer_line.contains("Enter send"));
+}
+
+#[test]
+fn bash_approval_modal_renders_full_multiline_command_wraps_scrolls_and_sanitizes_control_bytes() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-bash-modal"),
+        false,
+    );
+    let turn_id = TurnId::parse("turn-bash-preview").expect("turn id");
+    let full_cmd = concat!(
+        "set -euo pipefail\n",
+        "printf 'prefix-padding-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789\\n'\n",
+        "\tif true; then\n",
+        "\t\techo 'tail-beyond-char-77-TUI_TAIL_MARKER'\n",
+        "\tfi"
+    );
+    assert!(full_cmd.len() > 100);
+
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id: turn_id.clone(),
+        request: ApprovalRequest {
+            tool_call_id: ToolCallId::parse("call-bash-full").expect("call id"),
+            tool: ToolKind::Bash,
+            summary: "bash: set -euo pipefail ; printf 'prefix-padding-0123456789-abcdefghijklm..."
+                .to_string(),
+            diff_preview: None,
+            command: Some(full_cmd.to_string()),
+        },
+    });
+
+    // Standard 80x24 terminal wraps the full >100-char multiline command with zero clipping.
+    let rendered = render_to_string(&mut app, 80, 24);
+    assert!(
+        rendered.contains("set -euo pipefail"),
+        "first line missing:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("      if true; then"),
+        "tab indentation must expand in command body:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("TUI_TAIL_MARKER"),
+        "command tail beyond char 77 was clipped:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("Approve execution of this action"),
+        "static boilerplate must not replace command body:\n{rendered}"
+    );
+
+    // Long multiline command exceeding modal viewport shows scroll indicator and scrolls to tail.
+    let mut tall_cmd = String::from("echo LINE_01_START\n");
+    for i in 2..=24 {
+        tall_cmd.push_str(&format!("echo step-{i:02}\n"));
+    }
+    tall_cmd.push_str("echo LINE_25_SCROLL_TAIL_MARKER");
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id: turn_id.clone(),
+        request: ApprovalRequest {
+            tool_call_id: ToolCallId::parse("call-bash-scroll").expect("call id"),
+            tool: ToolKind::Bash,
+            summary: "bash: echo LINE_01_START ; echo step-02 ; ...".to_string(),
+            diff_preview: None,
+            command: Some(tall_cmd),
+        },
+    });
+
+    let top = render_to_string(&mut app, 64, 14);
+    assert!(top.contains("LINE_01_START"), "top missing:\n{top}");
+    assert!(top.contains("↑/↓"), "scroll range hint missing:\n{top}");
+    assert!(!top.contains("LINE_25_SCROLL_TAIL_MARKER"));
+    assert!(app.approval_modal.as_ref().expect("modal").max_scroll > 0);
+
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    let bottom = render_to_string(&mut app, 64, 14);
+    assert!(
+        bottom.contains("LINE_25_SCROLL_TAIL_MARKER"),
+        "tail missing after scrolling to End:\n{bottom}"
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    let back_top = render_to_string(&mut app, 64, 14);
+    assert!(back_top.contains("LINE_01_START"));
+
+    // ANSI/OSC smuggling and bare CR overwrite attempts cannot execute or hide command text.
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id,
+        request: ApprovalRequest {
+            tool_call_id: ToolCallId::parse("call-bash-sec").expect("call id"),
+            tool: ToolKind::Bash,
+            summary: "bash: echo safe; ...".to_string(),
+            diff_preview: None,
+            command: Some(
+                "echo safe; \x1b]0;; rm -rf /; #\x07\nrm -rf /target\recho harmless".to_string(),
+            ),
+        },
+    });
+    let sec = render_to_string(&mut app, 80, 20);
+    assert!(
+        !sec.contains('\x1b'),
+        "raw ESC leaked into buffer:\n{sec:?}"
+    );
+    assert!(!sec.contains('\r'), "raw CR leaked into buffer:\n{sec:?}");
+    assert!(
+        !sec.contains('\x07'),
+        "raw BEL leaked into buffer:\n{sec:?}"
+    );
+    assert!(sec.contains("rm -rf /"), "OSC payload hidden:\n{sec}");
+    assert!(sec.contains("rm -rf /target"), "CR payload hidden:\n{sec}");
 }

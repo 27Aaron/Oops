@@ -24,14 +24,14 @@ pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut A
 
     frame.render_widget(Clear, popup_area);
 
-    let block = Block::default()
-        .title(" Approval Required ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(popup_area);
-    frame.render_widget(block, popup_area);
-
+    let border_style = Style::default().fg(Color::Yellow);
+    let inner = Block::default().borders(Borders::ALL).inner(popup_area);
     if inner.width == 0 || inner.height < 2 {
+        let block = Block::default()
+            .title(" Approval Required ")
+            .borders(Borders::ALL)
+            .border_style(border_style);
+        frame.render_widget(block, popup_area);
         return;
     }
 
@@ -44,6 +44,11 @@ pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut A
         ])
         .split(inner);
 
+    let summary_text = if modal.request.command.is_some() {
+        crate::sanitize_command_line(&modal.request.summary, true)
+    } else {
+        strip_ansi_escapes(&modal.request.summary)
+    };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             format!("[{:?}] ", modal.request.tool).to_ascii_lowercase(),
@@ -52,34 +57,49 @@ pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut A
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            strip_ansi_escapes(&modal.request.summary),
+            summary_text,
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
-    frame.render_widget(header, sections[0]);
 
-    let body_lines: Vec<Line<'_>> = match &modal.request.diff_preview {
-        Some(diff) => diff.lines().map(style_diff_line).collect(),
-        None => vec![Line::from(Span::styled(
+    let body_lines: Vec<Line<'_>> = if let Some(diff) = &modal.request.diff_preview {
+        diff.lines().map(style_diff_line).collect()
+    } else if let Some(command) = &modal.request.command {
+        style_command_preview(command)
+    } else {
+        vec![Line::from(Span::styled(
             "Approve execution of this action in the current workspace?",
             Style::default().fg(Color::DarkGray),
-        ))],
+        ))]
     };
     let wrapped_body = wrap_styled_lines(body_lines, sections[1].width as usize);
-    let max_scroll = wrapped_body
-        .len()
-        .saturating_sub(sections[1].height as usize);
-    modal.max_scroll = u16::try_from(max_scroll).unwrap_or(u16::MAX);
+    let total_rows = wrapped_body.len();
+    let visible_rows = sections[1].height as usize;
+    modal.max_scroll = total_rows.saturating_sub(visible_rows);
     if modal.scroll > modal.max_scroll {
         modal.scroll = modal.max_scroll;
     }
 
+    let title = if modal.max_scroll > 0 && visible_rows > 0 {
+        let start = modal.scroll.saturating_add(1).min(total_rows);
+        let end = modal.scroll.saturating_add(visible_rows).min(total_rows);
+        format!(" Approval Required ({start}-{end}/{total_rows} ↑/↓) ")
+    } else {
+        " Approval Required ".to_string()
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    frame.render_widget(block, popup_area);
+    frame.render_widget(header, sections[0]);
+
     let visible_body: Vec<Line<'_>> = wrapped_body
         .into_iter()
-        .skip(modal.scroll as usize)
-        .take(sections[1].height as usize)
+        .skip(modal.scroll)
+        .take(visible_rows)
         .collect();
     frame.render_widget(Paragraph::new(visible_body), sections[1]);
 
@@ -272,6 +292,20 @@ pub(super) fn render_mention_popup(frame: &mut Frame, composer_area: Rect, popup
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn style_command_preview(command: &str) -> Vec<Line<'_>> {
+    let trimmed = command.strip_suffix('\n').unwrap_or(command);
+    trimmed
+        .split('\n')
+        .map(|line| {
+            let clean = crate::sanitize_command_line(line, true);
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(clean, Style::default().fg(Color::White)),
+            ])
+        })
+        .collect()
 }
 
 fn tail_to_display_width(text: &str, max_width: usize) -> &str {
