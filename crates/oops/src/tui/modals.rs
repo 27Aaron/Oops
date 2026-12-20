@@ -3,6 +3,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::app::{ApprovalModal, SessionsModal};
 use crate::tui::composer::MentionPopup;
@@ -83,23 +84,36 @@ pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut A
     frame.render_widget(Paragraph::new(visible_body), sections[1]);
 
     let actions = if modal.feedback_mode {
-        Paragraph::new(Line::from(vec![
+        let prefix = "Deny reason: ";
+        let cursor = "_ ";
+        let hint = "(Enter send / Esc back)";
+        let total_w = sections[2].width as usize;
+        let show_hint = total_w >= prefix.len() + cursor.len() + hint.len() + 4;
+        let reserved = prefix.len() + cursor.len() + if show_hint { hint.len() } else { 0 };
+        let avail = total_w.saturating_sub(reserved);
+        let clean = strip_ansi_escapes(&modal.feedback_input);
+        let visible_input = if UnicodeWidthStr::width(clean.as_ref()) <= avail {
+            clean.into_owned()
+        } else if avail > 1 {
+            format!("…{}", tail_to_display_width(clean.as_ref(), avail - 1))
+        } else {
+            tail_to_display_width(clean.as_ref(), avail).to_string()
+        };
+
+        let mut spans = vec![
             Span::styled(
-                "Deny reason: ",
+                prefix,
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                strip_ansi_escapes(&modal.feedback_input),
-                Style::default().fg(Color::White),
-            ),
-            Span::styled("_ ", Style::default().fg(Color::Cyan)),
-            Span::styled(
-                "(Enter send / Esc back)",
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]))
+            Span::styled(visible_input, Style::default().fg(Color::White)),
+            Span::styled(cursor, Style::default().fg(Color::Cyan)),
+        ];
+        if show_hint {
+            spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+        }
+        Paragraph::new(Line::from(spans))
     } else {
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -258,4 +272,21 @@ pub(super) fn render_mention_popup(frame: &mut Frame, composer_area: Rect, popup
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn tail_to_display_width(text: &str, max_width: usize) -> &str {
+    if max_width == 0 || text.is_empty() {
+        return "";
+    }
+    let mut used = 0usize;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_w > max_width {
+            break;
+        }
+        used += ch_w;
+        start = idx;
+    }
+    &text[start..]
 }
