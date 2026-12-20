@@ -66,6 +66,34 @@ fn cfg(workspace: &TempDir, sessions: &TempDir, yolo: bool, config: Config) -> S
     }
 }
 
+#[cfg(unix)]
+fn read_required_pid(path: &std::path::Path) -> rustix::process::Pid {
+    let raw = std::fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("expected pid file `{}` to exist: {err}", path.display()));
+    let pid: i32 = raw
+        .trim()
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid pid `{raw}` in `{}`: {err}", path.display()));
+    rustix::process::Pid::from_raw(pid)
+        .unwrap_or_else(|| panic!("pid in `{}` must be non-zero", path.display()))
+}
+
+#[cfg(unix)]
+async fn assert_process_terminated(pid: rustix::process::Pid, label: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if rustix::process::test_kill_process(pid).is_err() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{label} (pid {}) should have been terminated",
+            pid.as_raw_nonzero()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn bash_runs_in_workspace_root_handles_exit_codes_and_respects_approvals() {
     let ws = TempDir::new().expect("ws");
@@ -183,7 +211,7 @@ async fn bash_enforces_output_truncation_and_timeout_with_process_tree_cleanup()
             ),
             bash_call(
                 "b-timeout",
-                r#"{"command":"sleep 30 & echo $! > child.pid; wait","timeout_ms":150}"#,
+                r#"{"command":"sleep 30 & pid=$!; printf '%s\\n' \"$pid\" > child.pid.tmp && mv child.pid.tmp child.pid; wait","timeout_ms":300}"#,
             ),
         ],
         vec![ProviderEvent::TextDelta("done".to_string())],
@@ -221,17 +249,12 @@ async fn bash_enforces_output_truncation_and_timeout_with_process_tree_cleanup()
     assert!(results[0].2.len() < 512);
 
     assert!(!results[1].1);
-    assert!(results[1].2.contains("timed out after 150ms"));
+    assert!(results[1].2.contains("timed out after 300ms"));
 
     #[cfg(unix)]
-    if let Ok(pid_str) = std::fs::read_to_string(ws.path().join("child.pid"))
-        && let Ok(pid) = pid_str.trim().parse::<i32>()
-        && let Some(raw_pid) = rustix::process::Pid::from_raw(pid)
     {
-        assert!(
-            rustix::process::test_kill_process(raw_pid).is_err(),
-            "grandchild process {pid} should have been terminated on timeout"
-        );
+        let child_pid = read_required_pid(&ws.path().join("child.pid"));
+        assert_process_terminated(child_pid, "grandchild process on timeout").await;
     }
 
     handle.shutdown().await.expect("shutdown");
@@ -244,7 +267,7 @@ async fn cancel_turn_terminates_running_bash_command_and_journals_failure() {
 
     let provider = StepSequenceProvider::new(vec![vec![bash_call(
         "b-cancel",
-        r#"{"command":"sleep 30 & echo $! > cancel.pid; wait"}"#,
+        r#"{"command":"sleep 30 & pid=$!; printf '%s\\n' \"$pid\" > cancel.pid.tmp && mv cancel.pid.tmp cancel.pid; echo CANCEL_READY; wait"}"#,
     )]]);
 
     let mut handle = AgentRuntime::start_session_with_provider(
@@ -263,17 +286,39 @@ async fn cancel_turn_terminates_running_bash_command_and_journals_failure() {
         .expect("send");
 
     let mut turn_id = None;
-    while let Some(ev) = handle.next_event().await {
-        match ev {
-            Event::TurnStarted { turn_id: tid } => turn_id = Some(tid),
-            Event::ToolCallStarted {
-                tool: ToolKind::Bash,
-                ..
-            } => break,
-            other => panic!("unexpected event before bash start: {other:?}"),
+    let mut live_buf = String::new();
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(ev) = handle.next_event().await {
+            match ev {
+                Event::TurnStarted { turn_id: tid } => turn_id = Some(tid),
+                Event::ToolCallStarted {
+                    tool: ToolKind::Bash,
+                    ..
+                } => {}
+                Event::ToolOutputDelta { delta, .. } => {
+                    live_buf.push_str(&delta);
+                    if live_buf.contains("CANCEL_READY") {
+                        return true;
+                    }
+                }
+                other => panic!("unexpected event before bash ready: {other:?}"),
+            }
         }
-    }
+        false
+    })
+    .await;
+    assert_eq!(ready, Ok(true), "bash did not signal readiness");
     let turn_id = turn_id.expect("turn id");
+
+    #[cfg(unix)]
+    let cancel_pid = {
+        let pid = read_required_pid(&ws.path().join("cancel.pid"));
+        assert!(
+            rustix::process::test_kill_process(pid).is_ok(),
+            "grandchild must be alive before cancel"
+        );
+        pid
+    };
 
     handle.send(Command::CancelTurn).await.expect("cancel turn");
 
@@ -281,6 +326,7 @@ async fn cancel_turn_terminates_running_bash_command_and_journals_failure() {
     let mut saw_turn_failed = false;
     while let Some(ev) = handle.next_event().await {
         match ev {
+            Event::ToolOutputDelta { .. } => {}
             Event::ToolCallCompleted { ok, output, .. } => {
                 assert!(!ok);
                 assert!(output.contains("cancelled"));
@@ -299,6 +345,9 @@ async fn cancel_turn_terminates_running_bash_command_and_journals_failure() {
         }
     }
     assert!(saw_tool_cancelled && saw_turn_failed);
+
+    #[cfg(unix)]
+    assert_process_terminated(cancel_pid, "grandchild process on cancel").await;
 
     let raw = std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
     let entries: Vec<JournalEntry> = raw
@@ -321,7 +370,7 @@ async fn bash_does_not_hang_when_background_child_keeps_stdio_open() {
     let provider = StepSequenceProvider::new(vec![
         vec![bash_call(
             "b-bg-timeout",
-            r#"{"command":"echo before-bg; sleep 30 & echo $! > bg.pid","timeout_ms":150}"#,
+            r#"{"command":"echo before-bg; sleep 30 & pid=$!; printf '%s\\n' \"$pid\" > bg.pid.tmp && mv bg.pid.tmp bg.pid","timeout_ms":300}"#,
         )],
         vec![ProviderEvent::TextDelta("recovered".to_string())],
     ]);
@@ -359,18 +408,13 @@ async fn bash_does_not_hang_when_background_child_keeps_stdio_open() {
 
     let (ok, output) = outcome.expect("tool outcome");
     assert!(!ok);
-    assert!(output.contains("timed out after 150ms"));
+    assert!(output.contains("timed out after 300ms"));
     assert!(output.contains("before-bg"));
 
     #[cfg(unix)]
-    if let Ok(pid_str) = std::fs::read_to_string(ws.path().join("bg.pid"))
-        && let Ok(pid) = pid_str.trim().parse::<i32>()
-        && let Some(raw_pid) = rustix::process::Pid::from_raw(pid)
     {
-        assert!(
-            rustix::process::test_kill_process(raw_pid).is_err(),
-            "background child {pid} should have been terminated"
-        );
+        let bg_pid = read_required_pid(&ws.path().join("bg.pid"));
+        assert_process_terminated(bg_pid, "background child on timeout").await;
     }
 
     handle.shutdown().await.expect("shutdown");
@@ -383,7 +427,7 @@ async fn cancel_turn_unblocks_when_background_child_keeps_stdio_open() {
 
     let provider = StepSequenceProvider::new(vec![vec![bash_call(
         "b-bg-cancel",
-        r#"{"command":"sleep 30 & echo $! > bg-cancel.pid"}"#,
+        r#"{"command":"printf '%s\\n' \"$$\" > shell.pid.tmp && mv shell.pid.tmp shell.pid; sleep 30 & pid=$!; printf '%s\\n' \"$pid\" > bg-cancel.pid.tmp && mv bg-cancel.pid.tmp bg-cancel.pid; echo BG_CANCEL_READY"}"#,
     )]]);
 
     let mut handle = AgentRuntime::start_session_with_provider(
@@ -400,30 +444,60 @@ async fn cancel_turn_unblocks_when_background_child_keeps_stdio_open() {
         .await
         .expect("send");
 
-    while let Some(ev) = handle.next_event().await {
-        if matches!(
-            ev,
-            Event::ToolCallStarted {
-                tool: ToolKind::Bash,
-                ..
+    let mut live_buf = String::new();
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(ev) = handle.next_event().await {
+            if let Event::ToolOutputDelta { delta, .. } = ev {
+                live_buf.push_str(&delta);
+                if live_buf.contains("BG_CANCEL_READY") {
+                    return true;
+                }
             }
-        ) {
-            break;
         }
-    }
+        false
+    })
+    .await;
+    assert_eq!(ready, Ok(true), "background command did not signal ready");
+
+    #[cfg(unix)]
+    let bg_pid = {
+        let shell_pid = read_required_pid(&ws.path().join("shell.pid"));
+        // Waiting until the shell pid disappears proves child.wait() reaped bash and execute() is in drain_pipes.
+        assert_process_terminated(shell_pid, "exited bash shell").await;
+        let bg_pid = read_required_pid(&ws.path().join("bg-cancel.pid"));
+        assert!(
+            rustix::process::test_kill_process(bg_pid).is_ok(),
+            "background child holding stdio must still be alive before cancel"
+        );
+        bg_pid
+    };
 
     handle.send(Command::CancelTurn).await.expect("cancel");
 
+    let mut saw_tool_cancelled = false;
     let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(ev) = handle.next_event().await {
-            if matches!(ev, Event::TurnFailed { .. }) {
-                return true;
+            match ev {
+                Event::ToolCallCompleted { ok, output, .. } => {
+                    assert!(!ok);
+                    assert!(output.contains("cancelled"));
+                    saw_tool_cancelled = true;
+                }
+                Event::TurnFailed { reason, .. } => {
+                    assert_eq!(reason, "turn cancelled");
+                    return true;
+                }
+                _ => {}
             }
         }
         false
     })
     .await;
     assert_eq!(cancelled, Ok(true));
+    assert!(saw_tool_cancelled);
+
+    #[cfg(unix)]
+    assert_process_terminated(bg_pid, "background child on pipe-drain cancel").await;
 
     handle.shutdown().await.expect("shutdown");
 }
