@@ -11,12 +11,15 @@ use oops_proto::{
     ApprovalDecision, ApprovalRequest, Command, Config, Event, ProviderKind, SessionId, ToolCallId,
     ToolKind, TurnId,
 };
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::tui::app::{AppEffect, AppState, TranscriptItem};
 use crate::tui::{
-    clear_session, replace_session_with, run_with_cleanup, switch_session, write_terminal_restore,
+    clear_session, replace_session_with, run_with_cleanup, switch_session, ui,
+    write_terminal_restore,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -415,5 +418,81 @@ fn panic_terminal_restore_emits_disable_paste_leave_alt_screen_and_show_cursor()
     assert!(
         seq.contains("\x1b[?25h"),
         "expected cursor::Show in {seq:?}"
+    );
+}
+
+fn render_to_string(app: &mut AppState, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    term.draw(|frame| ui::render(frame, app)).expect("draw");
+    let buf = term.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn multiline_errors_split_onto_separate_rows_and_tabs_expand_in_output_and_diffs() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-render"),
+        false,
+    );
+    let turn_id = TurnId::parse("turn-render").expect("turn id");
+    let call_id = ToolCallId::parse("call-tab").expect("call id");
+
+    app.push_error("first error line\nsecond error line".to_string());
+    app.apply_agent_event(Event::ToolCallStarted {
+        turn_id: turn_id.clone(),
+        tool_call_id: call_id.clone(),
+        tool: ToolKind::Read,
+        summary: "read Makefile".to_string(),
+    });
+    app.apply_agent_event(Event::ToolCallCompleted {
+        turn_id: turn_id.clone(),
+        tool_call_id: call_id,
+        tool: ToolKind::Read,
+        ok: false,
+        output: "build:\n\tcargo test".to_string(),
+    });
+
+    let rendered = render_to_string(&mut app, 80, 24);
+    assert!(rendered.contains("Error: first error line"));
+    assert!(
+        !rendered.contains("first error linesecond error line"),
+        "multiline error must not concatenate:\n{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|l| l.trim() == "second error line"),
+        "second error line must appear on its own row:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("      cargo test"),
+        "tab in tool output must expand to spaces:\n{rendered}"
+    );
+
+    // Tab indentation is also preserved in approval modal diff previews.
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id,
+        request: ApprovalRequest {
+            tool_call_id: ToolCallId::parse("call-diff").expect("call id"),
+            tool: ToolKind::Edit,
+            summary: "edit Makefile".to_string(),
+            diff_preview: Some("-\told_cmd\n+\t\tnew_cmd\n".to_string()),
+        },
+    });
+    let modal_rendered = render_to_string(&mut app, 80, 20);
+    assert!(
+        modal_rendered.contains("-    old_cmd"),
+        "single tab in diff must expand:\n{modal_rendered}"
+    );
+    assert!(
+        modal_rendered.contains("+        new_cmd"),
+        "double tab in diff must expand:\n{modal_rendered}"
     );
 }

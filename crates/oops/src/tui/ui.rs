@@ -405,13 +405,22 @@ fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> {
                 lines.push(Line::from(""));
             }
             TranscriptItem::Error(reason) => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "Error: ",
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(strip_ansi_escapes(reason), Style::default().fg(Color::Red)),
-                ]));
+                for (i, line) in reason.split('\n').enumerate() {
+                    if i == 0 {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                "Error: ",
+                                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(strip_ansi_escapes(line), Style::default().fg(Color::Red)),
+                        ]));
+                    } else {
+                        lines.push(Line::from(Span::styled(
+                            strip_ansi_escapes(line),
+                            Style::default().fg(Color::Red),
+                        )));
+                    }
+                }
                 lines.push(Line::from(""));
             }
         }
@@ -555,7 +564,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
 }
 
 pub(crate) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
-    if !input.contains('\x1b') {
+    if !input.contains('\x1b') && !input.contains('\t') {
         return Cow::Borrowed(input);
     }
 
@@ -603,8 +612,14 @@ pub(crate) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
             continue;
         }
 
+        if bytes[i] == b'\t' {
+            out.push_str("    ");
+            i += 1;
+            continue;
+        }
+
         let start = i;
-        while i < bytes.len() && bytes[i] != 0x1b {
+        while i < bytes.len() && bytes[i] != 0x1b && bytes[i] != b'\t' {
             i += 1;
         }
         if let Some(seg) = input.get(start..i) {
