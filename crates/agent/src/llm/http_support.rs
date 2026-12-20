@@ -15,6 +15,18 @@ use crate::llm::ProviderEvent;
 use crate::tools::{self, ToolDefinition};
 
 const MAX_ERROR_BODY_BYTES: usize = 4096;
+const BASE_RETRY_DELAY_MS: u64 = 500;
+const MAX_BACKOFF_SECS: u64 = 30;
+
+/// Transport bounds and retry policy passed to [`send_and_stream_sse`].
+#[derive(Clone, Copy)]
+pub(crate) struct SseRequestOptions<'a> {
+    pub(crate) timeout: Duration,
+    pub(crate) max_retries: u32,
+    pub(crate) max_response_bytes: usize,
+    pub(crate) api_key: Option<&'a SecretString>,
+    pub(crate) eof_message: &'static str,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseLineOutcome {
@@ -98,38 +110,18 @@ pub(crate) async fn send_event(
     }
 }
 
-pub(crate) async fn send_and_stream_sse<D: SseDecoder>(
-    req: reqwest::RequestBuilder,
-    timeout: Duration,
-    max_response_bytes: usize,
-    api_key: Option<&SecretString>,
+pub(crate) async fn send_and_stream_sse<F, D>(
+    build_request: F,
+    options: SseRequestOptions<'_>,
+    tx: &mpsc::Sender<ProviderEvent>,
     cancel: &CancellationToken,
-    eof_message: &'static str,
     mut decoder: D,
-) -> Result<(), AgentError> {
-    let response = tokio::select! {
-        () = cancel.cancelled() => {
-            return Err(AgentError::Provider {
-                message: "request cancelled".to_string(),
-            });
-        }
-        () = tokio::time::sleep(timeout) => {
-            return Err(AgentError::Provider {
-                message: format!("request timed out after {}ms", timeout.as_millis()),
-            });
-        }
-        res = req.send() => {
-            res.map_err(|err| AgentError::Provider {
-                message: redact_secret(format!("HTTP request failed: {err}"), api_key),
-            })?
-        }
-    };
-
-    let status = response.status();
-    if !status.is_success() {
-        let detail = read_sanitized_error_body(response, status, timeout, api_key, cancel).await?;
-        return Err(AgentError::Provider { message: detail });
-    }
+) -> Result<(), AgentError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+    D: SseDecoder,
+{
+    let response = send_with_pre_stream_retry(&build_request, options, tx, cancel).await?;
 
     let mut stream = response.bytes_stream();
     let mut line_buf: Vec<u8> = Vec::new();
@@ -142,9 +134,9 @@ pub(crate) async fn send_and_stream_sse<D: SseDecoder>(
                     message: "stream cancelled".to_string(),
                 });
             }
-            () = tokio::time::sleep(timeout) => {
+            () = tokio::time::sleep(options.timeout) => {
                 return Err(AgentError::Provider {
-                    message: format!("request timed out after {}ms", timeout.as_millis()),
+                    message: format!("request timed out after {}ms", options.timeout.as_millis()),
                 });
             }
             chunk = stream.next() => chunk,
@@ -160,19 +152,20 @@ pub(crate) async fn send_and_stream_sse<D: SseDecoder>(
                 }
             }
             return Err(AgentError::Provider {
-                message: eof_message.to_string(),
+                message: options.eof_message.to_string(),
             });
         };
 
         let chunk = chunk_res.map_err(|err| AgentError::Provider {
-            message: redact_secret(format!("stream read failed: {err}"), api_key),
+            message: redact_secret(format!("stream read failed: {err}"), options.api_key),
         })?;
 
         total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > max_response_bytes {
+        if total_bytes > options.max_response_bytes {
             return Err(AgentError::Provider {
                 message: format!(
-                    "response exceeded maximum size limit ({max_response_bytes} bytes)"
+                    "response exceeded maximum size limit ({} bytes)",
+                    options.max_response_bytes
                 ),
             });
         }
@@ -196,6 +189,128 @@ pub(crate) async fn send_and_stream_sse<D: SseDecoder>(
             line_buf.drain(..start);
         }
     }
+}
+
+async fn send_with_pre_stream_retry<F>(
+    build_request: &F,
+    options: SseRequestOptions<'_>,
+    tx: &mpsc::Sender<ProviderEvent>,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, AgentError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let mut attempt: u32 = 0;
+
+    loop {
+        let send_outcome = tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(AgentError::Provider {
+                    message: "request cancelled".to_string(),
+                });
+            }
+            () = tokio::time::sleep(options.timeout) => {
+                Err((
+                    true,
+                    None,
+                    format!("request timed out after {}ms", options.timeout.as_millis()),
+                ))
+            }
+            res = build_request().send() => {
+                match res {
+                    Ok(response) => Ok(response),
+                    Err(err) => {
+                        let retryable = is_retryable_transport(&err);
+                        let msg = redact_secret(format!("HTTP request failed: {err}"), options.api_key);
+                        Err((retryable, None, msg))
+                    }
+                }
+            }
+        };
+
+        let (retryable, retry_after, reason) = match send_outcome {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(response);
+                }
+                let retry_after = parse_retry_after(response.headers());
+                let detail = read_sanitized_error_body(
+                    response,
+                    status,
+                    options.timeout,
+                    options.api_key,
+                    cancel,
+                )
+                .await?;
+                (is_retryable_status(status), retry_after, detail)
+            }
+            Err(failure) => failure,
+        };
+
+        if !retryable || attempt >= options.max_retries {
+            return Err(AgentError::Provider { message: reason });
+        }
+
+        attempt += 1;
+        let delay = compute_retry_delay(attempt, retry_after, options.timeout);
+        let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        if !send_event(
+            tx,
+            cancel,
+            ProviderEvent::RetryScheduled {
+                attempt,
+                max_attempts: options.max_retries,
+                delay_ms,
+                reason,
+            },
+        )
+        .await?
+        {
+            return Err(AgentError::Provider {
+                message: "stream cancelled".to_string(),
+            });
+        }
+
+        tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(AgentError::Provider {
+                    message: "request cancelled".to_string(),
+                });
+            }
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+fn is_retryable_transport(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request()
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let secs = raw.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs))
+}
+
+fn compute_retry_delay(attempt: u32, retry_after: Option<Duration>, timeout: Duration) -> Duration {
+    if let Some(ra) = retry_after {
+        return ra.min(timeout);
+    }
+    let shift = attempt.saturating_sub(1).min(6);
+    let base_ms = BASE_RETRY_DELAY_MS.saturating_mul(1u64 << shift);
+    let max_jitter = (base_ms / 4).max(1);
+    let jitter_seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos()))
+        .unwrap_or(0);
+    let jitter_ms = jitter_seed % max_jitter;
+    let total = Duration::from_millis(base_ms.saturating_add(jitter_ms));
+    total.min(timeout.min(Duration::from_secs(MAX_BACKOFF_SECS)))
 }
 
 async fn read_sanitized_error_body(
@@ -339,110 +454,4 @@ pub(crate) mod test_server {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use oops_proto::SecretString;
-    use tokio::sync::Notify;
-    use tokio_util::sync::CancellationToken;
-
-    use super::*;
-
-    struct NoopDecoder;
-    impl SseDecoder for NoopDecoder {
-        async fn on_line(&mut self, _raw_line: &[u8]) -> Result<SseLineOutcome, AgentError> {
-            Ok(SseLineOutcome::Continue)
-        }
-
-        async fn finish(self) -> Result<(), AgentError> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn error_body_read_redacts_echoed_secret_and_honors_cancellation() {
-        // 1. Echoed API key in HTTP error body must be redacted.
-        let secret = SecretString::new("sk-echoed-secret-xyz").expect("secret");
-        let echoed = format!(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"error\":{{\"message\":\"rejected key {}\"}}}}",
-            secret.expose()
-        )
-        .into_bytes();
-        let (url, _, srv) =
-            test_server::spawn_single_response_server("/v1/test", vec![echoed], false, None).await;
-        let client = build_http_client(Duration::from_secs(5)).expect("client");
-        let err = send_and_stream_sse(
-            client.post(&url),
-            Duration::from_secs(5),
-            64 * 1024,
-            Some(&secret),
-            &CancellationToken::new(),
-            "eof",
-            NoopDecoder,
-        )
-        .await
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("401"));
-        assert!(msg.contains("[REDACTED]"));
-        assert!(!msg.contains(secret.expose()));
-        srv.await.expect("join");
-
-        // 2. Stalled HTTP 502 error body must abort immediately on cancellation (not wait 10s).
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let sent = Arc::new(Notify::new());
-        let sent_clone = Arc::clone(&sent);
-        let release = Arc::new(Notify::new());
-        let release_clone = Arc::clone(&release);
-        let srv = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let Ok((mut socket, _)) = listener.accept().await else {
-                return;
-            };
-            let mut buf = [0u8; 1024];
-            let _ = socket.read(&mut buf).await;
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\npartial",
-                )
-                .await;
-            let _ = socket.flush().await;
-            sent_clone.notify_one();
-            release_clone.notified().await;
-        });
-
-        let client = build_http_client(Duration::from_secs(10)).expect("client");
-        let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-        let url = format!("http://{addr}/v1/test");
-
-        let task = tokio::spawn(async move {
-            send_and_stream_sse(
-                client.post(&url),
-                Duration::from_secs(10),
-                64 * 1024,
-                None,
-                &cancel_clone,
-                "eof",
-                NoopDecoder,
-            )
-            .await
-        });
-
-        sent.notified().await;
-        cancel.cancel();
-
-        let err = tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("cancellation must not wait for 10s error body timeout")
-            .expect("join")
-            .unwrap_err();
-        assert!(err.to_string().contains("cancelled"));
-        release.notify_one();
-        srv.await.expect("join");
-    }
-}
+mod tests;

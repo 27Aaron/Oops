@@ -55,11 +55,13 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
     let (state_label, state_color) = if app.approval_modal.is_some() {
-        ("APPROVAL", Color::Yellow)
+        (Cow::Borrowed("APPROVAL"), Color::Yellow)
+    } else if let Some(retry) = &app.retry_status {
+        (Cow::Borrowed(retry.as_str()), Color::Yellow)
     } else if app.busy {
-        ("WORKING", Color::Cyan)
+        (Cow::Borrowed("WORKING"), Color::Cyan)
     } else {
-        ("IDLE", Color::Green)
+        (Cow::Borrowed("IDLE"), Color::Green)
     };
 
     let session_short = app
@@ -78,6 +80,13 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
         Span::raw(" "),
         Span::styled(
+            state_label,
+            Style::default()
+                .fg(state_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" | ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
             format!("{}:{}", app.provider_label, app.model),
             Style::default().fg(Color::White),
         ),
@@ -88,13 +97,6 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
         Span::styled(session_short, Style::default().fg(Color::DarkGray)),
-        Span::styled(" | ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            state_label,
-            Style::default()
-                .fg(state_color)
-                .add_modifier(Modifier::BOLD),
-        ),
     ];
 
     if app.yolo {
