@@ -371,7 +371,7 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
     assert!(String::from_utf8_lossy(&buf).contains("No saved sessions for this workspace"));
 
     buf.clear();
-    run_sessions_command_in(
+    let code = run_sessions_command_in(
         &sessions_dir,
         &ws_a,
         Some(SessionsCommand::List { all: true }),
@@ -379,6 +379,7 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
     )
     .await
     .expect("empty --all list");
+    assert_eq!(code, ExitCode::SUCCESS);
     assert!(String::from_utf8_lossy(&buf).contains("No saved sessions found."));
 
     // Create one session in ws_a and one in ws_b.
@@ -412,15 +413,16 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
 
     // Filtered list shows only ws_a; --all shows both.
     buf.clear();
-    run_sessions_command_in(&sessions_dir, &ws_a, None, &mut buf)
+    let code = run_sessions_command_in(&sessions_dir, &ws_a, None, &mut buf)
         .await
         .expect("filtered list");
+    assert_eq!(code, ExitCode::SUCCESS);
     let filtered = String::from_utf8(buf).expect("utf8");
     assert!(filtered.contains(id_a.as_str()));
     assert!(!filtered.contains(id_b.as_str()));
 
     let mut all_buf = Vec::new();
-    run_sessions_command_in(
+    let code = run_sessions_command_in(
         &sessions_dir,
         &ws_a,
         Some(SessionsCommand::List { all: true }),
@@ -428,13 +430,14 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
     )
     .await
     .expect("list all");
+    assert_eq!(code, ExitCode::SUCCESS);
     let all_out = String::from_utf8(all_buf).expect("utf8");
     assert!(all_out.contains(id_a.as_str()));
     assert!(all_out.contains(id_b.as_str()));
 
     // Show displays session metadata.
     let mut show_buf = Vec::new();
-    run_sessions_command_in(
+    let code = run_sessions_command_in(
         &sessions_dir,
         &ws_a,
         Some(SessionsCommand::Show {
@@ -444,6 +447,7 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
     )
     .await
     .expect("show session");
+    assert_eq!(code, ExitCode::SUCCESS);
     let show_out = String::from_utf8(show_buf).expect("utf8");
     assert!(show_out.contains(&format!("session: {id_a}")));
     assert!(show_out.contains("provider: openai_chat"));
@@ -451,7 +455,7 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
 
     // Rm deletes the session and subsequent Show errors.
     let mut rm_buf = Vec::new();
-    run_sessions_command_in(
+    let code = run_sessions_command_in(
         &sessions_dir,
         &ws_a,
         Some(SessionsCommand::Rm {
@@ -461,6 +465,7 @@ async fn run_sessions_command_lists_filters_shows_and_removes_sessions() {
     )
     .await
     .expect("rm session");
+    assert_eq!(code, ExitCode::SUCCESS);
     assert!(String::from_utf8_lossy(&rm_buf).contains(&format!("deleted session {id_a}")));
 
     let mut missing_buf = Vec::new();
