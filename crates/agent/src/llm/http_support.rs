@@ -109,19 +109,38 @@ pub(crate) async fn send_event(
     }
 }
 
+fn redact_provider_error(err: AgentError, api_key: Option<&SecretString>) -> AgentError {
+    match err {
+        AgentError::Provider { message } => AgentError::Provider {
+            message: redact_secret(message, api_key),
+        },
+        other => other,
+    }
+}
+
 pub(crate) async fn send_and_stream_sse<F, D>(
     build_request: F,
     options: SseRequestOptions<'_>,
     tx: &mpsc::Sender<ProviderEvent>,
     cancel: &CancellationToken,
-    mut decoder: D,
+    decoder: D,
 ) -> Result<(), AgentError>
 where
     F: Fn() -> reqwest::RequestBuilder,
     D: SseDecoder,
 {
     let response = send_with_pre_stream_retry(&build_request, options, tx, cancel).await?;
+    stream_sse_body(response, options, cancel, decoder)
+        .await
+        .map_err(|err| redact_provider_error(err, options.api_key))
+}
 
+async fn stream_sse_body<D: SseDecoder>(
+    response: reqwest::Response,
+    options: SseRequestOptions<'_>,
+    cancel: &CancellationToken,
+    mut decoder: D,
+) -> Result<(), AgentError> {
     let mut stream = response.bytes_stream();
     let mut line_buf: Vec<u8> = Vec::new();
     let mut total_bytes: usize = 0;
@@ -156,7 +175,7 @@ where
         };
 
         let chunk = chunk_res.map_err(|err| AgentError::Provider {
-            message: redact_secret(format!("stream read failed: {err}"), options.api_key),
+            message: format!("stream read failed: {err}"),
         })?;
 
         total_bytes = total_bytes.saturating_add(chunk.len());

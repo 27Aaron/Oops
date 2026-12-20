@@ -488,3 +488,33 @@ async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_t
         ]
     );
 }
+
+#[tokio::test]
+async fn redacts_api_key_echoed_in_in_band_sse_error() {
+    let raw_key = "sk-ant-sse-secret-do-not-leak";
+    let sse = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+         event: error\n\
+         data: {{\"type\":\"error\",\"error\":{{\"type\":\"authentication_error\",\"message\":\"invalid key {raw_key}\"}}}}\n\n"
+    )
+    .into_bytes();
+
+    let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![sse], false, None).await;
+    let provider = AnthropicProvider::with_timeout(
+        ep,
+        Some(SecretString::new(raw_key).expect("secret")),
+        Duration::from_secs(5),
+        64 * 1024,
+    )
+    .expect("build");
+
+    let (tx, _rx) = mpsc::channel(4);
+    let err = provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("[REDACTED]"));
+    assert!(!msg.contains(raw_key));
+    srv.await.expect("join");
+}

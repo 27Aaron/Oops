@@ -785,4 +785,40 @@ mod tests {
         release_cancel.notify_one();
         srv.await.expect("join");
     }
+
+    #[tokio::test]
+    async fn redacts_api_key_echoed_in_in_band_sse_errors() {
+        let raw_key = "sk-resp-sse-secret-do-not-leak";
+        for sse in [
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                 data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"message\":\"failed for {raw_key}\"}}}}}}\n\n"
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                 data: {{\"type\":\"error\",\"error\":{{\"message\":\"stream error {raw_key}\"}}}}\n\n"
+            ),
+        ] {
+            let (ep, _, srv) =
+                spawn_single_response_server("/v1/responses", vec![sse.into_bytes()], false, None)
+                    .await;
+            let provider = OpenAiResponsesProvider::with_timeout(
+                ep,
+                Some(SecretString::new(raw_key).expect("secret")),
+                Duration::from_secs(5),
+                64 * 1024,
+            )
+            .expect("build");
+
+            let (tx, _rx) = mpsc::channel(4);
+            let err = provider
+                .stream_completion(sample_request(), tx, CancellationToken::new())
+                .await
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("[REDACTED]"));
+            assert!(!msg.contains(raw_key));
+            srv.await.expect("join");
+        }
+    }
 }
