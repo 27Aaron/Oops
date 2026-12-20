@@ -17,6 +17,7 @@ use crate::workspace::Workspace;
 use crate::{AgentError, SessionConfig};
 
 const PROVIDER_CHANNEL_CAPACITY: usize = 64;
+const TOOL_OUTPUT_CHANNEL_CAPACITY: usize = 32;
 const MAX_TOOL_STEPS_PER_TURN: usize = 32;
 
 struct StreamingStep {
@@ -37,6 +38,7 @@ struct RunningToolStep {
     tool_call: ToolCallRequest,
     tool: oops_proto::ToolKind,
     cancel: CancellationToken,
+    output_rx: Option<mpsc::Receiver<String>>,
     task: JoinHandle<ToolOutcome>,
     remaining_calls: VecDeque<ToolCallRequest>,
 }
@@ -309,7 +311,50 @@ impl SessionActor {
                                     }
                                 }
                             }
+                            maybe_delta = recv_optional_output(&mut running.output_rx), if running.output_rx.is_some() => {
+                                match maybe_delta {
+                                    Some(delta) => {
+                                        if !self
+                                            .emit(Event::ToolOutputDelta {
+                                                turn_id: turn.turn_id.clone(),
+                                                tool_call_id: running.tool_call.id.clone(),
+                                                delta,
+                                            })
+                                            .await
+                                        {
+                                            Self::abort_running_tool(running).await;
+                                            break;
+                                        }
+                                        turn.phase = TurnPhase::RunningTool(running);
+                                        active_turn = Some(turn);
+                                    }
+                                    None => {
+                                        running.output_rx = None;
+                                        turn.phase = TurnPhase::RunningTool(running);
+                                        active_turn = Some(turn);
+                                    }
+                                }
+                            }
                             join_res = &mut running.task => {
+                                let mut channel_alive = true;
+                                if let Some(rx) = &mut running.output_rx {
+                                    while let Ok(delta) = rx.try_recv() {
+                                        if !self
+                                            .emit(Event::ToolOutputDelta {
+                                                turn_id: turn.turn_id.clone(),
+                                                tool_call_id: running.tool_call.id.clone(),
+                                                delta,
+                                            })
+                                            .await
+                                        {
+                                            channel_alive = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !channel_alive {
+                                    break;
+                                }
                                 let outcome = join_res.unwrap_or_else(|_| ToolOutcome {
                                     ok: false,
                                     output: "tool task terminated unexpectedly".to_string(),
@@ -486,5 +531,12 @@ impl SessionActor {
             () = self.cancel.cancelled() => false,
             res = self.event_tx.send(event) => res.is_ok(),
         }
+    }
+}
+
+async fn recv_optional_output(rx: &mut Option<mpsc::Receiver<String>>) -> Option<String> {
+    match rx {
+        Some(receiver) => receiver.recv().await,
+        None => None,
     }
 }

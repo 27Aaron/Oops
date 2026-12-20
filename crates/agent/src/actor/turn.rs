@@ -6,7 +6,8 @@ use tokio::sync::mpsc;
 
 use super::{
     ActiveTurn, AdmitOutcome, MAX_TOOL_STEPS_PER_TURN, PROVIDER_CHANNEL_CAPACITY, RunningToolStep,
-    SessionActor, StreamingStep, ToolRecordOutcome, TurnPhase, TurnStepOutcome,
+    SessionActor, StreamingStep, TOOL_OUTPUT_CHANNEL_CAPACITY, ToolRecordOutcome, TurnPhase,
+    TurnStepOutcome,
 };
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
 use crate::tools::{
@@ -101,14 +102,16 @@ impl SessionActor {
         let tool_cancel = self.cancel.child_token();
         let task_cancel = tool_cancel.clone();
         let workspace_root = self.workspace.root().to_path_buf();
+        let (output_tx, output_rx) = mpsc::channel(TOOL_OUTPUT_CHANNEL_CAPACITY);
         let task = tokio::spawn(async move {
-            tools::execute_command(workspace_root, command, task_cancel).await
+            tools::execute_command(workspace_root, command, output_tx, task_cancel).await
         });
 
         RunningToolStep {
             tool_call,
             tool: oops_proto::ToolKind::Bash,
             cancel: tool_cancel,
+            output_rx: Some(output_rx),
             task,
             remaining_calls,
         }
@@ -132,6 +135,7 @@ impl SessionActor {
             tool_call,
             tool,
             cancel: tool_cancel,
+            output_rx: None,
             task,
             remaining_calls,
         }

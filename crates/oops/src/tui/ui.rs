@@ -10,6 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::tui::app::{AppState, ApprovalModal, ToolStatus, TranscriptItem};
 
 const MAX_EXPANDED_TOOL_OUTPUT_LINES: usize = 40;
+const MAX_RUNNING_TOOL_TAIL_LINES: usize = 8;
 const MAX_COMPOSER_VISIBLE_LINES: usize = 4;
 
 /// Renders the single-column streaming TUI layout, status bar, composer, and modal.
@@ -234,6 +235,22 @@ fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> {
                                 Style::default().fg(Color::Yellow),
                             )));
                         }
+                    }
+                } else if *status == ToolStatus::Running && !output.is_empty() {
+                    let all_lines: Vec<&str> = output.lines().collect();
+                    let skipped = all_lines.len().saturating_sub(MAX_RUNNING_TOOL_TAIL_LINES);
+                    if skipped > 0 {
+                        lines.push(Line::from(Span::styled(
+                            format!("  ... [{skipped} earlier lines]"),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                    for out_line in &all_lines[skipped..] {
+                        let clean = strip_ansi_escapes(out_line);
+                        lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(clean, Style::default().fg(Color::DarkGray)),
+                        ]));
                     }
                 }
                 lines.push(Line::from(""));
