@@ -1,4 +1,5 @@
 mod app;
+mod slash;
 mod ui;
 
 #[cfg(test)]
@@ -17,7 +18,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
-use oops_agent::{AgentRuntime, SessionConfig};
+use oops_agent::{AgentRuntime, SessionConfig, default_sessions_dir, list_sessions};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
@@ -90,7 +91,7 @@ impl Drop for TerminalGuard {
 }
 
 /// Launches the interactive single-column streaming TUI bound to an `AgentRuntime` session.
-pub async fn run(config: SessionConfig) -> Result<()> {
+pub async fn run(mut config: SessionConfig) -> Result<()> {
     let mut app = AppState::new(
         config.config.provider,
         config.config.model.clone(),
@@ -98,7 +99,7 @@ pub async fn run(config: SessionConfig) -> Result<()> {
         config.yolo,
     );
 
-    let mut session = AgentRuntime::start_session(config).await?;
+    let mut session = AgentRuntime::start_session(config.clone()).await?;
     let mut guard = TerminalGuard::enter()?;
     let mut input_events = EventStream::new();
 
@@ -110,9 +111,11 @@ pub async fn run(config: SessionConfig) -> Result<()> {
                 let Some(event) = maybe_agent_event else {
                     break;
                 };
+                sync_runtime_config(&mut config, &event);
                 app.apply_agent_event(event);
                 // Coalesce bursts of queued streaming deltas into a single redraw.
                 while let Some(queued) = session.try_next_event() {
+                    sync_runtime_config(&mut config, &queued);
                     app.apply_agent_event(queued);
                 }
                 guard.draw(&mut app)?;
@@ -133,6 +136,68 @@ pub async fn run(config: SessionConfig) -> Result<()> {
                                     if session.send(cmd).await.is_err() {
                                         should_quit = true;
                                         break;
+                                    }
+                                }
+                                AppEffect::ClearSession => {
+                                    session.shutdown().await?;
+                                    config.resume_session = None;
+                                    match AgentRuntime::start_session(config.clone()).await {
+                                        Ok(next_session) => {
+                                            session = next_session;
+                                            app.reset_for_new_session(Some(
+                                                "Started a fresh session (previous session preserved)."
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            app.push_error(format!(
+                                                "failed to start new session: {err}"
+                                            ));
+                                            should_quit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                AppEffect::OpenSessionsPicker => {
+                                    let sessions_dir = match config.sessions_dir.clone() {
+                                        Some(dir) => Ok(dir),
+                                        None => default_sessions_dir(),
+                                    };
+                                    match sessions_dir {
+                                        Ok(dir) => {
+                                            match list_sessions(&dir, Some(&config.workspace_root))
+                                                .await
+                                            {
+                                                Ok(list) => app.open_sessions_modal(list),
+                                                Err(err) => app.push_error(format!(
+                                                    "failed to list sessions: {err}"
+                                                )),
+                                            }
+                                        }
+                                        Err(err) => app.push_error(err.to_string()),
+                                    }
+                                }
+                                AppEffect::SwitchSession(target_id) => {
+                                    if app.session_id.as_ref() == Some(&target_id) {
+                                        app.push_notice(format!(
+                                            "Already viewing session {target_id}."
+                                        ));
+                                        continue;
+                                    }
+                                    session.shutdown().await?;
+                                    config.resume_session = Some(target_id.clone());
+                                    match AgentRuntime::start_session(config.clone()).await {
+                                        Ok(next_session) => {
+                                            session = next_session;
+                                            app.reset_for_new_session(None);
+                                        }
+                                        Err(err) => {
+                                            app.push_error(format!(
+                                                "failed to switch to session {target_id}: {err}"
+                                            ));
+                                            should_quit = true;
+                                            break;
+                                        }
                                     }
                                 }
                                 AppEffect::Quit => {
@@ -162,4 +227,12 @@ pub async fn run(config: SessionConfig) -> Result<()> {
     drop(guard);
     session.shutdown().await?;
     Ok(())
+}
+
+fn sync_runtime_config(config: &mut SessionConfig, event: &oops_proto::Event) {
+    if let oops_proto::Event::ConfigUpdated { provider, model } = event {
+        let _ = config
+            .config
+            .switch_provider(*provider, Some(model.clone()));
+    }
 }

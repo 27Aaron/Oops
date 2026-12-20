@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{SessionId, ToolCallId, TurnId};
+use crate::{ProviderKind, SessionId, ToolCallId, TurnId};
 
 /// Normalized token consumption and prompt-cache statistics for a model step or session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +231,13 @@ pub enum Event {
     CommandRejected {
         /// Human-readable rejection reason (never containing secret material).
         reason: String,
+    },
+    /// Emitted after the active session's provider or model configuration changes durably.
+    ConfigUpdated {
+        /// Active provider protocol after the update.
+        provider: ProviderKind,
+        /// Active model identifier after the update.
+        model: String,
     },
 }
 

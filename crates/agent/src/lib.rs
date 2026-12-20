@@ -16,6 +16,8 @@ mod workspace;
 #[cfg(test)]
 mod tests_bash;
 #[cfg(test)]
+mod tests_hot_switch;
+#[cfg(test)]
 mod tests_instructions;
 #[cfg(test)]
 mod tests_search;
@@ -73,8 +75,7 @@ pub struct AgentRuntime;
 impl AgentRuntime {
     /// Starts or resumes an actor-owned session using the provider specified by `config.config`.
     pub async fn start_session(config: SessionConfig) -> Result<SessionHandle, AgentError> {
-        let provider = llm::build_provider(&config.config)?;
-        Self::start_session_with_provider(config, provider).await
+        Self::start_session_internal(config, None, Some(llm::build_provider)).await
     }
 
     /// Starts or resumes an actor-owned session with an explicit [`Provider`] implementation.
@@ -84,6 +85,14 @@ impl AgentRuntime {
     pub async fn start_session_with_provider(
         config: SessionConfig,
         provider: Arc<dyn Provider>,
+    ) -> Result<SessionHandle, AgentError> {
+        Self::start_session_internal(config, Some(provider), None).await
+    }
+
+    async fn start_session_internal(
+        mut config: SessionConfig,
+        injected_provider: Option<Arc<dyn Provider>>,
+        provider_factory: Option<actor::ProviderFactory>,
     ) -> Result<SessionHandle, AgentError> {
         let workspace = Workspace::new(&config.workspace_root).await?;
         let system_prompt = instructions::compose_system_prompt(
@@ -98,24 +107,45 @@ impl AgentRuntime {
             None => default_sessions_dir()?,
         };
 
-        let (session_id, journal, history, replayed_items) = match config.resume_session.clone() {
-            Some(existing_id) => {
-                let (journal, history, replayed_items) =
-                    SessionJournal::open_existing(&sessions_dir, &existing_id).await?;
-                (existing_id, journal, history, replayed_items)
-            }
-            None => {
-                let new_id = SessionId::generate();
-                let journal = SessionJournal::create(
-                    &sessions_dir,
-                    &new_id,
-                    config.config.provider,
-                    &config.config.model,
-                    workspace.root(),
-                )
-                .await?;
-                (new_id, journal, Vec::new(), Vec::new())
-            }
+        let (session_id, journal, history, replayed_items, resumed_config_notice) =
+            match config.resume_session.clone() {
+                Some(existing_id) => {
+                    let (journal, replay) =
+                        SessionJournal::open_existing(&sessions_dir, &existing_id).await?;
+                    let mut config_notice = None;
+                    if let Some((saved_provider, saved_model)) = replay.last_config_change
+                        && config
+                            .config
+                            .switch_provider(saved_provider, Some(saved_model))
+                            .is_ok()
+                    {
+                        config_notice = Some((config.config.provider, config.config.model.clone()));
+                    }
+                    (
+                        existing_id,
+                        journal,
+                        replay.history,
+                        replay.transcript,
+                        config_notice,
+                    )
+                }
+                None => {
+                    let new_id = SessionId::generate();
+                    let journal = SessionJournal::create(
+                        &sessions_dir,
+                        &new_id,
+                        config.config.provider,
+                        &config.config.model,
+                        workspace.root(),
+                    )
+                    .await?;
+                    (new_id, journal, Vec::new(), Vec::new(), None)
+                }
+            };
+
+        let provider = match injected_provider {
+            Some(p) => p,
+            None => llm::build_provider(&config.config)?,
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -130,9 +160,11 @@ impl AgentRuntime {
             workspace,
             permissions,
             provider,
+            provider_factory,
             journal,
             history,
             replayed_items,
+            resumed_config_notice,
             session_usage: TokenUsage::default(),
             cmd_rx,
             event_tx,

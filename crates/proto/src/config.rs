@@ -192,6 +192,19 @@ pub struct ConfigLayer {
     pub providers: BTreeMap<ProviderKind, ProviderProfileLayer>,
 }
 
+/// Fully resolved per-provider connection profile retained for runtime hot switching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProviderProfile {
+    /// Normalized base URL without trailing slash.
+    pub base_url: String,
+    /// Non-empty model identifier.
+    pub model: String,
+    /// Optional redacted API key.
+    pub api_key: Option<SecretString>,
+    /// Optional reasoning/thinking effort tier.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
 /// Validated, fully resolved runtime configuration for Oops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -217,6 +230,8 @@ pub struct Config {
     pub system_prompt: String,
     /// Optional reasoning/thinking effort tier (`None` disables explicit thinking parameters).
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Retained resolved profiles keyed by [`ProviderKind`] for in-place runtime hot switching.
+    pub provider_profiles: BTreeMap<ProviderKind, ResolvedProviderProfile>,
 }
 
 impl Default for Config {
@@ -233,8 +248,38 @@ impl Default for Config {
             bash_max_output_bytes: DEFAULT_BASH_MAX_OUTPUT_BYTES,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             reasoning_effort: None,
+            provider_profiles: default_provider_profiles(),
         }
     }
+}
+
+fn default_provider_profile(kind: ProviderKind) -> ResolvedProviderProfile {
+    match kind {
+        ProviderKind::Anthropic => ResolvedProviderProfile {
+            base_url: DEFAULT_ANTHROPIC_BASE_URL.to_string(),
+            model: DEFAULT_ANTHROPIC_MODEL.to_string(),
+            api_key: None,
+            reasoning_effort: None,
+        },
+        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => ResolvedProviderProfile {
+            base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
+            model: DEFAULT_OPENAI_MODEL.to_string(),
+            api_key: None,
+            reasoning_effort: None,
+        },
+    }
+}
+
+fn default_provider_profiles() -> BTreeMap<ProviderKind, ResolvedProviderProfile> {
+    let mut map = BTreeMap::new();
+    for kind in [
+        ProviderKind::OpenaiChat,
+        ProviderKind::OpenaiResponses,
+        ProviderKind::Anthropic,
+    ] {
+        map.insert(kind, default_provider_profile(kind));
+    }
+    map
 }
 
 impl Config {
@@ -255,17 +300,17 @@ impl Config {
         let mut base_url_overridden = false;
         let mut model_overridden = false;
 
-        for layer in layers {
-            if let Some(base_url) = layer.base_url {
-                resolved.base_url = base_url;
+        for layer in &layers {
+            if let Some(base_url) = &layer.base_url {
+                resolved.base_url = base_url.clone();
                 base_url_overridden = true;
             }
-            if let Some(model) = layer.model {
-                resolved.model = model;
+            if let Some(model) = &layer.model {
+                resolved.model = model.clone();
                 model_overridden = true;
             }
-            if let Some(api_key) = layer.api_key {
-                resolved.api_key = Some(api_key);
+            if let Some(api_key) = &layer.api_key {
+                resolved.api_key = Some(api_key.clone());
             }
             if let Some(timeout_secs) = layer.timeout_secs {
                 resolved.timeout_secs = timeout_secs;
@@ -282,11 +327,33 @@ impl Config {
             if let Some(bash_max_output_bytes) = layer.bash_max_output_bytes {
                 resolved.bash_max_output_bytes = bash_max_output_bytes;
             }
-            if let Some(system_prompt) = layer.system_prompt {
-                resolved.system_prompt = system_prompt;
+            if let Some(system_prompt) = &layer.system_prompt {
+                resolved.system_prompt = system_prompt.clone();
             }
             if let Some(reasoning_effort) = layer.reasoning_effort {
                 resolved.reasoning_effort = Some(reasoning_effort);
+                for profile in resolved.provider_profiles.values_mut() {
+                    profile.reasoning_effort = Some(reasoning_effort);
+                }
+            }
+
+            for (kind, profile_layer) in &layer.providers {
+                let entry = resolved
+                    .provider_profiles
+                    .entry(*kind)
+                    .or_insert_with(|| default_provider_profile(*kind));
+                if let Some(base_url) = &profile_layer.base_url {
+                    entry.base_url = base_url.clone();
+                }
+                if let Some(model) = &profile_layer.model {
+                    entry.model = model.clone();
+                }
+                if let Some(api_key) = &profile_layer.api_key {
+                    entry.api_key = Some(api_key.clone());
+                }
+                if let Some(reasoning_effort) = profile_layer.reasoning_effort {
+                    entry.reasoning_effort = Some(reasoning_effort);
+                }
             }
 
             if let Some(profile) = layer.providers.get(&active_provider) {
@@ -317,7 +384,78 @@ impl Config {
         }
 
         resolved.validate()?;
+        resolved.provider_profiles.insert(
+            resolved.provider,
+            ResolvedProviderProfile {
+                base_url: resolved.base_url.clone(),
+                model: resolved.model.clone(),
+                api_key: resolved.api_key.clone(),
+                reasoning_effort: resolved.reasoning_effort,
+            },
+        );
+        for profile in resolved.provider_profiles.values_mut() {
+            let trimmed_url = profile.base_url.trim().trim_end_matches('/');
+            if !trimmed_url.is_empty() {
+                profile.base_url = trimmed_url.to_string();
+            }
+            let trimmed_model = profile.model.trim();
+            if !trimmed_model.is_empty() {
+                profile.model = trimmed_model.to_string();
+            }
+        }
         Ok(resolved)
+    }
+
+    /// Updates the active model identifier in place and keeps the active provider profile synced.
+    pub fn switch_model(&mut self, model: impl Into<String>) -> Result<(), ProtoError> {
+        let candidate = model.into();
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return Err(ProtoError::InvalidConfig {
+                field: "model",
+                reason: "must not be empty",
+            });
+        }
+        self.model = trimmed.to_string();
+        if let Some(profile) = self.provider_profiles.get_mut(&self.provider) {
+            profile.model = self.model.clone();
+        }
+        Ok(())
+    }
+
+    /// Switches the active provider in place using retained multi-provider profiles and
+    /// an optional explicit model override, validating all invariants atomically.
+    pub fn switch_provider(
+        &mut self,
+        provider: ProviderKind,
+        model_override: Option<String>,
+    ) -> Result<(), ProtoError> {
+        let mut next = self.clone();
+        let profile = next
+            .provider_profiles
+            .get(&provider)
+            .cloned()
+            .unwrap_or_else(|| default_provider_profile(provider));
+        next.provider = provider;
+        next.base_url = profile.base_url;
+        next.model = match model_override {
+            Some(m) => m,
+            None => profile.model,
+        };
+        next.api_key = profile.api_key;
+        next.reasoning_effort = profile.reasoning_effort;
+        next.validate()?;
+        next.provider_profiles.insert(
+            provider,
+            ResolvedProviderProfile {
+                base_url: next.base_url.clone(),
+                model: next.model.clone(),
+                api_key: next.api_key.clone(),
+                reasoning_effort: next.reasoning_effort,
+            },
+        );
+        *self = next;
+        Ok(())
     }
 
     fn validate(&mut self) -> Result<(), ProtoError> {

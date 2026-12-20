@@ -156,22 +156,47 @@ fn read_env_layer(
         .or(provider)
         .unwrap_or(fallback_provider);
 
-    let (base_url, raw_api_key) = match effective_provider {
-        ProviderKind::Anthropic => (
-            env_non_empty("ANTHROPIC_BASE_URL"),
-            env_non_empty("ANTHROPIC_API_KEY"),
-        ),
-        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => (
-            env_non_empty("OPENAI_BASE_URL"),
-            env_non_empty("OPENAI_API_KEY"),
-        ),
-    };
-    let model = env_non_empty("OOPS_MODEL").or_else(|| env_non_empty("MODEL"));
-
-    let api_key = match raw_api_key {
+    let openai_base_url = env_non_empty("OPENAI_BASE_URL");
+    let openai_api_key = match env_non_empty("OPENAI_API_KEY") {
         Some(raw) => Some(SecretString::new(raw)?),
         None => None,
     };
+    let anthropic_base_url = env_non_empty("ANTHROPIC_BASE_URL");
+    let anthropic_api_key = match env_non_empty("ANTHROPIC_API_KEY") {
+        Some(raw) => Some(SecretString::new(raw)?),
+        None => None,
+    };
+
+    let (base_url, api_key) = match effective_provider {
+        ProviderKind::Anthropic => (anthropic_base_url.clone(), anthropic_api_key.clone()),
+        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => {
+            (openai_base_url.clone(), openai_api_key.clone())
+        }
+    };
+    let model = env_non_empty("OOPS_MODEL").or_else(|| env_non_empty("MODEL"));
+
+    let mut providers = std::collections::BTreeMap::new();
+    if openai_base_url.is_some() || openai_api_key.is_some() {
+        let layer = oops_proto::ProviderProfileLayer {
+            base_url: openai_base_url,
+            model: None,
+            api_key: openai_api_key,
+            reasoning_effort: None,
+        };
+        providers.insert(ProviderKind::OpenaiChat, layer.clone());
+        providers.insert(ProviderKind::OpenaiResponses, layer);
+    }
+    if anthropic_base_url.is_some() || anthropic_api_key.is_some() {
+        providers.insert(
+            ProviderKind::Anthropic,
+            oops_proto::ProviderProfileLayer {
+                base_url: anthropic_base_url,
+                model: None,
+                api_key: anthropic_api_key,
+                reasoning_effort: None,
+            },
+        );
+    }
 
     let timeout_secs = match env_non_empty("OOPS_TIMEOUT_SECS") {
         Some(raw) => Some(
@@ -250,7 +275,7 @@ fn read_env_layer(
         bash_max_output_bytes,
         system_prompt: None,
         reasoning_effort,
-        providers: Default::default(),
+        providers,
     })
 }
 
