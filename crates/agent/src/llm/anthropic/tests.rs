@@ -103,12 +103,22 @@ async fn sends_anthropic_headers_grouped_tool_results_stable_tools_and_streams_u
     );
     assert!(raw_req.contains("\"input_schema\""));
 
-    // Verify static tool ordering: read -> write -> edit -> bash.
+    // Verify static tool ordering: read -> ls -> glob -> grep -> write -> edit -> bash.
     let read_pos = raw_req.find("\"name\":\"read\"").expect("read");
+    let ls_pos = raw_req.find("\"name\":\"ls\"").expect("ls");
+    let glob_pos = raw_req.find("\"name\":\"glob\"").expect("glob");
+    let grep_pos = raw_req.find("\"name\":\"grep\"").expect("grep");
     let write_pos = raw_req.find("\"name\":\"write\"").expect("write");
     let edit_pos = raw_req.find("\"name\":\"edit\"").expect("edit");
     let bash_pos = raw_req.find("\"name\":\"bash\"").expect("bash");
-    assert!(read_pos < write_pos && write_pos < edit_pos && edit_pos < bash_pos);
+    assert!(
+        read_pos < ls_pos
+            && ls_pos < glob_pos
+            && glob_pos < grep_pos
+            && grep_pos < write_pos
+            && write_pos < edit_pos
+            && edit_pos < bash_pos
+    );
 
     // Verify structured system prompt caching, last-tool caching, grouped tool results,
     // and `is_error` forwarding.

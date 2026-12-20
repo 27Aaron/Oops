@@ -325,6 +325,9 @@ fn parse_and_replay(
                 });
                 let tool = match tool_name.as_str() {
                     "read" => ToolKind::Read,
+                    "ls" => ToolKind::Ls,
+                    "glob" => ToolKind::Glob,
+                    "grep" => ToolKind::Grep,
                     "write" => ToolKind::Write,
                     "edit" => ToolKind::Edit,
                     "bash" => ToolKind::Bash,

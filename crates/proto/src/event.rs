@@ -2,12 +2,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::{SessionId, ToolCallId, TurnId};
 
-/// Built-in v0.1 tool kinds exposed by Oops.
+/// Built-in tool kinds exposed by Oops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolKind {
     /// Read file contents within the workspace boundary.
     Read,
+    /// List direct entries of a directory within the workspace boundary.
+    Ls,
+    /// Find files matching a glob pattern within the workspace boundary.
+    Glob,
+    /// Search file contents with regex or literal matching inside the workspace.
+    Grep,
     /// Create or overwrite a file within the workspace boundary.
     Write,
     /// Apply a targeted text edit to a file within the workspace boundary.
