@@ -9,7 +9,8 @@ mod journal;
 
 pub use command::{ApprovalDecision, Command};
 pub use config::{
-    Config, ConfigLayer, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
+    Config, ConfigLayer, DEFAULT_BASH_MAX_OUTPUT_BYTES, DEFAULT_BASH_TIMEOUT_SECS,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
     DEFAULT_SYSTEM_PROMPT, DEFAULT_TIMEOUT_SECS, ProviderKind, SecretString,
 };
 pub use error::ProtoError;

@@ -627,11 +627,12 @@ mod tests {
         assert!(raw_req.contains("\"stream\":true"));
         assert!(raw_req.contains("\"role\":\"system\",\"content\":\"system prefix\""));
 
-        // Verify static tool ordering: read -> write -> edit.
+        // Verify static tool ordering: read -> write -> edit -> bash.
         let read_pos = raw_req.find("\"name\":\"read\"").expect("read tool");
         let write_pos = raw_req.find("\"name\":\"write\"").expect("write tool");
         let edit_pos = raw_req.find("\"name\":\"edit\"").expect("edit tool");
-        assert!(read_pos < write_pos && write_pos < edit_pos);
+        let bash_pos = raw_req.find("\"name\":\"bash\"").expect("bash tool");
+        assert!(read_pos < write_pos && write_pos < edit_pos && edit_pos < bash_pos);
     }
 
     #[tokio::test]
