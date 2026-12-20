@@ -2,13 +2,18 @@ mod tui;
 
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use oops_agent::{AgentRuntime, SessionConfig, default_global_instructions_path, load_config};
-use oops_proto::{ApprovalDecision, ApprovalRequest, Command, Event, SessionId};
+use oops_agent::{
+    AgentRuntime, SessionConfig, SessionSummary, default_global_instructions_path,
+    default_sessions_dir, delete_session, inspect_session, latest_session_for_workspace,
+    list_sessions, load_config_with_overrides,
+};
+use oops_proto::{ApprovalDecision, ApprovalRequest, Command, Event, ProviderKind, SessionId};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -18,13 +23,25 @@ struct Cli {
     #[arg(long, global = true)]
     workspace: Option<PathBuf>,
 
+    /// Override the model protocol (`openai_chat`, `openai_responses`, or `anthropic`).
+    #[arg(long, global = true)]
+    provider: Option<String>,
+
+    /// Override the model identifier.
+    #[arg(long, global = true)]
+    model: Option<String>,
+
     /// Skip interactive approval prompts for gated tools.
     #[arg(long, global = true)]
     yolo: bool,
 
     /// Resume an existing session by its identifier.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "continue_latest")]
     session: Option<String>,
+
+    /// Resume the most recently updated session for the current workspace.
+    #[arg(short = 'c', long = "continue", global = true)]
+    continue_latest: bool,
 
     #[command(subcommand)]
     command: Option<CliCommand>,
@@ -36,6 +53,31 @@ enum CliCommand {
     Run {
         /// Prompt text to submit to the agent.
         prompt: String,
+    },
+    /// List, inspect, or delete persisted session journals.
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionsCommand>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsCommand {
+    /// List saved sessions (defaults to current workspace; pass `--all` for all workspaces).
+    List {
+        /// Show sessions from all workspaces instead of filtering to the current workspace.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show detailed metadata for a single session.
+    Show {
+        /// Session identifier to inspect.
+        id: String,
+    },
+    /// Permanently delete a saved session journal.
+    Rm {
+        /// Session identifier to delete.
+        id: String,
     },
 }
 
@@ -56,8 +98,31 @@ async fn run_cli() -> Result<ExitCode> {
         Some(path) => path,
         None => std::env::current_dir()?,
     };
-    let resume_session = cli.session.map(SessionId::parse).transpose()?;
-    let config = load_config(&workspace_root)?;
+
+    if let Some(CliCommand::Sessions { action }) = cli.command {
+        return run_sessions_command(&workspace_root, action).await;
+    }
+
+    let cli_provider = cli
+        .provider
+        .as_deref()
+        .map(ProviderKind::parse)
+        .transpose()?;
+    let resume_session = if cli.continue_latest {
+        let sessions_dir = default_sessions_dir()?;
+        let latest = latest_session_for_workspace(&sessions_dir, &workspace_root).await?;
+        let Some(summary) = latest else {
+            bail!(
+                "no previous session found for workspace `{}` (run without `-c` to start a new session)",
+                workspace_root.display()
+            );
+        };
+        Some(summary.session_id)
+    } else {
+        cli.session.map(SessionId::parse).transpose()?
+    };
+
+    let config = load_config_with_overrides(&workspace_root, cli_provider, cli.model)?;
     let session_config = SessionConfig {
         workspace_root,
         yolo: cli.yolo,
@@ -69,6 +134,7 @@ async fn run_cli() -> Result<ExitCode> {
 
     match cli.command {
         Some(CliCommand::Run { prompt }) => run_headless(session_config, prompt).await,
+        Some(CliCommand::Sessions { .. }) => unreachable!("handled above"),
         None => {
             if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
                 bail!(
@@ -79,6 +145,106 @@ async fn run_cli() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+async fn run_sessions_command(
+    workspace_root: &Path,
+    action: Option<SessionsCommand>,
+) -> Result<ExitCode> {
+    let sessions_dir = default_sessions_dir()?;
+    match action.unwrap_or(SessionsCommand::List { all: false }) {
+        SessionsCommand::List { all } => {
+            let filter = if all { None } else { Some(workspace_root) };
+            let sessions = list_sessions(&sessions_dir, filter).await?;
+            if sessions.is_empty() {
+                if all {
+                    println!("No saved sessions found.");
+                } else {
+                    println!(
+                        "No saved sessions for this workspace (pass `--all` to list all workspaces)."
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let now = now_epoch_secs();
+            for item in sessions {
+                println!("{}", format_session_row(&item, now));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        SessionsCommand::Show { id } => {
+            let session_id = SessionId::parse(id)?;
+            let summary = inspect_session(&sessions_dir, &session_id).await?;
+            println!("session: {}", summary.session_id);
+            println!(
+                "provider: {}",
+                summary
+                    .provider
+                    .map(provider_label)
+                    .unwrap_or("unknown (v0.1)")
+            );
+            println!("model: {}", summary.model);
+            if let Some(ws) = &summary.workspace_root {
+                println!("workspace: {ws}");
+            }
+            println!("turns: {}", summary.completed_turns);
+            println!(
+                "updated: {}",
+                format_age(now_epoch_secs(), summary.updated_at_epoch_secs)
+            );
+            if let Some(prompt) = &summary.first_prompt {
+                println!("first_prompt: {prompt}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        SessionsCommand::Rm { id } => {
+            let session_id = SessionId::parse(id)?;
+            delete_session(&sessions_dir, &session_id).await?;
+            println!("deleted session {session_id}");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn format_session_row(item: &SessionSummary, now_secs: u64) -> String {
+    let provider = item.provider.map(provider_label).unwrap_or("v0.1");
+    let age = format_age(now_secs, item.updated_at_epoch_secs);
+    let preview = item.first_prompt.as_deref().unwrap_or("(no turns yet)");
+    format!(
+        "{}  {:>7}  {}t  {}:{}  {}",
+        item.session_id, age, item.completed_turns, provider, item.model, preview
+    )
+}
+
+fn provider_label(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::OpenaiChat => "openai_chat",
+        ProviderKind::OpenaiResponses => "openai_responses",
+        ProviderKind::Anthropic => "anthropic",
+    }
+}
+
+fn format_age(now_secs: u64, then_secs: u64) -> String {
+    if then_secs == 0 {
+        return "unknown".to_string();
+    }
+    let delta = now_secs.saturating_sub(then_secs);
+    if delta < 60 {
+        format!("{delta}s ago")
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86_400)
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode> {
@@ -359,6 +525,10 @@ mod tests {
         let cli = Cli::try_parse_from([
             "oops",
             "--yolo",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4",
             "run",
             "--session",
             "sess-42",
@@ -366,10 +536,33 @@ mod tests {
         ])
         .expect("valid cli invocation");
         assert!(cli.yolo);
+        assert_eq!(cli.provider.as_deref(), Some("anthropic"));
+        assert_eq!(cli.model.as_deref(), Some("claude-sonnet-4"));
         assert_eq!(cli.session.as_deref(), Some("sess-42"));
+        assert!(!cli.continue_latest);
         assert!(matches!(
             cli.command,
             Some(CliCommand::Run { prompt }) if prompt == "inspect repo"
+        ));
+
+        let cont = Cli::try_parse_from(["oops", "-c"]).expect("valid -c");
+        assert!(cont.continue_latest);
+        assert!(Cli::try_parse_from(["oops", "-c", "--session", "s1"]).is_err());
+
+        let sess_list =
+            Cli::try_parse_from(["oops", "sessions", "list", "--all"]).expect("sessions list");
+        assert!(matches!(
+            sess_list.command,
+            Some(CliCommand::Sessions {
+                action: Some(SessionsCommand::List { all: true })
+            })
+        ));
+        let sess_rm = Cli::try_parse_from(["oops", "sessions", "rm", "s1"]).expect("sessions rm");
+        assert!(matches!(
+            sess_rm.command,
+            Some(CliCommand::Sessions {
+                action: Some(SessionsCommand::Rm { id })
+            }) if id == "s1"
         ));
     }
 

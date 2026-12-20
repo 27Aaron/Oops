@@ -7,10 +7,26 @@ use crate::AgentError;
 /// Loads Oops configuration using strict precedence:
 /// defaults -> XDG user config -> repo `.oops/config.toml` -> environment variables.
 pub fn load_config(workspace_root: &Path) -> Result<Config, AgentError> {
+    load_config_with_overrides(workspace_root, None, None)
+}
+
+/// Loads Oops configuration with optional highest-precedence CLI `--provider` and `--model` overrides.
+pub fn load_config_with_overrides(
+    workspace_root: &Path,
+    cli_provider: Option<ProviderKind>,
+    cli_model: Option<String>,
+) -> Result<Config, AgentError> {
     let user_config_path = resolve_xdg_config_path(|key| std::env::var(key).ok());
-    load_config_with(user_config_path.as_deref(), workspace_root, |key| {
-        std::env::var(key).ok()
-    })
+    load_config_with_cli(
+        user_config_path.as_deref(),
+        workspace_root,
+        |key| std::env::var(key).ok(),
+        ConfigLayer {
+            provider: cli_provider,
+            model: cli_model,
+            ..ConfigLayer::default()
+        },
+    )
 }
 
 fn resolve_xdg_config_path(env_get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -33,7 +49,22 @@ pub fn load_config_with(
     workspace_root: &Path,
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Result<Config, AgentError> {
-    let mut layers = Vec::with_capacity(3);
+    load_config_with_cli(
+        user_config_path,
+        workspace_root,
+        env_get,
+        ConfigLayer::default(),
+    )
+}
+
+/// Pure testable config loader seam supporting highest-precedence CLI override layers.
+pub fn load_config_with_cli(
+    user_config_path: Option<&Path>,
+    workspace_root: &Path,
+    env_get: impl Fn(&str) -> Option<String>,
+    cli_layer: ConfigLayer,
+) -> Result<Config, AgentError> {
+    let mut layers = Vec::with_capacity(4);
 
     if let Some(path) = user_config_path
         && let Some(layer) = read_optional_toml_layer(path)?
@@ -52,8 +83,14 @@ pub fn load_config_with(
         .rev()
         .find_map(|layer| layer.provider)
         .unwrap_or_default();
+    let effective_provider_hint = cli_layer.provider.unwrap_or(file_provider);
 
-    layers.push(read_env_layer(file_provider, env_get)?);
+    layers.push(read_env_layer(
+        effective_provider_hint,
+        cli_layer.provider,
+        env_get,
+    )?);
+    layers.push(cli_layer);
     Ok(Config::resolve(layers)?)
 }
 
@@ -106,6 +143,7 @@ fn read_optional_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, AgentErr
 
 fn read_env_layer(
     fallback_provider: ProviderKind,
+    cli_provider_override: Option<ProviderKind>,
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Result<ConfigLayer, ProtoError> {
     let env_non_empty = |key: &str| env_get(key).filter(|v| !v.trim().is_empty());
@@ -114,7 +152,9 @@ fn read_env_layer(
         Some(raw) => Some(ProviderKind::parse(&raw)?),
         None => None,
     };
-    let effective_provider = provider.unwrap_or(fallback_provider);
+    let effective_provider = cli_provider_override
+        .or(provider)
+        .unwrap_or(fallback_provider);
 
     let (base_url, raw_api_key) = match effective_provider {
         ProviderKind::Anthropic => (
@@ -381,5 +421,52 @@ max_response_bytes = 2048
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn cli_provider_and_model_overrides_beat_env_and_select_provider_key() {
+        let dir = TempDir::new().expect("temp dir");
+        let user_cfg = dir.path().join("xdg").join("oops").join("config.toml");
+        std::fs::create_dir_all(user_cfg.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &user_cfg,
+            r#"
+provider = "openai_chat"
+[providers.anthropic]
+base_url = "https://ant.example/v1"
+model = "claude-default"
+"#,
+        )
+        .expect("write user config");
+
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("mkdir repo");
+
+        let env = HashMap::from([
+            ("OOPS_PROVIDER", "openai_chat"),
+            ("OOPS_MODEL", "env-openai-model"),
+            ("OPENAI_API_KEY", "sk-openai-env"),
+            ("ANTHROPIC_API_KEY", "sk-anthropic-env"),
+        ]);
+
+        let cfg = load_config_with_cli(
+            Some(&user_cfg),
+            &workspace,
+            |k| env.get(k).map(|v| (*v).to_string()),
+            ConfigLayer {
+                provider: Some(ProviderKind::Anthropic),
+                model: Some("claude-override".to_string()),
+                ..ConfigLayer::default()
+            },
+        )
+        .expect("resolve cli override");
+
+        assert_eq!(cfg.provider, ProviderKind::Anthropic);
+        assert_eq!(cfg.base_url, "https://ant.example/v1");
+        assert_eq!(cfg.model, "claude-override");
+        assert_eq!(
+            cfg.api_key.as_ref().map(SecretString::expose),
+            Some("sk-anthropic-env")
+        );
     }
 }

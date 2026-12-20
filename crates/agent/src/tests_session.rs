@@ -610,9 +610,15 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
     std::fs::write(ws.path().join("hello.txt"), "hi\n").expect("write");
 
     let session_id = SessionId::generate();
-    let mut journal = SessionJournal::create(sessions.path(), &session_id, "test-model")
-        .await
-        .expect("create journal");
+    let mut journal = SessionJournal::create(
+        sessions.path(),
+        &session_id,
+        oops_proto::ProviderKind::OpenaiChat,
+        "test-model",
+        ws.path(),
+    )
+    .await
+    .expect("create journal");
     journal.set_fail_on_tool_result(true);
 
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
