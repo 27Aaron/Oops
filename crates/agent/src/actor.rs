@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use oops_proto::{
-    ApprovalDecision, ApprovalRequest, Command, Event, JournalPayload, RecordedToolCall, SessionId,
-    ToolCallId, TurnId,
+    ApprovalDecision, ApprovalRequest, Command, Event, HistoryItem, JournalPayload,
+    RecordedToolCall, SessionId, ToolCallId, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -83,6 +83,7 @@ pub(crate) struct SessionActor {
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) journal: SessionJournal,
     pub(crate) history: Vec<Message>,
+    pub(crate) replayed_items: Vec<HistoryItem>,
     pub(crate) cmd_rx: mpsc::Receiver<Command>,
     pub(crate) event_tx: mpsc::Sender<Event>,
     pub(crate) cancel: CancellationToken,
@@ -97,6 +98,13 @@ impl SessionActor {
             .await
         {
             return;
+        }
+
+        if !self.replayed_items.is_empty() {
+            let items = std::mem::take(&mut self.replayed_items);
+            if !self.emit(Event::SessionHistory { items }).await {
+                return;
+            }
         }
 
         let mut active_turn: Option<ActiveTurn> = None;
