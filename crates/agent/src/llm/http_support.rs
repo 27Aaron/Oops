@@ -81,38 +81,43 @@ pub(crate) fn redact_secret(text: String, api_key: Option<&SecretString>) -> Str
     text.replace(raw, "[REDACTED]")
 }
 
-pub(crate) fn cached_tool_schemas(
-    tool_defs: &'static [ToolDefinition],
-) -> Result<Vec<(&'static ToolDefinition, Cow<'static, serde_json::Value>)>, AgentError> {
-    static CATALOG_SCHEMAS: OnceLock<Vec<serde_json::Value>> = OnceLock::new();
+fn parse_tool_schema(def: &ToolDefinition) -> Result<serde_json::Value, String> {
+    serde_json::from_str(def.parameters_schema)
+        .map_err(|err| format!("invalid static schema for tool `{}`: {err}", def.name))
+}
 
-    let catalog = tools::catalog();
+fn cached_tool_schemas_for(
+    tool_defs: &'static [ToolDefinition],
+    catalog: &'static [ToolDefinition],
+    cache: &'static OnceLock<Result<Vec<serde_json::Value>, String>>,
+) -> Result<Vec<(&'static ToolDefinition, Cow<'static, serde_json::Value>)>, AgentError> {
     if std::ptr::eq(tool_defs.as_ptr(), catalog.as_ptr()) && tool_defs.len() == catalog.len() {
-        let cached = CATALOG_SCHEMAS.get_or_init(|| {
-            catalog
+        let cached = cache.get_or_init(|| catalog.iter().map(parse_tool_schema).collect());
+        return match cached {
+            Ok(schemas) => Ok(tool_defs
                 .iter()
-                .map(|def| {
-                    serde_json::from_str(def.parameters_schema)
-                        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
-                })
-                .collect()
-        });
-        return Ok(tool_defs
-            .iter()
-            .zip(cached.iter())
-            .map(|(def, schema)| (def, Cow::Borrowed(schema)))
-            .collect());
+                .zip(schemas.iter())
+                .map(|(def, schema)| (def, Cow::Borrowed(schema)))
+                .collect()),
+            Err(message) => Err(AgentError::Provider {
+                message: message.clone(),
+            }),
+        };
     }
 
     let mut out = Vec::with_capacity(tool_defs.len());
     for def in tool_defs {
-        let parsed: serde_json::Value =
-            serde_json::from_str(def.parameters_schema).map_err(|err| AgentError::Provider {
-                message: format!("invalid static schema for tool `{}`: {err}", def.name),
-            })?;
+        let parsed = parse_tool_schema(def).map_err(|message| AgentError::Provider { message })?;
         out.push((def, Cow::Owned(parsed)));
     }
     Ok(out)
+}
+
+pub(crate) fn cached_tool_schemas(
+    tool_defs: &'static [ToolDefinition],
+) -> Result<Vec<(&'static ToolDefinition, Cow<'static, serde_json::Value>)>, AgentError> {
+    static CATALOG_SCHEMAS: OnceLock<Result<Vec<serde_json::Value>, String>> = OnceLock::new();
+    cached_tool_schemas_for(tool_defs, tools::catalog(), &CATALOG_SCHEMAS)
 }
 
 pub(crate) async fn send_event(
