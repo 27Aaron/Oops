@@ -215,3 +215,241 @@ async fn max_tool_steps_fails_before_executing_or_approving_step_32_tools() {
     assert_eq!(text, "done at step 32");
     ok_handle.shutdown().await.expect("shutdown ok");
 }
+
+#[tokio::test]
+async fn failed_and_cancelled_turns_restore_latest_context_tokens_preventing_spurious_auto_compact()
+{
+    use oops_proto::{ConfigLayer, TokenUsage};
+    use tokio::sync::Notify;
+
+    struct UsageRollbackProvider {
+        call: AtomicUsize,
+        cancel_turn_started: Arc<Notify>,
+    }
+
+    impl Provider for UsageRollbackProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let is_compaction = request.messages.last().is_some_and(|m| match m {
+                crate::llm::Message::User { content } => {
+                    content.contains("Compact the conversation history")
+                }
+                _ => false,
+            });
+            let idx = self.call.fetch_add(1, Ordering::SeqCst);
+            let cancel_started = Arc::clone(&self.cancel_turn_started);
+            Box::pin(async move {
+                if is_compaction {
+                    let _ = tx
+                        .send(ProviderEvent::TextDelta("REAL AUTO SUMMARY".to_string()))
+                        .await;
+                    return Ok(());
+                }
+                match idx {
+                    // Turn 1: succeeds below threshold (60 < 100).
+                    0 => {
+                        let _ = tx
+                            .send(ProviderEvent::Usage(TokenUsage {
+                                input_tokens: 40,
+                                output_tokens: 20,
+                                ..TokenUsage::default()
+                            }))
+                            .await;
+                        let _ = tx.send(ProviderEvent::TextDelta("t1".to_string())).await;
+                        Ok(())
+                    }
+                    // Turn 2: exceeds threshold (150 >= 100), then fails with provider error.
+                    1 => {
+                        let _ = tx
+                            .send(ProviderEvent::Usage(TokenUsage {
+                                input_tokens: 100,
+                                output_tokens: 50,
+                                ..TokenUsage::default()
+                            }))
+                            .await;
+                        Err(crate::AgentError::Provider {
+                            message: "mid-turn error".to_string(),
+                        })
+                    }
+                    // Turn 3: completes without emitting Usage; must NOT inherit Turn 2's 150 tokens.
+                    2 => {
+                        let _ = tx.send(ProviderEvent::TextDelta("t3".to_string())).await;
+                        Ok(())
+                    }
+                    // Turn 4: exceeds threshold (160 >= 100), then gets cancelled mid-stream.
+                    3 => {
+                        let _ = tx
+                            .send(ProviderEvent::Usage(TokenUsage {
+                                input_tokens: 110,
+                                output_tokens: 50,
+                                ..TokenUsage::default()
+                            }))
+                            .await;
+                        cancel_started.notify_one();
+                        cancel.cancelled().await;
+                        Ok(())
+                    }
+                    // Turn 5: completes without Usage; must NOT inherit Turn 4's 160 tokens.
+                    4 => {
+                        let _ = tx.send(ProviderEvent::TextDelta("t5".to_string())).await;
+                        Ok(())
+                    }
+                    // Turn 6: genuinely exceeds threshold (120 >= 100) and completes -> triggers auto-compact.
+                    _ => {
+                        let _ = tx
+                            .send(ProviderEvent::Usage(TokenUsage {
+                                input_tokens: 90,
+                                output_tokens: 30,
+                                ..TokenUsage::default()
+                            }))
+                            .await;
+                        let _ = tx.send(ProviderEvent::TextDelta("t6".to_string())).await;
+                        Ok(())
+                    }
+                }
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+    let cancel_started = Arc::new(Notify::new());
+    let cfg = Config::resolve([ConfigLayer {
+        auto_compact_tokens: Some(100),
+        ..ConfigLayer::default()
+    }])
+    .expect("resolve config");
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: true,
+            config: cfg,
+            cli_overrides: CliOverrides::default(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::new(UsageRollbackProvider {
+            call: AtomicUsize::new(0),
+            cancel_turn_started: Arc::clone(&cancel_started),
+        }),
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+
+    // Turn 1 succeeds below threshold.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 1".to_string(),
+        })
+        .await
+        .expect("send t1");
+    while let Some(ev) = handle.next_event().await {
+        if let Event::TurnCompleted {
+            auto_compacting, ..
+        } = ev
+        {
+            assert!(!auto_compacting);
+            break;
+        }
+    }
+
+    // Turn 2 emits 150 tokens then fails.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 2 fail".to_string(),
+        })
+        .await
+        .expect("send t2");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnFailed { .. }) {
+            break;
+        }
+    }
+
+    // Turn 3 emits no Usage; must not spuriously auto-compact.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 3 no usage".to_string(),
+        })
+        .await
+        .expect("send t3");
+    while let Some(ev) = handle.next_event().await {
+        assert!(!matches!(
+            ev,
+            Event::ContextCompactionStarted { .. } | Event::ContextCompacted { .. }
+        ));
+        if let Event::TurnCompleted {
+            auto_compacting, ..
+        } = ev
+        {
+            assert!(!auto_compacting);
+            break;
+        }
+    }
+
+    // Turn 4 emits 160 tokens then is cancelled.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 4 cancel".to_string(),
+        })
+        .await
+        .expect("send t4");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::UsageUpdated { .. }) {
+            break;
+        }
+    }
+    cancel_started.notified().await;
+    handle.send(Command::CancelTurn).await.expect("cancel t4");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnFailed { .. }) {
+            break;
+        }
+    }
+
+    // Turn 5 emits no Usage; still must not spuriously auto-compact.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 5 no usage".to_string(),
+        })
+        .await
+        .expect("send t5");
+    while let Some(ev) = handle.next_event().await {
+        assert!(!matches!(
+            ev,
+            Event::ContextCompactionStarted { .. } | Event::ContextCompacted { .. }
+        ));
+        if let Event::TurnCompleted {
+            auto_compacting, ..
+        } = ev
+        {
+            assert!(!auto_compacting);
+            break;
+        }
+    }
+
+    // Turn 6 genuinely hits 120 tokens and completes -> auto-compact triggers normally.
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 6 trigger".to_string(),
+        })
+        .await
+        .expect("send t6");
+    let mut saw_compacted = false;
+    while let Some(ev) = handle.next_event().await {
+        if let Event::ContextCompacted { summary } = ev {
+            assert_eq!(summary, "REAL AUTO SUMMARY");
+            saw_compacted = true;
+            break;
+        }
+    }
+    assert!(saw_compacted);
+    handle.shutdown().await.expect("shutdown");
+}
