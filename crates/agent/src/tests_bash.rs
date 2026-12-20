@@ -318,3 +318,121 @@ async fn cancel_turn_terminates_running_bash_command_and_journals_failure() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn bash_does_not_hang_when_background_child_keeps_stdio_open() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![
+            // Shell exits immediately after printing while background sleep inherits stdout/stderr.
+            bash_call(
+                "b-bg-timeout",
+                r#"{"command":"echo before-bg; sleep 30 & echo $! > bg.pid","timeout_ms":150}"#,
+            ),
+        ],
+        vec![ProviderEvent::TextDelta("recovered".to_string())],
+    ]);
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        cfg(&ws, &sessions, true, Config::default()),
+        provider,
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "bg stdio".to_string(),
+        })
+        .await
+        .expect("send");
+
+    let mut outcome = None;
+    let completion = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(ev) = handle.next_event().await {
+            match ev {
+                Event::ToolCallCompleted { ok, output, .. } => outcome = Some((ok, output)),
+                Event::TurnCompleted { .. } => break,
+                Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        completion.is_ok(),
+        "bash should not hang when background child holds stdio open"
+    );
+
+    let (ok, output) = outcome.expect("tool outcome");
+    assert!(!ok);
+    assert!(output.contains("timed out after 150ms"));
+    assert!(output.contains("before-bg"));
+
+    #[cfg(unix)]
+    if let Ok(pid_str) = std::fs::read_to_string(ws.path().join("bg.pid"))
+        && let Ok(pid) = pid_str.trim().parse::<i32>()
+        && let Some(raw_pid) = rustix::process::Pid::from_raw(pid)
+    {
+        assert!(
+            rustix::process::test_kill_process(raw_pid).is_err(),
+            "background child {pid} should have been terminated"
+        );
+    }
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cancel_turn_unblocks_when_background_child_keeps_stdio_open() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let provider = StepSequenceProvider::new(vec![vec![bash_call(
+        "b-bg-cancel",
+        r#"{"command":"sleep 30 & echo $! > bg-cancel.pid"}"#,
+    )]]);
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        cfg(&ws, &sessions, true, Config::default()),
+        provider,
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await;
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "bg cancel".to_string(),
+        })
+        .await
+        .expect("send");
+
+    while let Some(ev) = handle.next_event().await {
+        if matches!(
+            ev,
+            Event::ToolCallStarted {
+                tool: ToolKind::Bash,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    handle.send(Command::CancelTurn).await.expect("cancel");
+
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(ev) = handle.next_event().await {
+            if matches!(ev, Event::TurnFailed { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(cancelled, Ok(true));
+
+    handle.shutdown().await.expect("shutdown");
+}
