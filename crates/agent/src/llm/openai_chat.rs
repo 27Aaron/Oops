@@ -221,8 +221,8 @@ impl SseDecoder for ChatSseDecoder {
             if let Some(reasoning) = choice
                 .delta
                 .reasoning_content
-                .or(choice.delta.reasoning)
                 .filter(|r| !r.is_empty())
+                .or_else(|| choice.delta.reasoning.filter(|r| !r.is_empty()))
                 && !send_event(
                     &self.tx,
                     &self.cancel,
