@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oops_agent::{AgentRuntime, SessionConfig, load_config};
-use oops_proto::{Command, Event};
+use oops_proto::{Command, Event, SessionId};
 
 #[derive(Debug, Parser)]
 #[command(name = "oops", version, about = "Lightweight terminal coding agent")]
@@ -26,6 +26,10 @@ struct Cli {
 enum CliCommand {
     /// Run a single prompt in headless mode.
     Run {
+        /// Resume an existing session by its identifier.
+        #[arg(long)]
+        session: Option<String>,
+
         /// Prompt text to submit to the agent.
         prompt: String,
     },
@@ -50,13 +54,16 @@ async fn run_cli() -> Result<ExitCode> {
     };
 
     match cli.command {
-        Some(CliCommand::Run { prompt }) => {
+        Some(CliCommand::Run { session, prompt }) => {
+            let resume_session = session.map(SessionId::parse).transpose()?;
             let config = load_config(&workspace_root)?;
             run_headless(
                 SessionConfig {
                     workspace_root,
                     yolo: cli.yolo,
                     config,
+                    sessions_dir: None,
+                    resume_session,
                 },
                 prompt,
             )
@@ -73,10 +80,11 @@ async fn run_cli() -> Result<ExitCode> {
 }
 
 async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode> {
-    let mut session = AgentRuntime::start_session(config)?;
+    let mut session = AgentRuntime::start_session(config).await?;
 
     // Wait for the actor startup confirmation before dispatching the turn.
-    if let Some(Event::SessionStarted { .. }) = session.next_event().await {
+    if let Some(Event::SessionStarted { session_id }) = session.next_event().await {
+        eprintln!("session: {session_id}");
         session.send(Command::SubmitPrompt { prompt }).await?;
     }
 
@@ -140,13 +148,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_headless_run_with_global_flags() {
-        let cli = Cli::try_parse_from(["oops", "--yolo", "run", "inspect repo"])
-            .expect("valid cli invocation");
+    fn parses_headless_run_with_global_flags_and_session() {
+        let cli = Cli::try_parse_from([
+            "oops",
+            "--yolo",
+            "run",
+            "--session",
+            "sess-42",
+            "inspect repo",
+        ])
+        .expect("valid cli invocation");
         assert!(cli.yolo);
         assert!(matches!(
             cli.command,
-            Some(CliCommand::Run { prompt }) if prompt == "inspect repo"
+            Some(CliCommand::Run {
+                session: Some(id),
+                prompt
+            }) if id == "sess-42" && prompt == "inspect repo"
         ));
     }
 }

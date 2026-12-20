@@ -1,10 +1,11 @@
-//! Shared contracts for Oops: validated IDs, configuration, event/command messages, and error categories.
+//! Shared contracts for Oops: validated IDs, configuration, event/command messages, journal entries, and error categories.
 
 mod command;
 mod config;
 mod error;
 mod event;
 mod id;
+mod journal;
 
 pub use command::{ApprovalDecision, Command};
 pub use config::{
@@ -13,4 +14,5 @@ pub use config::{
 };
 pub use error::ProtoError;
 pub use event::{ApprovalRequest, Event, ToolKind};
-pub use id::{SessionId, ToolCallId, TurnId};
+pub use id::{EntryId, SessionId, ToolCallId, TurnId};
+pub use journal::{JournalEntry, JournalPayload};
