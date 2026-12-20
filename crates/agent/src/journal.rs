@@ -280,34 +280,26 @@ impl SessionJournal {
     }
 }
 
-fn parse_and_replay(
-    expected_session_id: &SessionId,
-    content: &str,
-) -> Result<(EntryId, JournalReplay), AgentError> {
-    let mut seen_ids: HashSet<EntryId> = HashSet::new();
-    let mut head_id: Option<EntryId> = None;
-    let mut pending: HashMap<TurnId, (Vec<Message>, Vec<HistoryItem>)> = HashMap::new();
-    let mut compaction_summary: Option<String> = None;
-    let mut active_turns: Vec<CompletedTurn> = Vec::new();
-    let mut transcript: Vec<HistoryItem> = Vec::new();
-    let mut active_provider: Option<ProviderKind> = None;
-    let mut last_config_change: Option<(ProviderKind, String)> = None;
-    let mut parsed_count: usize = 0;
+struct JournalChainValidator {
+    seen_ids: HashSet<EntryId>,
+    parsed_count: usize,
+}
 
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        if raw_line.trim().is_empty() {
-            continue;
+impl JournalChainValidator {
+    fn new() -> Self {
+        Self {
+            seen_ids: HashSet::new(),
+            parsed_count: 0,
         }
+    }
 
-        let entry: JournalEntry =
-            serde_json::from_str(raw_line).map_err(|err| AgentError::CorruptedJournal {
-                session_id: expected_session_id.clone(),
-                line: line_no,
-                message: err.to_string(),
-            })?;
-
-        if seen_ids.contains(&entry.id) {
+    fn validate_entry(
+        &mut self,
+        expected_session_id: &SessionId,
+        line_no: usize,
+        entry: &JournalEntry,
+    ) -> Result<(), AgentError> {
+        if self.seen_ids.contains(&entry.id) {
             return Err(AgentError::CorruptedJournal {
                 session_id: expected_session_id.clone(),
                 line: line_no,
@@ -315,7 +307,7 @@ fn parse_and_replay(
             });
         }
 
-        if parsed_count == 0 {
+        if self.parsed_count == 0 {
             if entry.parent_id.is_some() {
                 return Err(AgentError::CorruptedJournal {
                     session_id: expected_session_id.clone(),
@@ -358,7 +350,7 @@ fn parse_and_replay(
                     message: "non-root journal entry is missing parent_id".to_string(),
                 });
             };
-            if !seen_ids.contains(parent_id) {
+            if !self.seen_ids.contains(parent_id) {
                 return Err(AgentError::CorruptedJournal {
                     session_id: expected_session_id.clone(),
                     line: line_no,
@@ -367,7 +359,39 @@ fn parse_and_replay(
             }
         }
 
-        seen_ids.insert(entry.id.clone());
+        self.seen_ids.insert(entry.id.clone());
+        self.parsed_count += 1;
+        Ok(())
+    }
+}
+
+fn parse_and_replay(
+    expected_session_id: &SessionId,
+    content: &str,
+) -> Result<(EntryId, JournalReplay), AgentError> {
+    let mut validator = JournalChainValidator::new();
+    let mut head_id: Option<EntryId> = None;
+    let mut pending: HashMap<TurnId, (Vec<Message>, Vec<HistoryItem>)> = HashMap::new();
+    let mut compaction_summary: Option<String> = None;
+    let mut active_turns: Vec<CompletedTurn> = Vec::new();
+    let mut transcript: Vec<HistoryItem> = Vec::new();
+    let mut active_provider: Option<ProviderKind> = None;
+    let mut last_config_change: Option<(ProviderKind, String)> = None;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+
+        let entry: JournalEntry =
+            serde_json::from_str(raw_line).map_err(|err| AgentError::CorruptedJournal {
+                session_id: expected_session_id.clone(),
+                line: line_no,
+                message: err.to_string(),
+            })?;
+
+        validator.validate_entry(expected_session_id, line_no, &entry)?;
 
         match entry.payload {
             JournalPayload::SessionCreated { provider, .. } => {
@@ -486,7 +510,6 @@ fn parse_and_replay(
         }
 
         head_id = Some(entry.id);
-        parsed_count += 1;
     }
 
     let Some(last_id) = head_id else {
@@ -645,6 +668,7 @@ fn summarize_journal_content(
     content: &str,
     modified_epoch_secs: u64,
 ) -> Result<SessionSummary, AgentError> {
+    let mut validator = JournalChainValidator::new();
     let mut provider: Option<ProviderKind> = None;
     let mut model: Option<String> = None;
     let mut workspace_root: Option<String> = None;
@@ -665,21 +689,16 @@ fn summarize_journal_content(
                 message: format!("invalid JSON entry: {err}"),
             })?;
 
+        validator.validate_entry(expected_id, line_no, &entry)?;
+
         match entry.payload {
             JournalPayload::SessionCreated {
-                session_id,
                 model: root_model,
                 provider: root_provider,
                 workspace_root: root_ws,
                 created_at_epoch_secs: root_created,
+                ..
             } => {
-                if &session_id != expected_id {
-                    return Err(AgentError::CorruptedJournal {
-                        session_id: expected_id.clone(),
-                        line: line_no,
-                        message: "session_created session_id mismatch".to_string(),
-                    });
-                }
                 model = Some(root_model);
                 provider = root_provider;
                 workspace_root = root_ws;

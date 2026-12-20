@@ -228,3 +228,103 @@ async fn partial_write_rolls_back_and_unrecoverable_rollback_poisons_journal() {
         len_after_poison_fail
     );
 }
+
+#[tokio::test]
+async fn inspect_and_list_reject_structurally_corrupted_journals() {
+    let dir = tempfile::TempDir::new().expect("sessions dir");
+    let ws = tempfile::TempDir::new().expect("ws");
+    let canonical_ws = fs::canonicalize(ws.path()).await.expect("canon ws");
+    let ws_json = serde_json::to_string(&canonical_ws.display().to_string()).expect("ws json");
+
+    let valid_id = SessionId::parse("healthy-session").expect("id");
+    let _valid = SessionJournal::create(
+        dir.path(),
+        &valid_id,
+        ProviderKind::OpenaiChat,
+        "gpt-4o-mini",
+        &canonical_ws,
+    )
+    .await
+    .expect("create valid");
+
+    let malformed_cases = [
+        (
+            "broken-parent",
+            format!(
+                "{{\"id\":\"e1\",\"parent_id\":null,\"payload\":{{\"type\":\"session_created\",\"session_id\":\"broken-parent\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n\
+                 {{\"id\":\"e2\",\"parent_id\":\"ghost\",\"payload\":{{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}}}\n"
+            ),
+            2usize,
+        ),
+        (
+            "self-parent",
+            format!(
+                "{{\"id\":\"e1\",\"parent_id\":null,\"payload\":{{\"type\":\"session_created\",\"session_id\":\"self-parent\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n\
+                 {{\"id\":\"e2\",\"parent_id\":\"e2\",\"payload\":{{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}}}\n"
+            ),
+            2usize,
+        ),
+        (
+            "duplicate-id",
+            format!(
+                "{{\"id\":\"e1\",\"parent_id\":null,\"payload\":{{\"type\":\"session_created\",\"session_id\":\"duplicate-id\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n\
+                 {{\"id\":\"e1\",\"parent_id\":\"e1\",\"payload\":{{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}}}\n"
+            ),
+            2usize,
+        ),
+        (
+            "duplicate-root",
+            format!(
+                "{{\"id\":\"e1\",\"parent_id\":null,\"payload\":{{\"type\":\"session_created\",\"session_id\":\"duplicate-root\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n\
+                 {{\"id\":\"e2\",\"parent_id\":\"e1\",\"payload\":{{\"type\":\"session_created\",\"session_id\":\"duplicate-root\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n"
+            ),
+            2usize,
+        ),
+        (
+            "non-root-first",
+            format!(
+                "{{\"id\":\"e1\",\"parent_id\":null,\"payload\":{{\"type\":\"turn_completed\",\"turn_id\":\"t1\"}}}}\n\
+                 {{\"id\":\"e2\",\"parent_id\":\"e1\",\"payload\":{{\"type\":\"session_created\",\"session_id\":\"non-root-first\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n"
+            ),
+            1usize,
+        ),
+        (
+            "root-with-parent",
+            format!(
+                "{{\"id\":\"e1\",\"parent_id\":\"e0\",\"payload\":{{\"type\":\"session_created\",\"session_id\":\"root-with-parent\",\"model\":\"m\",\"workspace_root\":{ws_json}}}}}\n"
+            ),
+            1usize,
+        ),
+    ];
+
+    for (name, body, expected_line) in malformed_cases {
+        let id = SessionId::parse(name).expect("valid id");
+        fs::write(journal_path(dir.path(), &id), body)
+            .await
+            .expect("write malformed");
+        let err = inspect_session(dir.path(), &id).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AgentError::CorruptedJournal {
+                    ref session_id,
+                    line,
+                    ..
+                } if session_id == &id && line == expected_line
+            ),
+            "expected CorruptedJournal at line {expected_line} for {name}, got {err:?}"
+        );
+    }
+
+    let listed = list_sessions(dir.path(), Some(ws.path()))
+        .await
+        .expect("list sessions");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, valid_id);
+
+    let latest = latest_session_for_workspace(dir.path(), ws.path())
+        .await
+        .expect("latest")
+        .expect("some latest");
+    assert_eq!(latest.session_id, valid_id);
+}
