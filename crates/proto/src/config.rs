@@ -24,6 +24,8 @@ pub const DEFAULT_BASH_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 /// Default stable system prompt prefix for Oops sessions.
 pub const DEFAULT_SYSTEM_PROMPT: &str =
     "You are Oops, a concise and accurate terminal coding assistant.";
+/// Maximum number of UTF-8 bytes loaded per `AGENTS.md` instruction file (32 KiB).
+pub const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 
 /// Secret string wrapper that redacts its contents in `Debug` and `Display`.
 ///
