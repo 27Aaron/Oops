@@ -20,6 +20,8 @@ mod tests_instructions;
 #[cfg(test)]
 mod tests_mentions;
 #[cfg(test)]
+mod tests_resume;
+#[cfg(test)]
 mod tests_search;
 #[cfg(test)]
 mod tests_session;
@@ -35,7 +37,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use actor::SessionActor;
-pub use config::{load_config, load_config_with, load_config_with_cli, load_config_with_overrides};
+pub use config::{
+    CliOverrides, load_config, load_config_with, load_config_with_cli,
+    load_config_with_override_provenance, load_config_with_overrides,
+};
 pub use error::AgentError;
 pub use instructions::default_global_instructions_path;
 use journal::SessionJournal;
@@ -58,6 +63,8 @@ pub struct SessionConfig {
     /// Skips interactive approval prompts for gated tools.
     pub yolo: bool,
     pub config: Config,
+    /// Tracks explicit CLI `--provider`/`--model` flags so they win over journaled `ConfigChanged` on resume.
+    pub cli_overrides: CliOverrides,
     /// Defaults to [`default_sessions_dir`] when `None`.
     pub sessions_dir: Option<PathBuf>,
     /// Resumes an existing session; starts a new one when `None`.
@@ -112,13 +119,35 @@ impl AgentRuntime {
                 let (journal, mut replay) =
                     SessionJournal::open_existing(&sessions_dir, &existing_id).await?;
                 let mut config_notice = None;
-                if let Some((saved_provider, saved_model)) = replay.last_config_change
-                    && config
-                        .config
-                        .switch_provider(saved_provider, Some(saved_model))
-                        .is_ok()
-                {
-                    config_notice = Some((config.config.provider, config.config.model.clone()));
+                if let Some((saved_provider, saved_model)) = replay.last_config_change {
+                    let prev_provider = config.config.provider;
+                    match (config.cli_overrides.provider, config.cli_overrides.model) {
+                        (false, false) => {
+                            config
+                                .config
+                                .switch_provider(saved_provider, Some(saved_model))?;
+                            config_notice =
+                                Some((config.config.provider, config.config.model.clone()));
+                        }
+                        (false, true) => {
+                            let explicit_model = config.config.model.clone();
+                            config
+                                .config
+                                .switch_provider(saved_provider, Some(explicit_model))?;
+                            if saved_provider != prev_provider {
+                                config_notice =
+                                    Some((config.config.provider, config.config.model.clone()));
+                            }
+                        }
+                        (true, false) => {
+                            if saved_provider == config.config.provider {
+                                config.config.switch_model(saved_model)?;
+                                config_notice =
+                                    Some((config.config.provider, config.config.model.clone()));
+                            }
+                        }
+                        (true, true) => {}
+                    }
                 }
                 if replay.active_provider != Some(config.config.provider) {
                     journal::strip_provider_specific_signatures(&mut replay.active_turns);

@@ -8,6 +8,14 @@ use crate::AgentError;
 /// Maximum UTF-8 byte size for a TOML configuration file.
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
+/// Explicit CLI override flags that take precedence over journaled `ConfigChanged`
+/// entries when resuming a session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CliOverrides {
+    pub provider: bool,
+    pub model: bool,
+}
+
 /// Precedence: defaults -> XDG user config -> `<workspace>/.oops/config.toml` -> env vars.
 pub fn load_config(workspace_root: &Path) -> Result<Config, AgentError> {
     load_config_with_overrides(workspace_root, None, None)
@@ -30,6 +38,46 @@ pub fn load_config_with_overrides(
             ..ConfigLayer::default()
         },
     )
+}
+
+/// Same as [`load_config_with_overrides`], also returning explicit [`CliOverrides`] provenance.
+pub fn load_config_with_override_provenance(
+    workspace_root: &Path,
+    cli_provider: Option<ProviderKind>,
+    cli_model: Option<String>,
+) -> Result<(Config, CliOverrides), AgentError> {
+    let user_config_path = resolve_xdg_config_path(|key| std::env::var(key).ok());
+    load_config_with_cli_provenance(
+        user_config_path.as_deref(),
+        workspace_root,
+        |key| std::env::var(key).ok(),
+        cli_provider,
+        cli_model,
+    )
+}
+
+pub(crate) fn load_config_with_cli_provenance(
+    user_config_path: Option<&Path>,
+    workspace_root: &Path,
+    env_get: impl Fn(&str) -> Option<String>,
+    cli_provider: Option<ProviderKind>,
+    cli_model: Option<String>,
+) -> Result<(Config, CliOverrides), AgentError> {
+    let overrides = CliOverrides {
+        provider: cli_provider.is_some(),
+        model: cli_model.is_some(),
+    };
+    let config = load_config_with_cli(
+        user_config_path,
+        workspace_root,
+        env_get,
+        ConfigLayer {
+            provider: cli_provider,
+            model: cli_model,
+            ..ConfigLayer::default()
+        },
+    )?;
+    Ok((config, overrides))
 }
 
 fn resolve_xdg_config_path(env_get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {

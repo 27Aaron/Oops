@@ -59,6 +59,7 @@ fn cfg(ws: &TempDir, sessions: &TempDir, resume: Option<oops_proto::SessionId>) 
         workspace_root: ws.path().to_path_buf(),
         yolo: false,
         config: Config::default(),
+        cli_overrides: Default::default(),
         sessions_dir: Some(sessions.path().to_path_buf()),
         resume_session: resume,
         global_instructions_path: None,
