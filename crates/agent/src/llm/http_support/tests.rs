@@ -314,3 +314,86 @@ async fn cancellation_during_retry_backoff_aborts_immediately() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     srv.await.expect("join");
 }
+
+#[tokio::test]
+async fn error_body_read_timeout_still_retries_retryable_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let release_stalled = Arc::new(Notify::new());
+    let release_clone = Arc::clone(&release_stalled);
+
+    let srv = tokio::spawn(async move {
+        let Ok((mut first, _)) = listener.accept().await else {
+            return;
+        };
+        hits_clone.fetch_add(1, Ordering::SeqCst);
+        let mut buf = [0u8; 1024];
+        let _ = first.read(&mut buf).await;
+        let _ = first
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\npartial",
+            )
+            .await;
+        let _ = first.flush().await;
+        let hold_first = tokio::spawn(async move {
+            release_clone.notified().await;
+            drop(first);
+        });
+
+        if let Ok((mut second, _)) = listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = second.read(&mut buf).await;
+            let _ = second
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: recovered\n\ndata: [DONE]\n\n",
+                )
+                .await;
+            let _ = second.flush().await;
+            let _ = second.shutdown().await;
+        }
+        let _ = hold_first.await;
+    });
+
+    let client = build_http_client(Duration::from_secs(5)).expect("client");
+    let url = format!("http://{addr}/v1/test");
+    let (tx, mut rx) = mpsc::channel(8);
+
+    send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: Duration::from_millis(80),
+            max_retries: 1,
+            max_response_bytes: 64 * 1024,
+            api_key: None,
+            eof_message: "eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        DoneOnDataDecoder { tx: tx.clone() },
+    )
+    .await
+    .expect("retryable 502 with stalled error body should retry and recover");
+    drop(tx);
+    release_stalled.notify_one();
+    srv.await.expect("join");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert_eq!(events.len(), 2);
+    match &events[0] {
+        ProviderEvent::RetryScheduled {
+            attempt, reason, ..
+        } => {
+            assert_eq!(*attempt, 1);
+            assert!(reason.contains("502"));
+            assert!(reason.contains("timed out"));
+        }
+        other => panic!("expected RetryScheduled, got {other:?}"),
+    }
+    assert_eq!(events[1], ProviderEvent::TextDelta("recovered".to_string()));
+}
