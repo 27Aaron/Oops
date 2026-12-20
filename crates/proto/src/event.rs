@@ -26,6 +26,9 @@ pub struct ApprovalRequest {
     pub tool: ToolKind,
     /// Human-readable summary of the requested action.
     pub summary: String,
+    /// Optional unified diff preview for file mutations.
+    #[serde(default)]
+    pub diff_preview: Option<String>,
 }
 
 /// Structured notifications emitted from `oops-agent` to a frontend surface.
@@ -48,6 +51,30 @@ pub enum Event {
         turn_id: TurnId,
         /// Incremental UTF-8 text fragment.
         delta: String,
+    },
+    /// Emitted when a tool invocation begins executing.
+    ToolCallStarted {
+        /// Identifier of the active turn.
+        turn_id: TurnId,
+        /// Identifier of the tool invocation.
+        tool_call_id: ToolCallId,
+        /// Tool being invoked.
+        tool: ToolKind,
+        /// Concise human-readable action summary.
+        summary: String,
+    },
+    /// Emitted when a tool invocation finishes (or is denied/rejected).
+    ToolCallCompleted {
+        /// Identifier of the active turn.
+        turn_id: TurnId,
+        /// Identifier of the tool invocation.
+        tool_call_id: ToolCallId,
+        /// Tool that completed.
+        tool: ToolKind,
+        /// Whether the tool succeeded.
+        ok: bool,
+        /// Bounded textual output or error summary.
+        output: String,
     },
     /// Emitted when a gated tool requires user approval before executing.
     ApprovalRequested {
@@ -83,12 +110,14 @@ mod tests {
                 tool_call_id: ToolCallId::parse("call-1").expect("valid tool call id"),
                 tool: ToolKind::Edit,
                 summary: "edit src/main.rs".to_string(),
+                diff_preview: Some("--- a/src/main.rs\n+++ b/src/main.rs\n".to_string()),
             },
         };
 
         let json = serde_json::to_string(&event).expect("serialize event");
         assert!(json.contains("\"type\":\"approval_requested\""));
         assert!(json.contains("\"tool\":\"edit\""));
+        assert!(json.contains("\"diff_preview\""));
 
         let decoded: Event = serde_json::from_str(&json).expect("deserialize event");
         assert_eq!(decoded, event);

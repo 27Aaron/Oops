@@ -1,0 +1,171 @@
+use std::path::{Component, Path, PathBuf};
+
+use tokio::fs;
+
+use crate::AgentError;
+
+/// Bounded local project root enforcing path safety for all filesystem operations.
+#[derive(Debug, Clone)]
+pub(crate) struct Workspace {
+    root: PathBuf,
+}
+
+impl Workspace {
+    /// Validates and canonicalizes the workspace root directory.
+    pub(crate) async fn new(root: &Path) -> Result<Self, AgentError> {
+        let canonical =
+            fs::canonicalize(root)
+                .await
+                .map_err(|_| AgentError::InvalidWorkspaceRoot {
+                    path: root.to_path_buf(),
+                })?;
+        let meta =
+            fs::metadata(&canonical)
+                .await
+                .map_err(|_| AgentError::InvalidWorkspaceRoot {
+                    path: root.to_path_buf(),
+                })?;
+        if !meta.is_dir() {
+            return Err(AgentError::InvalidWorkspaceRoot {
+                path: root.to_path_buf(),
+            });
+        }
+        Ok(Self { root: canonical })
+    }
+
+    /// Resolves an existing file path strictly inside the canonicalized workspace root.
+    ///
+    /// Rejects `..` traversal, symlink escapes outside the workspace, and directories.
+    pub(crate) async fn resolve_existing_file(&self, raw_path: &str) -> Result<PathBuf, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("path must not be empty".to_string());
+        }
+
+        let candidate = self.root.join(trimmed);
+        let canonical = fs::canonicalize(&candidate)
+            .await
+            .map_err(|err| format!("failed to resolve `{trimmed}`: {err}"))?;
+
+        if !canonical.starts_with(&self.root) {
+            return Err(format!("path `{trimmed}` escapes workspace boundary"));
+        }
+
+        let meta = fs::metadata(&canonical)
+            .await
+            .map_err(|err| format!("failed to inspect `{trimmed}`: {err}"))?;
+        if meta.is_dir() {
+            return Err(format!("path `{trimmed}` is a directory, expected a file"));
+        }
+
+        Ok(canonical)
+    }
+
+    /// Resolves a target file path for creation or overwrite strictly inside the workspace root.
+    ///
+    /// Rejects lexical traversal outside the workspace, directories, symlinks pointing outside
+    /// the workspace (including symlinked parent directories), and dangling symlinks.
+    pub(crate) async fn resolve_write_target(&self, raw_path: &str) -> Result<PathBuf, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("path must not be empty".to_string());
+        }
+
+        let candidate = self.root.join(trimmed);
+        let normalized = normalize_lexical(&candidate)?;
+        if !normalized.starts_with(&self.root) {
+            return Err(format!("path `{trimmed}` escapes workspace boundary"));
+        }
+
+        let rel = normalized
+            .strip_prefix(&self.root)
+            .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
+        if rel.as_os_str().is_empty() {
+            return Err("target path cannot be the workspace root directory".to_string());
+        }
+
+        let mut current = self.root.clone();
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(format!("path `{trimmed}` contains an invalid component"));
+            };
+            current.push(seg);
+
+            match fs::symlink_metadata(&current).await {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = fs::canonicalize(&current).await.map_err(|_| {
+                        format!("path `{trimmed}` contains a symlink that cannot be verified inside workspace")
+                    })?;
+                    if !target.starts_with(&self.root) {
+                        return Err(format!(
+                            "path `{trimmed}` escapes workspace boundary via symlink"
+                        ));
+                    }
+                    current = target;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("failed to inspect `{trimmed}`: {err}")),
+            }
+        }
+
+        if let Ok(meta) = fs::metadata(&current).await
+            && meta.is_dir()
+        {
+            return Err(format!("path `{trimmed}` is a directory, expected a file"));
+        }
+
+        Ok(current)
+    }
+
+    /// Writes `content` to a previously validated path inside the workspace,
+    /// creating missing parent directories as needed.
+    pub(crate) async fn write_file(&self, target: &Path, content: &str) -> Result<(), String> {
+        if !target.starts_with(&self.root) {
+            return Err("target path escapes workspace boundary".to_string());
+        }
+        if let Some(parent) = target.parent()
+            && parent != self.root
+        {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|err| format!("failed to create parent directory: {err}"))?;
+        }
+        fs::write(target, content.as_bytes())
+            .await
+            .map_err(|err| format!("failed to write file: {err}"))
+    }
+
+    /// Formats a resolved workspace path relative to the workspace root for UI/diff display.
+    #[must_use]
+    pub(crate) fn display_relative(&self, resolved: &Path) -> String {
+        resolved
+            .strip_prefix(&self.root)
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| resolved.to_string_lossy().into_owned())
+    }
+}
+
+fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    return Err("path escapes root directory".to_string());
+                }
+                _ => stack.push(comp),
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    Ok(out)
+}

@@ -1,11 +1,11 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oops_agent::{AgentRuntime, SessionConfig, load_config};
-use oops_proto::{Command, Event, SessionId};
+use oops_proto::{ApprovalDecision, ApprovalRequest, Command, Event, SessionId};
 
 #[derive(Debug, Parser)]
 #[command(name = "oops", version, about = "Lightweight terminal coding agent")]
@@ -111,6 +111,39 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                         stdout.flush()?;
                         wrote_output = true;
                     }
+                    Event::ToolCallStarted { summary, .. } => {
+                        if wrote_output {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                            wrote_output = false;
+                        }
+                        eprintln!("[tool] {summary}");
+                    }
+                    Event::ToolCallCompleted { ok, output, .. } => {
+                        if !ok {
+                            eprintln!("[tool error] {output}");
+                        }
+                    }
+                    Event::ApprovalRequested { request, .. } => {
+                        if wrote_output {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                            wrote_output = false;
+                        }
+                        match prompt_approval(&request, &mut ctrl_c, &mut cancel_sent).await? {
+                            Some(decision) => {
+                                session
+                                    .send(Command::ResolveApproval {
+                                        tool_call_id: request.tool_call_id,
+                                        decision,
+                                    })
+                                    .await?;
+                            }
+                            None => {
+                                let _ = session.send(Command::CancelTurn).await;
+                            }
+                        }
+                    }
                     Event::TurnCompleted { .. } => {
                         if wrote_output {
                             writeln!(stdout)?;
@@ -127,9 +160,7 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                         eprintln!("oops: {reason}");
                         break;
                     }
-                    Event::SessionStarted { .. }
-                    | Event::TurnStarted { .. }
-                    | Event::ApprovalRequested { .. } => {}
+                    Event::SessionStarted { .. } | Event::TurnStarted { .. } => {}
                 }
             }
         }
@@ -141,6 +172,62 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
     } else {
         ExitCode::FAILURE
     })
+}
+
+async fn prompt_approval(
+    request: &ApprovalRequest,
+    ctrl_c: &mut std::pin::Pin<&mut impl std::future::Future<Output = io::Result<()>>>,
+    cancel_sent: &mut bool,
+) -> Result<Option<ApprovalDecision>> {
+    eprintln!("\n[approval] {}", request.summary);
+    if let Some(diff) = &request.diff_preview {
+        eprintln!("{diff}");
+    }
+
+    if !io::stdin().is_terminal() {
+        eprintln!(
+            "oops: non-interactive stdin; denying `{}` (pass --yolo to auto-approve)",
+            request.summary
+        );
+        return Ok(Some(ApprovalDecision::Deny));
+    }
+
+    loop {
+        eprint!("Allow? [a]llow once / [s]ession allow / [d]eny (default: deny): ");
+        io::stderr().flush()?;
+
+        let line_task = tokio::task::spawn_blocking(|| {
+            let mut buf = String::new();
+            let n = io::stdin().read_line(&mut buf)?;
+            Ok::<Option<String>, io::Error>(if n == 0 { None } else { Some(buf) })
+        });
+
+        let read_res = tokio::select! {
+            _ = ctrl_c.as_mut(), if !*cancel_sent => {
+                *cancel_sent = true;
+                return Ok(None);
+            }
+            res = line_task => res??,
+        };
+
+        let Some(raw) = read_res else {
+            return Ok(Some(ApprovalDecision::Deny));
+        };
+
+        if let Some(decision) = parse_approval_input(&raw) {
+            return Ok(Some(decision));
+        }
+        eprintln!("Please enter `a` (allow once), `s` (allow session), or `d` (deny).");
+    }
+}
+
+fn parse_approval_input(raw: &str) -> Option<ApprovalDecision> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "a" | "y" | "yes" | "once" => Some(ApprovalDecision::AllowOnce),
+        "s" | "session" | "always" => Some(ApprovalDecision::AllowSession),
+        "" | "d" | "n" | "no" | "deny" => Some(ApprovalDecision::Deny),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -166,5 +253,20 @@ mod tests {
                 prompt
             }) if id == "sess-42" && prompt == "inspect repo"
         ));
+    }
+
+    #[test]
+    fn approval_input_defaults_to_deny_and_parses_explicit_choices() {
+        assert_eq!(
+            parse_approval_input("a\n"),
+            Some(ApprovalDecision::AllowOnce)
+        );
+        assert_eq!(
+            parse_approval_input("S\n"),
+            Some(ApprovalDecision::AllowSession)
+        );
+        assert_eq!(parse_approval_input("\n"), Some(ApprovalDecision::Deny));
+        assert_eq!(parse_approval_input("d\n"), Some(ApprovalDecision::Deny));
+        assert_eq!(parse_approval_input("maybe\n"), None);
     }
 }
