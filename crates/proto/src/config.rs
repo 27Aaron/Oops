@@ -12,6 +12,10 @@ pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Default maximum response stream payload in bytes (8 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Default `bash` command execution timeout in seconds.
+pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
+/// Default maximum stdout/stderr capture size per `bash` stream in bytes (32 KiB).
+pub const DEFAULT_BASH_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 /// Default stable system prompt prefix for Oops sessions.
 pub const DEFAULT_SYSTEM_PROMPT: &str =
     "You are Oops, a concise and accurate terminal coding assistant.";
@@ -109,6 +113,10 @@ pub struct ConfigLayer {
     pub timeout_secs: Option<u64>,
     /// Maximum response stream payload in bytes.
     pub max_response_bytes: Option<usize>,
+    /// Default timeout in seconds for `bash` tool executions.
+    pub bash_timeout_secs: Option<u64>,
+    /// Maximum captured bytes per stdout/stderr stream for `bash` tool executions.
+    pub bash_max_output_bytes: Option<usize>,
     /// Stable system prompt prefix for the session.
     pub system_prompt: Option<String>,
 }
@@ -128,6 +136,10 @@ pub struct Config {
     pub timeout_secs: u64,
     /// Maximum response stream payload in bytes (strictly positive).
     pub max_response_bytes: usize,
+    /// Default timeout in seconds for `bash` tool executions (strictly positive).
+    pub bash_timeout_secs: u64,
+    /// Maximum captured bytes per stdout/stderr stream for `bash` executions (strictly positive).
+    pub bash_max_output_bytes: usize,
     /// Stable system prompt prefix for the session.
     pub system_prompt: String,
 }
@@ -141,6 +153,8 @@ impl Default for Config {
             api_key: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
+            bash_max_output_bytes: DEFAULT_BASH_MAX_OUTPUT_BYTES,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         }
     }
@@ -170,6 +184,12 @@ impl Config {
             }
             if let Some(max_response_bytes) = layer.max_response_bytes {
                 resolved.max_response_bytes = max_response_bytes;
+            }
+            if let Some(bash_timeout_secs) = layer.bash_timeout_secs {
+                resolved.bash_timeout_secs = bash_timeout_secs;
+            }
+            if let Some(bash_max_output_bytes) = layer.bash_max_output_bytes {
+                resolved.bash_max_output_bytes = bash_max_output_bytes;
             }
             if let Some(system_prompt) = layer.system_prompt {
                 resolved.system_prompt = system_prompt;
@@ -219,6 +239,20 @@ impl Config {
         if self.max_response_bytes == 0 {
             return Err(ProtoError::InvalidConfig {
                 field: "max_response_bytes",
+                reason: "must be greater than zero",
+            });
+        }
+
+        if self.bash_timeout_secs == 0 {
+            return Err(ProtoError::InvalidConfig {
+                field: "bash_timeout_secs",
+                reason: "must be greater than zero",
+            });
+        }
+
+        if self.bash_max_output_bytes == 0 {
+            return Err(ProtoError::InvalidConfig {
+                field: "bash_max_output_bytes",
                 reason: "must be greater than zero",
             });
         }

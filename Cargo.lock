@@ -763,6 +763,7 @@ dependencies = [
  "futures-util",
  "oops-proto",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "similar",

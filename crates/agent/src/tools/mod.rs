@@ -1,11 +1,14 @@
+mod bash;
 mod edit;
 mod read;
 mod write;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use oops_proto::ToolKind;
+use oops_proto::{Config, ToolKind};
 use similar::TextDiff;
+use tokio_util::sync::CancellationToken;
 
 use crate::workspace::Workspace;
 
@@ -37,6 +40,11 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
         name: "edit",
         description: "Replace one exact text occurrence inside an existing workspace file.",
         parameters_schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative file path to edit."},"old_text":{"type":"string","description":"Exact text snippet to replace (must match uniquely)."},"new_text":{"type":"string","description":"Replacement text."}},"required":["path","old_text","new_text"],"additionalProperties":false}"#,
+    },
+    ToolDefinition {
+        name: "bash",
+        description: "Run a local shell command in the workspace root with timeout and output limits.",
+        parameters_schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute via bash -c."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional execution timeout in milliseconds."}},"required":["command"],"additionalProperties":false}"#,
     },
 ];
 
@@ -76,9 +84,53 @@ pub(crate) struct PreparedMutation {
     pub(crate) relative_display: String,
 }
 
+/// Validated `bash` command ready for approval and bounded execution.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedCommand {
+    pub(crate) summary: String,
+    pub(crate) command: String,
+    pub(crate) timeout: Duration,
+    pub(crate) max_output_bytes: usize,
+}
+
+/// Approved gated action waiting for execution.
+#[derive(Debug, Clone)]
+pub(crate) enum PendingAction {
+    /// File mutation to write to disk.
+    Mutation(PreparedMutation),
+    /// Shell command to execute in the workspace root.
+    Command(PreparedCommand),
+}
+
+impl PendingAction {
+    #[must_use]
+    pub(crate) fn tool(&self) -> ToolKind {
+        match self {
+            Self::Mutation(m) => m.tool,
+            Self::Command(_) => ToolKind::Bash,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn summary(&self) -> &str {
+        match self {
+            Self::Mutation(m) => &m.summary,
+            Self::Command(c) => &c.summary,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn diff_preview(&self) -> Option<String> {
+        match self {
+            Self::Mutation(m) => Some(m.diff_preview.clone()),
+            Self::Command(_) => None,
+        }
+    }
+}
+
 /// Result of preparing a model tool call before admission and side effects.
 pub(crate) enum PreparedTool {
-    /// Already resolved without requiring mutation approval (e.g. `read` or validation error).
+    /// Already resolved without requiring approval (e.g. `read` or validation error).
     Immediate {
         tool: ToolKind,
         summary: String,
@@ -86,11 +138,14 @@ pub(crate) enum PreparedTool {
     },
     /// File mutation validated against the workspace with a precomputed diff preview.
     Mutation(PreparedMutation),
+    /// Shell command validated and ready for approval and bounded execution.
+    Command(PreparedCommand),
 }
 
 /// Validates and prepares a tool invocation against `workspace` without mutating disk yet.
 pub(crate) async fn prepare_tool_call(
     workspace: &Workspace,
+    config: &Config,
     name: &str,
     arguments_json: &str,
 ) -> PreparedTool {
@@ -98,6 +153,11 @@ pub(crate) async fn prepare_tool_call(
         "read" => read::execute(workspace, arguments_json).await,
         "write" => write::prepare(workspace, arguments_json).await,
         "edit" => edit::prepare(workspace, arguments_json).await,
+        "bash" => bash::prepare(
+            arguments_json,
+            Duration::from_secs(config.bash_timeout_secs),
+            config.bash_max_output_bytes,
+        ),
         other => PreparedTool::Immediate {
             tool: parse_tool_kind(other).unwrap_or(ToolKind::Read),
             summary: format!("unknown tool `{other}`"),
@@ -136,6 +196,15 @@ pub(crate) async fn apply_mutation(
             output: err,
         },
     }
+}
+
+/// Executes an approved [`PreparedCommand`] inside `workspace_root` with timeout and cancellation.
+pub(crate) async fn execute_command(
+    workspace_root: PathBuf,
+    command: PreparedCommand,
+    cancel: CancellationToken,
+) -> ToolOutcome {
+    bash::execute(workspace_root, command, cancel).await
 }
 
 /// Computes a concise unified diff preview bounded to prevent oversized approval payloads.
