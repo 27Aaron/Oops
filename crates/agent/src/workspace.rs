@@ -42,14 +42,7 @@ impl Workspace {
             return Err("path must not be empty".to_string());
         }
 
-        let candidate = self.root.join(trimmed);
-        let canonical = fs::canonicalize(&candidate)
-            .await
-            .map_err(|err| format!("failed to resolve `{trimmed}`: {err}"))?;
-
-        if !canonical.starts_with(&self.root) {
-            return Err(format!("path `{trimmed}` escapes workspace boundary"));
-        }
+        let canonical = self.resolve_existing_canonical(trimmed).await?;
 
         let meta = fs::metadata(&canonical)
             .await
@@ -66,6 +59,24 @@ impl Workspace {
         Ok(canonical)
     }
 
+    async fn resolve_existing_canonical(&self, trimmed: &str) -> Result<PathBuf, String> {
+        let candidate = self.root.join(trimmed);
+        let normalized = normalize_lexical(&candidate)
+            .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
+        if !normalized.starts_with(&self.root) {
+            return Err(format!("path `{trimmed}` escapes workspace boundary"));
+        }
+
+        let canonical = fs::canonicalize(&candidate)
+            .await
+            .map_err(|err| format!("failed to resolve `{trimmed}`: {err}"))?;
+        if !canonical.starts_with(&self.root) {
+            return Err(format!("path `{trimmed}` escapes workspace boundary"));
+        }
+
+        Ok(canonical)
+    }
+
     pub(crate) async fn resolve_write_target(&self, raw_path: &str) -> Result<PathBuf, String> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
@@ -73,7 +84,8 @@ impl Workspace {
         }
 
         let candidate = self.root.join(trimmed);
-        let normalized = normalize_lexical(&candidate)?;
+        let normalized = normalize_lexical(&candidate)
+            .map_err(|_| format!("path `{trimmed}` escapes workspace boundary"))?;
         if !normalized.starts_with(&self.root) {
             return Err(format!("path `{trimmed}` escapes workspace boundary"));
         }
@@ -178,14 +190,7 @@ impl Workspace {
             return Ok(self.root.clone());
         };
 
-        let candidate = self.root.join(trimmed);
-        let canonical = fs::canonicalize(&candidate)
-            .await
-            .map_err(|err| format!("failed to resolve `{trimmed}`: {err}"))?;
-
-        if !canonical.starts_with(&self.root) {
-            return Err(format!("path `{trimmed}` escapes workspace boundary"));
-        }
+        let canonical = self.resolve_existing_canonical(trimmed).await?;
 
         let meta = fs::metadata(&canonical)
             .await
@@ -207,14 +212,7 @@ impl Workspace {
             return Ok(self.root.clone());
         };
 
-        let candidate = self.root.join(trimmed);
-        let canonical = fs::canonicalize(&candidate)
-            .await
-            .map_err(|err| format!("failed to resolve `{trimmed}`: {err}"))?;
-
-        if !canonical.starts_with(&self.root) {
-            return Err(format!("path `{trimmed}` escapes workspace boundary"));
-        }
+        let canonical = self.resolve_existing_canonical(trimmed).await?;
 
         let meta = fs::metadata(&canonical)
             .await
@@ -276,4 +274,62 @@ fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
         out.push(comp.as_os_str());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_existing_returns_uniform_boundary_error_for_outside_paths() {
+        let outer = TempDir::new().expect("outer");
+        let ws_dir = TempDir::new().expect("ws");
+        let existing_file = outer.path().join("exists.txt");
+        let missing_file = outer.path().join("missing.txt");
+        let type_probe = existing_file.join("child");
+        let locked_dir = outer.path().join("locked");
+        std::fs::write(&existing_file, "secret\n").expect("write outside");
+        std::fs::create_dir_all(&locked_dir).expect("mkdir locked");
+        std::fs::write(locked_dir.join("hidden.txt"), "secret\n").expect("write locked");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+        }
+
+        let ws = Workspace::new(ws_dir.path()).await.expect("workspace");
+        let locked_probe = locked_dir.join("hidden.txt");
+        let cases = [
+            existing_file.to_string_lossy().into_owned(),
+            missing_file.to_string_lossy().into_owned(),
+            type_probe.to_string_lossy().into_owned(),
+            locked_probe.to_string_lossy().into_owned(),
+            "../does-not-exist".to_string(),
+            "../../../../../../etc/shadow".to_string(),
+        ];
+
+        for raw in &cases {
+            let expected = format!("path `{raw}` escapes workspace boundary");
+            assert_eq!(ws.resolve_existing_file(raw).await.unwrap_err(), expected);
+            assert_eq!(
+                ws.resolve_existing_dir(Some(raw)).await.unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                ws.resolve_existing_entry(Some(raw)).await.unwrap_err(),
+                expected
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restore permissions");
+        }
+    }
 }
