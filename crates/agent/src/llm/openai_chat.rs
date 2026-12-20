@@ -16,7 +16,7 @@ use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
 };
 
-/// OpenAI Chat Completions-compatible streaming provider.
+/// OpenAI Chat Completions streaming provider.
 pub struct OpenAiChatProvider {
     client: reqwest::Client,
     endpoint: String,
@@ -27,7 +27,6 @@ pub struct OpenAiChatProvider {
 }
 
 impl OpenAiChatProvider {
-    /// Creates a provider configured from validated [`Config`].
     pub fn new(config: &Config) -> Result<Self, AgentError> {
         Self::with_options(
             format!("{}/chat/completions", config.base_url),
@@ -506,7 +505,6 @@ mod tests {
             "data: [DONE]\n\n"
         );
         let raw_bytes = sse_event.as_bytes();
-        // Deliberately split mid-UTF-8 character ("你" is 3 bytes) across TCP chunks.
         let split_point = sse_event.find('你').expect("find CJK") + 1;
         let header =
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
@@ -567,7 +565,6 @@ mod tests {
         assert!(raw_req.contains("\"reasoning_effort\":\"high\""));
         assert!(raw_req.contains("\"role\":\"system\",\"content\":\"system prefix\""));
 
-        // Verify static tool ordering: read -> ls -> glob -> grep -> write -> edit -> bash.
         let read_pos = raw_req.find("\"name\":\"read\"").expect("read tool");
         let ls_pos = raw_req.find("\"name\":\"ls\"").expect("ls tool");
         let glob_pos = raw_req.find("\"name\":\"glob\"").expect("glob tool");
@@ -743,7 +740,6 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_timeout_and_mid_stream_cancellation() {
-        // 1. Timeout contract on a stalled stream
         let release_timeout = Arc::new(Notify::new());
         let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
         let (endpoint, _, server_timeout) = spawn_single_response_server(
@@ -765,7 +761,6 @@ mod tests {
         release_timeout.notify_one();
         server_timeout.await.expect("server join");
 
-        // 2. Cancellation token aborts stalled stream immediately
         let release_cancel = Arc::new(Notify::new());
         let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_vec();
         let (endpoint, _, server_cancel) = spawn_single_response_server(

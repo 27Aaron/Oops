@@ -579,7 +579,7 @@ impl SessionActor {
 
                 let turn_id = TurnId::generate();
 
-                // Durability ordering: persist the user prompt before emitting `TurnStarted`.
+                // Persist before emitting TurnStarted.
                 if let Err(err) = self
                     .journal
                     .append(JournalPayload::UserMessage {

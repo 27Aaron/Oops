@@ -25,18 +25,17 @@ macro_rules! define_id {
         pub struct $name(String);
 
         impl $name {
-            /// Generates a new random identifier.
+            /// Generates a random UUID v4 identifier.
             #[must_use]
             pub fn generate() -> Self {
                 Self(Uuid::new_v4().to_string())
             }
 
-            /// Validates and constructs an identifier from an external string.
+            /// Rejects empty strings, `.`/`..`, whitespace, control characters, and path separators.
             pub fn parse(value: impl Into<String>) -> Result<Self, ProtoError> {
                 validate_id($kind, value.into()).map(Self)
             }
 
-            /// Returns the underlying identifier string.
             #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0

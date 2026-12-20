@@ -77,9 +77,8 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
     .await
     .expect("start session");
     let session_id = handle.session_id().clone();
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
-    // Reject manual compaction before any completed turn exists.
     handle
         .send(Command::Compact { focus: None })
         .await
@@ -89,7 +88,6 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
         Some(Event::CommandRejected { reason }) if reason.contains("nothing to compact")
     ));
 
-    // Complete 3 normal turns.
     for prompt in ["turn 1 goal", "turn 2 details", "turn 3 checks"] {
         handle
             .send(Command::SubmitPrompt {
@@ -107,7 +105,6 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
     let raw_before =
         std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
 
-    // Trigger manual compaction with a focus hint.
     handle
         .send(Command::Compact {
             focus: Some("preserve auth invariants".to_string()),
@@ -123,14 +120,11 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
         "SUMMARY: auth invariants preserved; turn 1 settled."
     );
 
-    // Durability & append-only guarantee: earlier journal records are byte-for-byte intact
-    // and followed by the durable `context_compacted` entry.
     let raw_after =
         std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
     assert!(raw_after.starts_with(&raw_before));
     assert!(raw_after.contains("\"type\":\"context_compacted\""));
 
-    // Run turn 4 after compaction.
     handle
         .send(Command::SubmitPrompt {
             prompt: "turn 4 follow-up".to_string(),
@@ -144,10 +138,9 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
     }
     handle.shutdown().await.expect("shutdown");
 
-    // Verify cache-prefix stability and compacted outbound history.
     {
         let seen = p1.seen.lock().expect("lock");
-        assert_eq!(seen.len(), 5); // turns 1, 2, 3, compaction, turn 4
+        assert_eq!(seen.len(), 5);
 
         let baseline_system = &seen[0].system_prompt;
         let baseline_tools = &seen[0].tools;
@@ -156,7 +149,6 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
             assert_eq!(&req.tools, baseline_tools);
         }
 
-        // Compaction request includes turn 1 and the focus hint.
         let compact_req = &seen[3];
         assert!(compact_req.messages.iter().any(|m| matches!(
             m,
@@ -167,7 +159,6 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
             Message::User { content } if content.contains("preserve auth invariants")
         )));
 
-        // Turn 4 receives [compacted summary] + preserved turns 2 & 3 + turn 4 (no verbatim turn 1).
         let turn4_msgs = &seen[4].messages;
         assert!(matches!(
             &turn4_msgs[0],
@@ -193,8 +184,6 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
         ));
     }
 
-    // Resume from disk: visual SessionHistory keeps ALL turns + compaction divider,
-    // while outbound LLM messages on turn 5 keep only post-compaction context.
     let p2 = Arc::new(ScriptedProvider {
         seen: Mutex::new(Vec::new()),
     });
@@ -205,7 +194,7 @@ async fn manual_compact_with_focus_preserves_recent_turns_cache_prefix_and_full_
             .await
             .expect("resume");
 
-    let _ = resumed.next_event().await; // SessionStarted
+    let _ = resumed.next_event().await;
     let history_items = match resumed.next_event().await {
         Some(Event::SessionHistory { items }) => items,
         other => panic!("expected SessionHistory, got {other:?}"),
@@ -334,9 +323,8 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
     .await
     .expect("start");
     let session_id = handle.session_id().clone();
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
-    // Turn 1: 60 tokens (< 100) -> no compaction.
     handle
         .send(Command::SubmitPrompt {
             prompt: "first prompt".to_string(),
@@ -350,7 +338,6 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
         }
     }
 
-    // Turn 2: 120 tokens (>= 100) -> completes Turn 2 cleanly, then auto-compacts!
     handle
         .send(Command::SubmitPrompt {
             prompt: "second prompt".to_string(),
@@ -372,7 +359,6 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
     }
     assert!(saw_completed && saw_compacted);
 
-    // Mid-compaction cancellation aborts cleanly without appending another ContextCompacted.
     *provider.block_compaction.lock().expect("lock") = true;
     let journal_len_before_cancel =
         std::fs::read_to_string(journal_path(sessions.path(), &session_id))
@@ -403,9 +389,7 @@ async fn auto_compact_triggers_when_threshold_exceeded_and_cancel_aborts_cleanly
 
     handle.shutdown().await.expect("shutdown");
 
-    // Verify auto-compacted summary replaced Turn 1 while preserving Turn 2.
     let seen = provider.seen.lock().expect("lock");
-    // Call 0: turn 1, Call 1: turn 2, Call 2: auto-compaction, Call 3: cancelled manual compact
     assert_eq!(seen.len(), 4);
     assert!(seen[3].messages.iter().any(|m| matches!(
         m,

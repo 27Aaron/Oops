@@ -18,7 +18,6 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 const BASE_RETRY_DELAY_MS: u64 = 500;
 const MAX_BACKOFF_SECS: u64 = 30;
 
-/// Transport bounds and retry policy passed to [`send_and_stream_sse`].
 #[derive(Clone, Copy)]
 pub(crate) struct SseRequestOptions<'a> {
     pub(crate) timeout: Duration,

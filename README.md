@@ -19,32 +19,39 @@ model = "gpt-4o-mini"
 api_key = "sk-..."
 ```
 
-Run interactively or headlessly:
+Run interactively, headlessly, or manage sessions:
 
 ```bash
-# Interactive single-column TUI
+# Interactive TUI
 oops
 
 # Single-turn headless run (session ID on stderr, streamed reply on stdout)
 oops run "Summarize the workspace layout"
 
-# Resume a previous session in either mode
+# Resume the latest workspace session or a specific session ID
+oops -c
 oops --session <session-id>
 oops --session <session-id> run "Inspect Cargo.toml"
+
+# List, inspect, or delete saved sessions
+oops sessions list [--all]
+oops sessions show <session-id>
+oops sessions rm <session-id>
 ```
 
 ## Capabilities
 
-- **Three native model protocols**: OpenAI Chat Completions (`openai_chat`), OpenAI Responses (`openai_responses`, `store = false`), and Anthropic Messages (`anthropic`, with ephemeral prompt-cache breakpoints).
-- **Fixed four-tool catalog**: `read`, `write`, `edit`, and `bash`, sent in a constant order across turns to preserve prompt/KV cache reuse.
-- **Workspace boundary and tiered approvals**: `read` runs automatically inside the canonicalized workspace root; `write`, `edit`, and `bash` prompt for approval (`Allow once`, `Allow session`, `Deny`) unless `--yolo` is passed, and fail closed when stdin is non-interactive. File tools reject `..` traversal, symlink escapes, non-regular files (such as FIFOs), and stale edits whose target changed during approval.
-- **Bounded shell execution**: `bash` runs in the workspace root with closed stdin, configurable timeouts, capped stdout/stderr capture with truncation notices, and Unix process-group cleanup on timeout or cancellation.
-- **Append-only JSONL sessions**: Session entries flush durably to `$XDG_DATA_HOME/oops/sessions/<id>.jsonl` before observable events are emitted, and hydrate the TUI transcript on `--session` resume.
+- **Three native model protocols**: OpenAI Chat Completions (`openai_chat`), OpenAI Responses (`openai_responses`, `store = false`), and Anthropic Messages (`anthropic`, with ephemeral prompt-cache breakpoints), with pre-stream retries and optional reasoning effort.
+- **Fixed seven-tool catalog**: `read`, `ls`, `glob`, `grep`, `write`, `edit`, and `bash`, sent in a constant order across turns to preserve prompt/KV cache reuse.
+- **Workspace boundary and tiered approvals**: Workspace-bounded read-only tools (`read`, `ls`, `glob`, `grep`) run automatically; `write`, `edit`, and `bash` require approval (`Allow once`, `Allow session`, `Deny` with optional guidance) unless `--yolo` is set, failing closed on non-interactive stdin. File operations reject `..` traversal, symlink escapes, special files (such as FIFOs), and edits whose target changed during approval.
+- **Context & instructions**: Loads immutable `AGENTS.md` instruction layers at session start (`$XDG_CONFIG_HOME/oops/AGENTS.md`, `<workspace>/AGENTS.md`, `<workspace>/.oops/AGENTS.md`), expands `@path` workspace file mentions within a per-turn byte budget, and supports manual (`/compact`) and token-threshold auto-compaction.
+- **Bounded shell execution**: `bash` runs in the workspace root with closed stdin, live output streaming, timeouts, per-stream byte caps, and Unix process-group cleanup on timeout or cancellation.
+- **Append-only JSONL sessions**: Records flush durably to `$XDG_DATA_HOME/oops/sessions/<id>.jsonl` before observable events are emitted, supporting resume, in-place provider/model hot switching, and full transcript replay.
 
 <details>
 <summary>Configuration reference and environment variables</summary>
 
-Configuration merges in order: built-in defaults -> `$XDG_CONFIG_HOME/oops/config.toml` -> `<workspace>/.oops/config.toml` -> environment variables. Unknown keys are rejected (`deny_unknown_fields`). Repository-local `.oops/config.toml` rejects `base_url` and `api_key` so untrusted repositories cannot redirect credentials.
+Precedence: built-in defaults -> `$XDG_CONFIG_HOME/oops/config.toml` -> `<workspace>/.oops/config.toml` -> environment variables -> CLI `--provider` / `--model`. Unknown keys are rejected (`deny_unknown_fields`). Repository-local `.oops/config.toml` rejects `base_url` and `api_key`.
 
 Multi-provider `~/.config/oops/config.toml` example:
 
@@ -67,7 +74,7 @@ model = "claude-sonnet-4-20250514"
 api_key = "sk-ant-..."
 ```
 
-Switch providers per command with `OOPS_PROVIDER=anthropic oops`. Empty or whitespace-only environment variables are ignored.
+Switch providers per command with `--provider anthropic` or `OOPS_PROVIDER=anthropic`. Empty or whitespace-only environment variables are ignored.
 
 | Variable | Description |
 | --- | --- |
@@ -78,31 +85,41 @@ Switch providers per command with `OOPS_PROVIDER=anthropic oops`. Empty or white
 | `ANTHROPIC_API_KEY` | API key for `anthropic` |
 | `ANTHROPIC_BASE_URL` | Base URL for `anthropic` (default: `https://api.anthropic.com/v1`) |
 | `OOPS_TIMEOUT_SECS` | Per-phase/per-chunk HTTP idle timeout in seconds (default: `120`) |
+| `OOPS_MAX_RETRIES` | Pre-stream retry attempts on transient HTTP/network failures (`0` disables, default: `3`, max: `20`) |
 | `OOPS_MAX_RESPONSE_BYTES` | Maximum streamed response payload in bytes (default: `8388608`) |
 | `OOPS_BASH_TIMEOUT_SECS` | Default `bash` timeout in seconds (default: `30`) |
 | `OOPS_BASH_MAX_OUTPUT_BYTES` | Maximum captured bytes per `bash` stream (default: `32768`) |
+| `OOPS_REASONING_EFFORT` | Optional reasoning/thinking tier: `low`, `medium`, or `high` |
+| `OOPS_AUTO_COMPACT_TOKENS` | Optional context token threshold for automatic compaction |
 
 </details>
 
 <details>
-<summary>TUI keybindings and CLI flags</summary>
+<summary>CLI flags, TUI keybindings, and slash commands</summary>
 
-Global flags (work for both `oops` and `oops run`):
+Global flags (apply to `oops` and `oops run`):
 
 - `--workspace <PATH>`: workspace root directory (defaults to current working directory)
+- `--provider <KIND>`: override provider protocol (`openai_chat`, `openai_responses`, or `anthropic`)
+- `--model <MODEL>`: override model identifier
 - `--session <ID>`: resume an existing session
+- `-c`, `--continue`: resume the most recently updated session for the current workspace
 - `--yolo`: skip interactive approval prompts for gated tools
 
-TUI keys (bracketed paste is enabled; ANSI escape sequences in tool/model output are stripped):
+TUI keys (bracketed paste enabled; ANSI escapes stripped from tool/model output):
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Send prompt |
+| `Enter` | Send prompt (or insert selected `@path` when completion popup is open) |
 | `Ctrl+J` / `Shift+Enter` / `Alt+Enter` | Insert newline in composer |
-| `Ctrl+T` | Expand or collapse tool blocks |
-| `Up` / `Down` / `PgUp` / `PgDn` | Scroll transcript or approval diff |
-| `a` / `s` / `d` (or `Esc`) | In approval modal: allow once, allow session, or deny |
-| `Ctrl+C` | Cancel active turn/modal; quit when idle |
+| `Up` / `Down` | Move across composer lines and prompt history (or navigate open modals/popups) |
+| `Tab` / `Esc` | Complete or dismiss `@path` popup |
+| `Alt+Up` / `Alt+Down` / `PgUp` / `PgDn` | Scroll transcript |
+| `Ctrl+T` | Expand or collapse tool, thinking, and compaction blocks |
+| `a` / `s` / `d` (or `Esc`) / `r` | In approval modal: allow once, allow session, deny, or deny with reason |
+| `Ctrl+C` | Cancel active turn/compaction/modal; quit when idle |
+
+TUI slash commands: `/help`, `/model <name>`, `/provider <kind> [model]`, `/sessions` (or `/resume`), `/compact [focus]`, `/clear`.
 
 </details>
 
@@ -114,10 +131,10 @@ Three-crate workspace with one-way dependencies (`oops` -> `oops-agent` -> `oops
 | Crate | Path | Owns |
 | --- | --- | --- |
 | `oops-proto` | `crates/proto` | Validated IDs, `Event`/`Command` contracts, config schema, journal entries, protocol errors |
-| `oops-agent` | `crates/agent` | Session actor, LLM adapters, four tools, workspace safety, approvals, JSONL persistence |
-| `oops` | `crates/oops` | `clap` CLI (`oops run`) and `ratatui` TUI |
+| `oops-agent` | `crates/agent` | Session actor, LLM adapters, built-in tools, workspace safety, approvals, instructions, JSONL persistence |
+| `oops` | `crates/oops` | `clap` CLI (`oops run`, `oops sessions`) and `ratatui` TUI |
 
-See [AGENTS.md](AGENTS.md), [GLOSSARY.md](GLOSSARY.md), and [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md) for repo rules and design records.
+See [AGENTS.md](AGENTS.md), [GLOSSARY.md](GLOSSARY.md), [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md), and [docs/adr/0002-v0.2-runtime-and-tool-contracts.md](docs/adr/0002-v0.2-runtime-and-tool-contracts.md) for repo rules and design records.
 
 Size-optimized release build:
 

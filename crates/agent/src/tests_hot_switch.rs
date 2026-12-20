@@ -102,9 +102,8 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
     .await
     .expect("start");
     let session_id = handle.session_id().clone();
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
-    // Turn 1 on Anthropic records signed thinking + redacted thinking.
     handle
         .send(Command::SubmitPrompt {
             prompt: "turn 1".to_string(),
@@ -117,7 +116,6 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         }
     }
 
-    // Hot-switch model in place.
     handle
         .send(Command::SwitchModel {
             model: "claude-opus-4".to_string(),
@@ -132,7 +130,6 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         })
     );
 
-    // Hot-switch provider to OpenAI Responses (using retained profile default model `gpt-5`).
     handle
         .send(Command::SwitchProvider {
             provider: ProviderKind::OpenaiResponses,
@@ -148,7 +145,6 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         })
     );
 
-    // Turn 2 after provider switch must use `gpt-5` and strip Anthropic signatures from history.
     handle
         .send(Command::SubmitPrompt {
             prompt: "turn 2".to_string(),
@@ -178,7 +174,6 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         ));
     }
 
-    // Journal contains ConfigChanged entries and `inspect_session` reflects switched config.
     let raw = std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
     assert!(raw.contains("\"type\":\"config_changed\""));
     let summary = inspect_session(sessions.path(), &session_id)
@@ -187,7 +182,6 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
     assert_eq!(summary.provider, Some(ProviderKind::OpenaiResponses));
     assert_eq!(summary.model, "gpt-5");
 
-    // Resuming remembers switched provider/model and emits ConfigUpdated.
     let p2 = CaptureProvider::new(false);
     let mut resumed = AgentRuntime::start_session_with_provider(
         SessionConfig {
@@ -203,8 +197,8 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
     .await
     .expect("resume");
 
-    let _ = resumed.next_event().await; // SessionStarted
-    let _ = resumed.next_event().await; // SessionHistory
+    let _ = resumed.next_event().await;
+    let _ = resumed.next_event().await;
     assert_eq!(
         resumed.next_event().await,
         Some(Event::ConfigUpdated {

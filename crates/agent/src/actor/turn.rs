@@ -295,8 +295,7 @@ impl SessionActor {
         outcome: ToolOutcome,
         turn_messages: &mut Vec<Message>,
     ) -> ToolRecordOutcome {
-        // Durability ordering: persist the tool result before mutating in-memory
-        // turn history or emitting `ToolCallCompleted`.
+        // Persist before mutating turn_messages or emitting ToolCallCompleted.
         if let Err(err) = self
             .journal
             .append(JournalPayload::ToolResult {

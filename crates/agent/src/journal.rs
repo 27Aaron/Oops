@@ -14,29 +14,20 @@ use crate::llm::{Message, ToolCallRequest};
 
 const PROMPT_PREVIEW_CHARS: usize = 80;
 
-/// Concise summary of a persisted session journal discovered on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
-    /// Validated identifier of the session.
     pub session_id: SessionId,
-    /// Active provider protocol (when recorded in `v0.2+` journals).
     pub provider: Option<ProviderKind>,
-    /// Active model identifier recorded for the session.
     pub model: String,
-    /// Canonicalized workspace root path (when recorded in `v0.2+` journals).
     pub workspace_root: Option<String>,
-    /// Unix epoch timestamp (seconds) when the session was created.
     pub created_at_epoch_secs: Option<u64>,
-    /// Unix epoch timestamp (seconds) when the journal file was last modified.
     pub updated_at_epoch_secs: u64,
-    /// Number of completed turns persisted in the journal.
     pub completed_turns: usize,
-    /// Sanitized single-line preview of the first user prompt, if any.
+    /// Sanitized single-line preview of the first user prompt.
     pub first_prompt: Option<String>,
 }
 
-/// Resolves the default XDG sessions directory (`$XDG_DATA_HOME/oops/sessions`
-/// or `$HOME/.local/share/oops/sessions`).
+/// Returns `$XDG_DATA_HOME/oops/sessions` or `$HOME/.local/share/oops/sessions`.
 pub fn default_sessions_dir() -> Result<PathBuf, AgentError> {
     resolve_xdg_sessions_dir(|key| std::env::var(key).ok())
 }
@@ -59,15 +50,12 @@ fn resolve_xdg_sessions_dir(
         .ok_or(AgentError::SessionsDirUnavailable)
 }
 
-/// Returns the canonical journal file path for `session_id` inside `sessions_dir`.
-///
-/// Safety relies on [`SessionId`] rejecting empty values, `.`, `..`, and path separators.
+/// Returns `<sessions_dir>/<session_id>.jsonl`; path containment relies on [`SessionId`] validation.
 #[must_use]
 pub fn journal_path(sessions_dir: &Path, session_id: &SessionId) -> PathBuf {
     sessions_dir.join(format!("{session_id}.jsonl"))
 }
 
-/// Actor-owned append-only JSONL journal for a single session.
 pub(crate) struct SessionJournal {
     path: PathBuf,
     file: fs::File,
@@ -76,14 +64,12 @@ pub(crate) struct SessionJournal {
     fail_on_tool_result: bool,
 }
 
-/// A single completed conversation turn grouped with its durable [`TurnId`].
 #[derive(Debug, Clone)]
 pub(crate) struct CompletedTurn {
     pub(crate) turn_id: TurnId,
     pub(crate) messages: Vec<Message>,
 }
 
-/// Reconstructed state returned when opening an existing session journal.
 pub(crate) struct JournalReplay {
     pub(crate) compaction_summary: Option<String>,
     pub(crate) active_turns: Vec<CompletedTurn>,
@@ -92,7 +78,6 @@ pub(crate) struct JournalReplay {
 }
 
 impl SessionJournal {
-    /// Creates a brand-new session journal file and durably writes the root `SessionCreated` entry.
     pub(crate) async fn create(
         sessions_dir: &Path,
         session_id: &SessionId,
@@ -144,9 +129,6 @@ impl SessionJournal {
         self.fail_on_tool_result = fail;
     }
 
-    /// Validates an existing JSONL journal, reconstructs completed conversation turns
-    /// for both LLM context and frontend transcript replay, and opens the file in
-    /// append-only mode without modifying prior bytes.
     pub(crate) async fn open_existing(
         sessions_dir: &Path,
         session_id: &SessionId,
@@ -187,7 +169,6 @@ impl SessionJournal {
         ))
     }
 
-    /// Appends a single JSONL record and flushes + syncs it durably before returning.
     pub(crate) async fn append(&mut self, payload: JournalPayload) -> Result<EntryId, AgentError> {
         #[cfg(test)]
         if self.fail_on_tool_result && matches!(payload, JournalPayload::ToolResult { .. }) {
@@ -465,10 +446,8 @@ fn parse_and_replay(
     ))
 }
 
-/// Lists persisted session summaries under `sessions_dir`, sorted by most recent modification.
-///
-/// When `workspace_filter` is `Some`, only sessions matching that canonicalized workspace root
-/// are returned. Returns an empty list if `sessions_dir` does not exist yet.
+/// Lists session summaries sorted newest-first; filters by canonicalized `workspace_filter` when set.
+/// Returns an empty list if `sessions_dir` does not exist.
 pub async fn list_sessions(
     sessions_dir: &Path,
     workspace_filter: Option<&Path>,
@@ -536,7 +515,6 @@ pub async fn list_sessions(
     Ok(summaries)
 }
 
-/// Inspects a single persisted session journal by validated [`SessionId`].
 pub async fn inspect_session(
     sessions_dir: &Path,
     session_id: &SessionId,
@@ -545,7 +523,6 @@ pub async fn inspect_session(
     read_session_summary(&path, session_id).await
 }
 
-/// Returns the most recently updated session matching `workspace_root`, if any.
 pub async fn latest_session_for_workspace(
     sessions_dir: &Path,
     workspace_root: &Path,
@@ -554,7 +531,7 @@ pub async fn latest_session_for_workspace(
     Ok(sessions.into_iter().next())
 }
 
-/// Deletes a persisted session journal identified by a validated [`SessionId`].
+/// Removes the session journal, returning [`AgentError::SessionNotFound`] if missing.
 pub async fn delete_session(sessions_dir: &Path, session_id: &SessionId) -> Result<(), AgentError> {
     let path = journal_path(sessions_dir, session_id);
     match fs::remove_file(&path).await {
@@ -754,7 +731,6 @@ mod tests {
         let canonical_a = fs::canonicalize(ws_a.path()).await.expect("canon a");
         let canonical_b = fs::canonicalize(ws_b.path()).await.expect("canon b");
 
-        // Legacy v0.1 journal omitting provider/workspace_root/created_at_epoch_secs.
         let v1_id = SessionId::parse("legacy-v1").expect("id");
         let v1_content = concat!(
             "{\"id\":\"e1\",\"parent_id\":null,\"payload\":{\"type\":\"session_created\",\"session_id\":\"legacy-v1\",\"model\":\"gpt-4o-mini\"}}\n",
@@ -765,7 +741,6 @@ mod tests {
             .await
             .expect("write v1");
 
-        // v0.2 sessions for ws_a and ws_b.
         let id_a = SessionId::parse("sess-a").expect("id a");
         let mut j_a = SessionJournal::create(
             dir.path(),
@@ -798,11 +773,9 @@ mod tests {
         .await
         .expect("create b");
 
-        // Unfiltered list returns all 3 sessions (legacy v1 + both v2).
         let all = list_sessions(dir.path(), None).await.expect("list all");
         assert_eq!(all.len(), 3);
 
-        // Workspace-filtered list returns only ws_a's session.
         let only_a = list_sessions(dir.path(), Some(ws_a.path()))
             .await
             .expect("list ws a");
@@ -815,14 +788,12 @@ mod tests {
             Some("inspect workspace A")
         );
 
-        // Latest session resolution matches ws_a.
         let latest = latest_session_for_workspace(dir.path(), ws_a.path())
             .await
             .expect("latest a")
             .expect("some latest");
         assert_eq!(latest.session_id, id_a);
 
-        // Inspect legacy v1 session works without metadata fields.
         let legacy_summary = inspect_session(dir.path(), &v1_id)
             .await
             .expect("inspect v1");
@@ -834,7 +805,6 @@ mod tests {
             Some("legacy prompt")
         );
 
-        // Delete removes journal and subsequent delete returns SessionNotFound.
         delete_session(dir.path(), &id_b).await.expect("delete b");
         let missing = delete_session(dir.path(), &id_b).await.unwrap_err();
         assert!(matches!(missing, AgentError::SessionNotFound { .. }));

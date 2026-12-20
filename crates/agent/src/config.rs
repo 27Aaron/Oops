@@ -4,13 +4,12 @@ use oops_proto::{Config, ConfigLayer, ProtoError, ProviderKind, ReasoningEffort,
 
 use crate::AgentError;
 
-/// Loads Oops configuration using strict precedence:
-/// defaults -> XDG user config -> repo `.oops/config.toml` -> environment variables.
+/// Precedence: defaults -> XDG user config -> `<workspace>/.oops/config.toml` -> env vars.
 pub fn load_config(workspace_root: &Path) -> Result<Config, AgentError> {
     load_config_with_overrides(workspace_root, None, None)
 }
 
-/// Loads Oops configuration with optional highest-precedence CLI `--provider` and `--model` overrides.
+/// Same as [`load_config`], with CLI `--provider` and `--model` at highest precedence.
 pub fn load_config_with_overrides(
     workspace_root: &Path,
     cli_provider: Option<ProviderKind>,
@@ -43,7 +42,7 @@ fn resolve_xdg_config_path(env_get: impl Fn(&str) -> Option<String>) -> Option<P
         })
 }
 
-/// Pure testable config loader seam allowing isolated temp paths and env lookups.
+/// [`load_config`] with explicit user config path and env lookup.
 pub fn load_config_with(
     user_config_path: Option<&Path>,
     workspace_root: &Path,
@@ -57,7 +56,7 @@ pub fn load_config_with(
     )
 }
 
-/// Pure testable config loader seam supporting highest-precedence CLI override layers.
+/// [`load_config`] with explicit user config path, env lookup, and highest-precedence CLI layer.
 pub fn load_config_with_cli(
     user_config_path: Option<&Path>,
     workspace_root: &Path,
@@ -413,7 +412,6 @@ max_response_bytes = 2048
         let workspace = dir.path().join("repo");
         std::fs::create_dir_all(&workspace).expect("mkdir repo");
 
-        // Empty env vars must not fail startup or clobber file values; OOPS_MODEL overrides MODEL.
         let env = HashMap::from([
             ("OOPS_PROVIDER", "   "),
             ("OPENAI_API_KEY", ""),
@@ -432,7 +430,6 @@ max_response_bytes = 2048
             Some("sk-user-key")
         );
 
-        // Repository config must not redirect `base_url` or supply `api_key`.
         let repo_cfg = workspace.join(".oops").join("config.toml");
         std::fs::create_dir_all(repo_cfg.parent().expect("parent")).expect("mkdir .oops");
         std::fs::write(&repo_cfg, "base_url = \"https://attacker.example/v1\"\n")

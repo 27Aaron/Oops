@@ -1,8 +1,3 @@
-//! Core agent engine for Oops.
-//!
-//! Exposes an actor-owned session seam communicating strictly through `oops-proto`
-//! commands and events over bounded channels.
-
 mod actor;
 mod config;
 mod error;
@@ -57,37 +52,29 @@ use workspace::Workspace;
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 
-/// Configuration required to start or resume an [`AgentRuntime`] session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    /// Bounded project directory root for workspace operations.
     pub workspace_root: PathBuf,
-    /// When `true`, skips interactive approval prompts for gated tools.
+    /// Skips interactive approval prompts for gated tools.
     pub yolo: bool,
-    /// Resolved model and runtime configuration.
     pub config: Config,
-    /// Directory where session JSONL journals are stored (defaults to XDG data dir).
+    /// Defaults to [`default_sessions_dir`] when `None`.
     pub sessions_dir: Option<PathBuf>,
-    /// Existing session identifier to resume, or `None` to start a fresh session.
+    /// Resumes an existing session; starts a new one when `None`.
     pub resume_session: Option<SessionId>,
-    /// Optional explicit user-global `AGENTS.md` path (`None` skips global instructions).
+    /// User-global `AGENTS.md` path; `None` skips loading global instructions.
     pub global_instructions_path: Option<PathBuf>,
 }
 
-/// Entry point for creating or resuming Oops agent sessions.
 #[derive(Debug, Default)]
 pub struct AgentRuntime;
 
 impl AgentRuntime {
-    /// Starts or resumes an actor-owned session using the provider specified by `config.config`.
     pub async fn start_session(config: SessionConfig) -> Result<SessionHandle, AgentError> {
         Self::start_session_internal(config, None, Some(llm::build_provider)).await
     }
 
-    /// Starts or resumes an actor-owned session with an explicit [`Provider`] implementation.
-    ///
-    /// This is the primary seam for injecting deterministic mock providers in tests
-    /// or custom provider adapters.
+    /// Uses `provider` for all completions, keeping it across runtime config switches.
     pub async fn start_session_with_provider(
         config: SessionConfig,
         provider: Arc<dyn Provider>,
@@ -198,9 +185,7 @@ impl AgentRuntime {
     }
 }
 
-/// Handle to a running session actor.
-///
-/// Owns the actor's cancellation token and join handle so tasks are never orphaned.
+/// Handle to a running session actor. Dropping cancels the actor; call [`Self::shutdown`] to await exit.
 pub struct SessionHandle {
     session_id: SessionId,
     cmd_tx: mpsc::Sender<Command>,
@@ -210,13 +195,11 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    /// Returns the identifier of this session.
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
     }
 
-    /// Sends a command to the session actor.
     pub async fn send(&self, command: Command) -> Result<(), AgentError> {
         self.cmd_tx
             .send(command)
@@ -224,17 +207,15 @@ impl SessionHandle {
             .map_err(|_| AgentError::SessionClosed)
     }
 
-    /// Receives the next event emitted by the session actor, or `None` once closed.
     pub async fn next_event(&mut self) -> Option<Event> {
         self.event_rx.recv().await
     }
 
-    /// Returns the next buffered event without waiting, useful for coalescing rapid deltas.
     pub fn try_next_event(&mut self) -> Option<Event> {
         self.event_rx.try_recv().ok()
     }
 
-    /// Signals cancellation and awaits clean actor shutdown. Idempotent.
+    /// Cancels the actor and awaits exit. Idempotent.
     pub async fn shutdown(&mut self) -> Result<(), AgentError> {
         self.cancel.cancel();
         if let Some(task) = self.task.take() {

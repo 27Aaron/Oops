@@ -423,8 +423,7 @@ mod platform {
     use tokio::process::Command;
 
     pub(super) fn configure_command(cmd: &mut Command) {
-        // Place the shell in its own process group so timeout/cancel terminates
-        // both the shell and any descendant processes without leaving orphans.
+        // Own process group (pgid == child pid) so kill_process_group terminates descendants too.
         cmd.process_group(0);
     }
 

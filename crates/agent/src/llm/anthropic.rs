@@ -30,7 +30,6 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    /// Creates a provider configured from validated [`Config`].
     pub fn new(config: &Config) -> Result<Self, AgentError> {
         Self::with_options(
             format!("{}/messages", config.base_url),
@@ -418,8 +417,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
                 tool_calls,
             } => {
                 let mut blocks = Vec::new();
-                // Replay signed thinking blocks verbatim for Anthropic multi-step tool turns.
-                // Unsigned thinking blocks (e.g. imported from another provider) are safely omitted.
+                // Anthropic requires thinking blocks to carry a valid signature on replay; omit unsigned ones.
                 if let (Some(thought), Some(sig)) = (thinking, thinking_signature)
                     && !thought.is_empty()
                     && !sig.is_empty()
@@ -484,8 +482,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireMessagesRequest
         }
     }
 
-    // Place an incremental cache breakpoint on the latest user/tool block so
-    // growing multi-turn history reuses Anthropic's prompt cache.
+    // Incremental cache breakpoint on the latest message block for multi-turn cache reuse.
     if let Some(last_msg) = wire_messages.last_mut()
         && let Some(last_block) = last_msg.content.last_mut()
     {

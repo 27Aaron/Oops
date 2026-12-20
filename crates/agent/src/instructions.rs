@@ -8,8 +8,7 @@ use tokio::io::AsyncReadExt;
 use crate::AgentError;
 use crate::workspace::Workspace;
 
-/// Resolves the default user-global instructions path (`$XDG_CONFIG_HOME/oops/AGENTS.md`
-/// or `$HOME/.config/oops/AGENTS.md`).
+/// Returns `$XDG_CONFIG_HOME/oops/AGENTS.md` or `$HOME/.config/oops/AGENTS.md`.
 #[must_use]
 pub fn default_global_instructions_path() -> Option<PathBuf> {
     resolve_xdg_instructions_path(|key| std::env::var(key).ok())
@@ -29,17 +28,6 @@ fn resolve_xdg_instructions_path(env_get: impl Fn(&str) -> Option<String>) -> Op
         })
 }
 
-/// Composes the session-immutable system prompt prefix in deterministic order:
-///
-/// 1. Base system prompt (`base_prompt`)
-/// 2. Optional user-global `AGENTS.md` (`global_path`)
-/// 3. Optional `<workspace>/AGENTS.md`
-/// 4. Optional `<workspace>/.oops/AGENTS.md`
-///
-/// Workspace instruction files are validated against the canonicalized `Workspace` boundary,
-/// rejecting traversal, symlink escapes, directories, non-regular files, and non-UTF-8 content.
-/// Valid UTF-8 files exceeding [`MAX_INSTRUCTIONS_BYTES`] are deterministically truncated on a
-/// UTF-8 character boundary.
 pub(crate) async fn compose_system_prompt(
     base_prompt: &str,
     global_path: Option<&Path>,
@@ -114,6 +102,7 @@ async fn read_optional_workspace_file(
     rel_path: &str,
     label: &'static str,
 ) -> Result<Option<String>, AgentError> {
+    // Check symlink_metadata first so missing files return Ok(None) while dangling symlinks still fail validation below.
     let candidate = workspace.root().join(rel_path);
     match fs::symlink_metadata(&candidate).await {
         Ok(_) => {}
@@ -126,8 +115,6 @@ async fn read_optional_workspace_file(
         }
     }
 
-    // Re-resolve strictly through `Workspace` to reject symlink escapes,
-    // dangling symlinks, directories, and non-regular files (such as FIFOs).
     let canonical = workspace
         .resolve_existing_file(rel_path)
         .await
@@ -163,7 +150,7 @@ async fn read_bounded_utf8(path: &Path, label: &'static str) -> Result<Option<St
     let valid_text = match std::str::from_utf8(slice) {
         Ok(text) => text,
         Err(err) if truncated && err.error_len().is_none() => {
-            // A multi-byte UTF-8 sequence straddled the 32 KiB cap; slice back to the last valid char.
+            // Truncation split a multi-byte UTF-8 sequence; trim to the last complete char.
             std::str::from_utf8(&slice[..err.valid_up_to()]).map_err(|_| {
                 AgentError::InvalidInstructions {
                     label,

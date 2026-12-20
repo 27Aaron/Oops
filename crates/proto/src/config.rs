@@ -5,41 +5,28 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ProtoError;
 
-/// Default base URL for OpenAI Chat Completions and Responses endpoints.
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-/// Default base URL for Anthropic Messages API endpoints.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
-/// Default model identifier for OpenAI providers when none is configured.
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
-/// Default model identifier for Anthropic providers when none is configured.
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
-/// Default HTTP request timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
-/// Default maximum pre-stream retry attempts on transient HTTP/network failures.
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
-/// Maximum allowed pre-stream retry attempts to prevent unbounded retry loops.
 pub const MAX_ALLOWED_RETRIES: u32 = 20;
-/// Default maximum response stream payload in bytes (8 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// Default `bash` command execution timeout in seconds.
 pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
-/// Default maximum stdout/stderr capture size per `bash` stream in bytes (32 KiB).
+/// Per-stream byte cap (stdout and stderr separately).
 pub const DEFAULT_BASH_MAX_OUTPUT_BYTES: usize = 32 * 1024;
-/// Default stable system prompt prefix for Oops sessions.
 pub const DEFAULT_SYSTEM_PROMPT: &str =
     "You are Oops, a concise and accurate terminal coding assistant.";
-/// Maximum number of UTF-8 bytes loaded per `AGENTS.md` instruction file (32 KiB).
+/// Per-file UTF-8 byte cap for loaded `AGENTS.md` files.
 pub const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 
-/// Secret string wrapper that redacts its contents in `Debug` and `Display`.
-///
-/// Intentionally does not implement `Serialize` so credentials cannot be
-/// accidentally written into logs, journals, or exported configs.
+/// Redacted in `Debug` and `Display`; omits `Serialize` to prevent accidental persistence.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
 
 impl SecretString {
-    /// Validates and wraps a non-empty secret value.
+    /// Rejects empty or whitespace-only values.
     pub fn new(value: impl Into<String>) -> Result<Self, ProtoError> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -51,7 +38,6 @@ impl SecretString {
         Ok(Self(value))
     }
 
-    /// Explicitly exposes the raw secret value for outbound authentication headers.
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
@@ -80,20 +66,16 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
-/// Optional reasoning / extended-thinking effort tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
-    /// Lower reasoning token budget / faster responses.
     Low,
-    /// Balanced reasoning token budget.
     Medium,
-    /// Higher reasoning token budget for deep analysis.
     High,
 }
 
 impl ReasoningEffort {
-    /// Parses a reasoning effort string from config or environment variables.
+    /// Case-insensitive parser for `low`, `medium`, and `high`.
     pub fn parse(value: &str) -> Result<Self, ProtoError> {
         match value.trim().to_ascii_lowercase().as_str() {
             "low" => Ok(Self::Low),
@@ -106,7 +88,6 @@ impl ReasoningEffort {
         }
     }
 
-    /// Returns the canonical lowercase string label (`low`, `medium`, or `high`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -117,23 +98,19 @@ impl ReasoningEffort {
     }
 }
 
-/// Supported model wire protocols.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
-    /// OpenAI Chat Completions (and compatible endpoints).
     #[default]
     OpenaiChat,
-    /// OpenAI Responses API (`store = false` by default).
+    /// OpenAI Responses API (`store = false`).
     OpenaiResponses,
-    /// Anthropic Messages API.
     Anthropic,
 }
 
 impl ProviderKind {
-    /// Parses a provider protocol name from an environment variable or flag.
     pub fn parse(value: &str) -> Result<Self, ProtoError> {
         match value.trim() {
             "openai_chat" => Ok(Self::OpenaiChat),
@@ -147,94 +124,69 @@ impl ProviderKind {
     }
 }
 
-/// Per-provider connection overrides under `[providers.<kind>]` in `config.toml`.
+/// Per-provider overrides under `[providers.<kind>]` in `config.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderProfileLayer {
-    /// Base URL for this provider protocol (must use `http://` or `https://`).
     pub base_url: Option<String>,
-    /// Target model identifier for this provider.
     pub model: Option<String>,
-    /// Optional API key for this provider (redacted in debug/display output).
     pub api_key: Option<SecretString>,
-    /// Optional reasoning/thinking effort tier for this provider.
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
-/// Partial configuration layer loaded from a config file or environment variables.
+/// Partial configuration layer merged by [`Config::resolve`].
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigLayer {
-    /// Model protocol to use.
     pub provider: Option<ProviderKind>,
-    /// Base URL for the model API (must use `http://` or `https://`).
     pub base_url: Option<String>,
-    /// Target model identifier.
     pub model: Option<String>,
-    /// Optional API key (redacted in debug/display output).
     pub api_key: Option<SecretString>,
-    /// Request timeout in seconds.
     pub timeout_secs: Option<u64>,
-    /// Maximum pre-stream retry attempts on transient HTTP or connection errors (`0` disables).
+    /// Pre-stream retries on transient HTTP/connection errors (`0` disables, max [`MAX_ALLOWED_RETRIES`]).
     pub max_retries: Option<u32>,
-    /// Maximum response stream payload in bytes.
     pub max_response_bytes: Option<usize>,
-    /// Default timeout in seconds for `bash` tool executions.
     pub bash_timeout_secs: Option<u64>,
-    /// Maximum captured bytes per stdout/stderr stream for `bash` tool executions.
+    /// Cap per stream (stdout and stderr separately).
     pub bash_max_output_bytes: Option<usize>,
-    /// Stable system prompt prefix for the session.
     pub system_prompt: Option<String>,
-    /// Optional reasoning/thinking effort tier (unset by default for broad model compatibility).
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// Optional context occupancy token threshold triggering automatic compaction (`None` disables).
+    /// Context token threshold for automatic compaction (`None` disables).
     pub auto_compact_tokens: Option<u64>,
-    /// Per-provider overrides keyed by [`ProviderKind`].
     #[serde(default)]
     pub providers: BTreeMap<ProviderKind, ProviderProfileLayer>,
 }
 
-/// Fully resolved per-provider connection profile retained for runtime hot switching.
+/// Resolved per-provider profile retained for runtime switching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProviderProfile {
-    /// Normalized base URL without trailing slash.
     pub base_url: String,
-    /// Non-empty model identifier.
     pub model: String,
-    /// Optional redacted API key.
     pub api_key: Option<SecretString>,
-    /// Optional reasoning/thinking effort tier.
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
-/// Validated, fully resolved runtime configuration for Oops.
+/// Validated runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Model protocol to use.
     pub provider: ProviderKind,
-    /// Normalized base URL without trailing slash.
+    /// Validated `http://` or `https://` URL without a trailing slash.
     pub base_url: String,
-    /// Non-empty model identifier.
     pub model: String,
-    /// Optional redacted API key.
     pub api_key: Option<SecretString>,
-    /// Request timeout in seconds (strictly positive).
     pub timeout_secs: u64,
-    /// Maximum pre-stream retry attempts on transient HTTP or connection errors.
+    /// Pre-stream retries on transient HTTP/connection errors (`0` disables).
     pub max_retries: u32,
-    /// Maximum response stream payload in bytes (strictly positive).
     pub max_response_bytes: usize,
-    /// Default timeout in seconds for `bash` tool executions (strictly positive).
     pub bash_timeout_secs: u64,
-    /// Maximum captured bytes per stdout/stderr stream for `bash` executions (strictly positive).
+    /// Cap per stream (stdout and stderr separately).
     pub bash_max_output_bytes: usize,
-    /// Stable system prompt prefix for the session.
     pub system_prompt: String,
-    /// Optional reasoning/thinking effort tier (`None` disables explicit thinking parameters).
+    /// `None` omits explicit thinking/reasoning parameters.
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// Optional context occupancy token threshold triggering automatic compaction (`None` disables).
+    /// Context token threshold for automatic compaction (`None` disables).
     pub auto_compact_tokens: Option<u64>,
-    /// Retained resolved profiles keyed by [`ProviderKind`] for in-place runtime hot switching.
+    /// Retained profiles keyed by provider for in-place switching.
     pub provider_profiles: BTreeMap<ProviderKind, ResolvedProviderProfile>,
 }
 
@@ -288,8 +240,7 @@ fn default_provider_profiles() -> BTreeMap<ProviderKind, ResolvedProviderProfile
 }
 
 impl Config {
-    /// Merges ordered configuration layers (later layers override earlier ones)
-    /// and validates all domain invariants.
+    /// Merges layers in order (later overrides earlier) and validates all invariants.
     pub fn resolve(layers: impl IntoIterator<Item = ConfigLayer>) -> Result<Self, ProtoError> {
         let layers: Vec<ConfigLayer> = layers.into_iter().collect();
         let active_provider = layers
@@ -414,7 +365,7 @@ impl Config {
         Ok(resolved)
     }
 
-    /// Updates the active model identifier in place and keeps the active provider profile synced.
+    /// Updates the active model and its retained provider profile.
     pub fn switch_model(&mut self, model: impl Into<String>) -> Result<(), ProtoError> {
         let candidate = model.into();
         let trimmed = candidate.trim();
@@ -431,8 +382,7 @@ impl Config {
         Ok(())
     }
 
-    /// Switches the active provider in place using retained multi-provider profiles and
-    /// an optional explicit model override, validating all invariants atomically.
+    /// Switches the active provider atomically using retained profiles; leaves `self` unchanged on error.
     pub fn switch_provider(
         &mut self,
         provider: ProviderKind,
@@ -685,7 +635,6 @@ api_key = "sk-ant"
 
         let file_layer: ConfigLayer = toml::from_str(toml_text).expect("parse multi-provider toml");
 
-        // Default selects openai_chat profile
         let chat_cfg = Config::resolve([file_layer.clone()]).expect("resolve chat");
         assert_eq!(chat_cfg.provider, ProviderKind::OpenaiChat);
         assert_eq!(chat_cfg.model, "chat-model");
@@ -694,7 +643,6 @@ api_key = "sk-ant"
             Some("sk-chat")
         );
 
-        // Overriding provider in a later layer switches to the anthropic profile
         let ant_cfg = Config::resolve([
             file_layer,
             ConfigLayer {
@@ -710,13 +658,11 @@ api_key = "sk-ant"
             Some("sk-ant")
         );
 
-        // Unknown key inside a provider profile must still be rejected
         let bad = toml::from_str::<ConfigLayer>(
             "[providers.anthropic]\nmodel = \"m\"\nunknown_field = true\n",
         );
         assert!(bad.is_err());
 
-        // Selecting Anthropic without an explicit model uses Anthropic defaults.
         let ant_default = Config::resolve([ConfigLayer {
             provider: Some(ProviderKind::Anthropic),
             ..ConfigLayer::default()

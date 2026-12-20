@@ -6,17 +6,13 @@ use tokio::io::AsyncReadExt;
 
 use crate::workspace::{Workspace, display_relative_posix};
 
-/// Maximum total UTF-8 bytes of `@path` file contents inlined into a single user turn (24 KiB).
+/// Maximum total UTF-8 bytes of `@path` files inlined per user turn.
 pub const MAX_MENTION_INLINE_BYTES: usize = 24 * 1024;
 const MAX_MENTIONS_PER_TURN: usize = 32;
 const MAX_LINE_COUNT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DIR_ENTRIES_COUNT: usize = 500;
 const LINE_COUNT_BUF_BYTES: usize = 8 * 1024;
 
-/// Extracts candidate `@path` tokens from a user prompt in deterministic first-seen order.
-///
-/// Ignores email-like tokens (`user@host`) where `@` is immediately preceded by an
-/// alphanumeric or path character, strips trailing sentence punctuation, and deduplicates.
 #[must_use]
 pub(crate) fn extract_mentions(prompt: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -76,14 +72,6 @@ fn trim_trailing_punctuation(mut token: &str) -> &str {
     token
 }
 
-/// Resolves valid `@path` mentions inside `workspace` and appends a bounded context section
-/// to the outbound user message without mutating the visible prompt text or system prompt.
-///
-/// - Small regular UTF-8 files are inlined up to [`MAX_MENTION_INLINE_BYTES`] total per turn.
-/// - Larger files, binary files, and directories emit concise metadata headers prompting
-///   targeted `read`, `ls`, `glob`, or `grep` calls.
-/// - Non-existent tokens, symlinks/paths escaping the workspace boundary, and special files
-///   are safely skipped without leaking host filesystem information.
 pub(crate) async fn expand_prompt_mentions(workspace: &Workspace, prompt: &str) -> String {
     let mentions = extract_mentions(prompt);
     if mentions.is_empty() {

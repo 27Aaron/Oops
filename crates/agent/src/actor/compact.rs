@@ -92,8 +92,7 @@ impl SessionActor {
             content: build_compaction_prompt(focus),
         });
 
-        // Keep system prompt and static tool catalog byte-identical so prompt-cache
-        // prefixes remain warm across the summarization request.
+        // Reuse the session system prompt and tool catalog to keep the prompt-cache prefix warm.
         let request = CompletionRequest {
             model: self.config.config.model.clone(),
             system_prompt: self.system_prompt.clone(),
@@ -135,8 +134,7 @@ impl SessionActor {
                         .await;
                 }
 
-                // Durability ordering: persist `ContextCompacted` before mutating active
-                // outbound turns or emitting `Event::ContextCompacted`.
+                // Persist before mutating active turns or emitting ContextCompacted.
                 if let Err(err) = self
                     .journal
                     .append(JournalPayload::ContextCompacted {

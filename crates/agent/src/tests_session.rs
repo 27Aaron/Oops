@@ -479,7 +479,6 @@ async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data()
         AgentError::CorruptedJournal { session_id, line: 2, .. } if session_id == broken_id
     ));
 
-    // Self-referential parent_id (parent_id == id) must be rejected.
     let self_ref_id = SessionId::parse("sess-self-ref").expect("valid id");
     let self_ref_path = journal_path(dir.path(), &self_ref_id);
     let self_ref_bytes = concat!(
@@ -498,7 +497,6 @@ async fn resume_rejects_missing_and_corrupted_journals_without_discarding_data()
         AgentError::CorruptedJournal { session_id, line: 2, .. } if session_id == self_ref_id
     ));
 
-    // Duplicate `session_created` after the root record must be rejected.
     let dup_root_id = SessionId::parse("sess-dup-root").expect("valid id");
     let dup_root_path = journal_path(dir.path(), &dup_root_id);
     let dup_root_bytes = concat!(
@@ -532,7 +530,7 @@ async fn concurrent_prompt_emits_command_rejected_without_disrupting_active_turn
         AgentRuntime::start_session_with_provider(test_session_config(dir.path()), provider)
             .await
             .expect("start session");
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
     handle
         .send(Command::SubmitPrompt {
@@ -545,10 +543,9 @@ async fn concurrent_prompt_emits_command_rejected_without_disrupting_active_turn
         Some(Event::TurnStarted { turn_id }) => turn_id,
         other => panic!("expected TurnStarted, got {other:?}"),
     };
-    let _ = handle.next_event().await; // TextDelta("partial")
+    let _ = handle.next_event().await;
     started.notified().await;
 
-    // Submitting a second prompt while busy must reject via CommandRejected without cancelling turn 1.
     handle
         .send(Command::SubmitPrompt {
             prompt: "second".to_string(),
@@ -560,7 +557,6 @@ async fn concurrent_prompt_emits_command_rejected_without_disrupting_active_turn
         Some(Event::CommandRejected { reason }) if reason.contains("already in progress")
     ));
 
-    // Active turn is still running and responds to CancelTurn with its original turn_id.
     handle.send(Command::CancelTurn).await.expect("cancel");
     cancelled.notified().await;
     assert_eq!(
@@ -653,7 +649,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
     };
     let task = tokio::spawn(actor.run());
 
-    let _ = event_rx.recv().await; // SessionStarted
+    let _ = event_rx.recv().await;
     cmd_tx
         .send(Command::SubmitPrompt {
             prompt: "read file".to_string(),
@@ -683,7 +679,6 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
     cancel.cancel();
     task.await.expect("join actor");
 
-    // Resuming the journal must not contain the failed turn's orphaned tool call.
     let (_reopened, replay) = SessionJournal::open_existing(sessions.path(), &session_id)
         .await
         .expect("reopen journal");
@@ -741,7 +736,7 @@ async fn session_tracks_latest_step_and_cumulative_token_usage() {
     )
     .await
     .expect("start");
-    let _ = handle.next_event().await; // SessionStarted
+    let _ = handle.next_event().await;
 
     let mut usage_events = Vec::new();
     for prompt in ["turn 1", "turn 2"] {
@@ -821,7 +816,7 @@ async fn session_persists_and_replays_signed_thinking_blocks_across_resume() {
     .await
     .expect("start");
     let session_id = s1.session_id().clone();
-    let _ = s1.next_event().await; // SessionStarted
+    let _ = s1.next_event().await;
 
     s1.send(Command::SubmitPrompt {
         prompt: "think about this".to_string(),
@@ -841,7 +836,6 @@ async fn session_persists_and_replays_signed_thinking_blocks_across_resume() {
     s1.shutdown().await.expect("shutdown");
     assert_eq!(streamed_thinking, "deep reasoning");
 
-    // Resume and verify HistoryItem::Thinking plus signed Message::Assistant replay.
     let p2 = Arc::new(ThinkingProvider {
         seen: Mutex::new(Vec::new()),
     });
@@ -851,7 +845,7 @@ async fn session_persists_and_replays_signed_thinking_blocks_across_resume() {
         AgentRuntime::start_session_with_provider(cfg, Arc::clone(&p2) as Arc<dyn Provider>)
             .await
             .expect("resume");
-    let _ = s2.next_event().await; // SessionStarted
+    let _ = s2.next_event().await;
     let Some(Event::SessionHistory { items }) = s2.next_event().await else {
         panic!("expected SessionHistory");
     };
