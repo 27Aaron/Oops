@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
-use crate::tools::{MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome};
+use crate::tools::{MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome, read_file_bytes_bounded_sync};
 use crate::workspace::{Workspace, display_relative_posix};
 
 const MAX_LS_ENTRIES: usize = 200;
@@ -544,7 +544,7 @@ fn run_grep(
         if meta.len() > MAX_FILE_READ_BYTES {
             return Ok(true);
         }
-        let Ok(bytes) = fs::read(file_path) else {
+        let Ok(bytes) = read_file_bytes_bounded_sync(file_path, MAX_FILE_READ_BYTES) else {
             return Ok(true);
         };
         let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);

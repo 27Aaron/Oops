@@ -2,7 +2,9 @@ use oops_proto::ToolKind;
 use serde::Deserialize;
 use tokio::fs;
 
-use crate::tools::{MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome};
+use crate::tools::{
+    BoundedReadError, MAX_FILE_READ_BYTES, PreparedTool, ToolOutcome, read_file_string_bounded,
+};
 use crate::workspace::Workspace;
 
 const DEFAULT_LINE_LIMIT: usize = 200;
@@ -89,9 +91,21 @@ pub(crate) async fn execute(workspace: &Workspace, arguments_json: &str) -> Prep
         };
     }
 
-    let content = match fs::read_to_string(&resolved).await {
+    let content = match read_file_string_bounded(&resolved, MAX_FILE_READ_BYTES).await {
         Ok(text) => text,
-        Err(err) => {
+        Err(BoundedReadError::TooLarge) => {
+            return PreparedTool::Immediate {
+                tool: ToolKind::Read,
+                summary,
+                outcome: ToolOutcome {
+                    ok: false,
+                    output: format!(
+                        "file `{rel}` exceeds maximum read limit ({MAX_FILE_READ_BYTES} bytes)"
+                    ),
+                },
+            };
+        }
+        Err(BoundedReadError::Io(err)) => {
             return PreparedTool::Immediate {
                 tool: ToolKind::Read,
                 summary,

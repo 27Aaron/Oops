@@ -7,18 +7,68 @@ mod write;
 pub(crate) use search::PreparedSearch;
 pub use search::list_workspace_files;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use oops_proto::{Config, ToolKind};
 use similar::TextDiff;
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::workspace::Workspace;
 
 pub(crate) const MAX_FILE_READ_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    TooLarge,
+    Io(std::io::Error),
+}
+
+pub(crate) async fn read_file_bytes_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let file = fs::File::open(path).await.map_err(BoundedReadError::Io)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_file_string_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, BoundedReadError> {
+    let bytes = read_file_bytes_bounded(path, max_bytes).await?;
+    String::from_utf8(bytes).map_err(|err| {
+        BoundedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    })
+}
+
+pub(crate) fn read_file_bytes_bounded_sync(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(BoundedReadError::Io)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(buf)
+}
 
 /// Static tool definition advertised to providers. Order and schemas stay constant for prompt-cache stability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,11 +324,19 @@ async fn verify_expected_file_state(
                     meta.len()
                 ));
             }
-            let current = fs::read(resolved).await.map_err(|err| {
-                format!(
-                    "failed to re-read `{relative_display}` before applying {action_name}: {err}"
-                )
-            })?;
+            let current = match read_file_bytes_bounded(resolved, MAX_FILE_READ_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(BoundedReadError::TooLarge) => {
+                    return Err(format!(
+                        "file `{relative_display}` exceeds maximum {action_name} limit ({MAX_FILE_READ_BYTES} bytes)"
+                    ));
+                }
+                Err(BoundedReadError::Io(err)) => {
+                    return Err(format!(
+                        "failed to re-read `{relative_display}` before applying {action_name}: {err}"
+                    ));
+                }
+            };
             if current != *expected_bytes {
                 return Err(format!(
                     "file `{relative_display}` changed on disk while awaiting approval; re-read and retry {action_name}"
@@ -351,4 +409,64 @@ pub(crate) fn render_unified_diff(relative_path: &str, old: &str, new: &str) -> 
         &diff[..cut],
         MAX_DIFF_BYTES
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_file_reads_enforce_stream_cap_beyond_metadata() {
+        let dir = TempDir::new().expect("temp dir");
+        let exact = dir.path().join("exact.txt");
+        let over = dir.path().join("over.txt");
+        std::fs::write(&exact, "0123456789abcdef").expect("write exact");
+        std::fs::write(&over, "0123456789abcdefX").expect("write over");
+
+        assert_eq!(
+            read_file_bytes_bounded(&exact, 16)
+                .await
+                .expect("exact bytes"),
+            b"0123456789abcdef"
+        );
+        assert_eq!(
+            read_file_string_bounded(&exact, 16)
+                .await
+                .expect("exact str"),
+            "0123456789abcdef"
+        );
+        assert_eq!(
+            read_file_bytes_bounded_sync(&exact, 16).expect("exact sync"),
+            b"0123456789abcdef"
+        );
+
+        assert!(matches!(
+            read_file_bytes_bounded(&over, 16).await,
+            Err(BoundedReadError::TooLarge)
+        ));
+        assert!(matches!(
+            read_file_string_bounded(&over, 16).await,
+            Err(BoundedReadError::TooLarge)
+        ));
+        assert!(matches!(
+            read_file_bytes_bounded_sync(&over, 16),
+            Err(BoundedReadError::TooLarge)
+        ));
+
+        #[cfg(unix)]
+        {
+            // `/dev/zero` reports st_size == 0 yet streams indefinitely; take(cap + 1) must reject immediately.
+            let dev_zero = Path::new("/dev/zero");
+            assert!(matches!(
+                read_file_bytes_bounded(dev_zero, 1024).await,
+                Err(BoundedReadError::TooLarge)
+            ));
+            assert!(matches!(
+                read_file_bytes_bounded_sync(dev_zero, 1024),
+                Err(BoundedReadError::TooLarge)
+            ));
+        }
+    }
 }
