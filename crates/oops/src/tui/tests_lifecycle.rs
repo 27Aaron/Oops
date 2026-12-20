@@ -3,13 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_agent::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture};
 use oops_agent::{AgentError, AgentRuntime, SessionConfig};
-use oops_proto::{Command, Config, Event, ProviderKind, SessionId};
+use oops_proto::{
+    ApprovalDecision, ApprovalRequest, Command, Config, Event, ProviderKind, SessionId, ToolCallId,
+    ToolKind, TurnId,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::tui::app::{AppState, TranscriptItem};
+use crate::tui::app::{AppEffect, AppState, TranscriptItem};
 use crate::tui::{clear_session, replace_session_with, switch_session};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -240,4 +244,84 @@ async fn clear_and_switch_session_replace_session_cleanly_on_success() {
     assert_eq!(config.config.provider, ProviderKind::OpenaiChat);
 
     session.shutdown().await.expect("shutdown final session");
+}
+
+#[test]
+fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-approval-mod"),
+        false,
+    );
+    let turn_id = TurnId::parse("turn-mod").expect("turn id");
+    let call_id = ToolCallId::parse("call-mod").expect("call id");
+
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id: turn_id.clone(),
+        request: ApprovalRequest {
+            tool_call_id: call_id.clone(),
+            tool: ToolKind::Bash,
+            summary: "bash: cargo test".to_string(),
+            diff_preview: None,
+        },
+    });
+
+    for modifiers in [
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+        KeyModifiers::SUPER,
+    ] {
+        for ch in ['a', 'A', 'y', 'Y', 's', 'S', 'd', 'D', 'n', 'N', 'r', 'R'] {
+            let effects = app.handle_key(KeyEvent::new(KeyCode::Char(ch), modifiers));
+            assert!(
+                effects.is_empty(),
+                "modified key {modifiers:?}+{ch} must not resolve approval"
+            );
+            let modal = app
+                .approval_modal
+                .as_ref()
+                .expect("approval modal must remain open");
+            assert!(!modal.feedback_mode);
+        }
+        assert!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, modifiers))
+                .is_empty()
+        );
+        assert!(app.approval_modal.is_some());
+    }
+
+    // Shift+A (uppercase) still resolves AllowOnce.
+    let allow_once = app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    assert_eq!(
+        allow_once,
+        vec![AppEffect::SendCommand(Command::ResolveApproval {
+            tool_call_id: call_id,
+            decision: ApprovalDecision::AllowOnce,
+            feedback: None,
+        })]
+    );
+    assert!(app.approval_modal.is_none());
+
+    // Plain 's' still resolves AllowSession.
+    let call_id_2 = ToolCallId::parse("call-mod-2").expect("call id 2");
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id,
+        request: ApprovalRequest {
+            tool_call_id: call_id_2.clone(),
+            tool: ToolKind::Write,
+            summary: "write out.txt".to_string(),
+            diff_preview: None,
+        },
+    });
+    let allow_session = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert_eq!(
+        allow_session,
+        vec![AppEffect::SendCommand(Command::ResolveApproval {
+            tool_call_id: call_id_2,
+            decision: ApprovalDecision::AllowSession,
+            feedback: None,
+        })]
+    );
+    assert!(app.approval_modal.is_none());
 }
