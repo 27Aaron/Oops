@@ -79,12 +79,29 @@ impl SessionActor {
                         turn_id: turn_id.clone(),
                         messages: turn_messages,
                     });
-                    if !self.emit(Event::TurnCompleted { turn_id }).await {
+                    let compaction_plan = if self.should_auto_compact() {
+                        self.plan_compaction(None, true).ok()
+                    } else {
+                        None
+                    };
+                    let auto_compacting = compaction_plan.is_some();
+                    if !self
+                        .emit(Event::TurnCompleted {
+                            turn_id,
+                            auto_compacting,
+                        })
+                        .await
+                    {
                         return TurnStepOutcome::StopActor;
                     }
-                    if self.should_auto_compact()
-                        && let Ok(compact_step) = self.prepare_compaction(None)
-                    {
+                    if let Some(plan) = compaction_plan {
+                        if !self
+                            .emit(Event::ContextCompactionStarted { auto: true })
+                            .await
+                        {
+                            return TurnStepOutcome::StopActor;
+                        }
+                        let compact_step = self.spawn_compaction(plan);
                         return TurnStepOutcome::StartCompaction(Box::new(compact_step));
                     }
                     return TurnStepOutcome::Finished;

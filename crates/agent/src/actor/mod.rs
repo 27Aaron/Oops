@@ -492,10 +492,12 @@ impl SessionActor {
                                     break;
                                 }
                                 Some(Command::CancelTurn) => {
+                                    let auto = step.auto;
                                     Self::abort_compaction(step).await;
                                     if !self
-                                        .emit(Event::CommandRejected {
+                                        .emit(Event::ContextCompactionFailed {
                                             reason: "context compaction cancelled".to_string(),
+                                            auto,
                                         })
                                         .await
                                     {
@@ -641,8 +643,16 @@ impl SessionActor {
                 }
                 self.apply_config_switch(next_cfg).await
             }
-            Command::Compact { focus } => match self.prepare_compaction(focus.as_deref()) {
-                Ok(step) => TurnStepOutcome::StartCompaction(Box::new(step)),
+            Command::Compact { focus } => match self.plan_compaction(focus.as_deref(), false) {
+                Ok(plan) => {
+                    if !self
+                        .emit(Event::ContextCompactionStarted { auto: false })
+                        .await
+                    {
+                        return TurnStepOutcome::StopActor;
+                    }
+                    TurnStepOutcome::StartCompaction(Box::new(self.spawn_compaction(plan)))
+                }
                 Err(reason) => self.reject_command(reason).await,
             },
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,

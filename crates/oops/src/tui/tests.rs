@@ -181,7 +181,10 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
     );
     assert!(app.approval_modal.is_none());
 
-    app.apply_agent_event(Event::TurnCompleted { turn_id });
+    app.apply_agent_event(Event::TurnCompleted {
+        turn_id,
+        auto_compacting: false,
+    });
     assert!(!app.busy);
 }
 
@@ -644,12 +647,14 @@ fn multiline_cursor_navigation_draft_preserving_history_and_alt_scrolling() {
     let _ = app.handle_key(key(KeyCode::Enter));
     app.apply_agent_event(Event::TurnCompleted {
         turn_id: TurnId::parse("t1").expect("t1"),
+        auto_compacting: false,
     });
 
     app.handle_paste("second row1\nsecond row2");
     let _ = app.handle_key(key(KeyCode::Enter));
     app.apply_agent_event(Event::TurnCompleted {
         turn_id: TurnId::parse("t2").expect("t2"),
+        auto_compacting: false,
     });
 
     app.handle_paste("你好世界\nabcd");

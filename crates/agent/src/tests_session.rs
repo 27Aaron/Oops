@@ -185,8 +185,12 @@ async fn session_enforces_durability_ordering_and_resumes_across_restarts() {
                 assert_eq!(turn_id, turn1);
                 collected.push_str(&delta);
             }
-            Some(Event::TurnCompleted { turn_id }) => {
+            Some(Event::TurnCompleted {
+                turn_id,
+                auto_compacting,
+            }) => {
                 assert_eq!(turn_id, turn1);
+                assert!(!auto_compacting);
                 break;
             }
             other => panic!("unexpected event: {other:?}"),
