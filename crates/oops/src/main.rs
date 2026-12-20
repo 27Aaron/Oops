@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use oops_agent::{
-    AgentRuntime, SessionConfig, SessionSummary, default_global_instructions_path,
+    AgentRuntime, SessionConfig, SessionHandle, SessionSummary, default_global_instructions_path,
     default_sessions_dir, delete_session, inspect_session, latest_session_for_workspace,
     list_sessions, load_config_with_overrides,
 };
@@ -248,14 +248,41 @@ fn now_epoch_secs() -> u64 {
 }
 
 async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode> {
-    let mut session = AgentRuntime::start_session(config).await?;
+    let session = AgentRuntime::start_session(config).await?;
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_headless_with_session(session, prompt, &mut stdout, &mut stderr).await
+}
 
+async fn run_headless_with_session(
+    mut session: SessionHandle,
+    prompt: String,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<ExitCode> {
+    let run_result = run_headless_loop(&mut session, prompt, stdout, stderr).await;
+    let shutdown_result = session.shutdown().await;
+
+    let succeeded = run_result?;
+    shutdown_result?;
+    Ok(if succeeded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+async fn run_headless_loop(
+    session: &mut SessionHandle,
+    prompt: String,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<bool> {
     if let Some(Event::SessionStarted { session_id }) = session.next_event().await {
-        eprintln!("session: {session_id}");
+        writeln!(stderr, "session: {session_id}")?;
         session.send(Command::SubmitPrompt { prompt }).await?;
     }
 
-    let mut stdout = io::stdout();
     let mut wrote_output = false;
     let mut succeeded = false;
     let mut cancel_sent = false;
@@ -295,10 +322,11 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                             stdout.flush()?;
                             wrote_output = false;
                         }
-                        eprintln!(
+                        writeln!(
+                            stderr,
                             "[retry {attempt}/{max_attempts} in {:.1}s] {reason}",
                             delay_ms as f64 / 1000.0
-                        );
+                        )?;
                     }
                     Event::ToolCallStarted { summary, .. } => {
                         if wrote_output {
@@ -306,11 +334,11 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                             stdout.flush()?;
                             wrote_output = false;
                         }
-                        eprintln!("[tool] {summary}");
+                        writeln!(stderr, "[tool] {summary}")?;
                     }
                     Event::ToolCallCompleted { ok, output, .. } => {
                         if !ok {
-                            eprintln!("[tool error] {output}");
+                            writeln!(stderr, "[tool error] {output}")?;
                         }
                     }
                     Event::ApprovalRequested { request, .. } => {
@@ -347,7 +375,7 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
                             writeln!(stdout)?;
                             stdout.flush()?;
                         }
-                        eprintln!("oops: {reason}");
+                        writeln!(stderr, "oops: {reason}")?;
                         break;
                     }
                     Event::SessionStarted { .. }
@@ -363,12 +391,7 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
         }
     }
 
-    session.shutdown().await?;
-    Ok(if succeeded {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(succeeded)
 }
 
 // Runs on a detached OS thread so a blocked `stdin().read_line()` does not hang Tokio runtime shutdown on Ctrl+C.
@@ -668,5 +691,87 @@ mod tests {
             .await
             .expect("read eof");
         assert_eq!(eof_decision, Some((ApprovalDecision::Deny, None)));
+    }
+
+    #[tokio::test]
+    async fn run_headless_shuts_down_session_when_stdout_write_fails() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use oops_agent::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture};
+        use oops_proto::Config;
+        use tokio_util::sync::CancellationToken;
+
+        struct StreamingThenWaitProvider {
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl Provider for StreamingThenWaitProvider {
+            fn stream_completion<'a>(
+                &'a self,
+                _request: CompletionRequest,
+                tx: mpsc::Sender<ProviderEvent>,
+                cancel: CancellationToken,
+            ) -> ProviderFuture<'a> {
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    let _ = tx.send(ProviderEvent::TextDelta("chunk".to_string())).await;
+                    cancel.cancelled().await;
+                    cancelled.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+
+        struct BrokenPipeWriter;
+
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("oops-cli-cleanup-test-{}", std::process::id()));
+        let workspace = base.join("ws");
+        let sessions_dir = base.join("sessions");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&workspace).expect("mkdir ws");
+        std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn Provider> = Arc::new(StreamingThenWaitProvider {
+            cancelled: Arc::clone(&cancelled),
+        });
+        let session = AgentRuntime::start_session_with_provider(
+            SessionConfig {
+                workspace_root: workspace,
+                yolo: false,
+                config: Config::default(),
+                sessions_dir: Some(sessions_dir),
+                resume_session: None,
+                global_instructions_path: None,
+            },
+            provider,
+        )
+        .await
+        .expect("start session");
+
+        let mut stdout = BrokenPipeWriter;
+        let mut stderr = Vec::new();
+        let err = run_headless_with_session(session, "hello".to_string(), &mut stdout, &mut stderr)
+            .await
+            .expect_err("broken pipe must return Err");
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(err.to_string().contains("broken pipe"));
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "session actor must be shut down before run_headless returns Err"
+        );
     }
 }

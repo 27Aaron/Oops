@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use anyhow::bail;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_agent::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture};
 use oops_agent::{AgentError, AgentRuntime, SessionConfig};
@@ -10,11 +11,11 @@ use oops_proto::{
     ApprovalDecision, ApprovalRequest, Command, Config, Event, ProviderKind, SessionId, ToolCallId,
     ToolKind, TurnId,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::tui::app::{AppEffect, AppState, TranscriptItem};
-use crate::tui::{clear_session, replace_session_with, switch_session};
+use crate::tui::{clear_session, replace_session_with, run_with_cleanup, switch_session};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -324,4 +325,74 @@ fn approval_modal_ignores_ctrl_alt_and_super_chords_but_accepts_plain_and_shift(
         })]
     );
     assert!(app.approval_modal.is_none());
+}
+
+struct CancelObservingProvider {
+    started: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Provider for CancelObservingProvider {
+    fn stream_completion<'a>(
+        &'a self,
+        _request: CompletionRequest,
+        _tx: mpsc::Sender<ProviderEvent>,
+        cancel: CancellationToken,
+    ) -> ProviderFuture<'a> {
+        let started = Arc::clone(&self.started);
+        let cancelled = Arc::clone(&self.cancelled);
+        Box::pin(async move {
+            started.notify_one();
+            cancel.cancelled().await;
+            cancelled.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn run_with_cleanup_cancels_index_task_and_shuts_down_session_on_error() {
+    let dir = TestTempDir::new("cleanup-err");
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+    let provider_started = Arc::new(Notify::new());
+    let provider_cancelled = Arc::new(AtomicBool::new(false));
+    let provider: Arc<dyn Provider> = Arc::new(CancelObservingProvider {
+        started: Arc::clone(&provider_started),
+        cancelled: Arc::clone(&provider_cancelled),
+    });
+    let config = test_session_config(&workspace, &sessions_dir);
+    let mut session = AgentRuntime::start_session_with_provider(config, provider)
+        .await
+        .expect("start session");
+
+    let index_cancel = CancellationToken::new();
+    let index_finished = Arc::new(AtomicBool::new(false));
+    let task_cancel = index_cancel.clone();
+    let task_finished = Arc::clone(&index_finished);
+    let index_task = tokio::spawn(async move {
+        task_cancel.cancelled().await;
+        task_finished.store(true, Ordering::SeqCst);
+    });
+
+    let err = run_with_cleanup(&mut session, &index_cancel, index_task, async |session| {
+        let _ = session.next_event().await;
+        session
+            .send(Command::SubmitPrompt {
+                prompt: "in flight".to_string(),
+            })
+            .await?;
+        provider_started.notified().await;
+        bail!("simulated terminal draw failure");
+    })
+    .await
+    .expect_err("inner error must propagate");
+
+    assert!(err.to_string().contains("simulated terminal draw failure"));
+    assert!(index_cancel.is_cancelled());
+    assert!(index_finished.load(Ordering::SeqCst));
+    assert!(provider_cancelled.load(Ordering::SeqCst));
 }
