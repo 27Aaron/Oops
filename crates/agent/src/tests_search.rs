@@ -393,6 +393,11 @@ async fn list_workspace_files_respects_gitignore_cap_symlink_safety_and_cancel()
         .expect("capped list");
     assert_eq!(capped, vec!["Cargo.toml", "src/a.rs"]);
 
+    let zero_cap = list_workspace_files(ws.path(), 0, CancellationToken::new())
+        .await
+        .expect("zero-cap list");
+    assert!(zero_cap.is_empty());
+
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     let empty = list_workspace_files(ws.path(), 50, cancelled)
