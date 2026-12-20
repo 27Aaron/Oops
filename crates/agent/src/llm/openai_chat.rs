@@ -81,6 +81,7 @@ impl OpenAiChatProvider {
             tx: tx.clone(),
             cancel: cancel.clone(),
             partial_calls: BTreeMap::new(),
+            last_unindexed_index: None,
             finish_reason: None,
             refusal: String::new(),
             usage: None,
@@ -135,9 +136,47 @@ struct ChatSseDecoder {
     tx: mpsc::Sender<ProviderEvent>,
     cancel: CancellationToken,
     partial_calls: BTreeMap<usize, PartialToolCall>,
+    last_unindexed_index: Option<usize>,
     finish_reason: Option<String>,
     refusal: String,
     usage: Option<TokenUsage>,
+}
+
+impl ChatSseDecoder {
+    fn resolve_tool_call_index(
+        &mut self,
+        explicit_index: Option<usize>,
+        id: Option<&str>,
+        array_pos: usize,
+        batch_len: usize,
+    ) -> usize {
+        if let Some(idx) = explicit_index {
+            return idx;
+        }
+        if let Some(call_id) = id.filter(|s| !s.is_empty()) {
+            if let Some((&existing_idx, _)) = self
+                .partial_calls
+                .iter()
+                .find(|(_, entry)| entry.id == call_id)
+            {
+                self.last_unindexed_index = Some(existing_idx);
+                return existing_idx;
+            }
+            let next_idx = self
+                .partial_calls
+                .keys()
+                .next_back()
+                .map_or(0, |last| last.saturating_add(1));
+            self.last_unindexed_index = Some(next_idx);
+            return next_idx;
+        }
+        if batch_len > 1 {
+            return array_pos;
+        }
+        let idx = self.last_unindexed_index.unwrap_or(0);
+        self.last_unindexed_index = Some(idx);
+        idx
+    }
 }
 
 impl SseDecoder for ChatSseDecoder {
@@ -200,8 +239,11 @@ impl SseDecoder for ChatSseDecoder {
                 return Ok(SseLineOutcome::Done);
             }
 
-            for tc in choice.delta.tool_calls {
-                let entry = self.partial_calls.entry(tc.index).or_default();
+            let batch_len = choice.delta.tool_calls.len();
+            for (array_pos, tc) in choice.delta.tool_calls.into_iter().enumerate() {
+                let idx =
+                    self.resolve_tool_call_index(tc.index, tc.id.as_deref(), array_pos, batch_len);
+                let entry = self.partial_calls.entry(idx).or_default();
                 if let Some(id) = tc.id
                     && !id.is_empty()
                 {
@@ -462,8 +504,8 @@ struct WireDelta {
 
 #[derive(Deserialize)]
 struct WireToolCallDelta {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    index: usize,
+    #[serde(default)]
+    index: Option<usize>,
     id: Option<String>,
     function: Option<WireFunctionDelta>,
 }

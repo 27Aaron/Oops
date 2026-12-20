@@ -438,3 +438,53 @@ async fn errors_on_length_content_filter_and_delta_refusal_without_emitting_part
     assert!(rx.recv().await.is_none());
     srv.await.expect("join");
 }
+
+#[tokio::test]
+async fn separates_multiple_tool_calls_when_index_is_omitted_or_null() {
+    let body = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":null,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"path\\\":\\\"src\\\"}\"}},{\"id\":\"call_3\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.rs\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let (endpoint, _, server) = spawn_single_response_server(vec![body], false, None).await;
+    let provider =
+        OpenAiChatProvider::with_timeout(endpoint, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build provider");
+
+    let (tx, mut rx) = mpsc::channel(8);
+    provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .expect("stream multiple unindexed tool calls");
+
+    assert_eq!(
+        rx.recv().await,
+        Some(ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("call_1").expect("id"),
+            name: "read".to_string(),
+            arguments_json: r#"{"path":"a.rs"}"#.to_string(),
+        }))
+    );
+    assert_eq!(
+        rx.recv().await,
+        Some(ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("call_2").expect("id"),
+            name: "ls".to_string(),
+            arguments_json: r#"{"path":"src"}"#.to_string(),
+        }))
+    );
+    assert_eq!(
+        rx.recv().await,
+        Some(ProviderEvent::ToolCall(ToolCallRequest {
+            id: ToolCallId::parse("call_3").expect("id"),
+            name: "glob".to_string(),
+            arguments_json: r#"{"pattern":"*.rs"}"#.to_string(),
+        }))
+    );
+    server.await.expect("server join");
+}
