@@ -63,6 +63,11 @@ impl Workspace {
         if meta.is_dir() {
             return Err(format!("path `{trimmed}` is a directory, expected a file"));
         }
+        if !meta.is_file() {
+            return Err(format!(
+                "path `{trimmed}` is not a regular file and cannot be read"
+            ));
+        }
 
         Ok(canonical)
     }
@@ -115,18 +120,24 @@ impl Workspace {
             }
         }
 
-        if let Ok(meta) = fs::metadata(&current).await
-            && meta.is_dir()
-        {
-            return Err(format!("path `{trimmed}` is a directory, expected a file"));
+        if let Ok(meta) = fs::metadata(&current).await {
+            if meta.is_dir() {
+                return Err(format!("path `{trimmed}` is a directory, expected a file"));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "path `{trimmed}` is not a regular file and cannot be written"
+                ));
+            }
         }
 
         Ok(current)
     }
 
-    /// Writes `content` to a previously validated path inside the workspace,
-    /// creating missing parent directories as needed.
-    pub(crate) async fn write_file(&self, target: &Path, content: &str) -> Result<(), String> {
+    /// Re-validates `raw_path` against symlink escapes and writes `content` inside
+    /// the workspace, creating missing parent directories as needed.
+    pub(crate) async fn write_file(&self, raw_path: &str, content: &str) -> Result<(), String> {
+        let target = self.resolve_write_target(raw_path).await?;
         if !target.starts_with(&self.root) {
             return Err("target path escapes workspace boundary".to_string());
         }
@@ -137,7 +148,7 @@ impl Workspace {
                 .await
                 .map_err(|err| format!("failed to create parent directory: {err}"))?;
         }
-        fs::write(target, content.as_bytes())
+        fs::write(&target, content.as_bytes())
             .await
             .map_err(|err| format!("failed to write file: {err}"))
     }

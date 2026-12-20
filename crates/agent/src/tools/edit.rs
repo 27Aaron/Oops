@@ -2,7 +2,9 @@ use oops_proto::ToolKind;
 use serde::Deserialize;
 use tokio::fs;
 
-use crate::tools::{PreparedMutation, PreparedTool, ToolOutcome, render_unified_diff};
+use crate::tools::{
+    MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool, ToolOutcome, render_unified_diff_async,
+};
 use crate::workspace::Workspace;
 
 #[derive(Deserialize)]
@@ -54,6 +56,33 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     };
 
     let rel = workspace.display_relative(&target_path);
+    let meta = match fs::metadata(&target_path).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            return PreparedTool::Immediate {
+                tool: ToolKind::Edit,
+                summary: format!("edit {rel}"),
+                outcome: ToolOutcome {
+                    ok: false,
+                    output: format!("failed to inspect `{rel}`: {err}"),
+                },
+            };
+        }
+    };
+    if meta.len() > MAX_FILE_READ_BYTES {
+        return PreparedTool::Immediate {
+            tool: ToolKind::Edit,
+            summary: format!("edit {rel}"),
+            outcome: ToolOutcome {
+                ok: false,
+                output: format!(
+                    "file `{rel}` ({} bytes) exceeds maximum edit limit ({MAX_FILE_READ_BYTES} bytes)",
+                    meta.len()
+                ),
+            },
+        };
+    }
+
     let old_content = match fs::read_to_string(&target_path).await {
         Ok(text) => text,
         Err(err) => {
@@ -93,13 +122,15 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     }
 
     let new_content = old_content.replacen(&input.old_text, &input.new_text, 1);
-    let diff_preview = render_unified_diff(&rel, &old_content, &new_content);
+    let diff_preview =
+        render_unified_diff_async(rel.clone(), old_content.clone(), new_content.clone()).await;
 
     PreparedTool::Mutation(PreparedMutation {
         tool: ToolKind::Edit,
         summary: format!("edit {rel}"),
         diff_preview,
-        target_path,
+        raw_path: input.path,
+        expected_existing: Some(old_content),
         new_content,
         relative_display: rel,
     })
