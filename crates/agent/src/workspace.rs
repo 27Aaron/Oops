@@ -140,42 +140,34 @@ impl Workspace {
         Ok(current)
     }
 
-    pub(crate) async fn write_file(&self, raw_path: &str, content: &str) -> Result<(), String> {
-        let target = self.resolve_write_target(raw_path).await?;
-        if !target.starts_with(&self.root) {
+    /// Writes `content` to a previously resolved workspace target, re-validating
+    /// every path component against symlinks and non-regular files.
+    pub(crate) async fn write_verified_target(
+        &self,
+        expected_target: &Path,
+        create_parents: bool,
+        content: &str,
+    ) -> Result<(), String> {
+        let rel = expected_target
+            .strip_prefix(&self.root)
+            .map_err(|_| "target path escapes workspace boundary".to_string())?;
+        let display = self.display_relative(expected_target);
+        let verified = self.resolve_write_components(rel, &display).await?;
+        if !verified.starts_with(&self.root) {
             return Err("target path escapes workspace boundary".to_string());
         }
-        if let Some(parent) = target.parent()
+        if verified != expected_target {
+            return Err(format!(
+                "file `{display}` changed target on disk before writing; re-read and retry"
+            ));
+        }
+        if create_parents
+            && let Some(parent) = verified.parent()
             && parent != self.root
         {
             fs::create_dir_all(parent)
                 .await
                 .map_err(|err| format!("failed to create parent directory: {err}"))?;
-        }
-        fs::write(&target, content.as_bytes())
-            .await
-            .map_err(|err| format!("failed to write file: {err}"))
-    }
-
-    /// Writes `content` to an already canonically resolved workspace file,
-    /// re-checking each path component against symlinks and non-regular files.
-    pub(crate) async fn write_canonical_file(
-        &self,
-        canonical_target: &Path,
-        content: &str,
-    ) -> Result<(), String> {
-        let rel = canonical_target
-            .strip_prefix(&self.root)
-            .map_err(|_| "target path escapes workspace boundary".to_string())?;
-        let display = self.display_relative(canonical_target);
-        let verified = self.resolve_write_components(rel, &display).await?;
-        if !verified.starts_with(&self.root) {
-            return Err("target path escapes workspace boundary".to_string());
-        }
-        if verified != canonical_target {
-            return Err(format!(
-                "file `{display}` changed target on disk before writing; re-read and retry"
-            ));
         }
         fs::write(&verified, content.as_bytes())
             .await

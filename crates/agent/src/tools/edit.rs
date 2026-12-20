@@ -3,7 +3,8 @@ use serde::Deserialize;
 use tokio::fs;
 
 use crate::tools::{
-    MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool, ToolOutcome, render_unified_diff_async,
+    ExpectedFileState, MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool, ToolOutcome,
+    render_unified_diff_async,
 };
 use crate::workspace::Workspace;
 
@@ -131,7 +132,7 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         diff_preview,
         raw_path: input.path,
         resolved_target: target_path,
-        expected_existing: Some(old_content),
+        expected_state: ExpectedFileState::ExactBytes(old_content.into_bytes()),
         new_content,
         relative_display: rel,
     })
