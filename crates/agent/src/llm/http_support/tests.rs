@@ -397,3 +397,54 @@ async fn error_body_read_timeout_still_retries_retryable_status() {
     }
     assert_eq!(events[1], ProviderEvent::TextDelta("recovered".to_string()));
 }
+
+#[tokio::test]
+async fn extreme_timeout_does_not_panic_on_error_body_or_stream_deadlines() {
+    let extreme = Duration::from_secs(u64::MAX);
+    let r401 = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"bad key\"}}".to_vec();
+    let r200 = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ok\n\ndata: [DONE]\n\n".to_vec();
+    let (url, hits, srv) = spawn_sequence_server(vec![r401, r200]).await;
+    let client = build_http_client(extreme).expect("client");
+
+    let (tx, _rx) = mpsc::channel(4);
+    let err = send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: extreme,
+            max_retries: 0,
+            max_response_bytes: 64 * 1024,
+            api_key: None,
+            eof_message: "eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        NoopDecoder,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("401"));
+    assert!(err.to_string().contains("bad key"));
+
+    let (tx, mut rx) = mpsc::channel(4);
+    send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: extreme,
+            max_retries: 0,
+            max_response_bytes: 64 * 1024,
+            api_key: None,
+            eof_message: "eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        DoneOnDataDecoder { tx: tx.clone() },
+    )
+    .await
+    .expect("200 stream with extreme timeout should succeed");
+    assert_eq!(
+        rx.recv().await,
+        Some(ProviderEvent::TextDelta("ok".to_string()))
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    srv.await.expect("join");
+}
