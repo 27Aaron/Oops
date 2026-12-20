@@ -1,0 +1,324 @@
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::ProtoError;
+
+/// Default base URL for OpenAI Chat Completions-compatible endpoints.
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+/// Default model identifier when none is configured.
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
+/// Default HTTP request timeout in seconds.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Default maximum response stream payload in bytes (8 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Default stable system prompt prefix for Oops sessions.
+pub const DEFAULT_SYSTEM_PROMPT: &str =
+    "You are Oops, a concise and accurate terminal coding assistant.";
+
+/// Secret string wrapper that redacts its contents in `Debug` and `Display`.
+///
+/// Intentionally does not implement `Serialize` so credentials cannot be
+/// accidentally written into logs, journals, or exported configs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Validates and wraps a non-empty secret value.
+    pub fn new(value: impl Into<String>) -> Result<Self, ProtoError> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(ProtoError::InvalidConfig {
+                field: "api_key",
+                reason: "must not be empty or whitespace",
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Explicitly exposes the raw secret value for outbound authentication headers.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Supported model wire protocols.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// OpenAI Chat Completions (and compatible endpoints).
+    #[default]
+    OpenaiChat,
+    /// OpenAI Responses API (`store = false` by default).
+    OpenaiResponses,
+    /// Anthropic Messages API.
+    Anthropic,
+}
+
+impl ProviderKind {
+    /// Parses a provider protocol name from an environment variable or flag.
+    pub fn parse(value: &str) -> Result<Self, ProtoError> {
+        match value.trim() {
+            "openai_chat" => Ok(Self::OpenaiChat),
+            "openai_responses" => Ok(Self::OpenaiResponses),
+            "anthropic" => Ok(Self::Anthropic),
+            _ => Err(ProtoError::InvalidConfig {
+                field: "provider",
+                reason: "expected one of `openai_chat`, `openai_responses`, or `anthropic`",
+            }),
+        }
+    }
+}
+
+/// Partial configuration layer loaded from a config file or environment variables.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigLayer {
+    /// Model protocol to use.
+    pub provider: Option<ProviderKind>,
+    /// Base URL for the model API (must use `http://` or `https://`).
+    pub base_url: Option<String>,
+    /// Target model identifier.
+    pub model: Option<String>,
+    /// Optional API key (redacted in debug/display output).
+    pub api_key: Option<SecretString>,
+    /// Request timeout in seconds.
+    pub timeout_secs: Option<u64>,
+    /// Maximum response stream payload in bytes.
+    pub max_response_bytes: Option<usize>,
+    /// Stable system prompt prefix for the session.
+    pub system_prompt: Option<String>,
+}
+
+/// Validated, fully resolved runtime configuration for Oops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Model protocol to use.
+    pub provider: ProviderKind,
+    /// Normalized base URL without trailing slash.
+    pub base_url: String,
+    /// Non-empty model identifier.
+    pub model: String,
+    /// Optional redacted API key.
+    pub api_key: Option<SecretString>,
+    /// Request timeout in seconds (strictly positive).
+    pub timeout_secs: u64,
+    /// Maximum response stream payload in bytes (strictly positive).
+    pub max_response_bytes: usize,
+    /// Stable system prompt prefix for the session.
+    pub system_prompt: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::default(),
+            base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
+            model: DEFAULT_OPENAI_MODEL.to_string(),
+            api_key: None,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+        }
+    }
+}
+
+impl Config {
+    /// Merges ordered configuration layers (later layers override earlier ones)
+    /// and validates all domain invariants.
+    pub fn resolve(layers: impl IntoIterator<Item = ConfigLayer>) -> Result<Self, ProtoError> {
+        let mut resolved = Self::default();
+
+        for layer in layers {
+            if let Some(provider) = layer.provider {
+                resolved.provider = provider;
+            }
+            if let Some(base_url) = layer.base_url {
+                resolved.base_url = base_url;
+            }
+            if let Some(model) = layer.model {
+                resolved.model = model;
+            }
+            if let Some(api_key) = layer.api_key {
+                resolved.api_key = Some(api_key);
+            }
+            if let Some(timeout_secs) = layer.timeout_secs {
+                resolved.timeout_secs = timeout_secs;
+            }
+            if let Some(max_response_bytes) = layer.max_response_bytes {
+                resolved.max_response_bytes = max_response_bytes;
+            }
+            if let Some(system_prompt) = layer.system_prompt {
+                resolved.system_prompt = system_prompt;
+            }
+        }
+
+        resolved.validate()?;
+        Ok(resolved)
+    }
+
+    fn validate(&mut self) -> Result<(), ProtoError> {
+        let trimmed_url = self.base_url.trim().trim_end_matches('/');
+        if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
+            return Err(ProtoError::InvalidConfig {
+                field: "base_url",
+                reason: "must start with `http://` or `https://`",
+            });
+        }
+        let host_part = trimmed_url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        if host_part.is_empty() || host_part.starts_with('/') {
+            return Err(ProtoError::InvalidConfig {
+                field: "base_url",
+                reason: "must include a valid host",
+            });
+        }
+        self.base_url = trimmed_url.to_string();
+
+        let trimmed_model = self.model.trim();
+        if trimmed_model.is_empty() {
+            return Err(ProtoError::InvalidConfig {
+                field: "model",
+                reason: "must not be empty",
+            });
+        }
+        self.model = trimmed_model.to_string();
+
+        if self.timeout_secs == 0 {
+            return Err(ProtoError::InvalidConfig {
+                field: "timeout_secs",
+                reason: "must be greater than zero",
+            });
+        }
+
+        if self.max_response_bytes == 0 {
+            return Err(ProtoError::InvalidConfig {
+                field: "max_response_bytes",
+                reason: "must be greater than zero",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_string_redacts_debug_and_display_and_config_debug() {
+        let raw_key = "sk-live-super-secret-value-999";
+        let secret = SecretString::new(raw_key).expect("valid secret");
+        assert_eq!(secret.expose(), raw_key);
+        assert!(!format!("{secret:?}").contains(raw_key));
+        assert!(!format!("{secret}").contains(raw_key));
+
+        let config = Config::resolve([ConfigLayer {
+            api_key: Some(secret),
+            ..ConfigLayer::default()
+        }])
+        .expect("resolve config");
+        let debug_repr = format!("{config:?}");
+        assert!(!debug_repr.contains(raw_key));
+        assert!(debug_repr.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn resolve_applies_layer_precedence_and_normalizes_base_url() {
+        let user_layer = ConfigLayer {
+            base_url: Some("https://user.example.com/v1/".to_string()),
+            model: Some("user-model".to_string()),
+            timeout_secs: Some(60),
+            ..ConfigLayer::default()
+        };
+        let repo_layer = ConfigLayer {
+            model: Some("repo-model".to_string()),
+            max_response_bytes: Some(4096),
+            ..ConfigLayer::default()
+        };
+        let env_layer = ConfigLayer {
+            api_key: Some(SecretString::new("sk-env").expect("secret")),
+            model: Some("env-model".to_string()),
+            ..ConfigLayer::default()
+        };
+
+        let resolved = Config::resolve([user_layer, repo_layer, env_layer]).expect("valid config");
+        assert_eq!(resolved.base_url, "https://user.example.com/v1");
+        assert_eq!(resolved.model, "env-model");
+        assert_eq!(resolved.timeout_secs, 60);
+        assert_eq!(resolved.max_response_bytes, 4096);
+        assert_eq!(
+            resolved.api_key.as_ref().map(SecretString::expose),
+            Some("sk-env")
+        );
+    }
+
+    #[test]
+    fn config_layer_rejects_unknown_toml_keys() {
+        let err =
+            toml::from_str::<ConfigLayer>("model = \"gpt-4o\"\nunknown_flag = true").unwrap_err();
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn resolve_rejects_invalid_url_empty_model_and_zero_limits() {
+        let bad_url = Config::resolve([ConfigLayer {
+            base_url: Some("ftp://example.com".to_string()),
+            ..ConfigLayer::default()
+        }]);
+        assert_eq!(
+            bad_url,
+            Err(ProtoError::InvalidConfig {
+                field: "base_url",
+                reason: "must start with `http://` or `https://`",
+            })
+        );
+
+        let bad_model = Config::resolve([ConfigLayer {
+            model: Some("   ".to_string()),
+            ..ConfigLayer::default()
+        }]);
+        assert!(matches!(
+            bad_model,
+            Err(ProtoError::InvalidConfig { field: "model", .. })
+        ));
+
+        let bad_timeout = Config::resolve([ConfigLayer {
+            timeout_secs: Some(0),
+            ..ConfigLayer::default()
+        }]);
+        assert!(matches!(
+            bad_timeout,
+            Err(ProtoError::InvalidConfig {
+                field: "timeout_secs",
+                ..
+            })
+        ));
+    }
+}
