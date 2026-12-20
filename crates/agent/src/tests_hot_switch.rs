@@ -1,3 +1,5 @@
+mod factory;
+
 use std::sync::{Arc, Mutex};
 
 use oops_proto::{
