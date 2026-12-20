@@ -1,8 +1,10 @@
+mod tui;
+
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use oops_agent::{AgentRuntime, SessionConfig, load_config};
 use oops_proto::{ApprovalDecision, ApprovalRequest, Command, Event, SessionId};
@@ -18,6 +20,10 @@ struct Cli {
     #[arg(long, global = true)]
     yolo: bool,
 
+    /// Resume an existing session by its identifier.
+    #[arg(long, global = true)]
+    session: Option<String>,
+
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
@@ -26,10 +32,6 @@ struct Cli {
 enum CliCommand {
     /// Run a single prompt in headless mode.
     Run {
-        /// Resume an existing session by its identifier.
-        #[arg(long)]
-        session: Option<String>,
-
         /// Prompt text to submit to the agent.
         prompt: String,
     },
@@ -52,28 +54,25 @@ async fn run_cli() -> Result<ExitCode> {
         Some(path) => path,
         None => std::env::current_dir()?,
     };
+    let resume_session = cli.session.map(SessionId::parse).transpose()?;
+    let config = load_config(&workspace_root)?;
+    let session_config = SessionConfig {
+        workspace_root,
+        yolo: cli.yolo,
+        config,
+        sessions_dir: None,
+        resume_session,
+    };
 
     match cli.command {
-        Some(CliCommand::Run { session, prompt }) => {
-            let resume_session = session.map(SessionId::parse).transpose()?;
-            let config = load_config(&workspace_root)?;
-            run_headless(
-                SessionConfig {
-                    workspace_root,
-                    yolo: cli.yolo,
-                    config,
-                    sessions_dir: None,
-                    resume_session,
-                },
-                prompt,
-            )
-            .await
-        }
+        Some(CliCommand::Run { prompt }) => run_headless(session_config, prompt).await,
         None => {
-            println!(
-                "Oops v{} — interactive TUI is coming in an upcoming slice. Use `oops run \"<prompt>\"` or `oops --help`.",
-                env!("CARGO_PKG_VERSION")
-            );
+            if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+                bail!(
+                    "interactive TUI requires a terminal (use `oops run \"<prompt>\"` for headless mode)"
+                );
+            }
+            tui::run(session_config).await?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -246,12 +245,10 @@ mod tests {
         ])
         .expect("valid cli invocation");
         assert!(cli.yolo);
+        assert_eq!(cli.session.as_deref(), Some("sess-42"));
         assert!(matches!(
             cli.command,
-            Some(CliCommand::Run {
-                session: Some(id),
-                prompt
-            }) if id == "sess-42" && prompt == "inspect repo"
+            Some(CliCommand::Run { prompt }) if prompt == "inspect repo"
         ));
     }
 
