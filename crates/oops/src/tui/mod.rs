@@ -7,6 +7,8 @@ mod ui;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_coverage;
+#[cfg(test)]
 mod tests_lifecycle;
 
 use std::future::Future;
