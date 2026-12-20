@@ -10,6 +10,14 @@ use crate::llm::{Message, ToolCallRequest};
 use crate::permission::PermissionCheck;
 use crate::tools::{self, PendingAction, ToolOutcome};
 
+const MAX_DENIAL_FEEDBACK_BYTES: usize = 1024;
+
+pub(super) struct ApprovalResolution {
+    pub(super) tool_call_id: ToolCallId,
+    pub(super) decision: ApprovalDecision,
+    pub(super) feedback: Option<String>,
+}
+
 impl SessionActor {
     pub(super) async fn handle_approval(
         &mut self,
@@ -17,10 +25,9 @@ impl SessionActor {
         step_count: usize,
         mut turn_messages: Vec<Message>,
         pending: PendingApproval,
-        tool_call_id: ToolCallId,
-        decision: ApprovalDecision,
+        resolution: ApprovalResolution,
     ) -> TurnStepOutcome {
-        if pending.tool_call.id != tool_call_id {
+        if pending.tool_call.id != resolution.tool_call_id {
             return TurnStepOutcome::Continue(Box::new(ActiveTurn {
                 turn_id,
                 step_count,
@@ -30,7 +37,7 @@ impl SessionActor {
         }
 
         let tool = pending.action.tool();
-        let permitted = self.permissions.apply_decision(tool, decision);
+        let permitted = self.permissions.apply_decision(tool, resolution.decision);
         if permitted {
             return self
                 .execute_permitted_action(
@@ -44,10 +51,11 @@ impl SessionActor {
                 .await;
         }
 
-        let outcome = ToolOutcome {
-            ok: false,
-            output: format!("user denied {}", pending.action.summary()),
+        let output = match sanitize_denial_feedback(resolution.feedback.as_deref()) {
+            Some(reason) => format!("user denied {}: {reason}", pending.action.summary()),
+            None => format!("user denied {}", pending.action.summary()),
         };
+        let outcome = ToolOutcome { ok: false, output };
 
         match self
             .record_and_emit_tool_result(
@@ -211,5 +219,38 @@ impl SessionActor {
                 })))
             }
         }
+    }
+}
+
+fn sanitize_denial_feedback(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_DENIAL_FEEDBACK_BYTES));
+    let mut prev_space = false;
+
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if mapped == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if cleaned.len() + mapped.len_utf8() > MAX_DENIAL_FEEDBACK_BYTES {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }

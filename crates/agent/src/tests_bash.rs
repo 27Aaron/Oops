@@ -123,6 +123,7 @@ async fn bash_runs_in_workspace_root_handles_exit_codes_and_respects_approvals()
                     .send(Command::ResolveApproval {
                         tool_call_id: request.tool_call_id,
                         decision,
+                        feedback: None,
                     })
                     .await
                     .expect("resolve");

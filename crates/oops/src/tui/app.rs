@@ -46,6 +46,8 @@ pub struct ApprovalModal {
     pub request: ApprovalRequest,
     pub scroll: u16,
     pub max_scroll: u16,
+    pub feedback_mode: bool,
+    pub feedback_input: String,
 }
 
 /// Multi-line UTF-8-safe prompt composer.
@@ -344,6 +346,8 @@ impl AppState {
                     request,
                     scroll: 0,
                     max_scroll: 0,
+                    feedback_mode: false,
+                    feedback_input: String::new(),
                 });
             }
             Event::TurnCompleted { turn_id } => {
@@ -389,6 +393,37 @@ impl AppState {
 
         // Route all input to the approval modal when one is active.
         if let Some(modal) = &mut self.approval_modal {
+            if modal.feedback_mode {
+                match key.code {
+                    KeyCode::Esc => {
+                        modal.feedback_mode = false;
+                    }
+                    KeyCode::Enter => {
+                        let id = modal.request.tool_call_id.clone();
+                        let trimmed = modal.feedback_input.trim();
+                        let feedback = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        self.approval_modal = None;
+                        return vec![AppEffect::SendCommand(Command::ResolveApproval {
+                            tool_call_id: id,
+                            decision: ApprovalDecision::Deny,
+                            feedback,
+                        })];
+                    }
+                    KeyCode::Backspace => {
+                        modal.feedback_input.pop();
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !ch.is_control()
+                            && modal.feedback_input.len() + ch.len_utf8() <= 1024 =>
+                    {
+                        modal.feedback_input.push(ch);
+                    }
+                    _ => {}
+                }
+                return Vec::new();
+            }
+
             match key.code {
                 KeyCode::Char('a' | 'A' | 'y' | 'Y') => {
                     let id = modal.request.tool_call_id.clone();
@@ -396,6 +431,7 @@ impl AppState {
                     return vec![AppEffect::SendCommand(Command::ResolveApproval {
                         tool_call_id: id,
                         decision: ApprovalDecision::AllowOnce,
+                        feedback: None,
                     })];
                 }
                 KeyCode::Char('s' | 'S') => {
@@ -404,6 +440,7 @@ impl AppState {
                     return vec![AppEffect::SendCommand(Command::ResolveApproval {
                         tool_call_id: id,
                         decision: ApprovalDecision::AllowSession,
+                        feedback: None,
                     })];
                 }
                 KeyCode::Char('d' | 'D' | 'n' | 'N') | KeyCode::Esc => {
@@ -412,7 +449,11 @@ impl AppState {
                     return vec![AppEffect::SendCommand(Command::ResolveApproval {
                         tool_call_id: id,
                         decision: ApprovalDecision::Deny,
+                        feedback: None,
                     })];
+                }
+                KeyCode::Char('r' | 'R') => {
+                    modal.feedback_mode = true;
                 }
                 KeyCode::Up => {
                     modal.scroll = modal.scroll.saturating_sub(1);
@@ -483,11 +524,25 @@ impl AppState {
         Vec::new()
     }
 
-    /// Inserts bracketed-paste text into the composer without triggering submit on newlines.
+    /// Inserts bracketed-paste text into the composer (or modal feedback input).
     pub fn handle_paste(&mut self, text: &str) {
-        if self.approval_modal.is_none() {
-            self.composer.insert_str(text);
+        if let Some(modal) = &mut self.approval_modal {
+            if modal.feedback_mode {
+                for ch in text.chars() {
+                    let mapped = match ch {
+                        '\r' | '\n' | '\t' => ' ',
+                        c if c.is_control() => continue,
+                        c => c,
+                    };
+                    if modal.feedback_input.len() + mapped.len_utf8() > 1024 {
+                        break;
+                    }
+                    modal.feedback_input.push(mapped);
+                }
+            }
+            return;
         }
+        self.composer.insert_str(text);
     }
 
     /// Toggles collapsed/expanded visibility across all tool blocks in the transcript.

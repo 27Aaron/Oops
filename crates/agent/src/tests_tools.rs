@@ -224,6 +224,7 @@ async fn tiered_approvals_enforce_allow_once_allow_session_deny_and_diff_preview
                     .send(Command::ResolveApproval {
                         tool_call_id: request.tool_call_id,
                         decision,
+                        feedback: None,
                     })
                     .await
                     .expect("resolve approval");
@@ -547,6 +548,7 @@ async fn edit_rejects_stale_file_modified_during_approval_window() {
                     .send(Command::ResolveApproval {
                         tool_call_id: request.tool_call_id,
                         decision: ApprovalDecision::AllowOnce,
+                        feedback: None,
                     })
                     .await
                     .expect("approve");
@@ -624,6 +626,7 @@ async fn workspace_rejects_fifo_and_approval_window_symlink_swap() {
                     .send(Command::ResolveApproval {
                         tool_call_id: request.tool_call_id,
                         decision: ApprovalDecision::AllowOnce,
+                        feedback: None,
                     })
                     .await
                     .expect("approve");
@@ -649,4 +652,98 @@ async fn workspace_rejects_fifo_and_approval_window_symlink_swap() {
     );
 
     handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn deny_with_feedback_records_guidance_and_delivers_it_in_same_turn() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let provider = StepSequenceProvider::new(vec![
+        vec![call(
+            "w-wrong",
+            "write",
+            r#"{"path":"wrong.txt","content":"bad"}"#,
+        )],
+        vec![call(
+            "w-right",
+            "write",
+            r#"{"path":"right.txt","content":"good"}"#,
+        )],
+        vec![ProviderEvent::TextDelta("corrected".to_string())],
+    ]);
+
+    let mut handle = AgentRuntime::start_session_with_provider(
+        cfg(&ws, &sessions, false),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start");
+    let session_id = handle.session_id().clone();
+    let _ = handle.next_event().await; // SessionStarted
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "create right file".to_string(),
+        })
+        .await
+        .expect("send prompt");
+
+    let mut tool_outputs = Vec::new();
+    while let Some(ev) = handle.next_event().await {
+        match ev {
+            Event::ApprovalRequested { request, .. } => {
+                if request.tool_call_id.as_str() == "w-wrong" {
+                    handle
+                        .send(Command::ResolveApproval {
+                            tool_call_id: request.tool_call_id,
+                            decision: ApprovalDecision::Deny,
+                            feedback: Some("write\tright.txt\x07 instead\nplease".to_string()),
+                        })
+                        .await
+                        .expect("deny with feedback");
+                } else {
+                    handle
+                        .send(Command::ResolveApproval {
+                            tool_call_id: request.tool_call_id,
+                            decision: ApprovalDecision::AllowOnce,
+                            feedback: None,
+                        })
+                        .await
+                        .expect("allow corrected");
+                }
+            }
+            Event::ToolCallCompleted { ok, output, .. } => tool_outputs.push((ok, output)),
+            Event::TurnCompleted { .. } => break,
+            Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+            _ => {}
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert_eq!(tool_outputs.len(), 2);
+    assert!(!tool_outputs[0].0);
+    assert_eq!(
+        tool_outputs[0].1,
+        "user denied write wrong.txt: write right.txt instead please"
+    );
+    assert!(tool_outputs[1].0);
+    assert!(!ws.path().join("wrong.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("right.txt")).expect("right.txt"),
+        "good"
+    );
+
+    // Verify feedback was delivered directly to the Provider on step 2 of the same turn
+    // and persisted durably to the JSONL journal.
+    let requests = provider.seen_requests.lock().expect("lock requests");
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].messages.iter().any(|m| matches!(
+        m,
+        crate::llm::Message::Tool { ok: false, content, .. }
+            if content == "user denied write wrong.txt: write right.txt instead please"
+    )));
+    let journal_raw =
+        std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
+    assert!(journal_raw.contains("user denied write wrong.txt: write right.txt instead please"));
 }
