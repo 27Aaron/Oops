@@ -509,6 +509,100 @@ fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
     assert!(expanded_think.contains("hidden reasoning detail"));
 }
 
+#[test]
+fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
+    let mut app = sample_app();
+
+    // `/help` appends informational notice without entering busy mode.
+    app.handle_paste("/help");
+    assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+    assert!(!app.busy);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Notice(msg)) if msg.contains("/sessions") && msg.contains("/clear")
+    ));
+
+    // `/model` and `/provider` emit protocol switch commands.
+    app.handle_paste("/model claude-opus-4");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        vec![AppEffect::SendCommand(Command::SwitchModel {
+            model: "claude-opus-4".to_string()
+        })]
+    );
+
+    app.handle_paste("/provider anthropic claude-sonnet-4");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        vec![AppEffect::SendCommand(Command::SwitchProvider {
+            provider: ProviderKind::Anthropic,
+            model: Some("claude-sonnet-4".to_string()),
+        })]
+    );
+
+    // ConfigUpdated updates status bar labels cleanly.
+    app.apply_agent_event(Event::ConfigUpdated {
+        provider: ProviderKind::Anthropic,
+        model: "claude-sonnet-4".to_string(),
+    });
+    assert_eq!(app.provider_label, "anthropic");
+    assert_eq!(app.model, "claude-sonnet-4");
+
+    // `/clear` requests a fresh session.
+    app.handle_paste("/clear");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        vec![AppEffect::ClearSession]
+    );
+
+    // `/sessions` requests opening the session picker modal; selecting emits SwitchSession.
+    app.handle_paste("/sessions");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        vec![AppEffect::OpenSessionsPicker]
+    );
+
+    let s1 = SessionId::parse("sess-one").expect("s1");
+    let s2 = SessionId::parse("sess-two").expect("s2");
+    app.open_sessions_modal(vec![
+        oops_agent::SessionSummary {
+            session_id: s1,
+            provider: Some(ProviderKind::OpenaiChat),
+            model: "gpt-4o-mini".to_string(),
+            workspace_root: None,
+            created_at_epoch_secs: None,
+            updated_at_epoch_secs: 100,
+            completed_turns: 2,
+            first_prompt: Some("first task".to_string()),
+        },
+        oops_agent::SessionSummary {
+            session_id: s2.clone(),
+            provider: Some(ProviderKind::Anthropic),
+            model: "claude-sonnet-4".to_string(),
+            workspace_root: None,
+            created_at_epoch_secs: None,
+            updated_at_epoch_secs: 90,
+            completed_turns: 5,
+            first_prompt: Some("second task".to_string()),
+        },
+    ]);
+    assert!(app.sessions_modal.is_some());
+
+    let mut term = Terminal::new(TestBackend::new(90, 20)).expect("term");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw sessions modal");
+    let modal_text = buffer_to_string(term.backend().buffer());
+    assert!(modal_text.contains("Workspace Sessions"));
+    assert!(modal_text.contains("second task"));
+
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        vec![AppEffect::SwitchSession(s2)]
+    );
+    assert!(app.sessions_modal.is_none());
+}
+
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
     let mut out = String::new();
     for y in 0..buf.area.height {

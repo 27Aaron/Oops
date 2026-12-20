@@ -4,7 +4,10 @@ mod turn;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use oops_proto::{Command, Event, HistoryItem, JournalPayload, SessionId, TokenUsage, TurnId};
+use oops_proto::{
+    Command, Config, Event, HistoryItem, JournalPayload, ProviderKind, SessionId, TokenUsage,
+    TurnId,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -80,6 +83,8 @@ enum ToolRecordOutcome {
     ChannelClosed,
 }
 
+pub(crate) type ProviderFactory = fn(&Config) -> Result<Arc<dyn Provider>, AgentError>;
+
 pub(crate) struct SessionActor {
     pub(crate) session_id: SessionId,
     pub(crate) config: SessionConfig,
@@ -87,9 +92,11 @@ pub(crate) struct SessionActor {
     pub(crate) workspace: Workspace,
     pub(crate) permissions: PermissionGate,
     pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) provider_factory: Option<ProviderFactory>,
     pub(crate) journal: SessionJournal,
     pub(crate) history: Vec<Message>,
     pub(crate) replayed_items: Vec<HistoryItem>,
+    pub(crate) resumed_config_notice: Option<(ProviderKind, String)>,
     pub(crate) session_usage: TokenUsage,
     pub(crate) cmd_rx: mpsc::Receiver<Command>,
     pub(crate) event_tx: mpsc::Sender<Event>,
@@ -112,6 +119,12 @@ impl SessionActor {
             if !self.emit(Event::SessionHistory { items }).await {
                 return;
             }
+        }
+
+        if let Some((provider, model)) = self.resumed_config_notice.take()
+            && !self.emit(Event::ConfigUpdated { provider, model }).await
+        {
+            return;
         }
 
         let mut active_turn: Option<ActiveTurn> = None;
@@ -137,7 +150,9 @@ impl SessionActor {
                                             break;
                                         }
                                     }
-                                    Some(Command::SubmitPrompt { .. }) => {
+                                    Some(Command::SubmitPrompt { .. })
+                                    | Some(Command::SwitchModel { .. })
+                                    | Some(Command::SwitchProvider { .. }) => {
                                         turn.phase = TurnPhase::Streaming(step);
                                         if !self.reject_concurrent_prompt().await {
                                             if let TurnPhase::Streaming(s) = turn.phase {
@@ -254,7 +269,9 @@ impl SessionActor {
                                             break;
                                         }
                                     }
-                                    Some(Command::SubmitPrompt { .. }) => {
+                                    Some(Command::SubmitPrompt { .. })
+                                    | Some(Command::SwitchModel { .. })
+                                    | Some(Command::SwitchProvider { .. }) => {
                                         turn.phase = TurnPhase::AwaitingApproval(pending);
                                         if !self.reject_concurrent_prompt().await {
                                             break;
@@ -338,7 +355,9 @@ impl SessionActor {
                                             ToolRecordOutcome::ChannelClosed => break,
                                         }
                                     }
-                                    Some(Command::SubmitPrompt { .. }) => {
+                                    Some(Command::SubmitPrompt { .. })
+                                    | Some(Command::SwitchModel { .. })
+                                    | Some(Command::SwitchProvider { .. }) => {
                                         turn.phase = TurnPhase::RunningTool(running);
                                         if !self.reject_concurrent_prompt().await {
                                             if let TurnPhase::RunningTool(r) = turn.phase {
@@ -517,7 +536,70 @@ impl SessionActor {
                     phase: TurnPhase::Streaming(step),
                 }))
             }
+            Command::SwitchModel { model } => {
+                let mut next_cfg = self.config.config.clone();
+                if let Err(err) = next_cfg.switch_model(model) {
+                    return self.reject_command(err.to_string()).await;
+                }
+                self.apply_config_switch(next_cfg).await
+            }
+            Command::SwitchProvider { provider, model } => {
+                let mut next_cfg = self.config.config.clone();
+                if let Err(err) = next_cfg.switch_provider(provider, model) {
+                    return self.reject_command(err.to_string()).await;
+                }
+                self.apply_config_switch(next_cfg).await
+            }
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
+        }
+    }
+
+    async fn apply_config_switch(&mut self, next_cfg: Config) -> TurnStepOutcome {
+        let next_provider_client = match self.provider_factory {
+            Some(factory) => match factory(&next_cfg) {
+                Ok(built) => Some(built),
+                Err(err) => return self.reject_command(err.to_string()).await,
+            },
+            None => None,
+        };
+        let previous_provider = self.config.config.provider;
+        let next_provider = next_cfg.provider;
+        let next_model = next_cfg.model.clone();
+        if let Err(err) = self
+            .journal
+            .append(JournalPayload::ConfigChanged {
+                provider: next_provider,
+                model: next_model.clone(),
+            })
+            .await
+        {
+            return self.reject_command(err.to_string()).await;
+        }
+        if let Some(built) = next_provider_client {
+            self.provider = built;
+        }
+        if next_provider != previous_provider {
+            strip_provider_specific_signatures(&mut self.history);
+        }
+        self.config.config = next_cfg;
+        if self
+            .emit(Event::ConfigUpdated {
+                provider: next_provider,
+                model: next_model,
+            })
+            .await
+        {
+            TurnStepOutcome::Finished
+        } else {
+            TurnStepOutcome::StopActor
+        }
+    }
+
+    async fn reject_command(&self, reason: String) -> TurnStepOutcome {
+        if self.emit(Event::CommandRejected { reason }).await {
+            TurnStepOutcome::Finished
+        } else {
+            TurnStepOutcome::StopActor
         }
     }
 
@@ -581,5 +663,19 @@ async fn recv_optional_output(rx: &mut Option<mpsc::Receiver<String>>) -> Option
     match rx {
         Some(receiver) => receiver.recv().await,
         None => None,
+    }
+}
+
+fn strip_provider_specific_signatures(history: &mut [Message]) {
+    for msg in history {
+        if let Message::Assistant {
+            thinking_signature,
+            redacted_thinking,
+            ..
+        } = msg
+        {
+            *thinking_signature = None;
+            redacted_thinking.clear();
+        }
     }
 }

@@ -639,9 +639,11 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         workspace: Workspace::new(ws.path()).await.expect("workspace"),
         permissions: PermissionGate::new(true),
         provider: Arc::new(SingleToolProvider),
+        provider_factory: None,
         journal,
         history: Vec::new(),
         replayed_items: Vec::new(),
+        resumed_config_notice: None,
         session_usage: oops_proto::TokenUsage::default(),
         cmd_rx,
         event_tx,
@@ -680,12 +682,11 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
     task.await.expect("join actor");
 
     // Resuming the journal must not contain the failed turn's orphaned tool call.
-    let (_reopened, replayed_history, replayed_items) =
-        SessionJournal::open_existing(sessions.path(), &session_id)
-            .await
-            .expect("reopen journal");
-    assert!(replayed_history.is_empty());
-    assert!(replayed_items.is_empty());
+    let (_reopened, replay) = SessionJournal::open_existing(sessions.path(), &session_id)
+        .await
+        .expect("reopen journal");
+    assert!(replay.history.is_empty());
+    assert!(replay.transcript.is_empty());
 }
 
 #[tokio::test]

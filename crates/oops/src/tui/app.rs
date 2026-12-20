@@ -1,10 +1,13 @@
 use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use oops_agent::SessionSummary;
 use oops_proto::{
     ApprovalDecision, ApprovalRequest, Command, Event, HistoryItem, ProviderKind, SessionId,
     TokenUsage, ToolCallId, ToolKind, TurnId,
 };
+
+use crate::tui::slash::{SlashAction, help_text, parse_slash_command};
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -13,6 +16,12 @@ const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 pub enum AppEffect {
     /// Dispatch a protocol command to `oops-agent`.
     SendCommand(Command),
+    /// Shut down the active session and start a brand-new session journal.
+    ClearSession,
+    /// Load saved workspace sessions and open the interactive session picker modal.
+    OpenSessionsPicker,
+    /// Switch the TUI onto an existing persisted session by identifier.
+    SwitchSession(SessionId),
     /// Exit the TUI cleanly and restore terminal state.
     Quit,
 }
@@ -43,7 +52,15 @@ pub enum TranscriptItem {
         status: ToolStatus,
         expanded: bool,
     },
+    Notice(String),
     Error(String),
+}
+
+/// Interactive workspace session picker modal opened via `/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionsModal {
+    pub sessions: Vec<SessionSummary>,
+    pub selected: usize,
 }
 
 /// Interactive approval modal state displayed over the transcript.
@@ -172,6 +189,7 @@ pub struct AppState {
     pub transcript: Vec<TranscriptItem>,
     pub composer: Composer,
     pub approval_modal: Option<ApprovalModal>,
+    pub sessions_modal: Option<SessionsModal>,
     pub scroll_offset: usize,
     pub max_scroll: usize,
     pub follow_tail: bool,
@@ -182,13 +200,6 @@ impl AppState {
     /// Creates initial TUI state from resolved session metadata.
     #[must_use]
     pub fn new(provider: ProviderKind, model: String, workspace_root: &Path, yolo: bool) -> Self {
-        let provider_label = match provider {
-            ProviderKind::OpenaiChat => "openai_chat",
-            ProviderKind::OpenaiResponses => "openai_responses",
-            ProviderKind::Anthropic => "anthropic",
-        }
-        .to_string();
-
         let workspace_label = workspace_root
             .file_name()
             .and_then(|name| name.to_str())
@@ -197,7 +208,7 @@ impl AppState {
             .unwrap_or_else(|| workspace_root.display().to_string());
 
         Self {
-            provider_label,
+            provider_label: provider_display_name(provider).to_string(),
             model,
             workspace_label,
             yolo,
@@ -210,11 +221,56 @@ impl AppState {
             transcript: Vec::new(),
             composer: Composer::default(),
             approval_modal: None,
+            sessions_modal: None,
             scroll_offset: 0,
             max_scroll: 0,
             follow_tail: true,
             pending_approvals: Vec::new(),
         }
+    }
+
+    /// Resets conversation state when starting a fresh session or switching sessions.
+    pub fn reset_for_new_session(&mut self, initial_notice: Option<String>) {
+        self.session_id = None;
+        self.active_turn_id = None;
+        self.busy = false;
+        self.retry_status = None;
+        self.latest_step_usage = None;
+        self.session_usage = TokenUsage::default();
+        self.transcript.clear();
+        self.approval_modal = None;
+        self.sessions_modal = None;
+        self.pending_approvals.clear();
+        self.scroll_offset = 0;
+        self.max_scroll = 0;
+        self.follow_tail = true;
+        if let Some(notice) = initial_notice {
+            self.transcript.push(TranscriptItem::Notice(notice));
+        }
+    }
+
+    /// Opens the interactive session picker modal (or emits a notice if no saved sessions exist).
+    pub fn open_sessions_modal(&mut self, sessions: Vec<SessionSummary>) {
+        if sessions.is_empty() {
+            self.push_notice("No saved sessions found for this workspace.".to_string());
+            return;
+        }
+        self.sessions_modal = Some(SessionsModal {
+            sessions,
+            selected: 0,
+        });
+    }
+
+    /// Appends a non-error informational notice to the transcript.
+    pub fn push_notice(&mut self, notice: String) {
+        self.transcript.push(TranscriptItem::Notice(notice));
+        self.follow_tail = true;
+    }
+
+    /// Appends an error line to the transcript.
+    pub fn push_error(&mut self, error: String) {
+        self.transcript.push(TranscriptItem::Error(error));
+        self.follow_tail = true;
     }
 
     /// Updates UI state from an incoming `oops-proto::Event`.
@@ -433,6 +489,15 @@ impl AppState {
                 }
                 self.transcript.push(TranscriptItem::Error(reason));
             }
+            Event::ConfigUpdated { provider, model } => {
+                self.provider_label = provider_display_name(provider).to_string();
+                self.model = model.clone();
+                self.transcript.push(TranscriptItem::Notice(format!(
+                    "Active model: {}:{}",
+                    self.provider_label, model
+                )));
+                self.follow_tail = true;
+            }
         }
     }
 
@@ -442,11 +507,42 @@ impl AppState {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
+            if self.sessions_modal.is_some() {
+                self.sessions_modal = None;
+                return Vec::new();
+            }
             if self.busy || self.approval_modal.is_some() {
                 self.approval_modal = None;
                 return vec![AppEffect::SendCommand(Command::CancelTurn)];
             }
             return vec![AppEffect::Quit];
+        }
+
+        // Route input to the interactive `/sessions` picker when open.
+        if let Some(modal) = &mut self.sessions_modal {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.sessions_modal = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    modal.selected = modal.selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if modal.selected + 1 < modal.sessions.len() {
+                        modal.selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(chosen) = modal.sessions.get(modal.selected) {
+                        let target_id = chosen.session_id.clone();
+                        self.sessions_modal = None;
+                        return vec![AppEffect::SwitchSession(target_id)];
+                    }
+                    self.sessions_modal = None;
+                }
+                _ => {}
+            }
+            return Vec::new();
         }
 
         // Route all input to the approval modal when one is active.
@@ -557,6 +653,9 @@ impl AppState {
                     return Vec::new();
                 }
                 if let Some(prompt) = self.composer.take_prompt() {
+                    if let Some(action) = parse_slash_command(&prompt) {
+                        return self.handle_slash_action(action);
+                    }
                     self.transcript.push(TranscriptItem::User(prompt.clone()));
                     self.follow_tail = true;
                     self.busy = true;
@@ -653,5 +752,37 @@ impl AppState {
             .position(|(id, _, _)| id == tool_call_id)?;
         let (_, summary, diff) = self.pending_approvals.remove(pos);
         Some((summary, diff))
+    }
+
+    fn handle_slash_action(&mut self, action: SlashAction) -> Vec<AppEffect> {
+        match action {
+            SlashAction::Help => {
+                self.push_notice(help_text());
+                Vec::new()
+            }
+            SlashAction::Clear => vec![AppEffect::ClearSession],
+            SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
+            SlashAction::SwitchModel(model) => {
+                vec![AppEffect::SendCommand(Command::SwitchModel { model })]
+            }
+            SlashAction::SwitchProvider { provider, model } => {
+                vec![AppEffect::SendCommand(Command::SwitchProvider {
+                    provider,
+                    model,
+                })]
+            }
+            SlashAction::Invalid(msg) => {
+                self.push_error(msg);
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn provider_display_name(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::OpenaiChat => "openai_chat",
+        ProviderKind::OpenaiResponses => "openai_responses",
+        ProviderKind::Anthropic => "anthropic",
     }
 }
