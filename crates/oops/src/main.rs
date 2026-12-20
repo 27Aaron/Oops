@@ -251,7 +251,8 @@ async fn run_headless(config: SessionConfig, prompt: String) -> Result<ExitCode>
     let session = AgentRuntime::start_session(config).await?;
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
-    run_headless_with_session(session, prompt, &mut stdout, &mut stderr).await
+    let mut ctrl_c = CtrlCListener::new();
+    run_headless_with_session(session, prompt, &mut stdout, &mut stderr, &mut ctrl_c).await
 }
 
 async fn run_headless_with_session(
@@ -259,8 +260,9 @@ async fn run_headless_with_session(
     prompt: String,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+    ctrl_c: &mut CtrlCListener,
 ) -> Result<ExitCode> {
-    let run_result = run_headless_loop(&mut session, prompt, stdout, stderr).await;
+    let run_result = run_headless_loop(&mut session, prompt, stdout, stderr, ctrl_c).await;
     let shutdown_result = session.shutdown().await;
 
     let succeeded = run_result?;
@@ -277,6 +279,7 @@ async fn run_headless_loop(
     prompt: String,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+    ctrl_c: &mut CtrlCListener,
 ) -> Result<bool> {
     if let Some(Event::SessionStarted { session_id }) = session.next_event().await {
         writeln!(stderr, "session: {session_id}")?;
@@ -290,14 +293,12 @@ async fn run_headless_loop(
 
     loop {
         tokio::select! {
-            ctrl_res = tokio::signal::ctrl_c() => {
-                if ctrl_res.is_ok() {
-                    if !cancel_sent {
-                        cancel_sent = true;
-                        let _ = session.send(Command::CancelTurn).await;
-                    } else {
-                        break;
-                    }
+            () = ctrl_c.recv() => {
+                if !cancel_sent {
+                    cancel_sent = true;
+                    let _ = session.send(Command::CancelTurn).await;
+                } else {
+                    break;
                 }
             }
             maybe_event = session.next_event() => {
@@ -347,7 +348,7 @@ async fn run_headless_loop(
                             stdout.flush()?;
                             wrote_output = false;
                         }
-                        match prompt_approval(&request, &mut stdin_reader, &mut cancel_sent).await? {
+                        match prompt_approval(&request, &mut stdin_reader, &mut cancel_sent, ctrl_c).await? {
                             Some((decision, feedback)) => {
                                 session
                                     .send(Command::ResolveApproval {
@@ -392,6 +393,77 @@ async fn run_headless_loop(
     }
 
     Ok(succeeded)
+}
+
+/// Persistent interrupt listener reused across `select!` polls and approval prompts.
+struct CtrlCListener {
+    inner: CtrlCInner,
+}
+
+enum CtrlCInner {
+    #[cfg(unix)]
+    Signal(tokio::signal::unix::Signal),
+    #[cfg(windows)]
+    Signal(tokio::signal::windows::CtrlC),
+    #[cfg(test)]
+    Channel(mpsc::Receiver<()>),
+    Disabled,
+}
+
+impl CtrlCListener {
+    fn new() -> Self {
+        #[cfg(unix)]
+        let res = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+        #[cfg(windows)]
+        let res = tokio::signal::windows::ctrl_c();
+        #[cfg(not(any(unix, windows)))]
+        let res: io::Result<std::convert::Infallible> =
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"));
+
+        match res {
+            #[cfg(any(unix, windows))]
+            Ok(sig) => Self {
+                inner: CtrlCInner::Signal(sig),
+            },
+            Err(_) => Self {
+                inner: CtrlCInner::Disabled,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn from_receiver(rx: mpsc::Receiver<()>) -> Self {
+        Self {
+            inner: CtrlCInner::Channel(rx),
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            inner: CtrlCInner::Disabled,
+        }
+    }
+
+    async fn recv(&mut self) {
+        match &mut self.inner {
+            #[cfg(any(unix, windows))]
+            CtrlCInner::Signal(sig) => {
+                if sig.recv().await.is_none() {
+                    self.inner = CtrlCInner::Disabled;
+                    std::future::pending::<()>().await;
+                }
+            }
+            #[cfg(test)]
+            CtrlCInner::Channel(rx) => {
+                if rx.recv().await.is_none() {
+                    self.inner = CtrlCInner::Disabled;
+                    std::future::pending::<()>().await;
+                }
+            }
+            CtrlCInner::Disabled => std::future::pending::<()>().await,
+        }
+    }
 }
 
 // Runs on a detached OS thread so a blocked `stdin().read_line()` does not hang Tokio runtime shutdown on Ctrl+C.
@@ -447,6 +519,7 @@ async fn prompt_approval(
     request: &ApprovalRequest,
     stdin_reader: &mut Option<StdinLineReader>,
     cancel_sent: &mut bool,
+    ctrl_c: &mut CtrlCListener,
 ) -> Result<Option<(ApprovalDecision, Option<String>)>> {
     eprintln!("\n[approval] {}", request.summary);
     if let Some(diff) = &request.diff_preview {
@@ -470,10 +543,7 @@ async fn prompt_approval(
         None => stdin_reader.insert(StdinLineReader::spawn_stdin()?),
     };
 
-    let decision = read_approval_choice(reader, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
+    let decision = read_approval_choice(reader, ctrl_c.recv()).await?;
     if decision.is_none() {
         *cancel_sent = true;
     }
@@ -763,9 +833,16 @@ mod tests {
 
         let mut stdout = BrokenPipeWriter;
         let mut stderr = Vec::new();
-        let err = run_headless_with_session(session, "hello".to_string(), &mut stdout, &mut stderr)
-            .await
-            .expect_err("broken pipe must return Err");
+        let mut ctrl_c = CtrlCListener::disabled();
+        let err = run_headless_with_session(
+            session,
+            "hello".to_string(),
+            &mut stdout,
+            &mut stderr,
+            &mut ctrl_c,
+        )
+        .await
+        .expect_err("broken pipe must return Err");
 
         let _ = std::fs::remove_dir_all(&base);
         assert!(err.to_string().contains("broken pipe"));
@@ -773,5 +850,95 @@ mod tests {
             cancelled.load(Ordering::SeqCst),
             "session actor must be shut down before run_headless returns Err"
         );
+    }
+
+    #[tokio::test]
+    async fn persistent_ctrl_c_delivers_buffered_signal_and_disables_on_close() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use oops_agent::llm::{CompletionRequest, Provider, ProviderEvent, ProviderFuture};
+        use oops_proto::Config;
+        use tokio_util::sync::CancellationToken;
+
+        struct InterruptibleProvider {
+            sig_tx: mpsc::Sender<()>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl Provider for InterruptibleProvider {
+            fn stream_completion<'a>(
+                &'a self,
+                _request: CompletionRequest,
+                tx: mpsc::Sender<ProviderEvent>,
+                cancel: CancellationToken,
+            ) -> ProviderFuture<'a> {
+                let sig_tx = self.sig_tx.clone();
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    let _ = tx.send(ProviderEvent::TextDelta("part1".to_string())).await;
+                    let _ = sig_tx.send(()).await;
+                    cancel.cancelled().await;
+                    cancelled.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("oops-cli-ctrlc-test-{}", std::process::id()));
+        let workspace = base.join("ws");
+        let sessions_dir = base.join("sessions");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&workspace).expect("mkdir ws");
+        std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+        let (sig_tx, sig_rx) = mpsc::channel(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn Provider> = Arc::new(InterruptibleProvider {
+            sig_tx,
+            cancelled: Arc::clone(&cancelled),
+        });
+        let session = AgentRuntime::start_session_with_provider(
+            SessionConfig {
+                workspace_root: workspace,
+                yolo: false,
+                config: Config::default(),
+                sessions_dir: Some(sessions_dir),
+                resume_session: None,
+                global_instructions_path: None,
+            },
+            provider,
+        )
+        .await
+        .expect("start session");
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctrl_c = CtrlCListener::from_receiver(sig_rx);
+        let code = run_headless_with_session(
+            session,
+            "work".to_string(),
+            &mut stdout,
+            &mut stderr,
+            &mut ctrl_c,
+        )
+        .await
+        .expect("cancelled turn exits cleanly");
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(String::from_utf8_lossy(&stderr).contains("turn cancelled"));
+
+        // Closed signal stream transitions to Disabled without busy-spinning.
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_tx);
+        let mut closed_listener = CtrlCListener::from_receiver(closed_rx);
+        let did_not_spin = tokio::select! {
+            biased;
+            () = closed_listener.recv() => false,
+            () = tokio::task::yield_now() => true,
+        };
+        assert!(did_not_spin);
     }
 }
