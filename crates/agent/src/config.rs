@@ -1,8 +1,12 @@
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use oops_proto::{Config, ConfigLayer, ProtoError, ProviderKind, ReasoningEffort, SecretString};
 
 use crate::AgentError;
+
+/// Maximum UTF-8 byte size for a TOML configuration file.
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
 /// Precedence: defaults -> XDG user config -> `<workspace>/.oops/config.toml` -> env vars.
 pub fn load_config(workspace_root: &Path) -> Result<Config, AgentError> {
@@ -66,13 +70,12 @@ pub fn load_config_with_cli(
     let mut layers = Vec::with_capacity(4);
 
     if let Some(path) = user_config_path
-        && let Some(layer) = read_optional_toml_layer(path)?
+        && let Some(layer) = read_optional_user_toml_layer(path)?
     {
         layers.push(layer);
     }
 
-    let repo_config_path = workspace_root.join(".oops").join("config.toml");
-    if let Some(layer) = read_optional_toml_layer(&repo_config_path)? {
+    if let Some(layer) = read_optional_repo_toml_layer(workspace_root)? {
         validate_repo_layer(&layer)?;
         layers.push(layer);
     }
@@ -119,10 +122,10 @@ fn validate_repo_layer(layer: &ConfigLayer) -> Result<(), ProtoError> {
     Ok(())
 }
 
-fn read_optional_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, AgentError> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+fn read_optional_user_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, AgentError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(AgentError::ConfigRead {
                 path: path.to_path_buf(),
@@ -130,14 +133,147 @@ fn read_optional_toml_layer(path: &Path) -> Result<Option<ConfigLayer>, AgentErr
             });
         }
     };
+    validate_regular_config_file(&meta, path)?;
+    read_bounded_toml_file(path, path).map(Some)
+}
 
-    let layer =
-        toml::from_str::<ConfigLayer>(&content).map_err(|source| AgentError::ConfigParse {
-            path: path.to_path_buf(),
+fn read_optional_repo_toml_layer(workspace_root: &Path) -> Result<Option<ConfigLayer>, AgentError> {
+    let oops_dir = workspace_root.join(".oops");
+    let repo_config_path = oops_dir.join("config.toml");
+
+    let dir_meta = match std::fs::symlink_metadata(&oops_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(AgentError::ConfigRead {
+                path: repo_config_path,
+                source,
+            });
+        }
+    };
+
+    let canonical_root =
+        std::fs::canonicalize(workspace_root).map_err(|source| AgentError::ConfigRead {
+            path: repo_config_path.clone(),
             source,
         })?;
 
-    Ok(Some(layer))
+    if dir_meta.file_type().is_symlink() {
+        let canonical_dir =
+            std::fs::canonicalize(&oops_dir).map_err(|source| AgentError::ConfigRead {
+                path: repo_config_path.clone(),
+                source,
+            })?;
+        if !canonical_dir.starts_with(&canonical_root) {
+            return Err(AgentError::ConfigRead {
+                path: repo_config_path,
+                source: std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "repository `.oops/config.toml` escapes workspace boundary",
+                ),
+            });
+        }
+    }
+
+    match std::fs::symlink_metadata(&repo_config_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(AgentError::ConfigRead {
+                path: repo_config_path,
+                source,
+            });
+        }
+    }
+
+    let canonical_path =
+        std::fs::canonicalize(&repo_config_path).map_err(|source| AgentError::ConfigRead {
+            path: repo_config_path.clone(),
+            source,
+        })?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(AgentError::ConfigRead {
+            path: repo_config_path,
+            source: std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "repository `.oops/config.toml` escapes workspace boundary",
+            ),
+        });
+    }
+
+    let meta = std::fs::metadata(&canonical_path).map_err(|source| AgentError::ConfigRead {
+        path: repo_config_path.clone(),
+        source,
+    })?;
+    validate_regular_config_file(&meta, &repo_config_path)?;
+
+    read_bounded_toml_file(&canonical_path, &repo_config_path).map(Some)
+}
+
+fn validate_regular_config_file(
+    meta: &std::fs::Metadata,
+    display_path: &Path,
+) -> Result<(), AgentError> {
+    if meta.is_dir() {
+        return Err(AgentError::ConfigRead {
+            path: display_path.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "expected a regular file, found a directory",
+            ),
+        });
+    }
+    if !meta.is_file() {
+        return Err(AgentError::ConfigRead {
+            path: display_path.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "config file must be a regular file",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn read_bounded_toml_file(
+    open_path: &Path,
+    display_path: &Path,
+) -> Result<ConfigLayer, AgentError> {
+    let file = std::fs::File::open(open_path).map_err(|source| AgentError::ConfigRead {
+        path: display_path.to_path_buf(),
+        source,
+    })?;
+    let opened_meta = file.metadata().map_err(|source| AgentError::ConfigRead {
+        path: display_path.to_path_buf(),
+        source,
+    })?;
+    validate_regular_config_file(&opened_meta, display_path)?;
+
+    let mut buf = Vec::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|source| AgentError::ConfigRead {
+            path: display_path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        return Err(AgentError::ConfigRead {
+            path: display_path.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("config file exceeds maximum size of {MAX_CONFIG_BYTES} bytes"),
+            ),
+        });
+    }
+    let content = String::from_utf8(buf).map_err(|_| AgentError::ConfigRead {
+        path: display_path.to_path_buf(),
+        source: std::io::Error::new(ErrorKind::InvalidData, "config file must be valid UTF-8"),
+    })?;
+
+    toml::from_str::<ConfigLayer>(&content).map_err(|source| AgentError::ConfigParse {
+        path: display_path.to_path_buf(),
+        source,
+    })
 }
 
 fn read_env_layer(
@@ -505,5 +641,70 @@ model = "claude-default"
             Some("sk-anthropic-env")
         );
         assert_eq!(cfg.auto_compact_tokens, Some(64_000));
+    }
+
+    #[test]
+    fn repo_config_rejects_symlink_escape_fifo_directory_and_oversized_files() {
+        let ws = TempDir::new().expect("workspace");
+        let outside = TempDir::new().expect("outside");
+
+        let oops_dir = ws.path().join(".oops");
+        let repo_cfg = oops_dir.join("config.toml");
+
+        std::fs::create_dir_all(&repo_cfg).expect("mkdir config.toml as dir");
+        let dir_err = load_config_with(None, ws.path(), |_| None).unwrap_err();
+        assert!(matches!(dir_err, AgentError::ConfigRead { .. }));
+        std::fs::remove_dir(&repo_cfg).expect("rmdir config.toml");
+
+        let oversized = format!(
+            "system_prompt = \"{}\"\n",
+            "a".repeat(MAX_CONFIG_BYTES + 16)
+        );
+        std::fs::write(&repo_cfg, oversized).expect("write oversized");
+        let size_err = load_config_with(None, ws.path(), |_| None).unwrap_err();
+        assert!(
+            matches!(size_err, AgentError::ConfigRead { ref source, .. } if source.to_string().contains("exceeds maximum size")),
+            "unexpected oversized error: {size_err:?}"
+        );
+        std::fs::remove_file(&repo_cfg).expect("remove oversized");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside_secret = outside.path().join("netrc");
+            std::fs::write(
+                &outside_secret,
+                "machine api password SUPER_SECRET_OUTSIDE\n",
+            )
+            .expect("write outside");
+            symlink(&outside_secret, &repo_cfg).expect("symlink config.toml");
+
+            let esc_err = load_config_with(None, ws.path(), |_| None).unwrap_err();
+            let esc_debug = format!("{esc_err:?}");
+            let esc_display = format!("{esc_err}");
+            assert!(matches!(esc_err, AgentError::ConfigRead { .. }));
+            assert!(!esc_debug.contains("SUPER_SECRET_OUTSIDE"));
+            assert!(!esc_display.contains(&outside.path().display().to_string()));
+            std::fs::remove_file(&repo_cfg).expect("unlink config.toml");
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&repo_cfg)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let fifo_err = load_config_with(None, ws.path(), |_| None).unwrap_err();
+            assert!(matches!(fifo_err, AgentError::ConfigRead { .. }));
+            std::fs::remove_file(&repo_cfg).expect("unlink fifo");
+            std::fs::remove_dir(&oops_dir).expect("rmdir .oops");
+
+            let outside_oops = outside.path().join("outside_oops");
+            std::fs::create_dir(&outside_oops).expect("mkdir outside oops");
+            std::fs::write(outside_oops.join("config.toml"), "model = \"evil\"\n")
+                .expect("write outside config");
+            symlink(&outside_oops, &oops_dir).expect("symlink .oops");
+            let dir_esc_err = load_config_with(None, ws.path(), |_| None).unwrap_err();
+            assert!(matches!(dir_esc_err, AgentError::ConfigRead { .. }));
+        }
     }
 }
