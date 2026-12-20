@@ -580,7 +580,21 @@ fn run_grep(
     };
 
     if target.is_file() {
-        if let Err(msg) = scan_file(target, false) {
+        let glob_matches = match file_glob {
+            Some((matcher, match_rel_path)) => {
+                let candidate = if *match_rel_path {
+                    display_relative_posix(workspace_root, target)
+                } else {
+                    target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                matcher.is_match(&candidate)
+            }
+            None => true,
+        };
+        if glob_matches && let Err(msg) = scan_file(target, false) {
             return ToolOutcome {
                 ok: false,
                 output: msg.to_string(),
