@@ -261,6 +261,7 @@ async fn yolo_mode_bypasses_approval_and_edit_rejects_missing_or_ambiguous_match
     let ws = TempDir::new().expect("ws");
     let sessions = TempDir::new().expect("sessions");
     std::fs::write(ws.path().join("dup.txt"), "foo\nfoo\n").expect("write");
+    std::fs::write(ws.path().join("overlap.txt"), "foo\nfoo\nfoo").expect("write overlap");
 
     let provider = StepSequenceProvider::new(vec![
         vec![
@@ -273,6 +274,11 @@ async fn yolo_mode_bypasses_approval_and_edit_rejects_missing_or_ambiguous_match
                 "c-ambig",
                 "edit",
                 r#"{"path":"dup.txt","old_text":"foo","new_text":"baz"}"#,
+            ),
+            call(
+                "c-overlap",
+                "edit",
+                r#"{"path":"overlap.txt","old_text":"foo\nfoo","new_text":"baz"}"#,
             ),
             call(
                 "c-yolo-write",
@@ -312,7 +318,12 @@ async fn yolo_mode_bypasses_approval_and_edit_rejects_missing_or_ambiguous_match
 
     assert!(!results[0].1 && results[0].2.contains("not found"));
     assert!(!results[1].1 && results[1].2.contains("matched 2 locations"));
-    assert!(results[2].1);
+    assert!(!results[2].1 && results[2].2.contains("matched 2 locations"));
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("overlap.txt")).expect("overlap untouched"),
+        "foo\nfoo\nfoo"
+    );
+    assert!(results[3].1);
     assert_eq!(
         std::fs::read_to_string(ws.path().join("sub/new.txt")).expect("new file"),
         "auto\n"
