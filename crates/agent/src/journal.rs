@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use oops_proto::{EntryId, JournalEntry, JournalPayload, SessionId, TurnId};
+use oops_proto::{EntryId, HistoryItem, JournalEntry, JournalPayload, SessionId, ToolKind, TurnId};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
@@ -97,12 +97,13 @@ impl SessionJournal {
         self.fail_on_tool_result = fail;
     }
 
-    /// Validates an existing JSONL journal, reconstructs completed conversation turns,
-    /// and opens the file in append-only mode without modifying prior bytes.
+    /// Validates an existing JSONL journal, reconstructs completed conversation turns
+    /// for both LLM context and frontend transcript replay, and opens the file in
+    /// append-only mode without modifying prior bytes.
     pub(crate) async fn open_existing(
         sessions_dir: &Path,
         session_id: &SessionId,
-    ) -> Result<(Self, Vec<Message>), AgentError> {
+    ) -> Result<(Self, Vec<Message>, Vec<HistoryItem>), AgentError> {
         let path = journal_path(sessions_dir, session_id);
         let content = match fs::read_to_string(&path).await {
             Ok(text) => text,
@@ -116,7 +117,7 @@ impl SessionJournal {
             }
         };
 
-        let (head_id, history) = parse_and_replay(session_id, &content)?;
+        let (head_id, history, transcript_items) = parse_and_replay(session_id, &content)?;
 
         let file = OpenOptions::new()
             .append(true)
@@ -136,6 +137,7 @@ impl SessionJournal {
                 fail_on_tool_result: false,
             },
             history,
+            transcript_items,
         ))
     }
 
@@ -192,11 +194,12 @@ impl SessionJournal {
 fn parse_and_replay(
     expected_session_id: &SessionId,
     content: &str,
-) -> Result<(EntryId, Vec<Message>), AgentError> {
+) -> Result<(EntryId, Vec<Message>, Vec<HistoryItem>), AgentError> {
     let mut seen_ids: HashSet<EntryId> = HashSet::new();
     let mut head_id: Option<EntryId> = None;
-    let mut pending: HashMap<TurnId, Vec<Message>> = HashMap::new();
+    let mut pending: HashMap<TurnId, (Vec<Message>, Vec<HistoryItem>)> = HashMap::new();
     let mut history: Vec<Message> = Vec::new();
+    let mut transcript: Vec<HistoryItem> = Vec::new();
     let mut parsed_count: usize = 0;
 
     for (idx, raw_line) in content.lines().enumerate() {
@@ -277,10 +280,11 @@ fn parse_and_replay(
         match entry.payload {
             JournalPayload::SessionCreated { .. } => {}
             JournalPayload::UserMessage { turn_id, content } => {
-                pending
-                    .entry(turn_id)
-                    .or_default()
-                    .push(Message::User { content });
+                let (msgs, items) = pending.entry(turn_id).or_default();
+                msgs.push(Message::User {
+                    content: content.clone(),
+                });
+                items.push(HistoryItem::User { content });
             }
             JournalPayload::AssistantMessage {
                 turn_id,
@@ -295,30 +299,49 @@ fn parse_and_replay(
                         arguments_json: tc.arguments_json,
                     })
                     .collect();
-                pending
-                    .entry(turn_id)
-                    .or_default()
-                    .push(Message::Assistant {
-                        content,
-                        tool_calls: calls,
+                let (msgs, items) = pending.entry(turn_id).or_default();
+                if !content.is_empty() {
+                    items.push(HistoryItem::Assistant {
+                        content: content.clone(),
                     });
+                }
+                msgs.push(Message::Assistant {
+                    content,
+                    tool_calls: calls,
+                });
             }
             JournalPayload::ToolResult {
                 turn_id,
                 tool_call_id,
+                tool_name,
                 ok,
                 output,
-                ..
             } => {
-                pending.entry(turn_id).or_default().push(Message::Tool {
-                    tool_call_id,
+                let (msgs, items) = pending.entry(turn_id).or_default();
+                msgs.push(Message::Tool {
+                    tool_call_id: tool_call_id.clone(),
                     ok,
-                    content: output,
+                    content: output.clone(),
+                });
+                let tool = match tool_name.as_str() {
+                    "read" => ToolKind::Read,
+                    "write" => ToolKind::Write,
+                    "edit" => ToolKind::Edit,
+                    "bash" => ToolKind::Bash,
+                    _ => ToolKind::Unknown,
+                };
+                items.push(HistoryItem::Tool {
+                    tool_call_id,
+                    tool,
+                    summary: tool_name,
+                    ok,
+                    output,
                 });
             }
             JournalPayload::TurnCompleted { turn_id } => {
-                if let Some(messages) = pending.remove(&turn_id) {
+                if let Some((messages, items)) = pending.remove(&turn_id) {
                     history.extend(messages);
+                    transcript.extend(items);
                 }
             }
             JournalPayload::TurnFailed { turn_id, .. } => {
@@ -338,7 +361,7 @@ fn parse_and_replay(
         });
     };
 
-    Ok((last_id, history))
+    Ok((last_id, history, transcript))
 }
 
 #[cfg(test)]

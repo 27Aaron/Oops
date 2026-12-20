@@ -2,8 +2,8 @@ use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{
-    ApprovalDecision, ApprovalRequest, Command, Event, ProviderKind, SessionId, ToolCallId,
-    ToolKind, TurnId,
+    ApprovalDecision, ApprovalRequest, Command, Event, HistoryItem, ProviderKind, SessionId,
+    ToolCallId, ToolKind, TurnId,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -169,6 +169,23 @@ fn renders_cleanly_on_standard_and_narrow_terminals_including_approval_modal() {
     app.apply_agent_event(Event::SessionStarted {
         session_id: SessionId::parse("sess-abcdef12").expect("sess"),
     });
+    app.apply_agent_event(Event::SessionHistory {
+        items: vec![
+            HistoryItem::User {
+                content: "prior prompt".to_string(),
+            },
+            HistoryItem::Tool {
+                tool_call_id: ToolCallId::parse("c-hist").expect("id"),
+                tool: ToolKind::Read,
+                summary: "read".to_string(),
+                ok: true,
+                output: "1| hi".to_string(),
+            },
+            HistoryItem::Assistant {
+                content: "prior reply".to_string(),
+            },
+        ],
+    });
     app.transcript
         .push(TranscriptItem::User("hello".to_string()));
     app.apply_agent_event(Event::TextDelta {
@@ -184,6 +201,8 @@ fn renders_cleanly_on_standard_and_narrow_terminals_including_approval_modal() {
     let rendered = buffer_to_string(standard.backend().buffer());
     assert!(rendered.contains("Oops"));
     assert!(rendered.contains("openai_chat:test-model"));
+    assert!(rendered.contains("prior prompt"));
+    assert!(rendered.contains("prior reply"));
     assert!(rendered.contains("Streaming reply"));
 
     // Approval modal render at narrow width must not panic and must show modal actions

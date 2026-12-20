@@ -80,17 +80,17 @@ impl AgentRuntime {
             None => default_sessions_dir()?,
         };
 
-        let (session_id, journal, history) = match config.resume_session.clone() {
+        let (session_id, journal, history, replayed_items) = match config.resume_session.clone() {
             Some(existing_id) => {
-                let (journal, history) =
+                let (journal, history, replayed_items) =
                     SessionJournal::open_existing(&sessions_dir, &existing_id).await?;
-                (existing_id, journal, history)
+                (existing_id, journal, history, replayed_items)
             }
             None => {
                 let new_id = SessionId::generate();
                 let journal =
                     SessionJournal::create(&sessions_dir, &new_id, &config.config.model).await?;
-                (new_id, journal, Vec::new())
+                (new_id, journal, Vec::new(), Vec::new())
             }
         };
 
@@ -107,6 +107,7 @@ impl AgentRuntime {
             provider,
             journal,
             history,
+            replayed_items,
             cmd_rx,
             event_tx,
             cancel: cancel.clone(),
