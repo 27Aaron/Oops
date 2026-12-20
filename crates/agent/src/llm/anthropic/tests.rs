@@ -11,12 +11,16 @@ fn sample_request() -> CompletionRequest {
         model: "anthropic-sonnet".to_string(),
         system_prompt: "stable system prefix".to_string(),
         tools: tools::catalog(),
+        reasoning_effort: None,
         messages: vec![
             Message::User {
                 content: "inspect".to_string(),
             },
             Message::Assistant {
                 content: String::new(),
+                thinking: None,
+                thinking_signature: None,
+                redacted_thinking: Vec::new(),
                 tool_calls: vec![
                     ToolCallRequest {
                         id: ToolCallId::parse("toolu_1").expect("id"),
@@ -163,12 +167,16 @@ async fn coerces_non_object_tool_input_avoids_empty_text_and_errors_on_max_token
         model: "anthropic-sonnet".to_string(),
         system_prompt: String::new(),
         tools: tools::catalog(),
+        reasoning_effort: None,
         messages: vec![
             Message::User {
                 content: "hi".to_string(),
             },
             Message::Assistant {
                 content: String::new(),
+                thinking: None,
+                thinking_signature: None,
+                redacted_thinking: Vec::new(),
                 tool_calls: Vec::new(),
             },
             Message::User {
@@ -176,6 +184,9 @@ async fn coerces_non_object_tool_input_avoids_empty_text_and_errors_on_max_token
             },
             Message::Assistant {
                 content: String::new(),
+                thinking: None,
+                thinking_signature: None,
+                redacted_thinking: Vec::new(),
                 tool_calls: vec![ToolCallRequest {
                     id: ToolCallId::parse("toolu_bad").expect("id"),
                     name: "read".to_string(),
@@ -392,4 +403,102 @@ async fn handles_stream_error_http_error_eof_size_cap_timeout_and_cancel() {
     assert!(err.to_string().contains("cancelled"));
     release_cancel.notify_one();
     srv.await.expect("join");
+}
+
+#[tokio::test]
+async fn streams_and_replays_signed_anthropic_thinking_while_omitting_unsigned_thoughts() {
+    let req = CompletionRequest {
+        model: "claude-sonnet-4".to_string(),
+        system_prompt: "stable".to_string(),
+        tools: tools::catalog(),
+        reasoning_effort: Some(ReasoningEffort::Medium),
+        messages: vec![
+            Message::User {
+                content: "step 1".to_string(),
+            },
+            // Signed Anthropic thinking + redacted_thinking must be echoed verbatim.
+            Message::Assistant {
+                content: "using tool".to_string(),
+                thinking: Some("plan first".to_string()),
+                thinking_signature: Some("sig-valid-123".to_string()),
+                redacted_thinking: vec!["opaque-blob".to_string()],
+                tool_calls: vec![],
+            },
+            Message::User {
+                content: "step 2".to_string(),
+            },
+            // Unsigned thinking imported from another provider must NOT be serialized as a thinking block.
+            Message::Assistant {
+                content: "cross-provider reply".to_string(),
+                thinking: Some("openai thought without signature".to_string()),
+                thinking_signature: None,
+                redacted_thinking: Vec::new(),
+                tool_calls: vec![],
+            },
+            Message::User {
+                content: "step 3".to_string(),
+            },
+        ],
+    };
+
+    let wire = build_wire_request(&req).expect("wire request");
+    let body = serde_json::to_value(&wire).expect("json");
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["thinking"]["budget_tokens"], 4096);
+    assert!(body["max_tokens"].as_u64().expect("max_tokens") > 4096);
+
+    let msg1_blocks = body["messages"][1]["content"].as_array().expect("msg1");
+    assert_eq!(msg1_blocks[0]["type"], "thinking");
+    assert_eq!(msg1_blocks[0]["thinking"], "plan first");
+    assert_eq!(msg1_blocks[0]["signature"], "sig-valid-123");
+    assert_eq!(msg1_blocks[1]["type"], "redacted_thinking");
+    assert_eq!(msg1_blocks[1]["data"], "opaque-blob");
+    assert_eq!(msg1_blocks[2]["type"], "text");
+
+    let msg3_blocks = body["messages"][3]["content"].as_array().expect("msg3");
+    assert_eq!(msg3_blocks.len(), 1);
+    assert_eq!(msg3_blocks[0]["type"], "text");
+
+    // Verify SSE decoding of thinking_delta, signature_delta, and redacted_thinking.
+    let sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"analyze \"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_part1\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"enc_blob\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![sse], false, None).await;
+    let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+        .expect("provider");
+    let (tx, mut rx) = mpsc::channel(16);
+    provider
+        .stream_completion(req, tx, CancellationToken::new())
+        .await
+        .expect("stream");
+    srv.await.expect("join");
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::ThinkingDelta("analyze ".to_string()),
+            ProviderEvent::ThinkingSignature("sig_part1".to_string()),
+            ProviderEvent::RedactedThinking("enc_blob".to_string()),
+            ProviderEvent::TextDelta("answer".to_string()),
+        ]
+    );
 }

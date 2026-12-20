@@ -182,6 +182,20 @@ impl SseDecoder for ChatSseDecoder {
         }
 
         for choice in chunk.choices {
+            if let Some(reasoning) = choice
+                .delta
+                .reasoning_content
+                .or(choice.delta.reasoning)
+                .filter(|r| !r.is_empty())
+                && !send_event(
+                    &self.tx,
+                    &self.cancel,
+                    ProviderEvent::ThinkingDelta(reasoning),
+                )
+                .await?
+            {
+                return Ok(SseLineOutcome::Done);
+            }
             if let Some(content) = choice.delta.content
                 && !content.is_empty()
                 && !send_event(&self.tx, &self.cancel, ProviderEvent::TextDelta(content)).await?
@@ -267,6 +281,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
             Message::Assistant {
                 content,
                 tool_calls,
+                ..
             } => {
                 let wire_calls = tool_calls
                     .iter()
@@ -322,6 +337,7 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
         stream_options: WireStreamOptions {
             include_usage: true,
         },
+        reasoning_effort: request.reasoning_effort.map(|e| e.as_str()),
         messages,
         tools,
     })
@@ -337,6 +353,8 @@ struct WireChatRequest<'a> {
     model: &'a str,
     stream: bool,
     stream_options: WireStreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     messages: Vec<WireMessage<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<WireTool<'a>>,
@@ -418,6 +436,8 @@ struct WireChoice {
 #[derive(Default, Deserialize)]
 struct WireDelta {
     content: Option<String>,
+    reasoning_content: Option<String>,
+    reasoning: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     tool_calls: Vec<WireToolCallDelta>,
 }
@@ -456,6 +476,7 @@ mod tests {
             model: "test-model".to_string(),
             system_prompt: "system prefix".to_string(),
             tools: tools::catalog(),
+            reasoning_effort: None,
             messages: vec![Message::User {
                 content: "hello".to_string(),
             }],
@@ -479,6 +500,7 @@ mod tests {
     #[tokio::test]
     async fn streams_fragmented_multibyte_utf8_sse_and_sends_stable_prefix_and_tools() {
         let sse_event = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think...\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"你好Oops\"}}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":45,\"prompt_tokens_details\":{\"cached_tokens\":900}}}\n\n",
             "data: [DONE]\n\n"
@@ -504,20 +526,25 @@ mod tests {
         .expect("build provider");
 
         let (tx, mut rx) = mpsc::channel(16);
+        let mut req = sample_request();
+        req.reasoning_effort = Some(oops_proto::ReasoningEffort::High);
         provider
-            .stream_completion(sample_request(), tx, CancellationToken::new())
+            .stream_completion(req, tx, CancellationToken::new())
             .await
             .expect("stream should succeed");
 
         let mut text = String::new();
+        let mut thinking = String::new();
         let mut usage = None;
         while let Some(ev) = rx.recv().await {
             match ev {
                 ProviderEvent::TextDelta(delta) => text.push_str(&delta),
+                ProviderEvent::ThinkingDelta(delta) => thinking.push_str(&delta),
                 ProviderEvent::Usage(u) => usage = Some(u),
                 _ => {}
             }
         }
+        assert_eq!(thinking, "think...");
         assert_eq!(text, "你好Oops");
         assert_eq!(
             usage,
@@ -537,6 +564,7 @@ mod tests {
         );
         assert!(raw_req.contains("\"stream\":true"));
         assert!(raw_req.contains("\"include_usage\":true"));
+        assert!(raw_req.contains("\"reasoning_effort\":\"high\""));
         assert!(raw_req.contains("\"role\":\"system\",\"content\":\"system prefix\""));
 
         // Verify static tool ordering: read -> ls -> glob -> grep -> write -> edit -> bash.

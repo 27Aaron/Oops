@@ -44,12 +44,22 @@ pub enum JournalPayload {
         /// Prompt text submitted by the user.
         content: String,
     },
-    /// Assistant step output (text and/or tool calls) persisted before continuing or completing.
+    /// Assistant step output (text, optional thinking/signatures, and/or tool calls)
+    /// persisted before continuing or completing.
     AssistantMessage {
         /// Identifier of the turn that produced this response.
         turn_id: TurnId,
         /// Accumulated assistant text for this model step.
         content: String,
+        /// Optional reasoning/thinking text emitted during this model step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
+        /// Optional provider cryptographic signature authenticating `thinking` for replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_signature: Option<String>,
+        /// Optional opaque redacted thinking payloads required for signed provider replay.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        redacted_thinking: Vec<String>,
         /// Tool calls requested by the assistant in this step.
         #[serde(default)]
         tool_calls: Vec<RecordedToolCall>,
@@ -93,6 +103,9 @@ mod tests {
             payload: JournalPayload::AssistantMessage {
                 turn_id: TurnId::parse("turn-1").expect("valid turn id"),
                 content: String::new(),
+                thinking: Some("step by step".to_string()),
+                thinking_signature: Some("sig_abc".to_string()),
+                redacted_thinking: vec!["opaque_1".to_string()],
                 tool_calls: vec![RecordedToolCall {
                     id: ToolCallId::parse("call-1").expect("valid call id"),
                     name: "read".to_string(),
@@ -116,7 +129,13 @@ mod tests {
             serde_json::from_str(legacy).expect("deserialize legacy assistant_message");
         assert!(matches!(
             decoded.payload,
-            JournalPayload::AssistantMessage { tool_calls, .. } if tool_calls.is_empty()
+            JournalPayload::AssistantMessage {
+                thinking: None,
+                thinking_signature: None,
+                redacted_thinking,
+                tool_calls,
+                ..
+            } if tool_calls.is_empty() && redacted_thinking.is_empty()
         ));
     }
 

@@ -80,6 +80,43 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
+/// Optional reasoning / extended-thinking effort tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    /// Lower reasoning token budget / faster responses.
+    Low,
+    /// Balanced reasoning token budget.
+    Medium,
+    /// Higher reasoning token budget for deep analysis.
+    High,
+}
+
+impl ReasoningEffort {
+    /// Parses a reasoning effort string from config or environment variables.
+    pub fn parse(value: &str) -> Result<Self, ProtoError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            _ => Err(ProtoError::InvalidConfig {
+                field: "reasoning_effort",
+                reason: "expected one of `low`, `medium`, or `high`",
+            }),
+        }
+    }
+
+    /// Returns the canonical lowercase string label (`low`, `medium`, or `high`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
 /// Supported model wire protocols.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -120,6 +157,8 @@ pub struct ProviderProfileLayer {
     pub model: Option<String>,
     /// Optional API key for this provider (redacted in debug/display output).
     pub api_key: Option<SecretString>,
+    /// Optional reasoning/thinking effort tier for this provider.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Partial configuration layer loaded from a config file or environment variables.
@@ -146,6 +185,8 @@ pub struct ConfigLayer {
     pub bash_max_output_bytes: Option<usize>,
     /// Stable system prompt prefix for the session.
     pub system_prompt: Option<String>,
+    /// Optional reasoning/thinking effort tier (unset by default for broad model compatibility).
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Per-provider overrides keyed by [`ProviderKind`].
     #[serde(default)]
     pub providers: BTreeMap<ProviderKind, ProviderProfileLayer>,
@@ -174,6 +215,8 @@ pub struct Config {
     pub bash_max_output_bytes: usize,
     /// Stable system prompt prefix for the session.
     pub system_prompt: String,
+    /// Optional reasoning/thinking effort tier (`None` disables explicit thinking parameters).
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Default for Config {
@@ -189,6 +232,7 @@ impl Default for Config {
             bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
             bash_max_output_bytes: DEFAULT_BASH_MAX_OUTPUT_BYTES,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            reasoning_effort: None,
         }
     }
 }
@@ -241,6 +285,9 @@ impl Config {
             if let Some(system_prompt) = layer.system_prompt {
                 resolved.system_prompt = system_prompt;
             }
+            if let Some(reasoning_effort) = layer.reasoning_effort {
+                resolved.reasoning_effort = Some(reasoning_effort);
+            }
 
             if let Some(profile) = layer.providers.get(&active_provider) {
                 if let Some(base_url) = &profile.base_url {
@@ -253,6 +300,9 @@ impl Config {
                 }
                 if let Some(api_key) = &profile.api_key {
                     resolved.api_key = Some(api_key.clone());
+                }
+                if let Some(reasoning_effort) = profile.reasoning_effort {
+                    resolved.reasoning_effort = Some(reasoning_effort);
                 }
             }
         }
