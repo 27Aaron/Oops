@@ -228,6 +228,123 @@ fn renders_cleanly_on_standard_and_narrow_terminals_including_approval_modal() {
         .expect("draw tiny");
 }
 
+#[test]
+fn wrapped_transcript_never_clips_bottom_and_strips_ansi_and_shows_truncation_notice() {
+    let mut app = sample_app();
+    let turn_id = TurnId::parse("t-wrap").expect("turn");
+
+    // Deliberately include word-wrap heavy text where char-division undercounts visual rows.
+    let mut long_reply = String::new();
+    for i in 0..12 {
+        long_reply.push_str(&format!(
+            "item{i} extraordinarilylongunbrokenword_{i} trailing "
+        ));
+    }
+    long_reply.push_str("FINAL_TAIL_MARKER");
+
+    app.apply_agent_event(Event::TextDelta {
+        turn_id: turn_id.clone(),
+        delta: long_reply,
+    });
+
+    // Narrow 24x12 terminal must still follow tail all the way to FINAL_TAIL_MARKER.
+    let mut term = Terminal::new(TestBackend::new(24, 12)).expect("narrow terminal");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw wrapped transcript");
+    let rendered = buffer_to_string(term.backend().buffer());
+    assert!(
+        rendered.contains("FINAL_TAIL_MARKER"),
+        "bottom line was clipped:\n{rendered}"
+    );
+
+    // ANSI colors from bash output must be stripped and >40-line output must show omission notice.
+    let call_id = ToolCallId::parse("c-ansi").expect("id");
+    app.apply_agent_event(Event::ToolCallStarted {
+        turn_id: turn_id.clone(),
+        tool_call_id: call_id.clone(),
+        tool: ToolKind::Bash,
+        summary: "bash: cargo test".to_string(),
+    });
+    let mut many_lines = String::from("\x1b[32mpassed\x1b[0m\n");
+    for i in 2..=45 {
+        many_lines.push_str(&format!("line {i}\n"));
+    }
+    app.apply_agent_event(Event::ToolCallCompleted {
+        turn_id,
+        tool_call_id: call_id,
+        tool: ToolKind::Bash,
+        ok: false,
+        output: many_lines,
+    });
+
+    let mut wide = Terminal::new(TestBackend::new(80, 50)).expect("wide terminal");
+    wide.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw tool output");
+    let wide_text = buffer_to_string(wide.backend().buffer());
+    assert!(wide_text.contains("passed"));
+    assert!(!wide_text.contains("[32m") && !wide_text.contains("[0m"));
+    assert!(wide_text.contains("5 more lines omitted"));
+}
+
+#[test]
+fn composer_handles_trailing_newline_scrolling_paste_modal_clamp_and_denied_summary() {
+    let mut app = sample_app();
+
+    // 1. Trailing newline advances cursor to row 1, col 0.
+    app.handle_paste("hello\r\n");
+    assert_eq!(app.composer.text(), "hello\n");
+    let layout = ui::layout_composer(app.composer.text(), app.composer.cursor_byte(), 20);
+    assert_eq!(layout.lines.len(), 2);
+    assert_eq!((layout.cursor_row, layout.cursor_col), (1, 0));
+
+    // 2. Multi-line paste (>4 lines) must not submit and must scroll to show the last line.
+    app.handle_paste("line2\nline3\nline4\nline5\nLAST_COMPOSER_LINE");
+    assert!(!app.busy);
+    let mut term = Terminal::new(TestBackend::new(60, 20)).expect("terminal");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw scrolled composer");
+    let screen = buffer_to_string(term.backend().buffer());
+    assert!(
+        screen.contains("LAST_COMPOSER_LINE"),
+        "composer did not scroll to cursor line:\n{screen}"
+    );
+
+    // 3. Approval modal scroll clamps to max_scroll and denied tool preserves original summary.
+    let turn_id = TurnId::parse("t-modal").expect("turn");
+    let edit_id = ToolCallId::parse("c-deny-summary").expect("id");
+    app.apply_agent_event(Event::ApprovalRequested {
+        turn_id: turn_id.clone(),
+        request: ApprovalRequest {
+            tool_call_id: edit_id.clone(),
+            tool: ToolKind::Edit,
+            summary: "edit src/important.rs".to_string(),
+            diff_preview: Some(
+                "--- a/src/important.rs\n+++ b/src/important.rs\n-a\n+b\n".to_string(),
+            ),
+        },
+    });
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw modal");
+    for _ in 0..10 {
+        app.handle_key(key(KeyCode::PageDown));
+    }
+    let modal = app.approval_modal.as_ref().expect("modal open");
+    assert_eq!(modal.scroll, modal.max_scroll);
+
+    app.handle_key(key(KeyCode::Char('d')));
+    app.apply_agent_event(Event::ToolCallCompleted {
+        turn_id,
+        tool_call_id: edit_id,
+        tool: ToolKind::Edit,
+        ok: false,
+        output: "user denied edit src/important.rs".to_string(),
+    });
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::Tool { summary, .. }) if summary == "edit src/important.rs"
+    ));
+}
+
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
     let mut out = String::new();
     for y in 0..buf.area.height {

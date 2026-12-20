@@ -45,6 +45,7 @@ pub enum TranscriptItem {
 pub struct ApprovalModal {
     pub request: ApprovalRequest,
     pub scroll: u16,
+    pub max_scroll: u16,
 }
 
 /// Multi-line UTF-8-safe prompt composer.
@@ -69,6 +70,30 @@ impl Composer {
     pub fn insert_char(&mut self, ch: char) {
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
+    }
+
+    pub fn insert_str(&mut self, raw: &str) {
+        let mut normalized = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    normalized.push('\n');
+                }
+                '\n' => normalized.push('\n'),
+                '\t' => normalized.push_str("    "),
+                c if c.is_control() => {}
+                c => normalized.push(c),
+            }
+        }
+        if normalized.is_empty() {
+            return;
+        }
+        self.text.insert_str(self.cursor, &normalized);
+        self.cursor += normalized.len();
     }
 
     pub fn insert_newline(&mut self) {
@@ -136,10 +161,10 @@ pub struct AppState {
     pub transcript: Vec<TranscriptItem>,
     pub composer: Composer,
     pub approval_modal: Option<ApprovalModal>,
-    pub scroll_offset: u16,
-    pub max_scroll: u16,
+    pub scroll_offset: usize,
+    pub max_scroll: usize,
     pub follow_tail: bool,
-    pending_diffs: Vec<(ToolCallId, String)>,
+    pending_approvals: Vec<(ToolCallId, String, Option<String>)>,
 }
 
 impl AppState {
@@ -174,7 +199,7 @@ impl AppState {
             scroll_offset: 0,
             max_scroll: 0,
             follow_tail: true,
-            pending_diffs: Vec::new(),
+            pending_approvals: Vec::new(),
         }
     }
 
@@ -234,7 +259,9 @@ impl AppState {
                 summary,
                 ..
             } => {
-                let diff_preview = self.take_pending_diff(&tool_call_id);
+                let diff_preview = self
+                    .take_pending_approval(&tool_call_id)
+                    .and_then(|(_, diff)| diff);
                 let expanded = diff_preview.is_some();
                 self.transcript.push(TranscriptItem::Tool {
                     tool_call_id,
@@ -276,11 +303,14 @@ impl AppState {
                     }
                 } else {
                     // Tool was denied before `ToolCallStarted` was emitted.
-                    let diff_preview = self.take_pending_diff(&tool_call_id);
+                    let (summary, diff_preview) = match self.take_pending_approval(&tool_call_id) {
+                        Some((saved_summary, diff)) => (saved_summary, diff),
+                        None => (format!("{tool:?}").to_ascii_lowercase(), None),
+                    };
                     self.transcript.push(TranscriptItem::Tool {
                         tool_call_id,
                         tool,
-                        summary: format!("{tool:?}").to_ascii_lowercase(),
+                        summary,
                         diff_preview,
                         output,
                         status,
@@ -289,18 +319,23 @@ impl AppState {
                 }
             }
             Event::ApprovalRequested { request, .. } => {
-                if let Some(diff) = &request.diff_preview {
-                    self.pending_diffs
-                        .push((request.tool_call_id.clone(), diff.clone()));
-                }
-                self.approval_modal = Some(ApprovalModal { request, scroll: 0 });
+                self.pending_approvals.push((
+                    request.tool_call_id.clone(),
+                    request.summary.clone(),
+                    request.diff_preview.clone(),
+                ));
+                self.approval_modal = Some(ApprovalModal {
+                    request,
+                    scroll: 0,
+                    max_scroll: 0,
+                });
             }
             Event::TurnCompleted { turn_id } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
                     self.active_turn_id = None;
                     self.busy = false;
                     self.approval_modal = None;
-                    self.pending_diffs.clear();
+                    self.pending_approvals.clear();
                 }
             }
             Event::TurnFailed { turn_id, reason } => {
@@ -308,7 +343,7 @@ impl AppState {
                     self.active_turn_id = None;
                     self.busy = false;
                     self.approval_modal = None;
-                    self.pending_diffs.clear();
+                    self.pending_approvals.clear();
                 }
                 self.transcript.push(TranscriptItem::Error(reason));
             }
@@ -365,13 +400,13 @@ impl AppState {
                     modal.scroll = modal.scroll.saturating_sub(1);
                 }
                 KeyCode::Down => {
-                    modal.scroll = modal.scroll.saturating_add(1);
+                    modal.scroll = modal.scroll.saturating_add(1).min(modal.max_scroll);
                 }
                 KeyCode::PageUp => {
                     modal.scroll = modal.scroll.saturating_sub(8);
                 }
                 KeyCode::PageDown => {
-                    modal.scroll = modal.scroll.saturating_add(8);
+                    modal.scroll = modal.scroll.saturating_add(8).min(modal.max_scroll);
                 }
                 _ => {}
             }
@@ -430,6 +465,13 @@ impl AppState {
         Vec::new()
     }
 
+    /// Inserts bracketed-paste text into the composer without triggering submit on newlines.
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.approval_modal.is_none() {
+            self.composer.insert_str(text);
+        }
+    }
+
     /// Toggles collapsed/expanded visibility across all tool blocks in the transcript.
     pub fn toggle_all_tools(&mut self) {
         let any_collapsed = self.transcript.iter().any(|item| {
@@ -448,12 +490,12 @@ impl AppState {
         }
     }
 
-    pub fn scroll_up(&mut self, lines: u16) {
+    pub fn scroll_up(&mut self, lines: usize) {
         self.follow_tail = false;
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
     }
 
-    pub fn scroll_down(&mut self, lines: u16) {
+    pub fn scroll_down(&mut self, lines: usize) {
         let next = self.scroll_offset.saturating_add(lines);
         if next >= self.max_scroll {
             self.scroll_offset = self.max_scroll;
@@ -463,11 +505,15 @@ impl AppState {
         }
     }
 
-    fn take_pending_diff(&mut self, tool_call_id: &ToolCallId) -> Option<String> {
+    fn take_pending_approval(
+        &mut self,
+        tool_call_id: &ToolCallId,
+    ) -> Option<(String, Option<String>)> {
         let pos = self
-            .pending_diffs
+            .pending_approvals
             .iter()
-            .position(|(id, _)| id == tool_call_id)?;
-        Some(self.pending_diffs.remove(pos).1)
+            .position(|(id, _, _)| id == tool_call_id)?;
+        let (_, summary, diff) = self.pending_approvals.remove(pos);
+        Some((summary, diff))
     }
 }
