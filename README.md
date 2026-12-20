@@ -1,16 +1,43 @@
-# Oops
+<div align="center">
 
-Single-binary terminal coding agent written in Rust, with an interactive TUI and a headless CLI.
+<h1>Oops</h1>
+
+**Single-binary terminal coding agent written in Rust**
+
+Interactive TUI & Headless CLI · 3 Native LLM Protocols · Fixed 7-Tool Catalog · Zero `unsafe`
+
+[![CI][badge-ci]][link-ci]&nbsp;
+[![Release][badge-release]][link-release]&nbsp;
+[![Downloads][badge-downloads]][link-downloads]&nbsp;
+[![Rust 2024][badge-rust]][link-rust]&nbsp;
+[![Platforms][badge-platforms]][link-downloads]&nbsp;
+[![License][badge-license]][link-license]
+
+[Quick Start](#quick-start) &nbsp;·&nbsp; [Capabilities](#capabilities) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [Configuration](#configuration) &nbsp;·&nbsp; [Architecture](#architecture) &nbsp;·&nbsp; [Changelog](CHANGELOG.md)
+
+</div>
 
 ## Quick Start
 
-Build from source (or enter the Nix dev shell with `nix develop`):
+### Install
+
+Download a prebuilt `release-small` archive (with `SHA256SUMS.txt`) from [GitHub Releases][link-release]:
+
+| OS | Targets | Archive |
+| --- | --- | --- |
+| Linux | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | `.tar.gz` |
+| macOS | `aarch64-apple-darwin`, `x86_64-apple-darwin` | `.tar.gz` |
+| Windows | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | `.zip` |
+
+Or build from source (enter the Nix dev shell with `nix develop` if needed):
 
 ```bash
 cargo build --release
 ```
 
-Add a minimal config at `~/.config/oops/config.toml` (or export `OPENAI_API_KEY`):
+### Configure & Run
+
+Create `~/.config/oops/config.toml` (or export `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`):
 
 ```toml
 provider = "openai_chat"
@@ -18,8 +45,6 @@ base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 api_key = "sk-..."
 ```
-
-Run interactively, headlessly, or manage sessions:
 
 ```bash
 # Interactive TUI
@@ -42,18 +67,72 @@ oops sessions rm <session-id>
 ## Capabilities
 
 - **Three native model protocols**: OpenAI Chat Completions (`openai_chat`), OpenAI Responses (`openai_responses`, `store = false`), and Anthropic Messages (`anthropic`, with ephemeral prompt-cache breakpoints), with automatic HTTP redirects disabled, pre-stream retries, and optional reasoning effort with ordered signed replay.
-- **Fixed seven-tool catalog**: `read`, `ls`, `glob`, `grep`, `write`, `edit`, and `bash`, sent in a constant order across turns to preserve prompt/KV cache reuse.
-- **Workspace boundary and tiered approvals**: Workspace-bounded read-only tools (`read`, `ls`, `glob`, `grep`) run automatically; `write`, `edit`, and `bash` require approval (`Allow once`, `Allow session`, `Deny` with optional guidance) unless `--yolo` is set, failing closed on non-interactive stdin. File operations reject lexical and canonical `..` traversal, symlink escapes, special files (such as FIFOs), and `write`/`edit` mutations whose target changed during approval.
-- **Context & instructions**: Loads immutable `AGENTS.md` instruction layers at session start (`$XDG_CONFIG_HOME/oops/AGENTS.md`, `<workspace>/AGENTS.md`, `<workspace>/.oops/AGENTS.md`), expands `@path` workspace file mentions within a 24 KiB per-turn byte budget, and supports manual (`/compact`) and token-threshold auto-compaction.
-- **Bounded shell execution**: `bash` runs in the workspace root with closed stdin, provider API keys stripped from the subprocess environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OOPS_API_KEY`), full-command approval previews, live output streaming, timeouts, per-stream byte caps, and Unix process-group cleanup on timeout or cancellation.
+- **Prompt-cache stable 7-tool catalog**: Sent in a fixed deterministic order across turns, with workspace-bounded read-only tools auto-allowed and mutating/shell tools gated by runtime admission rather than dynamic tool mutation.
+- **Context & instructions**: Loads immutable `AGENTS.md` layers at session start (`$XDG_CONFIG_HOME/oops/AGENTS.md`, `<workspace>/AGENTS.md`, `<workspace>/.oops/AGENTS.md`), expands `@path` workspace file mentions within a 24 KiB per-turn byte budget, and supports manual (`/compact`) and token-threshold auto-compaction.
+- **Hardened workspace & shell execution**: File operations reject lexical and canonical `..` traversal, symlink escapes, special files (such as FIFOs), and `write`/`edit` mutations whose target changed during approval. `bash` runs in the workspace root with closed stdin, provider API keys stripped from the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OOPS_API_KEY`), full-command approval previews, live output streaming, timeouts, per-stream byte caps, and Unix process-group cleanup.
 - **Append-only JSONL sessions**: Records flush durably to `$XDG_DATA_HOME/oops/sessions/<id>.jsonl` before observable events are emitted, supporting hash-chain validation, resume, in-place provider/model hot switching, and full transcript replay.
 
+| Order | Tool | Scope | Approval Policy |
+| :---: | --- | --- | --- |
+| 1 | `read` | Workspace regular UTF-8 files (offset/limit) | Auto-allowed |
+| 2 | `ls` | Workspace directory listing | Auto-allowed |
+| 3 | `glob` | `.gitignore`-aware file pattern matching | Auto-allowed |
+| 4 | `grep` | `.gitignore`-aware regex/literal content search | Auto-allowed |
+| 5 | `write` | Create/overwrite file with diff preview & stale check | Approval required |
+| 6 | `edit` | Unique-match edit with diff preview & stale check | Approval required |
+| 7 | `bash` | Bounded shell command with live tail & process-group cleanup | Approval required |
+
+## Controls
+
+### TUI Keybindings
+
+Bracketed paste is enabled, ANSI escapes are stripped from tool/model output, and terminal mouse capture stays disabled so native drag-to-copy works unmodified.
+
+| Key | Action |
+| --- | --- |
+| <kbd>Enter</kbd> | Send prompt, insert selected `@path`, or switch session in `/sessions` |
+| <kbd>Ctrl</kbd>+<kbd>J</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd> / <kbd>Alt</kbd>+<kbd>Enter</kbd> | Insert newline in composer |
+| <kbd>↑</kbd> / <kbd>↓</kbd> | Move across composer lines & prompt history, or navigate open popups/modals (<kbd>j</kbd>/<kbd>k</kbd> in `/sessions`) |
+| <kbd>Tab</kbd> / <kbd>Esc</kbd> | Complete or dismiss `@path` popup (<kbd>Esc</kbd>/<kbd>q</kbd> closes `/sessions`) |
+| <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd> / <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Scroll transcript |
+| <kbd>Ctrl</kbd>+<kbd>T</kbd> | Expand or collapse tool, thinking, and compaction blocks |
+| <kbd>a</kbd> / <kbd>s</kbd> / <kbd>d</kbd> (<kbd>Esc</kbd>) / <kbd>r</kbd> | In approval modal: allow once, allow session, deny, or deny with reason (<kbd>↑</kbd>/<kbd>↓</kbd>/<kbd>PgUp</kbd>/<kbd>PgDn</kbd> scrolls diff/command) |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Cancel active turn, compaction, or modal; quit when idle |
+
+### Slash Commands
+
+| Command | Action |
+| --- | --- |
+| `/help` | Show slash commands and keybindings |
+| `/model <name>` | Switch active model in place |
+| `/provider <kind> [model]` | Switch provider (`openai_chat`, `openai_responses`, or `anthropic`) in place |
+| `/sessions` (`/resume`) | Open the workspace session picker modal |
+| `/compact [focus]` | Compact older turns into a summary while preserving recent turns |
+| `/clear` | Start a fresh session while keeping the prior journal on disk |
+
+> [!TIP]
+> In headless `oops run`, interactive approvals accept `a`/`y`/`once`, `s`/`session`, `d`/`n`/`deny`, or `n <reason>` / `d <reason>`, and fail closed (deny) on empty input or non-interactive EOF unless `--yolo` is passed.
+
 <details>
-<summary>Configuration reference and environment variables</summary>
+<summary>Global CLI flags</summary>
 
-Precedence: built-in defaults -> `$XDG_CONFIG_HOME/oops/config.toml` -> `<workspace>/.oops/config.toml` -> environment variables -> CLI `--provider` / `--model` (explicit CLI flags also beat saved session switches on resume). Unknown keys are rejected (`deny_unknown_fields`), all `[providers.<kind>]` profiles are validated eagerly, and top-level `base_url`/`model`/`api_key` apply only to each layer's effective provider. Repository-local `.oops/config.toml` is constrained to regular files inside the workspace (max 64 KiB) and rejects `base_url` and `api_key`.
+Apply to `oops` and `oops run` (`--workspace` also applies to `oops sessions`):
 
-Multi-provider `~/.config/oops/config.toml` example:
+- `--workspace <PATH>`: workspace root directory (defaults to current working directory)
+- `--provider <KIND>`: override provider protocol (`openai_chat`, `openai_responses`, or `anthropic`)
+- `--model <MODEL>`: override model identifier
+- `--session <ID>`: resume an existing session (conflicts with `-c`/`--continue`)
+- `-c`, `--continue`: resume the most recently updated session for the current workspace
+- `--yolo`: skip interactive approval prompts for gated tools
+
+</details>
+
+## Configuration
+
+Precedence: built-in defaults → `$XDG_CONFIG_HOME/oops/config.toml` → `<workspace>/.oops/config.toml` → environment variables → CLI `--provider` / `--model` (explicit CLI flags also beat saved session switches on resume). Unknown keys are rejected (`deny_unknown_fields`), all `[providers.<kind>]` profiles are validated eagerly, and top-level `base_url`/`model`/`api_key` apply only to each layer's effective provider. Repository-local `.oops/config.toml` is constrained to regular files inside the workspace (max 64 KiB) and rejects `base_url` and `api_key`.
+
+<details>
+<summary>Multi-provider config.toml example and environment variables</summary>
 
 ```toml
 provider = "openai_chat"
@@ -94,41 +173,15 @@ Switch providers per command with `--provider anthropic` or `OOPS_PROVIDER=anthr
 
 </details>
 
-<details>
-<summary>CLI flags, TUI keybindings, and slash commands</summary>
+## Architecture
 
-Global flags (apply to `oops` and `oops run`):
+Engine-first three-crate Rust workspace with strict one-way dependencies and workspace-wide `unsafe_code = "deny"`:
 
-- `--workspace <PATH>`: workspace root directory (defaults to current working directory)
-- `--provider <KIND>`: override provider protocol (`openai_chat`, `openai_responses`, or `anthropic`)
-- `--model <MODEL>`: override model identifier
-- `--session <ID>`: resume an existing session
-- `-c`, `--continue`: resume the most recently updated session for the current workspace
-- `--yolo`: skip interactive approval prompts for gated tools
-
-TUI keys (bracketed paste enabled; ANSI escapes stripped from tool/model output):
-
-| Key | Action |
-| --- | --- |
-| `Enter` | Send prompt (or insert selected `@path` / switch selected session when popup/modal is open) |
-| `Ctrl+J` / `Shift+Enter` / `Alt+Enter` | Insert newline in composer |
-| `Up` / `Down` | Move across composer lines and prompt history (or navigate open modals/popups; `j`/`k` also work in `/sessions`) |
-| `Tab` / `Esc` | Complete or dismiss `@path` popup (`Esc`/`q` closes `/sessions`) |
-| `Alt+Up` / `Alt+Down` / `PgUp` / `PgDn` | Scroll transcript |
-| `Ctrl+T` | Expand or collapse tool, thinking, and compaction blocks |
-| `a` / `s` / `d` (or `Esc`) / `r` | In approval modal: allow once, allow session, deny, or deny with reason (`Up`/`Down`/`PgUp`/`PgDn` scrolls diff/command) |
-| `Ctrl+C` | Cancel active turn/compaction/modal; quit when idle |
-
-In headless `oops run`, interactive approvals accept `a`/`y`/`once`, `s`/`session`, `d`/`n`/`deny`, or `n <reason>` / `d <reason>` (defaulting to deny on empty input or EOF).
-
-TUI slash commands: `/help`, `/model <name>`, `/provider <kind> [model]`, `/sessions` (or `/resume`), `/compact [focus]`, `/clear`.
-
-</details>
-
-<details>
-<summary>Architecture, release profiles, and development checks</summary>
-
-Three-crate workspace with one-way dependencies (`oops` -> `oops-agent` -> `oops-proto`) and workspace-wide `unsafe_code = "deny"`:
+```mermaid
+flowchart LR
+    oops["oops (CLI & TUI)"] --> agent["oops-agent (Actor, LLM, Tools, Journal)"]
+    agent --> proto["oops-proto (IDs, Events, Commands, Config)"]
+```
 
 | Crate | Path | Owns |
 | --- | --- | --- |
@@ -136,17 +189,16 @@ Three-crate workspace with one-way dependencies (`oops` -> `oops-agent` -> `oops
 | `oops-agent` | `crates/agent` | Session actor, LLM adapters, built-in tools, workspace safety, approvals, instructions, JSONL persistence |
 | `oops` | `crates/oops` | `clap` CLI (`oops run`, `oops sessions`) and `ratatui` TUI |
 
-See [AGENTS.md](AGENTS.md), [GLOSSARY.md](GLOSSARY.md), [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md), and [docs/adr/0002-v0.2-runtime-and-tool-contracts.md](docs/adr/0002-v0.2-runtime-and-tool-contracts.md) for repo rules and design records.
+See [AGENTS.md](AGENTS.md), [GLOSSARY.md](GLOSSARY.md), [ADR-0001](docs/adr/0001-architecture.md), and [ADR-0002](docs/adr/0002-v0.2-runtime-and-tool-contracts.md) for engineering rules and design records.
 
-Size-optimized release build:
+<details>
+<summary>Size-optimized release build and verification gates</summary>
 
 ```bash
+# Size-optimized release binary
 cargo build --profile release-small
-```
 
-Verification gates:
-
-```bash
+# Required verification gates
 git diff --check
 cargo fmt --all --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
@@ -157,4 +209,17 @@ cargo test --locked --workspace
 
 ## License
 
-[GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
+Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). See [CHANGELOG.md](CHANGELOG.md) for release history.
+
+[badge-ci]:        https://img.shields.io/github/actions/workflow/status/27Aaron/Oops/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=fff&label=ci&labelColor=000000
+[badge-release]:   https://img.shields.io/github/v/release/27Aaron/Oops?style=for-the-badge&logo=github&logoColor=fff&label=release&labelColor=000000&color=D85A30
+[badge-downloads]: https://img.shields.io/github/downloads/27Aaron/Oops/total?style=for-the-badge&logo=github&logoColor=fff&label=downloads&labelColor=000000&color=D85A30
+[badge-rust]:      https://img.shields.io/badge/Rust_2024-fff?style=for-the-badge&logo=rust&logoColor=fff&label=lang&labelColor=000000&color=CE422B
+[badge-platforms]: https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-fff?style=for-the-badge&logo=gnubash&logoColor=378ADD&label=platforms&labelColor=000000&color=378ADD
+[badge-license]:   https://img.shields.io/badge/GPL--3.0-fff?style=for-the-badge&logo=opensourceinitiative&logoColor=fff&label=license&labelColor=000000&color=1D9E75
+
+[link-ci]:         https://github.com/27Aaron/Oops/actions/workflows/ci.yml
+[link-release]:    https://github.com/27Aaron/Oops/releases/latest
+[link-downloads]:  https://github.com/27Aaron/Oops/releases
+[link-rust]:       Cargo.toml
+[link-license]:    LICENSE
