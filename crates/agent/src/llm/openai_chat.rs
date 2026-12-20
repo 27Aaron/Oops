@@ -1,14 +1,17 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use oops_proto::{Config, SecretString, ToolCallId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
-use crate::llm::http_support::{build_http_client, read_sanitized_error_body};
+use crate::llm::http_support::{
+    SseDecoder, SseLineOutcome, build_http_client, cached_tool_schemas, send_and_stream_sse,
+    send_event,
+};
 use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
 };
@@ -62,87 +65,22 @@ impl OpenAiChatProvider {
             req = req.bearer_auth(key.expose());
         }
 
-        let response = tokio::select! {
-            () = cancel.cancelled() => {
-                return Err(AgentError::Provider {
-                    message: "request cancelled".to_string(),
-                });
-            }
-            res = req.send() => {
-                res.map_err(|err| AgentError::Provider {
-                    message: format!("HTTP request failed: {err}"),
-                })?
-            }
+        let decoder = ChatSseDecoder {
+            tx,
+            cancel: cancel.clone(),
+            partial_calls: BTreeMap::new(),
         };
 
-        let status = response.status();
-        if !status.is_success() {
-            let detail = read_sanitized_error_body(response, status).await;
-            return Err(AgentError::Provider { message: detail });
-        }
-
-        let mut stream = response.bytes_stream();
-        let mut line_buf: Vec<u8> = Vec::new();
-        let mut total_bytes: usize = 0;
-        let mut partial_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
-
-        loop {
-            let next_chunk = tokio::select! {
-                () = cancel.cancelled() => {
-                    return Err(AgentError::Provider {
-                        message: "stream cancelled".to_string(),
-                    });
-                }
-                chunk = stream.next() => chunk,
-            };
-
-            let Some(chunk_res) = next_chunk else {
-                // Flush any trailing unterminated line before checking EOF.
-                if !line_buf.is_empty() {
-                    let line = std::mem::take(&mut line_buf);
-                    if handle_sse_line(&line, &tx, &cancel, &mut partial_calls).await?
-                        == StreamAction::Done
-                    {
-                        flush_tool_calls(partial_calls, &tx, &cancel).await?;
-                        return Ok(());
-                    }
-                }
-                return Err(AgentError::Provider {
-                    message: "unexpected EOF before stream completion marker".to_string(),
-                });
-            };
-
-            let chunk = chunk_res.map_err(|err| AgentError::Provider {
-                message: format!("stream read failed: {err}"),
-            })?;
-
-            total_bytes = total_bytes.saturating_add(chunk.len());
-            if total_bytes > self.max_response_bytes {
-                return Err(AgentError::Provider {
-                    message: format!(
-                        "response exceeded maximum size limit ({} bytes)",
-                        self.max_response_bytes
-                    ),
-                });
-            }
-
-            line_buf.extend_from_slice(&chunk);
-
-            while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
-                let mut raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
-                raw_line.pop(); // remove '\n'
-                if raw_line.last() == Some(&b'\r') {
-                    raw_line.pop();
-                }
-
-                if handle_sse_line(&raw_line, &tx, &cancel, &mut partial_calls).await?
-                    == StreamAction::Done
-                {
-                    flush_tool_calls(partial_calls, &tx, &cancel).await?;
-                    return Ok(());
-                }
-            }
-        }
+        send_and_stream_sse(
+            req,
+            self.timeout,
+            self.max_response_bytes,
+            self.api_key.as_ref(),
+            &cancel,
+            "unexpected EOF before stream completion marker",
+            decoder,
+        )
+        .await
     }
 }
 
@@ -153,15 +91,7 @@ impl Provider for OpenAiChatProvider {
         tx: mpsc::Sender<ProviderEvent>,
         cancel: CancellationToken,
     ) -> ProviderFuture<'a> {
-        let timeout = self.timeout;
-        Box::pin(async move {
-            match tokio::time::timeout(timeout, self.run_stream(request, tx, cancel)).await {
-                Ok(result) => result,
-                Err(_) => Err(AgentError::Provider {
-                    message: format!("request timed out after {}ms", timeout.as_millis()),
-                }),
-            }
-        })
+        Box::pin(async move { self.run_stream(request, tx, cancel).await })
     }
 }
 
@@ -172,123 +102,97 @@ struct PartialToolCall {
     arguments_json: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum StreamAction {
-    Continue,
-    Done,
+struct ChatSseDecoder {
+    tx: mpsc::Sender<ProviderEvent>,
+    cancel: CancellationToken,
+    partial_calls: BTreeMap<usize, PartialToolCall>,
 }
 
-async fn flush_tool_calls(
-    partial_calls: BTreeMap<usize, PartialToolCall>,
-    tx: &mpsc::Sender<ProviderEvent>,
-    cancel: &CancellationToken,
-) -> Result<(), AgentError> {
-    for (_, partial) in partial_calls {
-        if partial.name.trim().is_empty() {
+impl SseDecoder for ChatSseDecoder {
+    async fn on_line(&mut self, raw_line: &[u8]) -> Result<SseLineOutcome, AgentError> {
+        if raw_line.is_empty() || raw_line[0] == b':' {
+            return Ok(SseLineOutcome::Continue);
+        }
+
+        let line = std::str::from_utf8(raw_line).map_err(|_| AgentError::Provider {
+            message: "received invalid UTF-8 in SSE stream".to_string(),
+        })?;
+
+        let Some(rest) = line.strip_prefix("data:") else {
+            return Ok(SseLineOutcome::Continue);
+        };
+        let data = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+
+        if data == "[DONE]" {
+            return Ok(SseLineOutcome::Done);
+        }
+
+        let chunk: WireChunk = serde_json::from_str(data).map_err(|err| AgentError::Provider {
+            message: format!("malformed SSE JSON payload: {err}"),
+        })?;
+
+        if let Some(err) = chunk.error {
             return Err(AgentError::Provider {
-                message: "received tool call without a function name".to_string(),
+                message: err.message,
             });
         }
-        let id = if partial.id.is_empty() {
-            ToolCallId::generate()
-        } else {
-            ToolCallId::parse(partial.id).map_err(|_| AgentError::Provider {
-                message: "received invalid tool_call id from provider".to_string(),
-            })?
-        };
-        let call = ToolCallRequest {
-            id,
-            name: partial.name,
-            arguments_json: if partial.arguments_json.is_empty() {
-                "{}".to_string()
-            } else {
-                partial.arguments_json
-            },
-        };
-        tokio::select! {
-            () = cancel.cancelled() => {
-                return Err(AgentError::Provider {
-                    message: "stream cancelled".to_string(),
-                });
+
+        for choice in chunk.choices {
+            if let Some(content) = choice.delta.content
+                && !content.is_empty()
+                && !send_event(&self.tx, &self.cancel, ProviderEvent::TextDelta(content)).await?
+            {
+                return Ok(SseLineOutcome::Done);
             }
-            res = tx.send(ProviderEvent::ToolCall(call)) => {
-                if res.is_err() {
-                    return Ok(());
+
+            for tc in choice.delta.tool_calls {
+                let entry = self.partial_calls.entry(tc.index).or_default();
+                if let Some(id) = tc.id {
+                    entry.id.push_str(&id);
                 }
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn handle_sse_line(
-    raw_line: &[u8],
-    tx: &mpsc::Sender<ProviderEvent>,
-    cancel: &CancellationToken,
-    partial_calls: &mut BTreeMap<usize, PartialToolCall>,
-) -> Result<StreamAction, AgentError> {
-    if raw_line.is_empty() || raw_line[0] == b':' {
-        return Ok(StreamAction::Continue);
-    }
-
-    let line = std::str::from_utf8(raw_line).map_err(|_| AgentError::Provider {
-        message: "received invalid UTF-8 in SSE stream".to_string(),
-    })?;
-
-    let Some(rest) = line.strip_prefix("data:") else {
-        return Ok(StreamAction::Continue);
-    };
-    let data = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
-
-    if data == "[DONE]" {
-        return Ok(StreamAction::Done);
-    }
-
-    let chunk: WireChunk = serde_json::from_str(data).map_err(|err| AgentError::Provider {
-        message: format!("malformed SSE JSON payload: {err}"),
-    })?;
-
-    if let Some(err) = chunk.error {
-        return Err(AgentError::Provider {
-            message: err.message,
-        });
-    }
-
-    for choice in chunk.choices {
-        if let Some(content) = choice.delta.content
-            && !content.is_empty()
-        {
-            tokio::select! {
-                () = cancel.cancelled() => {
-                    return Err(AgentError::Provider {
-                        message: "stream cancelled".to_string(),
-                    });
-                }
-                res = tx.send(ProviderEvent::TextDelta(content)) => {
-                    if res.is_err() {
-                        return Ok(StreamAction::Done);
+                if let Some(func) = tc.function {
+                    if let Some(name) = func.name {
+                        entry.name.push_str(&name);
+                    }
+                    if let Some(args) = func.arguments {
+                        entry.arguments_json.push_str(&args);
                     }
                 }
             }
         }
 
-        for tc in choice.delta.tool_calls {
-            let entry = partial_calls.entry(tc.index).or_default();
-            if let Some(id) = tc.id {
-                entry.id.push_str(&id);
-            }
-            if let Some(func) = tc.function {
-                if let Some(name) = func.name {
-                    entry.name.push_str(&name);
-                }
-                if let Some(args) = func.arguments {
-                    entry.arguments_json.push_str(&args);
-                }
-            }
-        }
+        Ok(SseLineOutcome::Continue)
     }
 
-    Ok(StreamAction::Continue)
+    async fn finish(self) -> Result<(), AgentError> {
+        for (_, partial) in self.partial_calls {
+            if partial.name.trim().is_empty() {
+                return Err(AgentError::Provider {
+                    message: "received tool call without a function name".to_string(),
+                });
+            }
+            let id = if partial.id.is_empty() {
+                ToolCallId::generate()
+            } else {
+                ToolCallId::parse(partial.id).map_err(|_| AgentError::Provider {
+                    message: "received invalid tool_call id from provider".to_string(),
+                })?
+            };
+            let call = ToolCallRequest {
+                id,
+                name: partial.name,
+                arguments_json: if partial.arguments_json.is_empty() {
+                    "{}".to_string()
+                } else {
+                    partial.arguments_json
+                },
+            };
+            if !send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>, AgentError> {
@@ -348,21 +252,17 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
         }
     }
 
-    let mut tools = Vec::with_capacity(request.tools.len());
-    for def in request.tools {
-        let parameters: serde_json::Value =
-            serde_json::from_str(def.parameters_schema).map_err(|err| AgentError::Provider {
-                message: format!("invalid static schema for tool `{}`: {err}", def.name),
-            })?;
-        tools.push(WireTool {
+    let tools = cached_tool_schemas(request.tools)?
+        .into_iter()
+        .map(|(def, parameters)| WireTool {
             kind: "function",
             function: WireToolFunction {
                 name: def.name,
                 description: def.description,
                 parameters,
             },
-        });
-    }
+        })
+        .collect();
 
     Ok(WireChatRequest {
         model: &request.model,
@@ -417,7 +317,7 @@ struct WireTool<'a> {
 struct WireToolFunction<'a> {
     name: &'a str,
     description: &'a str,
-    parameters: serde_json::Value,
+    parameters: Cow<'static, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
