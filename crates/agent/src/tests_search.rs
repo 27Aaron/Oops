@@ -238,19 +238,45 @@ async fn search_tools_block_traversal_symlink_escapes_and_truncate_large_outputs
         .expect("symlink file");
     }
 
-    let provider = StepProvider::new(vec![
-        vec![
-            call_ev("c-ls-esc", "ls", r#"{"path":".."}"#),
-            call_ev("c-glob-esc", "glob", r#"{"pattern":"*","path":".."}"#),
+    let mut calls = vec![
+        call_ev("c-ls-esc", "ls", r#"{"path":".."}"#),
+        call_ev("c-glob-esc", "glob", r#"{"pattern":"*","path":".."}"#),
+        call_ev(
+            "c-grep-esc",
+            "grep",
+            r#"{"pattern":"TOP_SECRET","path":".."}"#,
+        ),
+        call_ev("c-ls-root", "ls", r#"{}"#),
+        call_ev("c-glob-root", "glob", r#"{"pattern":"**/*"}"#),
+        call_ev("c-grep-root", "grep", r#"{"pattern":"TOP_SECRET_OUTSIDE"}"#),
+        call_ev("c-ls-many", "ls", r#"{"path":"many"}"#),
+        call_ev("c-glob-many", "glob", r#"{"pattern":"many/*.txt"}"#),
+        call_ev("c-grep-many", "grep", r#"{"pattern":"hit_","path":"many"}"#),
+    ];
+    #[cfg(unix)]
+    {
+        calls.extend([
+            call_ev("c-ls-sym", "ls", r#"{"path":"escape_dir"}"#),
             call_ev(
-                "c-grep-esc",
-                "grep",
-                r#"{"pattern":"TOP_SECRET","path":".."}"#,
+                "c-glob-sym",
+                "glob",
+                r#"{"pattern":"*","path":"escape_dir"}"#,
             ),
-            call_ev("c-grep-root", "grep", r#"{"pattern":"TOP_SECRET_OUTSIDE"}"#),
-            call_ev("c-glob-many", "glob", r#"{"pattern":"many/*.txt"}"#),
-            call_ev("c-grep-many", "grep", r#"{"pattern":"hit_","path":"many"}"#),
-        ],
+            call_ev(
+                "c-grep-sym-dir",
+                "grep",
+                r#"{"pattern":"TOP_SECRET","path":"escape_dir"}"#,
+            ),
+            call_ev(
+                "c-grep-sym-file",
+                "grep",
+                r#"{"pattern":"TOP_SECRET","path":"escape_file.rs"}"#,
+            ),
+        ]);
+    }
+
+    let provider = StepProvider::new(vec![
+        calls,
         vec![ProviderEvent::TextDelta("checked".to_string())],
     ]);
 
@@ -282,12 +308,57 @@ async fn search_tools_block_traversal_symlink_escapes_and_truncate_large_outputs
     }
     session.shutdown().await.expect("shutdown");
 
-    assert!(!results[0].1 && results[0].2.contains("escapes workspace boundary"));
-    assert!(!results[1].1 && results[1].2.contains("escapes workspace boundary"));
-    assert!(!results[2].1 && results[2].2.contains("escapes workspace boundary"));
-    assert!(results[3].1 && results[3].2 == "(no matches)");
-    assert!(results[4].1 && results[4].2.contains("[truncated:"));
-    assert!(results[5].1 && results[5].2.contains("[truncated:"));
+    let by_id = |id: &str| -> (bool, &str) {
+        results
+            .iter()
+            .find(|(cid, _, _)| cid.as_str() == id)
+            .map(|(_, ok, out)| (*ok, out.as_str()))
+            .unwrap_or_else(|| panic!("missing tool result for {id}"))
+    };
+
+    for id in ["c-ls-esc", "c-glob-esc", "c-grep-esc"] {
+        let (ok, out) = by_id(id);
+        assert!(
+            !ok && out.contains("escapes workspace boundary"),
+            "{id}: {out}"
+        );
+    }
+
+    let (ok, ls_root) = by_id("c-ls-root");
+    assert!(ok);
+    assert!(ls_root.contains("many/"));
+    assert!(!ls_root.contains("escape_dir"));
+    assert!(!ls_root.contains("escape_file.rs"));
+
+    let (ok, glob_root) = by_id("c-glob-root");
+    assert!(ok);
+    assert!(!glob_root.contains("escape_file.rs"));
+    assert!(!glob_root.contains("escape_dir"));
+    assert!(!glob_root.contains("secret.rs"));
+
+    let (ok, grep_root) = by_id("c-grep-root");
+    assert!(ok && grep_root == "(no matches)");
+
+    let (ok, ls_many) = by_id("c-ls-many");
+    assert!(ok && ls_many.contains("[truncated: showing 200 of 220 entries]"));
+    let (ok, glob_many) = by_id("c-glob-many");
+    assert!(ok && glob_many.contains("[truncated:"));
+    let (ok, grep_many) = by_id("c-grep-many");
+    assert!(ok && grep_many.contains("[truncated:"));
+
+    #[cfg(unix)]
+    for id in [
+        "c-ls-sym",
+        "c-glob-sym",
+        "c-grep-sym-dir",
+        "c-grep-sym-file",
+    ] {
+        let (ok, out) = by_id(id);
+        assert!(
+            !ok && out.contains("escapes workspace boundary"),
+            "{id}: {out}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -392,4 +463,40 @@ async fn grep_applies_glob_filter_when_path_is_a_single_file() {
     assert!(results[1].0 && results[1].1.contains("src/lib.rs:1: needle_here"));
     assert!(results[2].0 && results[2].1.contains("src/lib.rs:1: needle_here"));
     assert!(results[3].0 && results[3].1 == "(no matches)");
+}
+
+#[tokio::test]
+async fn search_tools_honor_cancellation_for_ls_glob_and_grep() {
+    use crate::tools::{PreparedTool, execute_search, prepare_tool_call};
+    use crate::workspace::Workspace;
+
+    let ws_dir = TempDir::new().expect("ws");
+    let body = "match_line\n".repeat(600);
+    std::fs::write(ws_dir.path().join("big.txt"), &body).expect("write big.txt");
+    std::fs::write(ws_dir.path().join("other.txt"), "match_line\n").expect("write other.txt");
+
+    let ws = Workspace::new(ws_dir.path()).await.expect("workspace");
+    let config = Config::default();
+
+    let cases = [
+        ("ls", r#"{}"#, "ls cancelled"),
+        ("glob", r#"{"pattern":"**/*.txt"}"#, "glob cancelled"),
+        ("grep", r#"{"pattern":"match_line"}"#, "grep cancelled"),
+        (
+            "grep",
+            r#"{"pattern":"match_line","path":"big.txt"}"#,
+            "grep cancelled",
+        ),
+    ];
+
+    for (name, args, expected_msg) in cases {
+        let PreparedTool::Search(task) = prepare_tool_call(&ws, &config, name, args).await else {
+            panic!("expected PreparedTool::Search for {name}");
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = execute_search(ws.root().to_path_buf(), task, cancel).await;
+        assert!(!outcome.ok, "{name} should fail when cancelled");
+        assert_eq!(outcome.output, expected_msg);
+    }
 }
