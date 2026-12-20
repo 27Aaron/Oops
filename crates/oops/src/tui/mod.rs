@@ -1,4 +1,6 @@
 mod app;
+mod composer;
+mod modals;
 mod slash;
 mod ui;
 
@@ -18,11 +20,17 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
-use oops_agent::{AgentRuntime, SessionConfig, default_sessions_dir, list_sessions};
+use oops_agent::{
+    AgentRuntime, SessionConfig, default_sessions_dir, list_sessions, list_workspace_files,
+};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use app::{AppEffect, AppState};
+
+const MAX_INDEXED_WORKSPACE_FILES: usize = 5_000;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
@@ -100,6 +108,18 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
     );
 
     let mut session = AgentRuntime::start_session(config.clone()).await?;
+    let index_cancel = CancellationToken::new();
+    let (files_tx, files_rx) = oneshot::channel();
+    let index_root = config.workspace_root.clone();
+    let index_task_cancel = index_cancel.clone();
+    let index_task = tokio::spawn(async move {
+        if let Ok(files) =
+            list_workspace_files(&index_root, MAX_INDEXED_WORKSPACE_FILES, index_task_cancel).await
+        {
+            let _ = files_tx.send(files);
+        }
+    });
+    let mut files_rx_opt = Some(files_rx);
     let mut guard = TerminalGuard::enter()?;
     let mut input_events = EventStream::new();
 
@@ -107,6 +127,18 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
 
     loop {
         tokio::select! {
+            maybe_files = async {
+                match &mut files_rx_opt {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            }, if files_rx_opt.is_some() => {
+                files_rx_opt = None;
+                if let Some(files) = maybe_files {
+                    app.set_workspace_files(files);
+                    guard.draw(&mut app)?;
+                }
+            }
             maybe_agent_event = session.next_event() => {
                 let Some(event) = maybe_agent_event else {
                     break;
@@ -225,6 +257,8 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
     }
 
     drop(guard);
+    index_cancel.cancel();
+    let _ = index_task.await;
     session.shutdown().await?;
     Ok(())
 }

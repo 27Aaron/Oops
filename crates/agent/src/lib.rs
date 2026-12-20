@@ -9,6 +9,7 @@ mod error;
 mod instructions;
 mod journal;
 pub mod llm;
+mod mentions;
 mod permission;
 pub mod tools;
 mod workspace;
@@ -21,6 +22,8 @@ mod tests_compaction;
 mod tests_hot_switch;
 #[cfg(test)]
 mod tests_instructions;
+#[cfg(test)]
+mod tests_mentions;
 #[cfg(test)]
 mod tests_search;
 #[cfg(test)]
@@ -46,6 +49,7 @@ pub use journal::{
     latest_session_for_workspace, list_sessions,
 };
 use llm::Provider;
+pub use mentions::MAX_MENTION_INLINE_BYTES;
 use permission::PermissionGate;
 pub use tools::list_workspace_files;
 use workspace::Workspace;

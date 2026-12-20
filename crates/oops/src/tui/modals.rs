@@ -1,0 +1,261 @@
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+use crate::tui::app::{ApprovalModal, SessionsModal};
+use crate::tui::composer::MentionPopup;
+use crate::tui::ui::{strip_ansi_escapes, style_diff_line, wrap_styled_lines};
+
+const MAX_MENTION_POPUP_ROWS: u16 = 8;
+
+pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut ApprovalModal) {
+    let popup_w = (area.width.saturating_mul(85) / 100)
+        .max(24)
+        .min(area.width.saturating_sub(2).max(1));
+    let popup_h = (area.height.saturating_mul(75) / 100)
+        .max(7)
+        .min(area.height.saturating_sub(2).max(1));
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let popup_area = Rect::new(x, y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .title(" Approval Required ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    if inner.width == 0 || inner.height < 2 {
+        return;
+    }
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled(
+            format!("[{:?}] ", modal.request.tool).to_ascii_lowercase(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            strip_ansi_escapes(&modal.request.summary),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    frame.render_widget(header, sections[0]);
+
+    let body_lines: Vec<Line<'_>> = match &modal.request.diff_preview {
+        Some(diff) => diff.lines().map(style_diff_line).collect(),
+        None => vec![Line::from(Span::styled(
+            "Approve execution of this action in the current workspace?",
+            Style::default().fg(Color::DarkGray),
+        ))],
+    };
+    let wrapped_body = wrap_styled_lines(body_lines, sections[1].width as usize);
+    let max_scroll = wrapped_body
+        .len()
+        .saturating_sub(sections[1].height as usize);
+    modal.max_scroll = u16::try_from(max_scroll).unwrap_or(u16::MAX);
+    if modal.scroll > modal.max_scroll {
+        modal.scroll = modal.max_scroll;
+    }
+
+    let visible_body: Vec<Line<'_>> = wrapped_body
+        .into_iter()
+        .skip(modal.scroll as usize)
+        .take(sections[1].height as usize)
+        .collect();
+    frame.render_widget(Paragraph::new(visible_body), sections[1]);
+
+    let actions = if modal.feedback_mode {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "Deny reason: ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                strip_ansi_escapes(&modal.feedback_input),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled("_ ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                "(Enter send / Esc back)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]))
+    } else {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "[a]",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Allow once  "),
+            Span::styled(
+                "[s]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Session  "),
+            Span::styled(
+                "[d]",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Deny  "),
+            Span::styled(
+                "[r]",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Deny+reason"),
+        ]))
+    };
+    frame.render_widget(actions, sections[2]);
+}
+
+pub(super) fn render_sessions_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &SessionsModal,
+    active_session_id: Option<&oops_proto::SessionId>,
+) {
+    let popup_w = area.width.saturating_sub(6).clamp(24, 92).min(area.width);
+    let popup_h = area.height.saturating_sub(4).clamp(6, 18).min(area.height);
+    let popup_x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let popup_y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let popup_area = Rect::new(popup_x, popup_y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(" Workspace Sessions (Enter: switch, Esc: close) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let visible_rows = inner.height as usize;
+    let start = modal
+        .selected
+        .saturating_sub(visible_rows.saturating_sub(1));
+    let mut lines = Vec::new();
+    for (idx, item) in modal
+        .sessions
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_rows)
+    {
+        let is_selected = idx == modal.selected;
+        let is_active = active_session_id == Some(&item.session_id);
+        let short_id: String = item.session_id.as_str().chars().take(8).collect();
+        let active_tag = if is_active { "*" } else { " " };
+        let prompt = item.first_prompt.as_deref().unwrap_or("(empty)");
+        let label = format!(
+            "{active_tag} {short_id} ({}t, {}) {prompt}",
+            item.completed_turns, item.model
+        );
+        let style = if is_selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            strip_ansi_escapes(&label).into_owned(),
+            style,
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(super) fn render_mention_popup(frame: &mut Frame, composer_area: Rect, popup: &MentionPopup) {
+    let available_above = composer_area.y.saturating_sub(1);
+    if available_above < 3 || composer_area.width < 12 {
+        return;
+    }
+
+    let row_count = (popup.matches.len().max(1) as u16).min(MAX_MENTION_POPUP_ROWS);
+    let popup_h = (row_count + 2).min(available_above);
+    let popup_w = composer_area.width.min(72);
+    let popup_y = composer_area.y.saturating_sub(popup_h);
+    let popup_area = Rect::new(composer_area.x, popup_y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_area);
+    let title = if popup.query.is_empty() {
+        " @path (Tab/Enter: insert, Esc: close) ".to_string()
+    } else {
+        format!(" @{} (Tab/Enter: insert, Esc: close) ", popup.query)
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if popup.matches.is_empty() {
+        let empty = Paragraph::new(Span::styled(
+            "  No matching workspace files",
+            Style::default().fg(Color::DarkGray),
+        ));
+        frame.render_widget(empty, inner);
+        return;
+    }
+
+    let visible_rows = inner.height as usize;
+    let start = popup
+        .selected
+        .saturating_sub(visible_rows.saturating_sub(1));
+    let lines: Vec<Line<'_>> = popup
+        .matches
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_rows)
+        .map(|(idx, path)| {
+            let style = if idx == popup.selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            Line::from(Span::styled(
+                format!(" @{}", strip_ansi_escapes(path)),
+                style,
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}

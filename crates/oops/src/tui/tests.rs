@@ -664,6 +664,123 @@ fn compact_slash_command_dispatches_and_renders_collapsible_divider_preserving_h
     assert!(expanded.contains("Fresh compacted summary"));
 }
 
+#[test]
+fn multiline_cursor_navigation_draft_preserving_history_and_alt_scrolling() {
+    let mut app = sample_app();
+
+    // Submit two prompts (one single-line, one multi-line) into composer history.
+    app.handle_paste("first prompt");
+    let _ = app.handle_key(key(KeyCode::Enter));
+    app.apply_agent_event(Event::TurnCompleted {
+        turn_id: TurnId::parse("t1").expect("t1"),
+    });
+
+    app.handle_paste("second row1\nsecond row2");
+    let _ = app.handle_key(key(KeyCode::Enter));
+    app.apply_agent_event(Event::TurnCompleted {
+        turn_id: TurnId::parse("t2").expect("t2"),
+    });
+
+    // Type a 2-line unsent draft (including multi-byte UTF-8).
+    app.handle_paste("你好世界\nabcd");
+    assert_eq!(app.composer.text(), "你好世界\nabcd");
+    assert_eq!(app.composer.cursor_byte(), "你好世界\nabcd".len());
+
+    // First Up moves vertically within the draft to row 0 (char col 4 = end of "你好世界").
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(app.composer.text(), "你好世界\nabcd");
+    assert_eq!(app.composer.cursor_byte(), "你好世界".len());
+
+    // Second Up (now on top row) recalls prompt #2 while stashing the unsent draft.
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(app.composer.text(), "second row1\nsecond row2");
+
+    // Third Up continues to prompt #1 cleanly.
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(app.composer.text(), "first prompt");
+
+    // Down moves back to prompt #2, then Down across its lines, then restores the stashed draft.
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.composer.text(), "second row1\nsecond row2");
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.composer.text(), "你好世界\nabcd");
+
+    // Populate a tall transcript and verify Alt+Up / Alt+Down / PageUp / PageDown scroll it
+    // without disturbing the composer draft.
+    for i in 0..30 {
+        app.transcript
+            .push(TranscriptItem::Assistant(format!("transcript line {i}")));
+    }
+    let mut term = Terminal::new(TestBackend::new(60, 14)).expect("term");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("initial draw");
+    let bottom_scroll = app.scroll_offset;
+    assert!(bottom_scroll > 5);
+
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    assert_eq!(app.scroll_offset, bottom_scroll - 1);
+    assert!(!app.follow_tail);
+
+    app.handle_key(key(KeyCode::PageUp));
+    assert_eq!(app.scroll_offset, bottom_scroll.saturating_sub(11));
+
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+    assert_eq!(app.scroll_offset, bottom_scroll.saturating_sub(10));
+    assert_eq!(app.composer.text(), "你好世界\nabcd");
+}
+
+#[test]
+fn mention_popup_fuzzy_filters_inserts_normalized_path_and_dismisses_on_esc() {
+    let mut app = sample_app();
+    app.set_workspace_files(vec![
+        "Cargo.toml".to_string(),
+        "crates/agent/src/lib.rs".to_string(),
+        "crates/oops/src/main.rs".to_string(),
+    ]);
+
+    // Email-like `@` inside an identifier must NOT trigger the file completion popup.
+    app.handle_paste("email dev@example.com ");
+    assert!(app.mention_popup.is_none());
+
+    // Typing `@main` opens the popup with `crates/oops/src/main.rs` selected.
+    app.handle_paste("@main");
+    let popup = app.mention_popup.as_ref().expect("popup open");
+    assert_eq!(popup.selected_path(), Some("crates/oops/src/main.rs"));
+
+    // Renders floating popup cleanly above the composer.
+    let mut term = Terminal::new(TestBackend::new(80, 20)).expect("term");
+    term.draw(|frame| ui::render(frame, &mut app))
+        .expect("draw mention popup");
+    let screen = buffer_to_string(term.backend().buffer());
+    assert!(screen.contains("@crates/oops/src/main.rs"));
+
+    // Tab inserts normalized `@rel/path ` and closes popup without submitting.
+    assert!(app.handle_key(key(KeyCode::Tab)).is_empty());
+    assert!(app.mention_popup.is_none());
+    assert_eq!(
+        app.composer.text(),
+        "email dev@example.com @crates/oops/src/main.rs "
+    );
+
+    // `@crates` shows multiple matches; Down selects second; Enter completes instead of submitting.
+    app.handle_paste("@crates");
+    let popup = app.mention_popup.as_ref().expect("popup open for crates");
+    assert_eq!(popup.matches.len(), 2);
+    let second = popup.matches[1].clone();
+    assert!(app.handle_key(key(KeyCode::Down)).is_empty());
+    assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+    assert!(!app.busy);
+    assert!(app.mention_popup.is_none());
+    assert!(app.composer.text().ends_with(&format!("@{second} ")));
+
+    // Esc dismisses the popup while keeping the typed `@Cargo` token untouched.
+    app.handle_paste("@Cargo");
+    assert!(app.mention_popup.is_some());
+    assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
+    assert!(app.mention_popup.is_none());
+    assert!(app.composer.text().ends_with("@Cargo"));
+}
+
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
     let mut out = String::new();
     for y in 0..buf.area.height {
