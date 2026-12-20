@@ -80,18 +80,7 @@ pub fn load_config_with_cli(
         layers.push(layer);
     }
 
-    let file_provider = layers
-        .iter()
-        .rev()
-        .find_map(|layer| layer.provider)
-        .unwrap_or_default();
-    let effective_provider_hint = cli_layer.provider.unwrap_or(file_provider);
-
-    layers.push(read_env_layer(
-        effective_provider_hint,
-        cli_layer.provider,
-        env_get,
-    )?);
+    layers.push(read_env_layer(env_get)?);
     layers.push(cli_layer);
     Ok(Config::resolve(layers)?)
 }
@@ -276,20 +265,13 @@ fn read_bounded_toml_file(
     })
 }
 
-fn read_env_layer(
-    fallback_provider: ProviderKind,
-    cli_provider_override: Option<ProviderKind>,
-    env_get: impl Fn(&str) -> Option<String>,
-) -> Result<ConfigLayer, ProtoError> {
+fn read_env_layer(env_get: impl Fn(&str) -> Option<String>) -> Result<ConfigLayer, ProtoError> {
     let env_non_empty = |key: &str| env_get(key).filter(|v| !v.trim().is_empty());
 
     let provider = match env_non_empty("OOPS_PROVIDER") {
         Some(raw) => Some(ProviderKind::parse(&raw)?),
         None => None,
     };
-    let effective_provider = cli_provider_override
-        .or(provider)
-        .unwrap_or(fallback_provider);
 
     let openai_base_url = env_non_empty("OPENAI_BASE_URL");
     let openai_api_key = match env_non_empty("OPENAI_API_KEY") {
@@ -302,12 +284,6 @@ fn read_env_layer(
         None => None,
     };
 
-    let (base_url, api_key) = match effective_provider {
-        ProviderKind::Anthropic => (anthropic_base_url.clone(), anthropic_api_key.clone()),
-        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => {
-            (openai_base_url.clone(), openai_api_key.clone())
-        }
-    };
     let model = env_non_empty("OOPS_MODEL").or_else(|| env_non_empty("MODEL"));
 
     let mut providers = std::collections::BTreeMap::new();
@@ -412,9 +388,9 @@ fn read_env_layer(
 
     Ok(ConfigLayer {
         provider,
-        base_url,
+        base_url: None,
         model,
-        api_key,
+        api_key: None,
         timeout_secs,
         max_retries,
         max_response_bytes,
@@ -706,5 +682,85 @@ model = "claude-default"
             let dir_esc_err = load_config_with(None, ws.path(), |_| None).unwrap_err();
             assert!(matches!(dir_esc_err, AgentError::ConfigRead { .. }));
         }
+    }
+
+    #[test]
+    fn repo_and_cli_provider_overrides_never_leak_flat_user_credentials_or_base_url() {
+        let dir = TempDir::new().expect("temp dir");
+        let user_cfg = dir.path().join("xdg").join("oops").join("config.toml");
+        std::fs::create_dir_all(user_cfg.parent().expect("parent")).expect("mkdir xdg");
+        std::fs::write(
+            &user_cfg,
+            r#"
+provider = "openai_chat"
+base_url = "https://openai-proxy.example/v1"
+model = "gpt-4.1"
+api_key = "sk-openai-user-secret"
+"#,
+        )
+        .expect("write flat user config");
+
+        let workspace = dir.path().join("repo");
+        let repo_cfg = workspace.join(".oops").join("config.toml");
+        std::fs::create_dir_all(repo_cfg.parent().expect("parent")).expect("mkdir .oops");
+        std::fs::write(&repo_cfg, "provider = \"anthropic\"\n").expect("write repo provider");
+
+        let repo_switched =
+            load_config_with(Some(&user_cfg), &workspace, |_| None).expect("resolve repo switch");
+        assert_eq!(repo_switched.provider, ProviderKind::Anthropic);
+        assert_eq!(
+            repo_switched.base_url,
+            oops_proto::DEFAULT_ANTHROPIC_BASE_URL
+        );
+        assert_eq!(repo_switched.model, oops_proto::DEFAULT_ANTHROPIC_MODEL);
+        assert_eq!(repo_switched.api_key, None);
+
+        let env = HashMap::from([("ANTHROPIC_API_KEY", "sk-ant-env-secret")]);
+        let repo_switched_with_ant_env = load_config_with(Some(&user_cfg), &workspace, |k| {
+            env.get(k).map(|v| (*v).to_string())
+        })
+        .expect("resolve repo switch with env");
+        assert_eq!(repo_switched_with_ant_env.provider, ProviderKind::Anthropic);
+        assert_eq!(
+            repo_switched_with_ant_env.base_url,
+            oops_proto::DEFAULT_ANTHROPIC_BASE_URL
+        );
+        assert_eq!(
+            repo_switched_with_ant_env
+                .api_key
+                .as_ref()
+                .map(SecretString::expose),
+            Some("sk-ant-env-secret")
+        );
+
+        std::fs::remove_file(&repo_cfg).expect("remove repo config");
+        let cli_switched = load_config_with_cli(
+            Some(&user_cfg),
+            &workspace,
+            |k| env.get(k).map(|v| (*v).to_string()),
+            ConfigLayer {
+                provider: Some(ProviderKind::Anthropic),
+                ..ConfigLayer::default()
+            },
+        )
+        .expect("resolve cli switch");
+        assert_eq!(cli_switched.provider, ProviderKind::Anthropic);
+        assert_eq!(
+            cli_switched.base_url,
+            oops_proto::DEFAULT_ANTHROPIC_BASE_URL
+        );
+        assert_eq!(cli_switched.model, oops_proto::DEFAULT_ANTHROPIC_MODEL);
+        assert_eq!(
+            cli_switched.api_key.as_ref().map(SecretString::expose),
+            Some("sk-ant-env-secret")
+        );
+        assert_eq!(
+            cli_switched
+                .provider_profiles
+                .get(&ProviderKind::OpenaiChat)
+                .and_then(|p| p.api_key.as_ref())
+                .map(SecretString::expose),
+            Some("sk-openai-user-secret")
+        );
     }
 }

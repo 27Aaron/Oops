@@ -253,20 +253,11 @@ impl Config {
             provider: active_provider,
             ..Self::default()
         };
-        let mut base_url_overridden = false;
-        let mut model_overridden = false;
+        let mut current_provider = ProviderKind::default();
 
         for layer in &layers {
-            if let Some(base_url) = &layer.base_url {
-                resolved.base_url = base_url.clone();
-                base_url_overridden = true;
-            }
-            if let Some(model) = &layer.model {
-                resolved.model = model.clone();
-                model_overridden = true;
-            }
-            if let Some(api_key) = &layer.api_key {
-                resolved.api_key = Some(api_key.clone());
+            if let Some(provider) = layer.provider {
+                current_provider = provider;
             }
             if let Some(timeout_secs) = layer.timeout_secs {
                 resolved.timeout_secs = timeout_secs;
@@ -287,13 +278,28 @@ impl Config {
                 resolved.system_prompt = system_prompt.clone();
             }
             if let Some(reasoning_effort) = layer.reasoning_effort {
-                resolved.reasoning_effort = Some(reasoning_effort);
                 for profile in resolved.provider_profiles.values_mut() {
                     profile.reasoning_effort = Some(reasoning_effort);
                 }
             }
             if let Some(auto_compact_tokens) = layer.auto_compact_tokens {
                 resolved.auto_compact_tokens = Some(auto_compact_tokens);
+            }
+
+            if layer.base_url.is_some() || layer.model.is_some() || layer.api_key.is_some() {
+                let entry = resolved
+                    .provider_profiles
+                    .entry(current_provider)
+                    .or_insert_with(|| default_provider_profile(current_provider));
+                if let Some(base_url) = &layer.base_url {
+                    entry.base_url = base_url.clone();
+                }
+                if let Some(model) = &layer.model {
+                    entry.model = model.clone();
+                }
+                if let Some(api_key) = &layer.api_key {
+                    entry.api_key = Some(api_key.clone());
+                }
             }
 
             for (kind, profile_layer) in &layer.providers {
@@ -314,33 +320,17 @@ impl Config {
                     entry.reasoning_effort = Some(reasoning_effort);
                 }
             }
-
-            if let Some(profile) = layer.providers.get(&active_provider) {
-                if let Some(base_url) = &profile.base_url {
-                    resolved.base_url = base_url.clone();
-                    base_url_overridden = true;
-                }
-                if let Some(model) = &profile.model {
-                    resolved.model = model.clone();
-                    model_overridden = true;
-                }
-                if let Some(api_key) = &profile.api_key {
-                    resolved.api_key = Some(api_key.clone());
-                }
-                if let Some(reasoning_effort) = profile.reasoning_effort {
-                    resolved.reasoning_effort = Some(reasoning_effort);
-                }
-            }
         }
 
-        if resolved.provider == ProviderKind::Anthropic {
-            if !base_url_overridden {
-                resolved.base_url = DEFAULT_ANTHROPIC_BASE_URL.to_string();
-            }
-            if !model_overridden {
-                resolved.model = DEFAULT_ANTHROPIC_MODEL.to_string();
-            }
-        }
+        let active_profile = resolved
+            .provider_profiles
+            .get(&active_provider)
+            .cloned()
+            .unwrap_or_else(|| default_provider_profile(active_provider));
+        resolved.base_url = active_profile.base_url;
+        resolved.model = active_profile.model;
+        resolved.api_key = active_profile.api_key;
+        resolved.reasoning_effort = active_profile.reasoning_effort;
 
         resolved.validate()?;
         resolved.provider_profiles.insert(
@@ -670,5 +660,76 @@ api_key = "sk-ant"
         .expect("resolve anthropic defaults");
         assert_eq!(ant_default.base_url, DEFAULT_ANTHROPIC_BASE_URL);
         assert_eq!(ant_default.model, DEFAULT_ANTHROPIC_MODEL);
+    }
+
+    #[test]
+    fn flat_top_level_fields_do_not_leak_across_providers() {
+        let flat_openai = ConfigLayer {
+            provider: Some(ProviderKind::OpenaiChat),
+            base_url: Some("https://openai-proxy.example/v1".to_string()),
+            model: Some("gpt-4.1".to_string()),
+            api_key: Some(SecretString::new("sk-openai-only").expect("secret")),
+            ..ConfigLayer::default()
+        };
+
+        let switched_to_anthropic = Config::resolve([
+            flat_openai.clone(),
+            ConfigLayer {
+                provider: Some(ProviderKind::Anthropic),
+                ..ConfigLayer::default()
+            },
+        ])
+        .expect("resolve switched anthropic");
+        assert_eq!(switched_to_anthropic.provider, ProviderKind::Anthropic);
+        assert_eq!(switched_to_anthropic.base_url, DEFAULT_ANTHROPIC_BASE_URL);
+        assert_eq!(switched_to_anthropic.model, DEFAULT_ANTHROPIC_MODEL);
+        assert_eq!(switched_to_anthropic.api_key, None);
+        let retained_openai = switched_to_anthropic
+            .provider_profiles
+            .get(&ProviderKind::OpenaiChat)
+            .expect("retained openai profile");
+        assert_eq!(retained_openai.base_url, "https://openai-proxy.example/v1");
+        assert_eq!(retained_openai.model, "gpt-4.1");
+        assert_eq!(
+            retained_openai.api_key.as_ref().map(SecretString::expose),
+            Some("sk-openai-only")
+        );
+
+        let flat_anthropic = ConfigLayer {
+            provider: Some(ProviderKind::Anthropic),
+            api_key: Some(SecretString::new("sk-ant-only").expect("secret")),
+            ..ConfigLayer::default()
+        };
+        let switched_to_openai = Config::resolve([
+            flat_anthropic,
+            ConfigLayer {
+                provider: Some(ProviderKind::OpenaiChat),
+                ..ConfigLayer::default()
+            },
+        ])
+        .expect("resolve switched openai");
+        assert_eq!(switched_to_openai.provider, ProviderKind::OpenaiChat);
+        assert_eq!(switched_to_openai.base_url, DEFAULT_OPENAI_BASE_URL);
+        assert_eq!(switched_to_openai.model, DEFAULT_OPENAI_MODEL);
+        assert_eq!(switched_to_openai.api_key, None);
+
+        let implicit_default_openai = ConfigLayer {
+            api_key: Some(SecretString::new("sk-default-oai").expect("secret")),
+            base_url: Some("https://default-oai.example/v1".to_string()),
+            model: Some("gpt-custom".to_string()),
+            ..ConfigLayer::default()
+        };
+        let overridden = Config::resolve([
+            implicit_default_openai,
+            ConfigLayer {
+                provider: Some(ProviderKind::Anthropic),
+                ..ConfigLayer::default()
+            },
+        ])
+        .expect("resolve overridden implicit default");
+        assert_eq!(overridden.provider, ProviderKind::Anthropic);
+        assert_eq!(overridden.base_url, DEFAULT_ANTHROPIC_BASE_URL);
+        assert_eq!(overridden.model, DEFAULT_ANTHROPIC_MODEL);
+        assert_eq!(overridden.api_key, None);
     }
 }
