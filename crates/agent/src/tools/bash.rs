@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::tools::{PreparedCommand, PreparedTool, ToolOutcome};
 
 const MAX_BASH_TIMEOUT_MS: u64 = 300_000;
+const MAX_BASH_TIMEOUT: Duration = Duration::from_millis(MAX_BASH_TIMEOUT_MS);
 const SUMMARY_PREVIEW_LIMIT: usize = 80;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const SCRUBBED_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OOPS_API_KEY"];
@@ -66,7 +67,7 @@ pub(crate) fn prepare(
             };
         }
         Some(ms) => Duration::from_millis(ms.min(MAX_BASH_TIMEOUT_MS)),
-        None => default_timeout,
+        None => default_timeout.min(MAX_BASH_TIMEOUT),
     };
 
     PreparedTool::Command(PreparedCommand {
@@ -99,7 +100,7 @@ pub(crate) async fn execute(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let pipe_cancel = CancellationToken::new();
-    let deadline = tokio::time::Instant::now() + prepared.timeout;
+    let deadline = safe_deadline(prepared.timeout);
 
     let max_bytes = prepared.max_output_bytes;
     let stdout_cancel = pipe_cancel.clone();
@@ -171,7 +172,7 @@ pub(crate) async fn execute(
         }
         WaitOutcome::TimedOut => {
             terminate_and_reap(&mut child, child_pid).await;
-            let grace_deadline = tokio::time::Instant::now() + PIPE_DRAIN_GRACE;
+            let grace_deadline = safe_deadline(PIPE_DRAIN_GRACE);
             match drain_pipes(
                 stdout_task,
                 stderr_task,
@@ -459,6 +460,12 @@ fn scrub_provider_env(cmd: &mut Command) {
     }
 }
 
+fn safe_deadline(duration: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    let bounded = duration.min(MAX_BASH_TIMEOUT);
+    now.checked_add(bounded).unwrap_or(now)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
@@ -498,5 +505,22 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             "unset|unset|unset|kept"
         );
+    }
+
+    #[test]
+    fn prepare_clamps_extreme_default_timeout_and_safe_deadline_does_not_panic() {
+        let prepared = prepare(
+            r#"{"command":"echo ok"}"#,
+            Duration::from_secs(u64::MAX),
+            1024,
+        );
+        match prepared {
+            PreparedTool::Command(cmd) => assert_eq!(cmd.timeout, MAX_BASH_TIMEOUT),
+            _ => panic!("expected PreparedTool::Command"),
+        }
+
+        let now = tokio::time::Instant::now();
+        let deadline = safe_deadline(Duration::MAX);
+        assert!(deadline >= now);
     }
 }
