@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use futures_util::StreamExt;
 use oops_proto::{
     ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, SecretString,
     StopReason, TokenUsage, ToolCallId, ToolSpec,
@@ -10,134 +9,31 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::llm::http::{
-    AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
-    classify_http_error, classify_send_error, endpoint_with_v1, parse_retry_after, read_error_body,
-    run_with_retries, validate_sse_response, validate_tool_input_json,
-};
-use crate::llm::sse::SseParser;
+use crate::llm::http::{SseFrameHandler, SseTransport, TransportAuth, validate_tool_input_json};
+use crate::llm::sse::SseFrame;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_EXTRA_HEADERS: &[(&str, &str)] = &[("anthropic-version", ANTHROPIC_VERSION)];
 
 pub struct AnthropicClient {
-    http: reqwest::Client,
-    endpoint: String,
+    transport: SseTransport,
     model: String,
-    api_key: SecretString,
-    max_retries: usize,
-    retry_base_ms: u64,
 }
 
 impl AnthropicClient {
     pub fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
         Ok(Self {
-            http: build_http_client()?,
-            endpoint: endpoint_with_v1(&config.base_url, "messages"),
+            transport: SseTransport::new(
+                config,
+                "messages",
+                TransportAuth::Header {
+                    name: "x-api-key",
+                    extra_headers: ANTHROPIC_EXTRA_HEADERS,
+                },
+            )?,
             model: config.model.clone(),
-            api_key: config.api_key.clone(),
-            max_retries: config.max_retries,
-            retry_base_ms: DEFAULT_RETRY_BASE_MS,
         })
-    }
-
-    #[cfg(test)]
-    fn with_retry_base_ms(mut self, retry_base_ms: u64) -> Self {
-        self.retry_base_ms = retry_base_ms;
-        self
-    }
-
-    async fn stream_once(
-        &self,
-        body: &WireRequest<'_>,
-        events: &mpsc::Sender<Event>,
-        cancel: &CancellationToken,
-    ) -> Result<CompletionResponse, AttemptError> {
-        let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(AttemptError::fatal(OopsError::Cancelled)),
-            res = self.http
-                .post(&self.endpoint)
-                .header("x-api-key", self.api_key.expose())
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .header("accept", "text/event-stream")
-                .json(body)
-                .send() => {
-                    res.map_err(|err| classify_send_error(&err, &self.api_key))?
-                }
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            let retry_after = parse_retry_after(response.headers());
-            let body_text = read_error_body(response, cancel, &self.api_key, MAX_ERROR_BODY_BYTES)
-                .await
-                .map_err(AttemptError::fatal)?;
-            return Err(classify_http_error(
-                status,
-                &body_text,
-                &self.api_key,
-                retry_after,
-            ));
-        }
-
-        let response = validate_sse_response(response, cancel, &self.api_key).await?;
-
-        // 流式帧发出后不再重试，避免重复输出增量文本。
-        self.consume_sse_stream(response, events, cancel)
-            .await
-            .map_err(AttemptError::fatal)
-    }
-
-    async fn consume_sse_stream(
-        &self,
-        response: reqwest::Response,
-        events: &mpsc::Sender<Event>,
-        cancel: &CancellationToken,
-    ) -> Result<CompletionResponse, OopsError> {
-        let mut byte_stream = response.bytes_stream();
-        let mut parser = SseParser::default();
-        let mut state = StreamAccumulator::default();
-
-        loop {
-            let next_chunk = tokio::select! {
-                _ = cancel.cancelled() => return Err(OopsError::Cancelled),
-                chunk = byte_stream.next() => chunk,
-            };
-
-            match next_chunk {
-                Some(Ok(bytes)) => {
-                    for frame in parser.push(&bytes)? {
-                        state
-                            .handle_frame(
-                                frame.event.as_deref(),
-                                &frame.data,
-                                &self.api_key,
-                                events,
-                            )
-                            .await?;
-                    }
-                }
-                Some(Err(err)) => {
-                    let msg = redact_secret(&err.to_string(), &self.api_key);
-                    return Err(OopsError::Network(format!("stream read error: {msg}")));
-                }
-                None => {
-                    for frame in parser.finish()? {
-                        state
-                            .handle_frame(
-                                frame.event.as_deref(),
-                                &frame.data,
-                                &self.api_key,
-                                events,
-                            )
-                            .await?;
-                    }
-                    break;
-                }
-            }
-        }
-
-        state.into_response()
     }
 }
 
@@ -150,15 +46,28 @@ impl LlmProvider for AnthropicClient {
     ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
         Box::pin(async move {
             let wire_request = build_wire_request(&self.model, request)?;
-            run_with_retries(
-                self.max_retries,
-                self.retry_base_ms,
-                events,
-                &cancel,
-                || self.stream_once(&wire_request, events, &cancel),
-            )
-            .await
+            self.transport
+                .stream_sse(&wire_request, events, &cancel, StreamAccumulator::default)
+                .await
         })
+    }
+}
+
+impl SseFrameHandler for StreamAccumulator {
+    type Output = CompletionResponse;
+
+    async fn handle_frame(
+        &mut self,
+        frame: SseFrame,
+        api_key: &SecretString,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<(), OopsError> {
+        StreamAccumulator::handle_frame(self, frame.event.as_deref(), &frame.data, api_key, events)
+            .await
+    }
+
+    async fn finalize(self, _events: &mpsc::Sender<Event>) -> Result<Self::Output, OopsError> {
+        self.into_response()
     }
 }
 
@@ -803,12 +712,9 @@ fn parse_stop_reason(raw: &str) -> StopReason {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use oops_proto::ProviderKind;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+
+    use crate::llm::http::test_support::{serve_single_http, spawn_mock_server, sse_response};
 
     use super::*;
 
@@ -835,42 +741,6 @@ mod tests {
             max_tokens: 1024,
             thinking: None,
         }
-    }
-
-    async fn spawn_mock_server<F, Fut>(handler: F) -> String
-    where
-        F: Fn(String, usize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = String> + Send,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handler = Arc::new(handler);
-        let counter = Arc::new(AtomicUsize::new(0));
-
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let handler = Arc::clone(&handler);
-                let idx = counter.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let resp = handler(req, idx).await;
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-
-        format!("http://{addr}")
-    }
-
-    fn sse_response(body: &str) -> String {
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
     }
 
     #[tokio::test]
@@ -910,14 +780,17 @@ mod tests {
 
         let url = spawn_mock_server(move |req, _| {
             assert!(req.starts_with("POST /v1/messages HTTP/1.1"));
+            assert!(req.to_ascii_lowercase().contains("x-api-key: secret-key"));
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("anthropic-version: 2023-06-01")
+            );
             let body = sse_response(sse);
             async move { body }
         })
         .await;
 
-        let client = AnthropicClient::from_config(&test_config(url, "secret-key", 3))
-            .unwrap()
-            .with_retry_base_ms(1);
+        let client = AnthropicClient::from_config(&test_config(url, "secret-key", 0)).unwrap();
         let (tx, mut rx) = mpsc::channel(64);
 
         let resp = client
@@ -968,138 +841,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_on_429_and_500_then_succeeds() {
-        let sse = concat!(
-            "event: content_block_start\n",
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
-            "event: content_block_stop\n",
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: message_delta\n",
-            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
-            "event: message_stop\n",
-            "data: {\"type\":\"message_stop\"}\n\n",
-        );
-
-        let url = spawn_mock_server(move |_, attempt| {
-            let resp = match attempt {
-                0 => "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\nconnection: close\r\n\r\nslow".to_owned(),
-                1 => "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\nconnection: close\r\n\r\nboom".to_owned(),
-                _ => sse_response(sse),
-            };
-            async move { resp }
-        })
-        .await;
-
-        let client = AnthropicClient::from_config(&test_config(url, "secret-key", 3))
-            .unwrap()
-            .with_retry_base_ms(1);
-        let (tx, mut rx) = mpsc::channel(32);
-
-        let resp = client
-            .stream_completion(&sample_request(), &tx, CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.message.content,
-            vec![ContentBlock::Text { text: "ok".into() }]
-        );
-
-        let mut retries = 0;
-        while let Ok(ev) = rx.try_recv() {
-            if matches!(ev, Event::RetryScheduled { .. }) {
-                retries += 1;
-            }
-        }
-        assert_eq!(retries, 2);
-    }
-
-    #[tokio::test]
-    async fn does_not_retry_auth_error_and_redacts_secret() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
-
-        let url = spawn_mock_server(move |_, _| {
-            calls_clone.fetch_add(1, Ordering::SeqCst);
-            let body = "invalid key sk-leaked-123";
-            let resp = format!(
-                "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            async move { resp }
-        })
-        .await;
-
-        let client = AnthropicClient::from_config(&test_config(url, "sk-leaked-123", 3))
-            .unwrap()
-            .with_retry_base_ms(1);
-        let (tx, _rx) = mpsc::channel(8);
-
-        let err = client
-            .stream_completion(&sample_request(), &tx, CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, OopsError::Auth(_)));
-        assert!(!err.to_string().contains("sk-leaked-123"));
-        assert!(err.to_string().contains("[REDACTED]"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn cancels_during_retry_backoff() {
-        let url = spawn_mock_server(move |_, _| async move {
-            "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\nconnection: close\r\n\r\nslow"
-                .to_owned()
-        })
-        .await;
-
-        let client = AnthropicClient::from_config(&test_config(url, "secret-key", 3))
-            .unwrap()
-            .with_retry_base_ms(5_000);
-        let (tx, mut rx) = mpsc::channel(8);
-        let cancel = CancellationToken::new();
-        let cancel_trigger = cancel.clone();
-
-        tokio::spawn(async move {
-            if let Some(Event::RetryScheduled { .. }) = rx.recv().await {
-                cancel_trigger.cancel();
-            }
-        });
-
-        let err = client
-            .stream_completion(&sample_request(), &tx, cancel)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, OopsError::Cancelled));
-    }
-
-    #[tokio::test]
-    async fn rejects_non_sse_content_type_and_parses_json_error() {
-        let json_body = r#"{"error":{"type":"rate_limit_error","message":"slow down sk-secret"}}"#;
-        let url = spawn_mock_server(move |_, _| {
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                json_body.len(),
-                json_body
-            );
-            async move { resp }
-        })
-        .await;
-
-        let client = AnthropicClient::from_config(&test_config(url, "sk-secret", 0)).unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let err = client
-            .stream_completion(&sample_request(), &tx, CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, OopsError::RateLimited(_)));
-        assert!(!err.to_string().contains("sk-secret"));
-        assert!(err.to_string().contains("[REDACTED]"));
-    }
-
-    #[tokio::test]
     async fn rejects_truncated_stream_missing_message_stop() {
         let sse = concat!(
             "event: content_block_start\n",
@@ -1107,11 +848,7 @@ mod tests {
             "event: content_block_stop\n",
             "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
         );
-        let url = spawn_mock_server(move |_, _| {
-            let body = sse_response(sse);
-            async move { body }
-        })
-        .await;
+        let url = serve_single_http(sse_response(sse)).await;
 
         let client = AnthropicClient::from_config(&test_config(url, "sk-test", 0)).unwrap();
         let (tx, _rx) = mpsc::channel(16);
@@ -1134,11 +871,7 @@ mod tests {
             "event: message_stop\n",
             "data: {\"type\":\"message_stop\"}\n\n",
         );
-        let url = spawn_mock_server(move |_, _| {
-            let body = sse_response(sse);
-            async move { body }
-        })
-        .await;
+        let url = serve_single_http(sse_response(sse)).await;
 
         let client = AnthropicClient::from_config(&test_config(url, "sk-test", 0)).unwrap();
         let (tx, _rx) = mpsc::channel(16);

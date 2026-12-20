@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use futures_util::StreamExt;
 use oops_proto::{
     ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, SecretString,
     StopReason, TokenUsage, ToolCallId, ToolSpec,
@@ -11,126 +10,26 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::http::{
-    AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
-    classify_error_code, classify_http_error, classify_send_error, deserialize_null_default,
-    endpoint_with_v1, parse_retry_after, read_error_body, run_with_retries, truncate_utf8,
-    validate_sse_response, validate_tool_input_json,
+    MAX_ERROR_BODY_BYTES, SseFrameHandler, SseTransport, TransportAuth, classify_error_code,
+    deserialize_null_default, truncate_utf8, validate_tool_input_json,
 };
-use crate::llm::sse::SseParser;
+use crate::llm::sse::SseFrame;
 use crate::llm::{
     BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, format_tool_result_content,
     redact_secret,
 };
 
 pub struct OpenAiResponsesClient {
-    http: reqwest::Client,
-    endpoint: String,
+    transport: SseTransport,
     model: String,
-    api_key: SecretString,
-    max_retries: usize,
-    retry_base_ms: u64,
 }
 
 impl OpenAiResponsesClient {
     pub fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
         Ok(Self {
-            http: build_http_client()?,
-            endpoint: endpoint_with_v1(&config.base_url, "responses"),
+            transport: SseTransport::new(config, "responses", TransportAuth::Bearer)?,
             model: config.model.clone(),
-            api_key: config.api_key.clone(),
-            max_retries: config.max_retries,
-            retry_base_ms: DEFAULT_RETRY_BASE_MS,
         })
-    }
-
-    async fn stream_once(
-        &self,
-        body: &WireResponsesRequest<'_>,
-        events: &mpsc::Sender<Event>,
-        cancel: &CancellationToken,
-    ) -> Result<CompletionResponse, AttemptError> {
-        let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(AttemptError::fatal(OopsError::Cancelled)),
-            res = self.http
-                .post(&self.endpoint)
-                .bearer_auth(self.api_key.expose())
-                .header("accept", "text/event-stream")
-                .json(body)
-                .send() => {
-                    res.map_err(|err| classify_send_error(&err, &self.api_key))?
-                }
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            let retry_after = parse_retry_after(response.headers());
-            let body_text = read_error_body(response, cancel, &self.api_key, MAX_ERROR_BODY_BYTES)
-                .await
-                .map_err(AttemptError::fatal)?;
-            return Err(classify_http_error(
-                status,
-                &body_text,
-                &self.api_key,
-                retry_after,
-            ));
-        }
-
-        let response = validate_sse_response(response, cancel, &self.api_key).await?;
-
-        // 流式帧发出后不再重试，避免重复输出增量文本。
-        self.consume_stream(response, events, cancel)
-            .await
-            .map_err(AttemptError::fatal)
-    }
-
-    async fn consume_stream(
-        &self,
-        response: reqwest::Response,
-        events: &mpsc::Sender<Event>,
-        cancel: &CancellationToken,
-    ) -> Result<CompletionResponse, OopsError> {
-        let mut byte_stream = response.bytes_stream();
-        let mut parser = SseParser::default();
-        let mut acc = ResponsesAccumulator::default();
-
-        loop {
-            let next_chunk = tokio::select! {
-                _ = cancel.cancelled() => return Err(OopsError::Cancelled),
-                chunk = byte_stream.next() => chunk,
-            };
-
-            match next_chunk {
-                Some(Ok(bytes)) => {
-                    for frame in parser.push(&bytes)? {
-                        acc.handle_frame(
-                            frame.event.as_deref(),
-                            &frame.data,
-                            &self.api_key,
-                            events,
-                        )
-                        .await?;
-                    }
-                }
-                Some(Err(err)) => {
-                    let msg = redact_secret(&err.to_string(), &self.api_key);
-                    return Err(OopsError::Network(format!("stream read error: {msg}")));
-                }
-                None => {
-                    for frame in parser.finish()? {
-                        acc.handle_frame(
-                            frame.event.as_deref(),
-                            &frame.data,
-                            &self.api_key,
-                            events,
-                        )
-                        .await?;
-                    }
-                    break;
-                }
-            }
-        }
-
-        acc.finalize(events).await
     }
 }
 
@@ -143,15 +42,34 @@ impl LlmProvider for OpenAiResponsesClient {
     ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
         Box::pin(async move {
             let body = build_wire_request(&self.model, request)?;
-            run_with_retries(
-                self.max_retries,
-                self.retry_base_ms,
-                events,
-                &cancel,
-                || self.stream_once(&body, events, &cancel),
-            )
-            .await
+            self.transport
+                .stream_sse(&body, events, &cancel, ResponsesAccumulator::default)
+                .await
         })
+    }
+}
+
+impl SseFrameHandler for ResponsesAccumulator {
+    type Output = CompletionResponse;
+
+    async fn handle_frame(
+        &mut self,
+        frame: SseFrame,
+        api_key: &SecretString,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<(), OopsError> {
+        ResponsesAccumulator::handle_frame(
+            self,
+            frame.event.as_deref(),
+            &frame.data,
+            api_key,
+            events,
+        )
+        .await
+    }
+
+    async fn finalize(self, events: &mpsc::Sender<Event>) -> Result<Self::Output, OopsError> {
+        ResponsesAccumulator::finalize(self, events).await
     }
 }
 
@@ -766,8 +684,8 @@ fn classify_responses_error(raw: &str, api_key: &SecretString) -> OopsError {
 #[cfg(test)]
 mod tests {
     use oops_proto::ProviderKind;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+
+    use crate::llm::http::test_support::{serve_single_http, sse_response};
 
     use super::*;
 
@@ -786,46 +704,10 @@ mod tests {
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":30,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":16}}}}\n\n",
         );
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = stream.read(&mut buf).await;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                sse.len(),
-                sse
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-        });
-
-        let cfg = ResolvedProviderConfig {
-            profile_name: None,
-            provider: ProviderKind::OpenAiResponses,
-            base_url: format!("http://{addr}"),
-            model: "gpt-5".into(),
-            max_tokens: 1024,
-            context_window: 200_000,
-            thinking: None,
-            api_key: SecretString::new("sk-test"),
-            max_turns: 50,
-            max_retries: 0,
-        };
-        let client = OpenAiResponsesClient::from_config(&cfg).unwrap();
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(32);
         let resp = client
-            .stream_completion(
-                &CompletionRequest {
-                    system_prompt: "sys".into(),
-                    messages: vec![Message::user_text("find rs")],
-                    tools: Vec::new(),
-                    max_tokens: 128,
-                    thinking: None,
-                },
-                &tx,
-                CancellationToken::new(),
-            )
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
             .await
             .unwrap();
 
@@ -845,19 +727,6 @@ mod tests {
                 }
             ]
         );
-    }
-
-    async fn serve_single_http(raw_response: String) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = stream.read(&mut buf).await;
-            let _ = stream.write_all(raw_response.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        });
-        format!("http://{addr}")
     }
 
     fn test_client(base_url: String) -> OpenAiResponsesClient {
@@ -887,23 +756,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_non_sse_json_error_response() {
-        let body = r#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let client = test_client(serve_single_http(resp).await);
-        let (tx, _rx) = mpsc::channel(8);
-        let err = client
-            .stream_completion(&simple_req(), &tx, CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, OopsError::Auth(_)));
-    }
-
-    #[tokio::test]
     async fn rejects_unclosed_function_call_in_responses_stream() {
         let sse = concat!(
             "event: response.output_item.added\n",
@@ -911,12 +763,7 @@ mod tests {
             "event: response.completed\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
         );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(16);
         let err = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -928,12 +775,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_missing_response_completed_event() {
         let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(8);
         let err = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -952,12 +794,7 @@ mod tests {
             "event: response.completed\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":null,\"output_tokens\":7,\"input_tokens_details\":{\"cached_tokens\":null}}}}\n\n",
         );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(16);
         let out = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -980,12 +817,7 @@ mod tests {
             "event: response.incomplete\n",
             "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":40,\"output_tokens\":128}}}\n\n",
         );
-        let resp_max = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse_max.len(),
-            sse_max
-        );
-        let client = test_client(serve_single_http(resp_max).await);
+        let client = test_client(serve_single_http(sse_response(sse_max)).await);
         let (tx, _rx) = mpsc::channel(16);
         let out = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -999,12 +831,7 @@ mod tests {
             "event: response.incomplete\n",
             "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":15,\"output_tokens\":2}}}\n\n",
         );
-        let resp_filter = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse_filter.len(),
-            sse_filter
-        );
-        let client2 = test_client(serve_single_http(resp_filter).await);
+        let client2 = test_client(serve_single_http(sse_response(sse_filter)).await);
         let out2 = client2
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
             .await
@@ -1023,12 +850,7 @@ mod tests {
         let sse_failed = format!(
             "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"rate_limit_exceeded\",\"message\":\"sk-test {huge}\"}}}}}}\n\n"
         );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse_failed.len(),
-            sse_failed
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(&sse_failed)).await);
         let (tx, _rx) = mpsc::channel(8);
         let err = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -1041,12 +863,7 @@ mod tests {
         assert!(msg.len() <= MAX_ERROR_BODY_BYTES + 128);
 
         let sse_err = "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"backend crashed\"}\n\n";
-        let resp2 = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse_err.len(),
-            sse_err
-        );
-        let client2 = test_client(serve_single_http(resp2).await);
+        let client2 = test_client(serve_single_http(sse_response(sse_err)).await);
         let err2 = client2
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
             .await
@@ -1114,12 +931,7 @@ mod tests {
             "event: response.completed\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
         );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, mut rx) = mpsc::channel(16);
         let out = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -1165,12 +977,7 @@ mod tests {
             "event: response.completed\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
         );
-        let resp1 = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse_only_arg_done.len(),
-            sse_only_arg_done
-        );
-        let client1 = test_client(serve_single_http(resp1).await);
+        let client1 = test_client(serve_single_http(sse_response(sse_only_arg_done)).await);
         let (tx1, mut rx1) = mpsc::channel(16);
         let out1 = client1
             .stream_completion(&simple_req(), &tx1, CancellationToken::new())
@@ -1214,12 +1021,7 @@ mod tests {
             "event: response.completed\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
         );
-        let resp2 = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse_both.len(),
-            sse_both
-        );
-        let client2 = test_client(serve_single_http(resp2).await);
+        let client2 = test_client(serve_single_http(sse_response(sse_both)).await);
         let (tx2, mut rx2) = mpsc::channel(16);
         let _ = client2
             .stream_completion(&simple_req(), &tx2, CancellationToken::new())

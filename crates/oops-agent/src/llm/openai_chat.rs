@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use futures_util::StreamExt;
 use oops_proto::{
     ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, SecretString,
     StopReason, TokenUsage, ToolCallId, ToolSpec,
@@ -11,126 +10,26 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::http::{
-    AttemptError, DEFAULT_RETRY_BASE_MS, MAX_ERROR_BODY_BYTES, build_http_client,
-    classify_error_code, classify_http_error, classify_send_error, deserialize_null_default,
-    endpoint_with_v1, parse_json_error_body, parse_retry_after, read_error_body, run_with_retries,
-    truncate_utf8, validate_sse_response, validate_tool_input_json,
+    MAX_ERROR_BODY_BYTES, SseFrameHandler, SseTransport, TransportAuth, classify_error_code,
+    deserialize_null_default, parse_json_error_body, truncate_utf8, validate_tool_input_json,
 };
-use crate::llm::sse::SseParser;
+use crate::llm::sse::SseFrame;
 use crate::llm::{
     BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, format_tool_result_content,
     redact_secret,
 };
 
 pub struct OpenAiChatClient {
-    http: reqwest::Client,
-    endpoint: String,
+    transport: SseTransport,
     model: String,
-    api_key: SecretString,
-    max_retries: usize,
-    retry_base_ms: u64,
 }
 
 impl OpenAiChatClient {
     pub fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
         Ok(Self {
-            http: build_http_client()?,
-            endpoint: endpoint_with_v1(&config.base_url, "chat/completions"),
+            transport: SseTransport::new(config, "chat/completions", TransportAuth::Bearer)?,
             model: config.model.clone(),
-            api_key: config.api_key.clone(),
-            max_retries: config.max_retries,
-            retry_base_ms: DEFAULT_RETRY_BASE_MS,
         })
-    }
-
-    async fn stream_once(
-        &self,
-        body: &WireChatRequest<'_>,
-        events: &mpsc::Sender<Event>,
-        cancel: &CancellationToken,
-    ) -> Result<CompletionResponse, AttemptError> {
-        let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(AttemptError::fatal(OopsError::Cancelled)),
-            res = self.http
-                .post(&self.endpoint)
-                .bearer_auth(self.api_key.expose())
-                .header("accept", "text/event-stream")
-                .json(body)
-                .send() => {
-                    res.map_err(|err| classify_send_error(&err, &self.api_key))?
-                }
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            let retry_after = parse_retry_after(response.headers());
-            let body_text = read_error_body(response, cancel, &self.api_key, MAX_ERROR_BODY_BYTES)
-                .await
-                .map_err(AttemptError::fatal)?;
-            return Err(classify_http_error(
-                status,
-                &body_text,
-                &self.api_key,
-                retry_after,
-            ));
-        }
-
-        let response = validate_sse_response(response, cancel, &self.api_key).await?;
-
-        // 流式帧发出后不再重试，避免重复输出增量文本。
-        self.consume_stream(response, events, cancel)
-            .await
-            .map_err(AttemptError::fatal)
-    }
-
-    async fn consume_stream(
-        &self,
-        response: reqwest::Response,
-        events: &mpsc::Sender<Event>,
-        cancel: &CancellationToken,
-    ) -> Result<CompletionResponse, OopsError> {
-        let mut byte_stream = response.bytes_stream();
-        let mut parser = SseParser::default();
-        let mut acc = ChatAccumulator::default();
-
-        loop {
-            let next_chunk = tokio::select! {
-                _ = cancel.cancelled() => return Err(OopsError::Cancelled),
-                chunk = byte_stream.next() => chunk,
-            };
-
-            match next_chunk {
-                Some(Ok(bytes)) => {
-                    for frame in parser.push(&bytes)? {
-                        acc.handle_frame(
-                            frame.event.as_deref(),
-                            &frame.data,
-                            &self.api_key,
-                            events,
-                        )
-                        .await?;
-                    }
-                }
-                Some(Err(err)) => {
-                    let msg = redact_secret(&err.to_string(), &self.api_key);
-                    return Err(OopsError::Network(format!("stream read error: {msg}")));
-                }
-                None => {
-                    for frame in parser.finish()? {
-                        acc.handle_frame(
-                            frame.event.as_deref(),
-                            &frame.data,
-                            &self.api_key,
-                            events,
-                        )
-                        .await?;
-                    }
-                    break;
-                }
-            }
-        }
-
-        acc.finalize(events).await
     }
 }
 
@@ -143,15 +42,28 @@ impl LlmProvider for OpenAiChatClient {
     ) -> BoxFuture<'a, Result<CompletionResponse, OopsError>> {
         Box::pin(async move {
             let body = build_wire_request(&self.model, request)?;
-            run_with_retries(
-                self.max_retries,
-                self.retry_base_ms,
-                events,
-                &cancel,
-                || self.stream_once(&body, events, &cancel),
-            )
-            .await
+            self.transport
+                .stream_sse(&body, events, &cancel, ChatAccumulator::default)
+                .await
         })
+    }
+}
+
+impl SseFrameHandler for ChatAccumulator {
+    type Output = CompletionResponse;
+
+    async fn handle_frame(
+        &mut self,
+        frame: SseFrame,
+        api_key: &SecretString,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<(), OopsError> {
+        ChatAccumulator::handle_frame(self, frame.event.as_deref(), &frame.data, api_key, events)
+            .await
+    }
+
+    async fn finalize(self, events: &mpsc::Sender<Event>) -> Result<Self::Output, OopsError> {
+        ChatAccumulator::finalize(self, events).await
     }
 }
 
@@ -703,8 +615,8 @@ fn classify_wire_chat_error(
 #[cfg(test)]
 mod tests {
     use oops_proto::ProviderKind;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+
+    use crate::llm::http::test_support::{serve_single_http, sse_response};
 
     use super::*;
 
@@ -719,46 +631,10 @@ mod tests {
             "data: [DONE]\n\n",
         );
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = stream.read(&mut buf).await;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                sse.len(),
-                sse
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-        });
-
-        let cfg = ResolvedProviderConfig {
-            profile_name: None,
-            provider: ProviderKind::OpenAiChat,
-            base_url: format!("http://{addr}"),
-            model: "gpt-test".into(),
-            max_tokens: 1024,
-            context_window: 200_000,
-            thinking: None,
-            api_key: SecretString::new("sk-test"),
-            max_turns: 50,
-            max_retries: 0,
-        };
-        let client = OpenAiChatClient::from_config(&cfg).unwrap();
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(32);
         let resp = client
-            .stream_completion(
-                &CompletionRequest {
-                    system_prompt: "sys".into(),
-                    messages: vec![Message::user_text("hi")],
-                    tools: Vec::new(),
-                    max_tokens: 128,
-                    thinking: None,
-                },
-                &tx,
-                CancellationToken::new(),
-            )
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
             .await
             .unwrap();
 
@@ -766,19 +642,6 @@ mod tests {
         assert_eq!(resp.usage.input_tokens, 20);
         assert_eq!(resp.usage.cache_read_input_tokens, 10);
         assert_eq!(resp.message.content.len(), 3);
-    }
-
-    async fn serve_single_http(raw_response: String) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = stream.read(&mut buf).await;
-            let _ = stream.write_all(raw_response.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        });
-        format!("http://{addr}")
     }
 
     fn test_client(base_url: String) -> OpenAiChatClient {
@@ -808,32 +671,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_non_sse_html_response() {
-        let html = "<html>bad gateway</html>";
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            html.len(),
-            html
-        );
-        let client = test_client(serve_single_http(resp).await);
-        let (tx, _rx) = mpsc::channel(8);
-        let err = client
-            .stream_completion(&simple_req(), &tx, CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, OopsError::Protocol(_)));
-        assert!(err.to_string().contains("text/html"));
-    }
-
-    #[tokio::test]
     async fn rejects_incomplete_stream_without_finish_or_done() {
         let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n";
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(8);
         let err = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -848,12 +688,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n",
         );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(16);
         let err = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -868,12 +703,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
             "data: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"quota exceeded sk-test\"}}\n\n",
         );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(16);
         let err = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -884,12 +714,7 @@ mod tests {
         assert!(err.to_string().contains("[REDACTED]"));
 
         let sse_event = "event: error\ndata: {\"error\":{\"code\":\"server_error\",\"message\":\"upstream fail\"}}\n\n";
-        let resp_event = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse_event.len(),
-            sse_event
-        );
-        let client2 = test_client(serve_single_http(resp_event).await);
+        let client2 = test_client(serve_single_http(sse_response(sse_event)).await);
         let err2 = client2
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
             .await
@@ -906,12 +731,7 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":null,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":null}}}\n\n",
             "data: [DONE]\n\n",
         );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, _rx) = mpsc::channel(16);
         let out = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
@@ -997,12 +817,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n",
         );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        );
-        let client = test_client(serve_single_http(resp).await);
+        let client = test_client(serve_single_http(sse_response(sse)).await);
         let (tx, mut rx) = mpsc::channel(32);
         let out = client
             .stream_completion(&simple_req(), &tx, CancellationToken::new())
