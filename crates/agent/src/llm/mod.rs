@@ -1,3 +1,4 @@
+mod anthropic;
 mod http_support;
 mod openai_chat;
 mod openai_responses;
@@ -13,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::AgentError;
 use crate::tools::ToolDefinition;
 
+pub use anthropic::AnthropicProvider;
 pub use openai_chat::OpenAiChatProvider;
 pub use openai_responses::OpenAiResponsesProvider;
 
@@ -92,6 +94,6 @@ pub fn build_provider(config: &Config) -> Result<Arc<dyn Provider>, AgentError> 
     match config.provider {
         ProviderKind::OpenaiChat => Ok(Arc::new(OpenAiChatProvider::new(config)?)),
         ProviderKind::OpenaiResponses => Ok(Arc::new(OpenAiResponsesProvider::new(config)?)),
-        other => Err(AgentError::UnsupportedProvider { provider: other }),
+        ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::new(config)?)),
     }
 }
