@@ -7,6 +7,7 @@ use oops_proto::{
     TokenUsage, ToolCallId, ToolKind, TurnId,
 };
 
+use crate::tui::composer::{Composer, MentionPopup, fuzzy_match_paths};
 use crate::tui::slash::{SlashAction, help_text, parse_slash_command};
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -77,106 +78,6 @@ pub struct ApprovalModal {
     pub feedback_input: String,
 }
 
-/// Multi-line UTF-8-safe prompt composer.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Composer {
-    text: String,
-    /// Byte offset into `text` (always on a valid UTF-8 char boundary).
-    cursor: usize,
-}
-
-impl Composer {
-    #[must_use]
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    #[must_use]
-    pub fn cursor_byte(&self) -> usize {
-        self.cursor
-    }
-
-    pub fn insert_char(&mut self, ch: char) {
-        self.text.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
-    }
-
-    pub fn insert_str(&mut self, raw: &str) {
-        let mut normalized = String::with_capacity(raw.len());
-        let mut chars = raw.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    normalized.push('\n');
-                }
-                '\n' => normalized.push('\n'),
-                '\t' => normalized.push_str("    "),
-                c if c.is_control() => {}
-                c => normalized.push(c),
-            }
-        }
-        if normalized.is_empty() {
-            return;
-        }
-        self.text.insert_str(self.cursor, &normalized);
-        self.cursor += normalized.len();
-    }
-
-    pub fn insert_newline(&mut self) {
-        self.insert_char('\n');
-    }
-
-    pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.text.drain(prev_idx..self.cursor);
-            self.cursor = prev_idx;
-        }
-    }
-
-    pub fn delete(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
-            self.text.drain(self.cursor..self.cursor + ch.len_utf8());
-        }
-    }
-
-    pub fn move_left(&mut self) {
-        if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.cursor = prev_idx;
-        }
-    }
-
-    pub fn move_right(&mut self) {
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
-            self.cursor += ch.len_utf8();
-        }
-    }
-
-    pub fn move_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_end(&mut self) {
-        self.cursor = self.text.len();
-    }
-
-    pub fn take_prompt(&mut self) -> Option<String> {
-        if self.text.trim().is_empty() {
-            return None;
-        }
-        self.cursor = 0;
-        Some(std::mem::take(&mut self.text))
-    }
-}
-
 /// Pure, event-driven state machine for the Oops single-column TUI.
 #[derive(Debug)]
 pub struct AppState {
@@ -194,9 +95,12 @@ pub struct AppState {
     pub composer: Composer,
     pub approval_modal: Option<ApprovalModal>,
     pub sessions_modal: Option<SessionsModal>,
+    pub mention_popup: Option<MentionPopup>,
     pub scroll_offset: usize,
     pub max_scroll: usize,
     pub follow_tail: bool,
+    workspace_files: Vec<String>,
+    dismissed_mention_at: Option<usize>,
     pending_approvals: Vec<(ToolCallId, String, Option<String>)>,
 }
 
@@ -226,11 +130,20 @@ impl AppState {
             composer: Composer::default(),
             approval_modal: None,
             sessions_modal: None,
+            mention_popup: None,
             scroll_offset: 0,
             max_scroll: 0,
             follow_tail: true,
+            workspace_files: Vec::new(),
+            dismissed_mention_at: None,
             pending_approvals: Vec::new(),
         }
+    }
+
+    /// Updates the cached `.gitignore`-aware workspace file list used for `@path` completion.
+    pub fn set_workspace_files(&mut self, files: Vec<String>) {
+        self.workspace_files = files;
+        self.sync_mention_popup();
     }
 
     /// Resets conversation state when starting a fresh session or switching sessions.
@@ -244,6 +157,8 @@ impl AppState {
         self.transcript.clear();
         self.approval_modal = None;
         self.sessions_modal = None;
+        self.mention_popup = None;
+        self.dismissed_mention_at = None;
         self.pending_approvals.clear();
         self.scroll_offset = 0;
         self.max_scroll = 0;
@@ -287,6 +202,7 @@ impl AppState {
                 for item in items {
                     match item {
                         HistoryItem::User { content } => {
+                            self.composer.seed_history(&content);
                             self.transcript.push(TranscriptItem::User(content));
                         }
                         HistoryItem::Thinking { content } => {
@@ -658,7 +574,48 @@ impl AppState {
             && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J'))
         {
             self.composer.insert_newline();
+            self.sync_mention_popup();
             return Vec::new();
+        }
+
+        // Route completion navigation keys to the `@path` popup when active.
+        if let Some(popup) = &mut self.mention_popup {
+            match key.code {
+                KeyCode::Esc => {
+                    self.dismissed_mention_at = Some(popup.at_byte);
+                    self.mention_popup = None;
+                    return Vec::new();
+                }
+                KeyCode::Up if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    popup.select_prev();
+                    return Vec::new();
+                }
+                KeyCode::Down if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    popup.select_next();
+                    return Vec::new();
+                }
+                KeyCode::Tab | KeyCode::Enter
+                    if !key.modifiers.contains(KeyModifiers::SHIFT)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    if let Some(selected) = popup.selected_path().map(ToOwned::to_owned) {
+                        let start = popup.at_byte;
+                        let end = self.composer.cursor_byte();
+                        self.composer
+                            .replace_range(start, end, &format!("@{selected} "));
+                        self.mention_popup = None;
+                        self.dismissed_mention_at = None;
+                        return Vec::new();
+                    }
+                    // No matching candidate: dismiss popup and let Enter submit normally.
+                    if matches!(key.code, KeyCode::Tab) {
+                        self.mention_popup = None;
+                        return Vec::new();
+                    }
+                    self.mention_popup = None;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
@@ -667,12 +624,15 @@ impl AppState {
                     || key.modifiers.contains(KeyModifiers::ALT)
                 {
                     self.composer.insert_newline();
+                    self.sync_mention_popup();
                     return Vec::new();
                 }
                 if self.busy {
                     return Vec::new();
                 }
                 if let Some(prompt) = self.composer.take_prompt() {
+                    self.mention_popup = None;
+                    self.dismissed_mention_at = None;
                     if let Some(action) = parse_slash_command(&prompt) {
                         return self.handle_slash_action(action);
                     }
@@ -682,18 +642,45 @@ impl AppState {
                     return vec![AppEffect::SendCommand(Command::SubmitPrompt { prompt })];
                 }
             }
-            KeyCode::Backspace => self.composer.backspace(),
-            KeyCode::Delete => self.composer.delete(),
-            KeyCode::Left => self.composer.move_left(),
-            KeyCode::Right => self.composer.move_right(),
-            KeyCode::Home => self.composer.move_home(),
-            KeyCode::End => self.composer.move_end(),
+            KeyCode::Backspace => {
+                self.composer.backspace();
+                self.sync_mention_popup();
+            }
+            KeyCode::Delete => {
+                self.composer.delete();
+                self.sync_mention_popup();
+            }
+            KeyCode::Left => {
+                self.composer.move_left();
+                self.sync_mention_popup();
+            }
+            KeyCode::Right => {
+                self.composer.move_right();
+                self.sync_mention_popup();
+            }
+            KeyCode::Home => {
+                self.composer.move_home();
+                self.sync_mention_popup();
+            }
+            KeyCode::End => {
+                self.composer.move_end();
+                self.sync_mention_popup();
+            }
             KeyCode::PageUp => self.scroll_up(10),
             KeyCode::PageDown => self.scroll_down(10),
-            KeyCode::Up => self.scroll_up(1),
-            KeyCode::Down => self.scroll_down(1),
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_up(1),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_down(1),
+            KeyCode::Up => {
+                self.composer.move_up_or_history();
+                self.sync_mention_popup();
+            }
+            KeyCode::Down => {
+                self.composer.move_down_or_history();
+                self.sync_mention_popup();
+            }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.composer.insert_char(ch);
+                self.sync_mention_popup();
             }
             _ => {}
         }
@@ -720,6 +707,39 @@ impl AppState {
             return;
         }
         self.composer.insert_str(text);
+        self.sync_mention_popup();
+    }
+
+    fn sync_mention_popup(&mut self) {
+        let Some((at_byte, query_slice)) = self.composer.active_mention_query() else {
+            self.mention_popup = None;
+            self.dismissed_mention_at = None;
+            return;
+        };
+        if self.dismissed_mention_at == Some(at_byte) {
+            self.mention_popup = None;
+            return;
+        }
+        self.dismissed_mention_at = None;
+        let query = query_slice.to_string();
+        let matches = fuzzy_match_paths(&self.workspace_files, &query);
+        let prev_selected = self
+            .mention_popup
+            .as_ref()
+            .filter(|p| p.at_byte == at_byte)
+            .map(|p| p.selected)
+            .unwrap_or(0);
+        let selected = if matches.is_empty() {
+            0
+        } else {
+            prev_selected.min(matches.len() - 1)
+        };
+        self.mention_popup = Some(MentionPopup {
+            at_byte,
+            query,
+            matches,
+            selected,
+        });
     }
 
     /// Toggles collapsed/expanded visibility across all tool and thinking blocks.

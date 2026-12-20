@@ -609,7 +609,11 @@ impl SessionActor {
                     return TurnStepOutcome::StopActor;
                 }
 
-                let turn_messages = vec![Message::User { content: prompt }];
+                let outbound_prompt =
+                    crate::mentions::expand_prompt_mentions(&self.workspace, &prompt).await;
+                let turn_messages = vec![Message::User {
+                    content: outbound_prompt,
+                }];
                 let step = self.spawn_model_step(&turn_messages);
                 TurnStepOutcome::Continue(Box::new(ActiveTurn {
                     turn_id,

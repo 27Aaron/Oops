@@ -4,10 +4,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::app::{AppState, ApprovalModal, SessionsModal, ToolStatus, TranscriptItem};
+use crate::tui::app::{AppState, ToolStatus, TranscriptItem};
+use crate::tui::modals;
 
 const MAX_EXPANDED_TOOL_OUTPUT_LINES: usize = 40;
 const MAX_RUNNING_TOOL_TAIL_LINES: usize = 8;
@@ -50,9 +51,11 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
     render_transcript(frame, chunks[1], app);
 
     if let Some(modal) = app.approval_modal.as_mut() {
-        render_approval_modal(frame, area, modal);
+        modals::render_approval_modal(frame, area, modal);
     } else if let Some(modal) = app.sessions_modal.as_ref() {
-        render_sessions_modal(frame, area, modal, app.session_id.as_ref());
+        modals::render_sessions_modal(frame, area, modal, app.session_id.as_ref());
+    } else if let Some(popup) = app.mention_popup.as_ref() {
+        modals::render_mention_popup(frame, chunks[2], popup);
     }
 }
 
@@ -417,7 +420,7 @@ fn build_transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'_>> {
     lines
 }
 
-fn style_diff_line(line: &str) -> Line<'_> {
+pub(super) fn style_diff_line(line: &str) -> Line<'_> {
     let clean = strip_ansi_escapes(line);
     let style = if clean.starts_with('+') && !clean.starts_with("+++") {
         Style::default().fg(Color::Green)
@@ -532,7 +535,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         frame.render_widget(Paragraph::new(visible_lines), inner);
     }
 
-    if app.approval_modal.is_none() {
+    if app.approval_modal.is_none() && app.sessions_modal.is_none() {
         let vis_row = layout.cursor_row.saturating_sub(scroll_y);
         let cx = inner.x + (layout.cursor_col as u16).min(inner.width.saturating_sub(1));
         let cy = inner.y + (vis_row as u16).min(inner.height.saturating_sub(1));
@@ -542,196 +545,14 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
     let hint = if app.approval_modal.is_some() {
-        " [a] Allow once · [s] Allow session · [d/Esc] Deny · [↑/↓] Scroll · [Ctrl+C] Cancel "
+        " [a] Allow once · [s] Allow session · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll · [Ctrl+C] Cancel "
+    } else if app.mention_popup.is_some() {
+        " [↑/↓] Select file · [Tab/Enter] Insert @path · [Esc] Dismiss "
     } else {
-        " Enter send · Ctrl+J newline · Ctrl+T toggle tools · PgUp/PgDn scroll · Ctrl+C cancel/quit "
+        " Enter send · ↑/↓ lines/history · @path · Alt+↑/↓ & PgUp/PgDn scroll · Ctrl+T toggle · Ctrl+C cancel/quit "
     };
     let footer = Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     frame.render_widget(footer, area);
-}
-
-fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut ApprovalModal) {
-    let popup_w = (area.width.saturating_mul(85) / 100)
-        .max(24)
-        .min(area.width.saturating_sub(2).max(1));
-    let popup_h = (area.height.saturating_mul(75) / 100)
-        .max(7)
-        .min(area.height.saturating_sub(2).max(1));
-    let x = area.x + area.width.saturating_sub(popup_w) / 2;
-    let y = area.y + area.height.saturating_sub(popup_h) / 2;
-    let popup_area = Rect::new(x, y, popup_w, popup_h);
-
-    frame.render_widget(Clear, popup_area);
-
-    let block = Block::default()
-        .title(" Approval Required ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(popup_area);
-    frame.render_widget(block, popup_area);
-
-    if inner.width == 0 || inner.height < 2 {
-        return;
-    }
-
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            format!("[{:?}] ", modal.request.tool).to_ascii_lowercase(),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            strip_ansi_escapes(&modal.request.summary),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    frame.render_widget(header, sections[0]);
-
-    let body_lines: Vec<Line<'_>> = match &modal.request.diff_preview {
-        Some(diff) => diff.lines().map(style_diff_line).collect(),
-        None => vec![Line::from(Span::styled(
-            "Approve execution of this action in the current workspace?",
-            Style::default().fg(Color::DarkGray),
-        ))],
-    };
-    let wrapped_body = wrap_styled_lines(body_lines, sections[1].width as usize);
-    let max_scroll = wrapped_body
-        .len()
-        .saturating_sub(sections[1].height as usize);
-    modal.max_scroll = u16::try_from(max_scroll).unwrap_or(u16::MAX);
-    if modal.scroll > modal.max_scroll {
-        modal.scroll = modal.max_scroll;
-    }
-
-    let visible_body: Vec<Line<'_>> = wrapped_body
-        .into_iter()
-        .skip(modal.scroll as usize)
-        .take(sections[1].height as usize)
-        .collect();
-    frame.render_widget(Paragraph::new(visible_body), sections[1]);
-
-    let actions = if modal.feedback_mode {
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "Deny reason: ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                strip_ansi_escapes(&modal.feedback_input),
-                Style::default().fg(Color::White),
-            ),
-            Span::styled("_ ", Style::default().fg(Color::Cyan)),
-            Span::styled(
-                "(Enter send / Esc back)",
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]))
-    } else {
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "[a]",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" Allow once  "),
-            Span::styled(
-                "[s]",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" Session  "),
-            Span::styled(
-                "[d]",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" Deny  "),
-            Span::styled(
-                "[r]",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" Deny+reason"),
-        ]))
-    };
-    frame.render_widget(actions, sections[2]);
-}
-
-fn render_sessions_modal(
-    frame: &mut Frame,
-    area: Rect,
-    modal: &SessionsModal,
-    active_session_id: Option<&oops_proto::SessionId>,
-) {
-    let popup_w = area.width.saturating_sub(6).clamp(24, 92).min(area.width);
-    let popup_h = area.height.saturating_sub(4).clamp(6, 18).min(area.height);
-    let popup_x = area.x + (area.width.saturating_sub(popup_w)) / 2;
-    let popup_y = area.y + (area.height.saturating_sub(popup_h)) / 2;
-    let popup_area = Rect::new(popup_x, popup_y, popup_w, popup_h);
-
-    frame.render_widget(Clear, popup_area);
-    let block = Block::default()
-        .title(" Workspace Sessions (Enter: switch, Esc: close) ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(popup_area);
-    frame.render_widget(block, popup_area);
-
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
-    let visible_rows = inner.height as usize;
-    let start = modal
-        .selected
-        .saturating_sub(visible_rows.saturating_sub(1));
-    let mut lines = Vec::new();
-    for (idx, item) in modal
-        .sessions
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(visible_rows)
-    {
-        let is_selected = idx == modal.selected;
-        let is_active = active_session_id == Some(&item.session_id);
-        let short_id: String = item.session_id.as_str().chars().take(8).collect();
-        let active_tag = if is_active { "*" } else { " " };
-        let prompt = item.first_prompt.as_deref().unwrap_or("(empty)");
-        let label = format!(
-            "{active_tag} {short_id} ({}t, {}) {prompt}",
-            item.completed_turns, item.model
-        );
-        let style = if is_selected {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-        lines.push(Line::from(Span::styled(
-            strip_ansi_escapes(&label).into_owned(),
-            style,
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Strips ANSI CSI, OSC, and 2-byte ESC sequences so subprocess colors never
@@ -797,7 +618,7 @@ pub(crate) fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn wrap_styled_lines<'a>(lines: Vec<Line<'a>>, max_width: usize) -> Vec<Line<'a>> {
+pub(super) fn wrap_styled_lines<'a>(lines: Vec<Line<'a>>, max_width: usize) -> Vec<Line<'a>> {
     let max_w = max_width.max(1);
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
