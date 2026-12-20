@@ -554,6 +554,8 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
 fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
     let hint = if app.approval_modal.is_some() {
         " [a] Allow once · [s] Allow session · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll · [Ctrl+C] Cancel "
+    } else if app.sessions_modal.is_some() {
+        " [↑/↓/j/k] Select session · [Enter] Switch · [Esc/q/Ctrl+C] Close "
     } else if app.mention_popup.is_some() {
         " [↑/↓] Select file · [Tab/Enter] Insert @path · [Esc] Dismiss "
     } else {

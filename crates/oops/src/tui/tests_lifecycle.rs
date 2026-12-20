@@ -643,3 +643,36 @@ fn approval_feedback_mode_horizontally_scrolls_long_ascii_and_cjk_input() {
         "CJK tail must remain visible on narrow terminal:\n{narrow}"
     );
 }
+
+#[test]
+fn footer_shows_sessions_modal_hints_when_sessions_modal_is_open() {
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-footer"),
+        false,
+    );
+    app.set_workspace_files(vec!["Cargo.toml".to_string()]);
+    app.handle_paste("@Cargo");
+    assert!(app.mention_popup.is_some());
+
+    app.open_sessions_modal(vec![oops_agent::SessionSummary {
+        session_id: SessionId::parse("sess-footer").expect("id"),
+        provider: Some(ProviderKind::OpenaiChat),
+        model: "test-model".to_string(),
+        workspace_root: None,
+        created_at_epoch_secs: None,
+        updated_at_epoch_secs: 100,
+        completed_turns: 1,
+        first_prompt: Some("task".to_string()),
+    }]);
+
+    let rendered = render_to_string(&mut app, 90, 16);
+    let footer_line = rendered.lines().last().expect("footer row");
+    assert!(
+        footer_line.contains("Select session") && footer_line.contains("Switch"),
+        "expected sessions modal footer hint, got: {footer_line:?}"
+    );
+    assert!(!footer_line.contains("Insert @path"));
+    assert!(!footer_line.contains("Enter send"));
+}
