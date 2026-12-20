@@ -411,3 +411,146 @@ async fn anthropic_empty_signed_thinking_replays_across_tool_step_and_resume() {
         assert_eq!(blocks[1]["type"], "tool_use");
     }
 }
+
+#[tokio::test]
+async fn cross_provider_resume_without_config_changed_strips_thinking_signatures() {
+    let ws = TempDir::new().expect("ws");
+    let sessions = TempDir::new().expect("sessions");
+
+    let anthropic_cfg = Config::resolve([ConfigLayer {
+        provider: Some(ProviderKind::Anthropic),
+        model: Some("claude-sonnet-4".to_string()),
+        ..ConfigLayer::default()
+    }])
+    .expect("anthropic cfg");
+    let openai_cfg = Config::resolve([ConfigLayer {
+        provider: Some(ProviderKind::OpenaiResponses),
+        model: Some("gpt-5".to_string()),
+        ..ConfigLayer::default()
+    }])
+    .expect("openai cfg");
+
+    let p1 = CaptureProvider::new(true);
+    let mut handle = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: false,
+            config: anthropic_cfg.clone(),
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: None,
+            global_instructions_path: None,
+        },
+        Arc::clone(&p1) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("start");
+    let session_id = handle.session_id().clone();
+    let _ = handle.next_event().await;
+
+    handle
+        .send(Command::SubmitPrompt {
+            prompt: "turn 1 on anthropic".to_string(),
+        })
+        .await
+        .expect("turn 1");
+    while let Some(ev) = handle.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    let raw = std::fs::read_to_string(journal_path(sessions.path(), &session_id)).expect("journal");
+    assert!(!raw.contains("\"type\":\"config_changed\""));
+
+    // Resuming on the same provider preserves signatures and redacted blocks.
+    let p_same = CaptureProvider::new(false);
+    let mut same = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: false,
+            config: anthropic_cfg,
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: Some(session_id.clone()),
+            global_instructions_path: None,
+        },
+        Arc::clone(&p_same) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("resume same provider");
+    let _ = same.next_event().await;
+    let _ = same.next_event().await;
+    same.send(Command::SubmitPrompt {
+        prompt: "turn 2 same provider".to_string(),
+    })
+    .await
+    .expect("turn 2");
+    while let Some(ev) = same.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    same.shutdown().await.expect("shutdown same");
+    {
+        let seen = p_same.seen.lock().expect("lock");
+        assert_eq!(
+            seen[0].messages[1],
+            Message::Assistant {
+                content: "ok".to_string(),
+                thinking_blocks: vec![
+                    ThinkingBlock::Thinking {
+                        text: "plan".to_string(),
+                        signature: Some("sig-ant-1".to_string()),
+                    },
+                    ThinkingBlock::Redacted {
+                        data: "blob-1".to_string(),
+                    },
+                ],
+                tool_calls: Vec::new(),
+            }
+        );
+    }
+
+    // Resuming on a different provider without a ConfigChanged entry strips provider signatures.
+    let p_other = CaptureProvider::new(false);
+    let mut other = AgentRuntime::start_session_with_provider(
+        SessionConfig {
+            workspace_root: ws.path().to_path_buf(),
+            yolo: false,
+            config: openai_cfg,
+            sessions_dir: Some(sessions.path().to_path_buf()),
+            resume_session: Some(session_id),
+            global_instructions_path: None,
+        },
+        Arc::clone(&p_other) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("resume other provider");
+    let _ = other.next_event().await;
+    let _ = other.next_event().await;
+    other
+        .send(Command::SubmitPrompt {
+            prompt: "turn 3 different provider".to_string(),
+        })
+        .await
+        .expect("turn 3");
+    while let Some(ev) = other.next_event().await {
+        if matches!(ev, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    other.shutdown().await.expect("shutdown other");
+
+    let seen_other = p_other.seen.lock().expect("lock");
+    assert_eq!(
+        seen_other[0].messages[1],
+        Message::Assistant {
+            content: "ok".to_string(),
+            thinking_blocks: vec![ThinkingBlock::Thinking {
+                text: "plan".to_string(),
+                signature: None,
+            }],
+            tool_calls: Vec::new(),
+        }
+    );
+}
