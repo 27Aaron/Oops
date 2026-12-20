@@ -15,17 +15,14 @@ struct DoneOnDataDecoder {
 }
 
 impl SseDecoder for DoneOnDataDecoder {
-    async fn on_line(&mut self, raw_line: &[u8]) -> Result<SseLineOutcome, AgentError> {
-        let line = std::str::from_utf8(raw_line).unwrap_or("");
-        if let Some(rest) = line.strip_prefix("data: ") {
-            if rest == "[DONE]" {
-                return Ok(SseLineOutcome::Done);
-            }
-            let _ = self
-                .tx
-                .send(ProviderEvent::TextDelta(rest.to_string()))
-                .await;
+    async fn on_event(&mut self, event: SseEvent<'_>) -> Result<SseLineOutcome, AgentError> {
+        if event.data == "[DONE]" {
+            return Ok(SseLineOutcome::Done);
         }
+        let _ = self
+            .tx
+            .send(ProviderEvent::TextDelta(event.data.to_string()))
+            .await;
         Ok(SseLineOutcome::Continue)
     }
 
@@ -36,7 +33,7 @@ impl SseDecoder for DoneOnDataDecoder {
 
 struct NoopDecoder;
 impl SseDecoder for NoopDecoder {
-    async fn on_line(&mut self, _raw_line: &[u8]) -> Result<SseLineOutcome, AgentError> {
+    async fn on_event(&mut self, _event: SseEvent<'_>) -> Result<SseLineOutcome, AgentError> {
         Ok(SseLineOutcome::Continue)
     }
 
@@ -447,4 +444,52 @@ async fn extreme_timeout_does_not_panic_on_error_body_or_stream_deadlines() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     srv.await.expect("join");
+}
+
+#[tokio::test]
+async fn sse_parser_handles_bom_multiline_data_empty_keepalives_and_cr_endings() {
+    let header =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_vec();
+    let c1 = vec![0xEF, 0xBB];
+    let c2 = b"\xBFdata: line1\ndata: line2\n\n".to_vec();
+    let c3 = b"event: ping\ndata:\n\ndata:   \r\r".to_vec();
+    let c4 = b"data: cr-only\r\rdata: split-crlf\r".to_vec();
+    let c5 = b"\n\r\ndata: [DONE]\r".to_vec();
+
+    let (url, _, srv) = test_server::spawn_single_response_server(
+        "/v1/test",
+        vec![header, c1, c2, c3, c4, c5],
+        false,
+        None,
+    )
+    .await;
+
+    let client = build_http_client(Duration::from_secs(5)).expect("client");
+    let (tx, mut rx) = mpsc::channel(8);
+
+    send_and_stream_sse(
+        || client.post(&url),
+        SseRequestOptions {
+            timeout: Duration::from_secs(5),
+            max_retries: 0,
+            max_response_bytes: 64 * 1024,
+            api_key: None,
+            eof_message: "eof",
+        },
+        &tx,
+        &CancellationToken::new(),
+        DoneOnDataDecoder { tx: tx.clone() },
+    )
+    .await
+    .expect("spec-compliant SSE stream should succeed");
+    drop(tx);
+    srv.await.expect("join");
+
+    let mut deltas = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        if let ProviderEvent::TextDelta(text) = ev {
+            deltas.push(text);
+        }
+    }
+    assert_eq!(deltas, vec!["line1\nline2", "cr-only", "split-crlf"]);
 }

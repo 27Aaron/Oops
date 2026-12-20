@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
 use crate::llm::http_support::{
-    SseDecoder, SseLineOutcome, SseRequestOptions, build_http_client, cached_tool_schemas,
-    send_and_stream_sse, send_event,
+    SseDecoder, SseEvent, SseLineOutcome, SseRequestOptions, build_http_client,
+    cached_tool_schemas, send_and_stream_sse, send_event,
 };
 use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
@@ -82,7 +82,6 @@ impl AnthropicProvider {
         let decoder = AnthropicSseDecoder {
             tx: tx.clone(),
             cancel: cancel.clone(),
-            current_event: None,
             stop_reason: None,
             partial_calls: BTreeMap::new(),
             uncached_input_tokens: 0,
@@ -142,7 +141,6 @@ struct PartialToolUse {
 struct AnthropicSseDecoder {
     tx: mpsc::Sender<ProviderEvent>,
     cancel: CancellationToken,
-    current_event: Option<String>,
     stop_reason: Option<String>,
     partial_calls: BTreeMap<usize, PartialToolUse>,
     uncached_input_tokens: u64,
@@ -174,42 +172,17 @@ impl AnthropicSseDecoder {
 }
 
 impl SseDecoder for AnthropicSseDecoder {
-    async fn on_line(&mut self, raw_line: &[u8]) -> Result<SseLineOutcome, AgentError> {
-        if raw_line.is_empty() {
-            self.current_event = None;
-            return Ok(SseLineOutcome::Continue);
-        }
-        if raw_line[0] == b':' {
-            return Ok(SseLineOutcome::Continue);
-        }
-
-        let line = std::str::from_utf8(raw_line).map_err(|_| AgentError::Provider {
-            message: "received invalid UTF-8 in SSE stream".to_string(),
-        })?;
-
-        if let Some(ev_name) = line.strip_prefix("event:") {
-            self.current_event = Some(ev_name.trim().to_string());
-            return Ok(SseLineOutcome::Continue);
-        }
-
-        let Some(rest) = line.strip_prefix("data:") else {
-            return Ok(SseLineOutcome::Continue);
-        };
-        let data = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
-        if data == "[DONE]" {
+    async fn on_event(&mut self, sse: SseEvent<'_>) -> Result<SseLineOutcome, AgentError> {
+        if sse.data == "[DONE]" {
             return Ok(SseLineOutcome::Done);
         }
 
         let event: WireStreamEvent =
-            serde_json::from_str(data).map_err(|err| AgentError::Provider {
+            serde_json::from_str(sse.data).map_err(|err| AgentError::Provider {
                 message: format!("malformed SSE JSON payload: {err}"),
             })?;
 
-        let kind = event
-            .kind
-            .as_deref()
-            .or(self.current_event.as_deref())
-            .unwrap_or("");
+        let kind = event.kind.as_deref().or(sse.event).unwrap_or("");
 
         match kind {
             "message_start" => {

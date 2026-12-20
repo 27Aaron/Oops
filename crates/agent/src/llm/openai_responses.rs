@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AgentError;
 use crate::llm::http_support::{
-    SseDecoder, SseLineOutcome, SseRequestOptions, build_http_client, cached_tool_schemas,
-    send_and_stream_sse, send_event,
+    SseDecoder, SseEvent, SseLineOutcome, SseRequestOptions, build_http_client,
+    cached_tool_schemas, send_and_stream_sse, send_event,
 };
 use crate::llm::{
     CompletionRequest, Message, Provider, ProviderEvent, ProviderFuture, ToolCallRequest,
@@ -138,26 +138,13 @@ struct ResponsesSseDecoder {
 }
 
 impl SseDecoder for ResponsesSseDecoder {
-    async fn on_line(&mut self, raw_line: &[u8]) -> Result<SseLineOutcome, AgentError> {
-        if raw_line.is_empty() || raw_line[0] == b':' {
-            return Ok(SseLineOutcome::Continue);
-        }
-
-        let line = std::str::from_utf8(raw_line).map_err(|_| AgentError::Provider {
-            message: "received invalid UTF-8 in SSE stream".to_string(),
-        })?;
-
-        let Some(rest) = line.strip_prefix("data:") else {
-            return Ok(SseLineOutcome::Continue);
-        };
-        let data = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
-
-        if data == "[DONE]" {
+    async fn on_event(&mut self, sse: SseEvent<'_>) -> Result<SseLineOutcome, AgentError> {
+        if sse.data == "[DONE]" {
             return Ok(SseLineOutcome::Done);
         }
 
         let event: WireStreamEvent =
-            serde_json::from_str(data).map_err(|err| AgentError::Provider {
+            serde_json::from_str(sse.data).map_err(|err| AgentError::Provider {
                 message: format!("malformed SSE JSON payload: {err}"),
             })?;
 

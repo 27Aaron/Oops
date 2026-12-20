@@ -577,3 +577,36 @@ async fn does_not_follow_http_redirects_or_forward_api_key() {
     target_server.await.expect("join target");
     redirect_server.await.expect("join redirect");
 }
+
+#[tokio::test]
+async fn decodes_multiline_sse_json_with_bom_and_empty_keepalives() {
+    let mut resp =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_vec();
+    resp.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    resp.extend_from_slice(
+        concat!(
+            "event: ping\r",
+            "data:\r\r",
+            "event: content_block_delta\r",
+            "data: {\"index\":0,\r",
+            "data: \"delta\":{\"type\":\"text_delta\",\"text\":\"multi\"}}\r\r",
+            "event: message_stop\r",
+            "data: {\"type\":\"message_stop\"}\r\r"
+        )
+        .as_bytes(),
+    );
+
+    let (ep, _, srv) = spawn_single_response_server("/v1/messages", vec![resp], false, None).await;
+    let provider = AnthropicProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+        .expect("build");
+    let (tx, mut rx) = mpsc::channel(8);
+    provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .expect("multiline SSE should succeed");
+    assert_eq!(
+        rx.recv().await,
+        Some(ProviderEvent::TextDelta("multi".to_string()))
+    );
+    srv.await.expect("join");
+}
