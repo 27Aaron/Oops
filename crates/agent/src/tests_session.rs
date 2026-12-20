@@ -633,6 +633,7 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
         journal,
         history: Vec::new(),
         replayed_items: Vec::new(),
+        session_usage: oops_proto::TokenUsage::default(),
         cmd_rx,
         event_tx,
         cancel: cancel.clone(),
@@ -676,4 +677,93 @@ async fn tool_result_journal_failure_aborts_turn_without_emitting_tool_completed
             .expect("reopen journal");
     assert!(replayed_history.is_empty());
     assert!(replayed_items.is_empty());
+}
+
+#[tokio::test]
+async fn session_tracks_latest_step_and_cumulative_token_usage() {
+    use oops_proto::TokenUsage;
+
+    struct UsageProvider {
+        step: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Provider for UsageProvider {
+        fn stream_completion<'a>(
+            &'a self,
+            _request: CompletionRequest,
+            tx: mpsc::Sender<ProviderEvent>,
+            _cancel: CancellationToken,
+        ) -> ProviderFuture<'a> {
+            let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                let usage = if idx == 0 {
+                    TokenUsage {
+                        input_tokens: 1000,
+                        output_tokens: 100,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 800,
+                    }
+                } else {
+                    TokenUsage {
+                        input_tokens: 1500,
+                        output_tokens: 50,
+                        cache_read_tokens: 1000,
+                        cache_write_tokens: 0,
+                    }
+                };
+                let _ = tx
+                    .send(ProviderEvent::TextDelta(format!("reply-{idx}")))
+                    .await;
+                let _ = tx.send(ProviderEvent::Usage(usage)).await;
+                Ok(())
+            })
+        }
+    }
+
+    let sessions = TempDir::new().expect("sessions");
+    let mut handle = AgentRuntime::start_session_with_provider(
+        test_session_config(sessions.path()),
+        Arc::new(UsageProvider {
+            step: std::sync::atomic::AtomicUsize::new(0),
+        }),
+    )
+    .await
+    .expect("start");
+    let _ = handle.next_event().await; // SessionStarted
+
+    let mut usage_events = Vec::new();
+    for prompt in ["turn 1", "turn 2"] {
+        handle
+            .send(Command::SubmitPrompt {
+                prompt: prompt.to_string(),
+            })
+            .await
+            .expect("send");
+        while let Some(ev) = handle.next_event().await {
+            match ev {
+                Event::UsageUpdated {
+                    step_usage,
+                    session_usage,
+                    ..
+                } => usage_events.push((step_usage, session_usage)),
+                Event::TurnCompleted { .. } => break,
+                Event::TurnFailed { reason, .. } => panic!("unexpected failure: {reason}"),
+                _ => {}
+            }
+        }
+    }
+    handle.shutdown().await.expect("shutdown");
+
+    assert_eq!(usage_events.len(), 2);
+    assert_eq!(usage_events[0].0.context_tokens(), 1100);
+    assert_eq!(usage_events[1].0.context_tokens(), 1550);
+    assert_eq!(
+        usage_events[1].1,
+        TokenUsage {
+            input_tokens: 2500,
+            output_tokens: 150,
+            cache_read_tokens: 1000,
+            cache_write_tokens: 800,
+        }
+    );
 }

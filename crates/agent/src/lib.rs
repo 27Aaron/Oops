@@ -27,7 +27,7 @@ mod tests_tools;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use oops_proto::{Command, Config, Event, SessionId};
+use oops_proto::{Command, Config, Event, SessionId, TokenUsage};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -124,6 +124,7 @@ impl AgentRuntime {
             journal,
             history,
             replayed_items,
+            session_usage: TokenUsage::default(),
             cmd_rx,
             event_tx,
             cancel: cancel.clone(),

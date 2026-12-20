@@ -463,6 +463,30 @@ fn running_bash_shows_rolling_eight_line_tail_and_auto_collapses_on_success() {
         .expect("draw expanded fail");
     let fail_screen = buffer_to_string(term.backend().buffer());
     assert!(fail_screen.contains("FAILED_BOOM"));
+
+    // UsageUpdated renders compact context tokens and prompt-cache hit ratio in status bar.
+    app.apply_agent_event(Event::UsageUpdated {
+        turn_id: TurnId::parse("turn-usage").expect("turn"),
+        step_usage: oops_proto::TokenUsage {
+            input_tokens: 12_000,
+            output_tokens: 400,
+            cache_read_tokens: 9_600,
+            cache_write_tokens: 0,
+        },
+        session_usage: oops_proto::TokenUsage {
+            input_tokens: 24_000,
+            output_tokens: 800,
+            cache_read_tokens: 18_000,
+            cache_write_tokens: 0,
+        },
+    });
+    let mut wide_term = Terminal::new(TestBackend::new(100, 20)).expect("wide");
+    wide_term
+        .draw(|frame| ui::render(frame, &mut app))
+        .expect("draw usage bar");
+    let wide_screen = buffer_to_string(wide_term.backend().buffer());
+    assert!(wide_screen.contains("ctx 12.4k"));
+    assert!(wide_screen.contains("(80% hit)"));
 }
 
 fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {

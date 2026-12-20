@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use oops_proto::{Config, SecretString, ToolCallId};
+use oops_proto::{Config, SecretString, TokenUsage, ToolCallId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -81,6 +81,7 @@ impl OpenAiResponsesProvider {
             tx: tx.clone(),
             cancel: cancel.clone(),
             partial_calls: BTreeMap::new(),
+            usage: None,
         };
 
         send_and_stream_sse(
@@ -132,6 +133,7 @@ struct ResponsesSseDecoder {
     tx: mpsc::Sender<ProviderEvent>,
     cancel: CancellationToken,
     partial_calls: BTreeMap<usize, PartialFunctionCall>,
+    usage: Option<TokenUsage>,
 }
 
 impl SseDecoder for ResponsesSseDecoder {
@@ -204,7 +206,23 @@ impl SseDecoder for ResponsesSseDecoder {
                     self.partial_calls.entry(idx).or_default().arguments_json = arguments;
                 }
             }
-            "response.completed" => return Ok(SseLineOutcome::Done),
+            "response.completed" => {
+                if let Some(wire_usage) = event.response.and_then(|r| r.usage) {
+                    let usage = TokenUsage {
+                        input_tokens: wire_usage.input_tokens.unwrap_or(0),
+                        output_tokens: wire_usage.output_tokens.unwrap_or(0),
+                        cache_read_tokens: wire_usage
+                            .input_tokens_details
+                            .and_then(|d| d.cached_tokens)
+                            .unwrap_or(0),
+                        cache_write_tokens: 0,
+                    };
+                    if !usage.is_empty() {
+                        self.usage = Some(usage);
+                    }
+                }
+                return Ok(SseLineOutcome::Done);
+            }
             "response.failed" => {
                 let detail = event
                     .response
@@ -263,6 +281,9 @@ impl SseDecoder for ResponsesSseDecoder {
             if !send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await? {
                 return Ok(());
             }
+        }
+        if let Some(usage) = self.usage {
+            let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
         }
         Ok(())
     }
@@ -402,8 +423,21 @@ struct WireOutputItem {
 
 #[derive(Deserialize)]
 struct WireResponseStatus {
+    usage: Option<WireResponseUsage>,
     error: Option<WireErrorDetail>,
     incomplete_details: Option<WireIncompleteDetails>,
+}
+
+#[derive(Deserialize)]
+struct WireResponseUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    input_tokens_details: Option<WireInputTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct WireInputTokensDetails {
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -458,7 +492,7 @@ mod tests {
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好Responses\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":2400,\"output_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":1800}}}}\n\n"
         );
         let raw = sse.as_bytes();
         let split = sse.find('你').expect("CJK") + 1;
@@ -489,10 +523,24 @@ mod tests {
             .expect("stream responses");
 
         let mut text = String::new();
-        while let Some(ProviderEvent::TextDelta(delta)) = rx.recv().await {
-            text.push_str(&delta);
+        let mut usage = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                ProviderEvent::TextDelta(delta) => text.push_str(&delta),
+                ProviderEvent::Usage(u) => usage = Some(u),
+                _ => {}
+            }
         }
         assert_eq!(text, "你好Responses");
+        assert_eq!(
+            usage,
+            Some(TokenUsage {
+                input_tokens: 2400,
+                output_tokens: 120,
+                cache_read_tokens: 1800,
+                cache_write_tokens: 0,
+            })
+        );
 
         server.await.expect("server join");
         let raw_req = captured.lock().expect("lock").clone();

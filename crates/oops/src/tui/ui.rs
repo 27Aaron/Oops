@@ -91,6 +91,31 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             format!("{}:{}", app.provider_label, app.model),
             Style::default().fg(Color::White),
         ),
+    ];
+
+    if let Some(step) = app.latest_step_usage
+        && !step.is_empty()
+    {
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("ctx {}", format_compact_tokens(step.context_tokens())),
+            Style::default().fg(Color::Yellow),
+        ));
+        if step.cache_read_tokens > 0 && step.input_tokens > 0 {
+            let pct = step
+                .cache_read_tokens
+                .saturating_mul(100)
+                .checked_div(step.input_tokens)
+                .unwrap_or(0)
+                .min(100);
+            spans.push(Span::styled(
+                format!(" ({pct}% hit)"),
+                Style::default().fg(Color::Green),
+            ));
+        }
+    }
+
+    spans.extend([
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             app.workspace_label.as_str(),
@@ -98,7 +123,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
         Span::styled(session_short, Style::default().fg(Color::DarkGray)),
-    ];
+    ]);
 
     if app.yolo {
         spans.push(Span::styled(
@@ -111,6 +136,16 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let bar = Paragraph::new(Line::from(spans));
     frame.render_widget(bar, area);
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
 }
 
 fn render_transcript(frame: &mut Frame, area: Rect, app: &mut AppState) {

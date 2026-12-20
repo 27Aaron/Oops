@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use oops_proto::{Config, SecretString, ToolCallId};
+use oops_proto::{Config, SecretString, TokenUsage, ToolCallId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -82,6 +82,7 @@ impl OpenAiChatProvider {
             tx: tx.clone(),
             cancel: cancel.clone(),
             partial_calls: BTreeMap::new(),
+            usage: None,
         };
 
         send_and_stream_sse(
@@ -133,6 +134,7 @@ struct ChatSseDecoder {
     tx: mpsc::Sender<ProviderEvent>,
     cancel: CancellationToken,
     partial_calls: BTreeMap<usize, PartialToolCall>,
+    usage: Option<TokenUsage>,
 }
 
 impl SseDecoder for ChatSseDecoder {
@@ -162,6 +164,21 @@ impl SseDecoder for ChatSseDecoder {
             return Err(AgentError::Provider {
                 message: err.message,
             });
+        }
+
+        if let Some(wire_usage) = chunk.usage {
+            let usage = TokenUsage {
+                input_tokens: wire_usage.prompt_tokens.unwrap_or(0),
+                output_tokens: wire_usage.completion_tokens.unwrap_or(0),
+                cache_read_tokens: wire_usage
+                    .prompt_tokens_details
+                    .and_then(|d| d.cached_tokens)
+                    .unwrap_or(0),
+                cache_write_tokens: 0,
+            };
+            if !usage.is_empty() {
+                self.usage = Some(usage);
+            }
         }
 
         for choice in chunk.choices {
@@ -221,6 +238,9 @@ impl SseDecoder for ChatSseDecoder {
             if !send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await? {
                 return Ok(());
             }
+        }
+        if let Some(usage) = self.usage {
+            let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
         }
         Ok(())
     }
@@ -299,15 +319,24 @@ fn build_wire_request(request: &CompletionRequest) -> Result<WireChatRequest<'_>
     Ok(WireChatRequest {
         model: &request.model,
         stream: true,
+        stream_options: WireStreamOptions {
+            include_usage: true,
+        },
         messages,
         tools,
     })
 }
 
 #[derive(Serialize)]
+struct WireStreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
 struct WireChatRequest<'a> {
     model: &'a str,
     stream: bool,
+    stream_options: WireStreamOptions,
     messages: Vec<WireMessage<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<WireTool<'a>>,
@@ -364,7 +393,20 @@ where
 struct WireChunk {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     choices: Vec<WireChoice>,
+    usage: Option<WireUsage>,
     error: Option<WireErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct WireUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    prompt_tokens_details: Option<WirePromptTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct WirePromptTokensDetails {
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -436,8 +478,11 @@ mod tests {
 
     #[tokio::test]
     async fn streams_fragmented_multibyte_utf8_sse_and_sends_stable_prefix_and_tools() {
-        let sse_event =
-            "data: {\"choices\":[{\"delta\":{\"content\":\"你好Oops\"}}]}\n\ndata: [DONE]\n\n";
+        let sse_event = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好Oops\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":45,\"prompt_tokens_details\":{\"cached_tokens\":900}}}\n\n",
+            "data: [DONE]\n\n"
+        );
         let raw_bytes = sse_event.as_bytes();
         // Deliberately split mid-UTF-8 character ("你" is 3 bytes) across TCP chunks.
         let split_point = sse_event.find('你').expect("find CJK") + 1;
@@ -465,10 +510,24 @@ mod tests {
             .expect("stream should succeed");
 
         let mut text = String::new();
-        while let Some(ProviderEvent::TextDelta(delta)) = rx.recv().await {
-            text.push_str(&delta);
+        let mut usage = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                ProviderEvent::TextDelta(delta) => text.push_str(&delta),
+                ProviderEvent::Usage(u) => usage = Some(u),
+                _ => {}
+            }
         }
         assert_eq!(text, "你好Oops");
+        assert_eq!(
+            usage,
+            Some(TokenUsage {
+                input_tokens: 1200,
+                output_tokens: 45,
+                cache_read_tokens: 900,
+                cache_write_tokens: 0,
+            })
+        );
 
         server.await.expect("server join");
         let raw_req = captured.lock().expect("lock").clone();
@@ -477,6 +536,7 @@ mod tests {
                 || raw_req.contains("Authorization: Bearer sk-test-token")
         );
         assert!(raw_req.contains("\"stream\":true"));
+        assert!(raw_req.contains("\"include_usage\":true"));
         assert!(raw_req.contains("\"role\":\"system\",\"content\":\"system prefix\""));
 
         // Verify static tool ordering: read -> ls -> glob -> grep -> write -> edit -> bash.
