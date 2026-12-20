@@ -1,0 +1,332 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use oops_proto::{EntryId, JournalEntry, JournalPayload, SessionId, TurnId};
+use tokio::fs::{self, OpenOptions};
+use tokio::io::AsyncWriteExt;
+
+use crate::AgentError;
+use crate::llm::{Message, Role};
+
+/// Resolves the default XDG sessions directory (`$XDG_DATA_HOME/oops/sessions`
+/// or `$HOME/.local/share/oops/sessions`).
+pub fn default_sessions_dir() -> Result<PathBuf, AgentError> {
+    resolve_xdg_sessions_dir(|key| std::env::var(key).ok())
+}
+
+fn resolve_xdg_sessions_dir(
+    env_get: impl Fn(&str) -> Option<String>,
+) -> Result<PathBuf, AgentError> {
+    if let Some(xdg) = env_get("XDG_DATA_HOME").filter(|v| !v.trim().is_empty()) {
+        return Ok(PathBuf::from(xdg).join("oops").join("sessions"));
+    }
+    env_get("HOME")
+        .filter(|v| !v.trim().is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("oops")
+                .join("sessions")
+        })
+        .ok_or(AgentError::SessionsDirUnavailable)
+}
+
+/// Returns the canonical journal file path for `session_id` inside `sessions_dir`.
+///
+/// Safety relies on [`SessionId`] rejecting empty values, `.`, `..`, and path separators.
+#[must_use]
+pub fn journal_path(sessions_dir: &Path, session_id: &SessionId) -> PathBuf {
+    sessions_dir.join(format!("{session_id}.jsonl"))
+}
+
+/// Actor-owned append-only JSONL journal for a single session.
+pub(crate) struct SessionJournal {
+    path: PathBuf,
+    file: fs::File,
+    head_id: Option<EntryId>,
+}
+
+impl SessionJournal {
+    /// Creates a brand-new session journal file and durably writes the root `SessionCreated` entry.
+    pub(crate) async fn create(
+        sessions_dir: &Path,
+        session_id: &SessionId,
+        model: &str,
+    ) -> Result<Self, AgentError> {
+        fs::create_dir_all(sessions_dir)
+            .await
+            .map_err(|source| AgentError::JournalIo {
+                path: sessions_dir.to_path_buf(),
+                source,
+            })?;
+
+        let path = journal_path(sessions_dir, session_id);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)
+            .await
+            .map_err(|source| AgentError::JournalIo {
+                path: path.clone(),
+                source,
+            })?;
+
+        let mut journal = Self {
+            path,
+            file,
+            head_id: None,
+        };
+
+        journal
+            .append(JournalPayload::SessionCreated {
+                session_id: session_id.clone(),
+                model: model.to_string(),
+            })
+            .await?;
+
+        Ok(journal)
+    }
+
+    /// Validates an existing JSONL journal, reconstructs completed conversation turns,
+    /// and opens the file in append-only mode without modifying prior bytes.
+    pub(crate) async fn open_existing(
+        sessions_dir: &Path,
+        session_id: &SessionId,
+    ) -> Result<(Self, Vec<Message>), AgentError> {
+        let path = journal_path(sessions_dir, session_id);
+        let content = match fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AgentError::SessionNotFound {
+                    session_id: session_id.clone(),
+                });
+            }
+            Err(source) => {
+                return Err(AgentError::JournalIo { path, source });
+            }
+        };
+
+        let (head_id, history) = parse_and_replay(session_id, &content)?;
+
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .map_err(|source| AgentError::JournalIo {
+                path: path.clone(),
+                source,
+            })?;
+
+        Ok((
+            Self {
+                path,
+                file,
+                head_id: Some(head_id),
+            },
+            history,
+        ))
+    }
+
+    /// Appends a single JSONL record and flushes + syncs it durably before returning.
+    pub(crate) async fn append(&mut self, payload: JournalPayload) -> Result<EntryId, AgentError> {
+        let id = EntryId::generate();
+        let entry = JournalEntry {
+            id: id.clone(),
+            parent_id: self.head_id.clone(),
+            payload,
+        };
+
+        let mut line = serde_json::to_string(&entry).map_err(|err| AgentError::JournalIo {
+            path: self.path.clone(),
+            source: std::io::Error::other(err),
+        })?;
+        line.push('\n');
+
+        self.file
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|source| AgentError::JournalIo {
+                path: self.path.clone(),
+                source,
+            })?;
+        self.file
+            .flush()
+            .await
+            .map_err(|source| AgentError::JournalIo {
+                path: self.path.clone(),
+                source,
+            })?;
+        self.file
+            .sync_data()
+            .await
+            .map_err(|source| AgentError::JournalIo {
+                path: self.path.clone(),
+                source,
+            })?;
+
+        self.head_id = Some(id.clone());
+        Ok(id)
+    }
+}
+
+struct PendingTurn {
+    user_prompt: Option<String>,
+    assistant_reply: Option<String>,
+}
+
+fn parse_and_replay(
+    expected_session_id: &SessionId,
+    content: &str,
+) -> Result<(EntryId, Vec<Message>), AgentError> {
+    let mut seen_ids: HashSet<EntryId> = HashSet::new();
+    let mut head_id: Option<EntryId> = None;
+    let mut pending: HashMap<TurnId, PendingTurn> = HashMap::new();
+    let mut history: Vec<Message> = Vec::new();
+    let mut parsed_count: usize = 0;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+
+        let entry: JournalEntry =
+            serde_json::from_str(raw_line).map_err(|err| AgentError::CorruptedJournal {
+                session_id: expected_session_id.clone(),
+                line: line_no,
+                message: err.to_string(),
+            })?;
+
+        if !seen_ids.insert(entry.id.clone()) {
+            return Err(AgentError::CorruptedJournal {
+                session_id: expected_session_id.clone(),
+                line: line_no,
+                message: format!("duplicate entry id `{}`", entry.id),
+            });
+        }
+
+        if parsed_count == 0 {
+            if entry.parent_id.is_some() {
+                return Err(AgentError::CorruptedJournal {
+                    session_id: expected_session_id.clone(),
+                    line: line_no,
+                    message: "root journal entry must have parent_id = null".to_string(),
+                });
+            }
+            match &entry.payload {
+                JournalPayload::SessionCreated { session_id, .. }
+                    if session_id == expected_session_id => {}
+                JournalPayload::SessionCreated { session_id, .. } => {
+                    return Err(AgentError::CorruptedJournal {
+                        session_id: expected_session_id.clone(),
+                        line: line_no,
+                        message: format!(
+                            "root session_id `{session_id}` does not match requested session"
+                        ),
+                    });
+                }
+                _ => {
+                    return Err(AgentError::CorruptedJournal {
+                        session_id: expected_session_id.clone(),
+                        line: line_no,
+                        message: "first journal entry must be `session_created`".to_string(),
+                    });
+                }
+            }
+        } else {
+            let Some(parent_id) = &entry.parent_id else {
+                return Err(AgentError::CorruptedJournal {
+                    session_id: expected_session_id.clone(),
+                    line: line_no,
+                    message: "non-root journal entry is missing parent_id".to_string(),
+                });
+            };
+            if !seen_ids.contains(parent_id) {
+                return Err(AgentError::CorruptedJournal {
+                    session_id: expected_session_id.clone(),
+                    line: line_no,
+                    message: format!("parent_id `{parent_id}` references an unknown entry"),
+                });
+            }
+        }
+
+        match entry.payload {
+            JournalPayload::SessionCreated { .. } => {}
+            JournalPayload::UserMessage { turn_id, content } => {
+                pending
+                    .entry(turn_id)
+                    .or_insert_with(|| PendingTurn {
+                        user_prompt: None,
+                        assistant_reply: None,
+                    })
+                    .user_prompt = Some(content);
+            }
+            JournalPayload::AssistantMessage { turn_id, content } => {
+                pending
+                    .entry(turn_id)
+                    .or_insert_with(|| PendingTurn {
+                        user_prompt: None,
+                        assistant_reply: None,
+                    })
+                    .assistant_reply = Some(content);
+            }
+            JournalPayload::TurnCompleted { turn_id } => {
+                if let Some(turn) = pending.remove(&turn_id)
+                    && let (Some(user), Some(assistant)) = (turn.user_prompt, turn.assistant_reply)
+                {
+                    history.push(Message {
+                        role: Role::User,
+                        content: user,
+                    });
+                    history.push(Message {
+                        role: Role::Assistant,
+                        content: assistant,
+                    });
+                }
+            }
+            JournalPayload::TurnFailed { turn_id, .. } => {
+                pending.remove(&turn_id);
+            }
+        }
+
+        head_id = Some(entry.id);
+        parsed_count += 1;
+    }
+
+    let Some(last_id) = head_id else {
+        return Err(AgentError::CorruptedJournal {
+            session_id: expected_session_id.clone(),
+            line: 1,
+            message: "journal file is empty".to_string(),
+        });
+    };
+
+    Ok((last_id, history))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn resolves_xdg_data_home_before_home_fallback() {
+        let env = HashMap::from([("XDG_DATA_HOME", "/custom/data"), ("HOME", "/home/tester")]);
+        let dir = resolve_xdg_sessions_dir(|k| env.get(k).map(|v| (*v).to_string()))
+            .expect("xdg data home");
+        assert_eq!(dir, PathBuf::from("/custom/data/oops/sessions"));
+
+        let home_only = HashMap::from([("HOME", "/home/tester")]);
+        let fallback = resolve_xdg_sessions_dir(|k| home_only.get(k).map(|v| (*v).to_string()))
+            .expect("home fallback");
+        assert_eq!(
+            fallback,
+            PathBuf::from("/home/tester/.local/share/oops/sessions")
+        );
+
+        let err = resolve_xdg_sessions_dir(|_| None).unwrap_err();
+        assert!(matches!(err, AgentError::SessionsDirUnavailable));
+    }
+}

@@ -1,0 +1,87 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{EntryId, SessionId, TurnId};
+
+/// Durable append-only JSONL record representing a node in a session journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalEntry {
+    /// Unique identifier for this journal node.
+    pub id: EntryId,
+    /// Parent node identifier (`None` only for the root session entry).
+    pub parent_id: Option<EntryId>,
+    /// Typed event payload recorded at this node.
+    pub payload: JournalPayload,
+}
+
+/// Typed durable payloads persisted inside a [`JournalEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JournalPayload {
+    /// Root record written when a session journal is initialized.
+    SessionCreated {
+        /// Identifier of the session owning this journal.
+        session_id: SessionId,
+        /// Configured model identifier at session creation.
+        model: String,
+    },
+    /// User prompt persisted before the turn begins executing.
+    UserMessage {
+        /// Identifier of the turn started by this prompt.
+        turn_id: TurnId,
+        /// Prompt text submitted by the user.
+        content: String,
+    },
+    /// Final assistant response text persisted before `TurnCompleted`.
+    AssistantMessage {
+        /// Identifier of the turn that produced this response.
+        turn_id: TurnId,
+        /// Full accumulated assistant response text.
+        content: String,
+    },
+    /// Durable marker indicating a turn completed cleanly.
+    TurnCompleted {
+        /// Identifier of the completed turn.
+        turn_id: TurnId,
+    },
+    /// Durable marker indicating a turn failed or was cancelled.
+    TurnFailed {
+        /// Identifier of the failed turn.
+        turn_id: TurnId,
+        /// Sanitized failure reason (never containing secret material).
+        reason: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_entry_round_trips_with_explicit_type_tag() {
+        let entry = JournalEntry {
+            id: EntryId::parse("entry-2").expect("valid entry id"),
+            parent_id: Some(EntryId::parse("entry-1").expect("valid parent id")),
+            payload: JournalPayload::UserMessage {
+                turn_id: TurnId::parse("turn-1").expect("valid turn id"),
+                content: "hello".to_string(),
+            },
+        };
+
+        let json = serde_json::to_string(&entry).expect("serialize journal entry");
+        assert!(json.contains("\"parent_id\":\"entry-1\""));
+        assert!(json.contains("\"type\":\"user_message\""));
+
+        let decoded: JournalEntry = serde_json::from_str(&json).expect("deserialize journal entry");
+        assert_eq!(decoded, entry);
+    }
+
+    #[test]
+    fn journal_entry_rejects_unknown_fields() {
+        let raw = r#"{"id":"e1","parent_id":null,"payload":{"type":"turn_completed","turn_id":"t1"},"extra":1}"#;
+        assert!(serde_json::from_str::<JournalEntry>(raw).is_err());
+
+        let raw_payload = r#"{"id":"e1","parent_id":null,"payload":{"type":"turn_completed","turn_id":"t1","extra":1}}"#;
+        assert!(serde_json::from_str::<JournalEntry>(raw_payload).is_err());
+    }
+}

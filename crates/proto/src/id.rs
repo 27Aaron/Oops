@@ -76,6 +76,11 @@ define_id!(
     "tool_call",
     "Unique identifier for a single tool invocation."
 );
+define_id!(
+    EntryId,
+    "entry",
+    "Unique identifier for a durable journal entry node."
+);
 
 #[cfg(test)]
 mod tests {
