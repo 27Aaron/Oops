@@ -390,3 +390,66 @@ async fn returns_provider_error_on_refusal_delta_and_done() {
     assert!(err.to_string().contains("Policy blocked"));
     srv.await.expect("join");
 }
+
+#[tokio::test]
+async fn emits_usage_before_incomplete_and_refusal_errors() {
+    let incomplete_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":500,\"output_tokens\":1024,\"input_tokens_details\":{\"cached_tokens\":300}}}}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let (ep, _, srv) =
+        spawn_single_response_server("/v1/responses", vec![incomplete_sse], false, None).await;
+    let provider =
+        OpenAiResponsesProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build");
+    let (tx, mut rx) = mpsc::channel(8);
+    let err = provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("max_output_tokens"));
+    assert_eq!(
+        rx.recv().await,
+        Some(ProviderEvent::Usage(TokenUsage {
+            input_tokens: 500,
+            output_tokens: 1024,
+            cache_read_tokens: 300,
+            cache_write_tokens: 0,
+        }))
+    );
+    srv.await.expect("join");
+
+    let refusal_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "event: response.refusal.done\n",
+        "data: {\"type\":\"response.refusal.done\",\"refusal\":\"Not allowed\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"output_tokens\":15,\"input_tokens_details\":{\"cached_tokens\":60}}}}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let (ep, _, srv) =
+        spawn_single_response_server("/v1/responses", vec![refusal_sse], false, None).await;
+    let provider =
+        OpenAiResponsesProvider::with_timeout(ep, None, Duration::from_secs(5), 64 * 1024)
+            .expect("build");
+    let (tx, mut rx) = mpsc::channel(8);
+    let err = provider
+        .stream_completion(sample_request(), tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Not allowed"));
+    assert_eq!(
+        rx.recv().await,
+        Some(ProviderEvent::Usage(TokenUsage {
+            input_tokens: 120,
+            output_tokens: 15,
+            cache_read_tokens: 60,
+            cache_write_tokens: 0,
+        }))
+    );
+    srv.await.expect("join");
+}

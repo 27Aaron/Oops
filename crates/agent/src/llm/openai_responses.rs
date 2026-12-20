@@ -137,6 +137,31 @@ struct ResponsesSseDecoder {
     usage: Option<TokenUsage>,
 }
 
+impl ResponsesSseDecoder {
+    fn record_usage(&mut self, wire_usage: &WireResponseUsage) {
+        let usage = TokenUsage {
+            input_tokens: wire_usage.input_tokens.unwrap_or(0),
+            output_tokens: wire_usage.output_tokens.unwrap_or(0),
+            cache_read_tokens: wire_usage
+                .input_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .unwrap_or(0),
+            cache_write_tokens: 0,
+        };
+        if !usage.is_empty() {
+            self.usage = Some(usage);
+        }
+    }
+
+    async fn emit_usage(&self) -> Result<(), AgentError> {
+        if let Some(usage) = self.usage {
+            let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
+        }
+        Ok(())
+    }
+}
+
 impl SseDecoder for ResponsesSseDecoder {
     async fn on_event(&mut self, sse: SseEvent<'_>) -> Result<SseLineOutcome, AgentError> {
         if sse.data == "[DONE]" {
@@ -216,19 +241,8 @@ impl SseDecoder for ResponsesSseDecoder {
                 }
             }
             "response.completed" => {
-                if let Some(wire_usage) = event.response.and_then(|r| r.usage) {
-                    let usage = TokenUsage {
-                        input_tokens: wire_usage.input_tokens.unwrap_or(0),
-                        output_tokens: wire_usage.output_tokens.unwrap_or(0),
-                        cache_read_tokens: wire_usage
-                            .input_tokens_details
-                            .and_then(|d| d.cached_tokens)
-                            .unwrap_or(0),
-                        cache_write_tokens: 0,
-                    };
-                    if !usage.is_empty() {
-                        self.usage = Some(usage);
-                    }
+                if let Some(wire_usage) = event.response.as_ref().and_then(|r| r.usage.as_ref()) {
+                    self.record_usage(wire_usage);
                 }
                 return Ok(SseLineOutcome::Done);
             }
@@ -241,6 +255,10 @@ impl SseDecoder for ResponsesSseDecoder {
                 return Err(AgentError::Provider { message: detail });
             }
             "response.incomplete" => {
+                if let Some(wire_usage) = event.response.as_ref().and_then(|r| r.usage.as_ref()) {
+                    self.record_usage(wire_usage);
+                }
+                self.emit_usage().await?;
                 let reason = event
                     .response
                     .and_then(|r| r.incomplete_details)
@@ -264,14 +282,15 @@ impl SseDecoder for ResponsesSseDecoder {
         Ok(SseLineOutcome::Continue)
     }
 
-    async fn finish(self) -> Result<(), AgentError> {
+    async fn finish(mut self) -> Result<(), AgentError> {
         if !self.refusal.trim().is_empty() {
+            self.emit_usage().await?;
             return Err(AgentError::Provider {
                 message: format!("model refused request: {}", self.refusal.trim()),
             });
         }
 
-        for (_, partial) in self.partial_calls {
+        for (_, partial) in std::mem::take(&mut self.partial_calls) {
             if partial.name.trim().is_empty() {
                 return Err(AgentError::Provider {
                     message: "received function_call item without a tool name".to_string(),
@@ -297,9 +316,7 @@ impl SseDecoder for ResponsesSseDecoder {
                 return Ok(());
             }
         }
-        if let Some(usage) = self.usage {
-            let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
-        }
+        self.emit_usage().await?;
         Ok(())
     }
 }
