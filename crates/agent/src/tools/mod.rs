@@ -84,6 +84,7 @@ pub(crate) struct PreparedMutation {
     pub(crate) summary: String,
     pub(crate) diff_preview: String,
     pub(crate) raw_path: String,
+    pub(crate) resolved_target: PathBuf,
     pub(crate) expected_existing: Option<String>,
     pub(crate) new_content: String,
     pub(crate) relative_display: String,
@@ -173,7 +174,7 @@ pub(crate) async fn apply_mutation(
     workspace: &Workspace,
     mutation: &PreparedMutation,
 ) -> ToolOutcome {
-    if let Some(expected) = &mutation.expected_existing {
+    let write_res = if let Some(expected) = &mutation.expected_existing {
         let resolved = match workspace.resolve_existing_file(&mutation.raw_path).await {
             Ok(path) => path,
             Err(err) => {
@@ -183,6 +184,15 @@ pub(crate) async fn apply_mutation(
                 };
             }
         };
+        if resolved != mutation.resolved_target {
+            return ToolOutcome {
+                ok: false,
+                output: format!(
+                    "file `{}` changed target on disk while awaiting approval; re-read and retry edit",
+                    mutation.relative_display
+                ),
+            };
+        }
         let meta = match fs::metadata(&resolved).await {
             Ok(meta) => meta,
             Err(err) => {
@@ -223,12 +233,16 @@ pub(crate) async fn apply_mutation(
                 };
             }
         }
-    }
+        workspace
+            .write_canonical_file(&resolved, &mutation.new_content)
+            .await
+    } else {
+        workspace
+            .write_file(&mutation.raw_path, &mutation.new_content)
+            .await
+    };
 
-    match workspace
-        .write_file(&mutation.raw_path, &mutation.new_content)
-        .await
-    {
+    match write_res {
         Ok(()) => ToolOutcome {
             ok: true,
             output: format!(
