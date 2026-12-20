@@ -223,20 +223,18 @@ impl SseDecoder for ChatSseDecoder {
                 .reasoning_content
                 .filter(|r| !r.is_empty())
                 .or_else(|| choice.delta.reasoning.filter(|r| !r.is_empty()))
-                && !send_event(
+            {
+                send_event(
                     &self.tx,
                     &self.cancel,
                     ProviderEvent::ThinkingDelta(reasoning),
                 )
-                .await?
-            {
-                return Ok(SseLineOutcome::Done);
+                .await?;
             }
             if let Some(content) = choice.delta.content
                 && !content.is_empty()
-                && !send_event(&self.tx, &self.cancel, ProviderEvent::TextDelta(content)).await?
             {
-                return Ok(SseLineOutcome::Done);
+                send_event(&self.tx, &self.cancel, ProviderEvent::TextDelta(content)).await?;
             }
 
             let batch_len = choice.delta.tool_calls.len();
@@ -268,7 +266,7 @@ impl SseDecoder for ChatSseDecoder {
     async fn finish(self) -> Result<(), AgentError> {
         if !self.refusal.trim().is_empty() {
             if let Some(usage) = self.usage {
-                let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
+                send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
             }
             return Err(AgentError::Provider {
                 message: format!("model refused request: {}", self.refusal.trim()),
@@ -278,7 +276,7 @@ impl SseDecoder for ChatSseDecoder {
             && matches!(reason, "length" | "content_filter")
         {
             if let Some(usage) = self.usage {
-                let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
+                send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
             }
             return Err(AgentError::Provider {
                 message: format!("response incomplete: finish_reason={reason}"),
@@ -307,12 +305,10 @@ impl SseDecoder for ChatSseDecoder {
                     partial.arguments_json
                 },
             };
-            if !send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await? {
-                return Ok(());
-            }
+            send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await?;
         }
         if let Some(usage) = self.usage {
-            let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
+            send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
         }
         Ok(())
     }

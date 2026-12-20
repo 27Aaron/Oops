@@ -156,7 +156,7 @@ impl ResponsesSseDecoder {
 
     async fn emit_usage(&self) -> Result<(), AgentError> {
         if let Some(usage) = self.usage {
-            let _ = send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
+            send_event(&self.tx, &self.cancel, ProviderEvent::Usage(usage)).await?;
         }
         Ok(())
     }
@@ -177,18 +177,15 @@ impl SseDecoder for ResponsesSseDecoder {
             "response.output_text.delta" => {
                 if let Some(delta) = event.delta
                     && !delta.is_empty()
-                    && !send_event(&self.tx, &self.cancel, ProviderEvent::TextDelta(delta)).await?
                 {
-                    return Ok(SseLineOutcome::Done);
+                    send_event(&self.tx, &self.cancel, ProviderEvent::TextDelta(delta)).await?;
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(delta) = event.delta
                     && !delta.is_empty()
-                    && !send_event(&self.tx, &self.cancel, ProviderEvent::ThinkingDelta(delta))
-                        .await?
                 {
-                    return Ok(SseLineOutcome::Done);
+                    send_event(&self.tx, &self.cancel, ProviderEvent::ThinkingDelta(delta)).await?;
                 }
             }
             "response.refusal.delta" => {
@@ -312,9 +309,7 @@ impl SseDecoder for ResponsesSseDecoder {
                     partial.arguments_json
                 },
             };
-            if !send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await? {
-                return Ok(());
-            }
+            send_event(&self.tx, &self.cancel, ProviderEvent::ToolCall(call)).await?;
         }
         self.emit_usage().await?;
         Ok(())
