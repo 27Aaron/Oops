@@ -505,3 +505,32 @@ async fn search_tools_honor_cancellation_for_ls_glob_and_grep() {
         assert_eq!(outcome.output, expected_msg);
     }
 }
+
+#[tokio::test]
+async fn glob_reports_truncation_even_when_path_contains_truncated_marker() {
+    use crate::tools::{PreparedTool, execute_search, prepare_tool_call};
+    use crate::workspace::Workspace;
+
+    let ws_dir = TempDir::new().expect("ws");
+    std::fs::write(ws_dir.path().join("000_[truncated:fake.txt"), "x").expect("write marker file");
+    for i in 0..205 {
+        std::fs::write(ws_dir.path().join(format!("f_{i:03}.txt")), "x").expect("write file");
+    }
+
+    let ws = Workspace::new(ws_dir.path()).await.expect("workspace");
+    let PreparedTool::Search(task) =
+        prepare_tool_call(&ws, &Config::default(), "glob", r#"{"pattern":"*.txt"}"#).await
+    else {
+        panic!("expected PreparedTool::Search");
+    };
+    let outcome = execute_search(ws.root().to_path_buf(), task, CancellationToken::new()).await;
+    assert!(outcome.ok);
+    assert!(outcome.output.contains("000_[truncated:fake.txt"));
+    assert!(
+        outcome
+            .output
+            .ends_with("[truncated: showing first 200 files]\n"),
+        "expected trailing count truncation notice, got tail: {:?}",
+        &outcome.output[outcome.output.len().saturating_sub(120)..]
+    );
+}
