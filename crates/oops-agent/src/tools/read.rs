@@ -5,7 +5,7 @@ use oops_proto::{OopsError, ToolSpec};
 use serde::Deserialize;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
+use crate::tools::{Tool, ToolCapability, ToolContext, ToolOutput, parse_args};
 
 const DEFAULT_LINE_LIMIT: usize = 2000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
@@ -35,8 +35,8 @@ impl Tool for ReadTool {
         }
     }
 
-    fn is_read_only(&self) -> bool {
-        true
+    fn capability(&self) -> ToolCapability {
+        ToolCapability::ReadOnly
     }
 
     fn execute<'a>(

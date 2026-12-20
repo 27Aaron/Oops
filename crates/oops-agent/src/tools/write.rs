@@ -1,10 +1,16 @@
 use std::fs;
 
-use oops_proto::{OopsError, ToolSpec};
+use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
 use serde::Deserialize;
+use similar::TextDiff;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolContext, ToolOutput, atomic_write_file, parse_args};
+use crate::tools::{
+    BoundedRead, MAX_PREVIEW_DIFF_BYTES, MAX_PREVIEW_FILE_BYTES, Tool, ToolCapability, ToolContext,
+    ToolInspection, ToolOutput, atomic_write_file, parse_args, read_regular_file_bounded,
+    truncate_diff, truncate_generic,
+};
+use crate::workspace::WorkspaceRoot;
 
 pub struct WriteTool;
 
@@ -24,6 +30,105 @@ impl Tool for WriteTool {
             input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative or workspace-contained path to write."},"content":{"type":"string","description":"Complete file contents."}},"required":["path","content"],"additionalProperties":false}"#
                 .into(),
         }
+    }
+
+    fn capability(&self) -> ToolCapability {
+        ToolCapability::FileEdit
+    }
+
+    fn inspect(
+        &self,
+        input_json: &str,
+        workspace: &WorkspaceRoot,
+        build_preview: bool,
+    ) -> ToolInspection {
+        let Ok(args) = serde_json::from_str::<WriteArgs>(input_json) else {
+            return if build_preview {
+                ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(input_json),
+                })
+            } else {
+                ToolInspection::Safe
+            };
+        };
+        let target = match workspace.resolve_for_write(&args.path) {
+            Ok(path) => path,
+            Err(OopsError::PermissionDenied(reason)) => {
+                return ToolInspection::WorkspaceEscape(reason);
+            }
+            Err(_) => {
+                return if build_preview {
+                    ToolInspection::Preview(ApprovalPreview::Generic {
+                        summary: truncate_generic(&format!("write {}", args.path)),
+                    })
+                } else {
+                    ToolInspection::Safe
+                };
+            }
+        };
+        if !build_preview {
+            return ToolInspection::Safe;
+        }
+        let rel = workspace.display_relative(&target);
+        let original = match read_regular_file_bounded(&target, MAX_PREVIEW_FILE_BYTES) {
+            BoundedRead::NotFound => String::new(),
+            BoundedRead::Text(text) => text,
+            BoundedRead::IsDir | BoundedRead::NotRegularFile => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!(
+                        "write {rel}: existing target is not a regular file"
+                    )),
+                });
+            }
+            BoundedRead::TooLarge(len) => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!(
+                        "overwrite existing file {rel} ({len} bytes) with {} bytes (diff omitted)",
+                        args.content.len()
+                    )),
+                });
+            }
+            BoundedRead::Binary(len) => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!(
+                        "overwrite existing binary/non-UTF-8 file {rel} ({len} bytes) with {} bytes",
+                        args.content.len()
+                    )),
+                });
+            }
+            BoundedRead::IoError(msg) => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!(
+                        "overwrite existing file {rel} (unreadable: {msg}) with {} bytes",
+                        args.content.len()
+                    )),
+                });
+            }
+        };
+
+        if args.content.len() as u64 > MAX_PREVIEW_FILE_BYTES {
+            let action = if original.is_empty() {
+                "write"
+            } else {
+                "overwrite"
+            };
+            return ToolInspection::Preview(ApprovalPreview::Generic {
+                summary: truncate_generic(&format!(
+                    "{action} {rel} ({} bytes; diff omitted)",
+                    args.content.len()
+                )),
+            });
+        }
+
+        let diff = TextDiff::from_lines(&original, &args.content)
+            .unified_diff()
+            .context_radius(3)
+            .header(&format!("a/{rel}"), &format!("b/{rel}"))
+            .to_string();
+        ToolInspection::Preview(ApprovalPreview::Diff {
+            path: rel,
+            unified_diff: truncate_diff(diff, MAX_PREVIEW_DIFF_BYTES),
+        })
     }
 
     fn execute<'a>(

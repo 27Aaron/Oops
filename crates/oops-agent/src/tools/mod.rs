@@ -5,14 +5,14 @@ mod search;
 mod write;
 
 use std::collections::HashSet;
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oops_proto::{OopsError, ToolSpec};
+use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::BoxFuture;
@@ -23,6 +23,30 @@ pub use edit::EditTool;
 pub use read::ReadTool;
 pub use search::{GlobTool, GrepTool};
 pub use write::WriteTool;
+
+pub(crate) const MAX_PREVIEW_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_PREVIEW_DIFF_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_GENERIC_PREVIEW_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCapability {
+    /// 只读工具：工作区内自动放行，可参与只读并发批次。
+    ReadOnly,
+    /// 工作区文件写/改工具：`auto-edit` 模式自动放行，支持 `AllowSession`。
+    FileEdit,
+    /// 高危/受限工具（如 shell 及未显式声明能力的自定义工具）：仅 `yolo` 自动放行，禁止 `AllowSession`。
+    Restricted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolInspection {
+    /// 参数已通过工作区越界检查，当前调用无需生成审批预览。
+    Safe,
+    /// 参数解析出的路径试图逃出工作区，即便在 `yolo` 模式也必须硬拒绝。
+    WorkspaceEscape(String),
+    /// 需要用户审批时展示的结构化预览。
+    Preview(ApprovalPreview),
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -55,8 +79,27 @@ impl ToolOutput {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
+    fn capability(&self) -> ToolCapability {
+        ToolCapability::Restricted
+    }
+
     fn is_read_only(&self) -> bool {
-        false
+        self.capability() == ToolCapability::ReadOnly
+    }
+
+    /// 执行前由工具使用自身权威参数结构校验工作区边界，并在需要审批时生成预览。
+    fn inspect(
+        &self,
+        input_json: &str,
+        _workspace: &WorkspaceRoot,
+        build_preview: bool,
+    ) -> ToolInspection {
+        if !build_preview {
+            return ToolInspection::Safe;
+        }
+        ToolInspection::Preview(ApprovalPreview::Generic {
+            summary: truncate_generic(&format!("{} {input_json}", self.spec().name)),
+        })
     }
 
     fn execute<'a>(
@@ -70,6 +113,15 @@ pub trait Tool: Send + Sync {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
+}
+
+impl std::fmt::Debug for ToolRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<String> = self.tools.iter().map(|t| t.spec().name).collect();
+        f.debug_struct("ToolRegistry")
+            .field("tools", &names)
+            .finish()
+    }
 }
 
 impl ToolRegistry {
@@ -93,8 +145,13 @@ impl ToolRegistry {
         self.tools.iter().find(|t| t.spec().name == name)
     }
 
+    pub fn capability(&self, name: &str) -> ToolCapability {
+        self.get(name)
+            .map_or(ToolCapability::Restricted, |t| t.capability())
+    }
+
     pub fn is_read_only(&self, name: &str) -> bool {
-        self.get(name).is_some_and(|t| t.is_read_only())
+        self.capability(name) == ToolCapability::ReadOnly
     }
 
     pub fn is_empty(&self) -> bool {
@@ -113,8 +170,71 @@ pub fn default_tools() -> ToolRegistry {
     ])
 }
 
-pub fn is_read_only_tool(name: &str) -> bool {
-    matches!(name, "read" | "glob" | "grep")
+pub(crate) enum BoundedRead {
+    NotFound,
+    IsDir,
+    NotRegularFile,
+    TooLarge(u64),
+    Binary(usize),
+    IoError(String),
+    Text(String),
+}
+
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> BoundedRead {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return BoundedRead::NotFound,
+        Err(err) => return BoundedRead::IoError(err.to_string()),
+    };
+    if meta.is_dir() {
+        return BoundedRead::IsDir;
+    }
+    if !meta.file_type().is_file() {
+        return BoundedRead::NotRegularFile;
+    }
+    if meta.len() > max_bytes {
+        return BoundedRead::TooLarge(meta.len());
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return BoundedRead::NotFound,
+        Err(err) => return BoundedRead::IoError(err.to_string()),
+    };
+    let mut raw = Vec::new();
+    if let Err(err) = file.take(max_bytes.saturating_add(1)).read_to_end(&mut raw) {
+        return BoundedRead::IoError(err.to_string());
+    }
+    if raw.len() as u64 > max_bytes {
+        return BoundedRead::TooLarge(raw.len() as u64);
+    }
+    match String::from_utf8(raw) {
+        Ok(text) => BoundedRead::Text(text),
+        Err(err) => BoundedRead::Binary(err.into_bytes().len()),
+    }
+}
+
+pub(crate) fn truncate_diff(diff: String, max_bytes: usize) -> String {
+    if diff.len() <= max_bytes {
+        return diff;
+    }
+    let total = diff.len();
+    let cut = diff.floor_char_boundary(max_bytes);
+    let mut out = diff[..cut].to_owned();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "[truncated: diff exceeded {max_bytes} bytes (total {total} bytes)]"
+    ));
+    out
+}
+
+pub(crate) fn truncate_generic(raw: &str) -> String {
+    if raw.len() <= MAX_GENERIC_PREVIEW_BYTES {
+        return raw.to_owned();
+    }
+    let cut = raw.floor_char_boundary(MAX_GENERIC_PREVIEW_BYTES);
+    format!("{}...[truncated]", &raw[..cut])
 }
 
 pub(crate) fn parse_args<T: for<'de> serde::Deserialize<'de>>(
@@ -262,16 +382,16 @@ mod tests {
     }
 
     #[test]
-    fn read_only_trait_matches_default_tools_and_helper() {
+    fn capability_and_read_only_match_default_tools() {
         let registry = default_tools();
-        for spec in registry.specs() {
-            assert_eq!(
-                registry.is_read_only(&spec.name),
-                is_read_only_tool(&spec.name),
-                "mismatch for tool {}",
-                spec.name
-            );
-        }
+        assert_eq!(registry.capability("read"), ToolCapability::ReadOnly);
+        assert_eq!(registry.capability("glob"), ToolCapability::ReadOnly);
+        assert_eq!(registry.capability("grep"), ToolCapability::ReadOnly);
+        assert_eq!(registry.capability("write"), ToolCapability::FileEdit);
+        assert_eq!(registry.capability("edit"), ToolCapability::FileEdit);
+        assert_eq!(registry.capability("bash"), ToolCapability::Restricted);
+        assert_eq!(registry.capability("unknown"), ToolCapability::Restricted);
+
         assert!(registry.is_read_only("read"));
         assert!(registry.is_read_only("glob"));
         assert!(registry.is_read_only("grep"));

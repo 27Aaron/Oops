@@ -10,7 +10,7 @@ use regex::RegexBuilder;
 use serde::Deserialize;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
+use crate::tools::{Tool, ToolCapability, ToolContext, ToolOutput, parse_args};
 use crate::workspace::WorkspaceRoot;
 
 const MAX_GLOB_RESULTS: usize = 200;
@@ -53,8 +53,8 @@ impl Tool for GlobTool {
         }
     }
 
-    fn is_read_only(&self) -> bool {
-        true
+    fn capability(&self) -> ToolCapability {
+        ToolCapability::ReadOnly
     }
 
     fn execute<'a>(
@@ -136,8 +136,8 @@ impl Tool for GrepTool {
         }
     }
 
-    fn is_read_only(&self) -> bool {
-        true
+    fn capability(&self) -> ToolCapability {
+        ToolCapability::ReadOnly
     }
 
     fn execute<'a>(

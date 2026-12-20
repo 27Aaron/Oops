@@ -1,12 +1,14 @@
-use std::fs;
-use std::io::Read;
-
-use oops_proto::{OopsError, ToolSpec};
+use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
 use serde::Deserialize;
 use similar::TextDiff;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolContext, ToolOutput, atomic_write_file, parse_args};
+use crate::tools::{
+    BoundedRead, MAX_PREVIEW_DIFF_BYTES, MAX_PREVIEW_FILE_BYTES, Tool, ToolCapability, ToolContext,
+    ToolInspection, ToolOutput, atomic_write_file, parse_args, read_regular_file_bounded,
+    truncate_diff, truncate_generic,
+};
+use crate::workspace::WorkspaceRoot;
 
 const MAX_DIFF_BYTES: usize = 32 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -34,6 +36,126 @@ impl Tool for EditTool {
         }
     }
 
+    fn capability(&self) -> ToolCapability {
+        ToolCapability::FileEdit
+    }
+
+    fn inspect(
+        &self,
+        input_json: &str,
+        workspace: &WorkspaceRoot,
+        build_preview: bool,
+    ) -> ToolInspection {
+        let Ok(args) = serde_json::from_str::<EditArgs>(input_json) else {
+            return if build_preview {
+                ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(input_json),
+                })
+            } else {
+                ToolInspection::Safe
+            };
+        };
+        let resolved = match workspace.resolve_existing(&args.path) {
+            Ok(path) => path,
+            Err(OopsError::PermissionDenied(reason)) => {
+                return ToolInspection::WorkspaceEscape(reason);
+            }
+            Err(_) => {
+                return if build_preview {
+                    ToolInspection::Preview(ApprovalPreview::Generic {
+                        summary: truncate_generic(&format!("edit {}", args.path)),
+                    })
+                } else {
+                    ToolInspection::Safe
+                };
+            }
+        };
+        if !build_preview {
+            return ToolInspection::Safe;
+        }
+        let rel = workspace.display_relative(&resolved);
+        let original = match read_regular_file_bounded(&resolved, MAX_PREVIEW_FILE_BYTES) {
+            BoundedRead::Text(text) => text,
+            BoundedRead::IsDir | BoundedRead::NotRegularFile => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!("edit {rel}: target is not a regular file")),
+                });
+            }
+            BoundedRead::TooLarge(len) => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!(
+                        "edit {rel}: file exceeds preview limit ({len} bytes)"
+                    )),
+                });
+            }
+            BoundedRead::Binary(len) => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!(
+                        "edit {rel}: target is binary/non-UTF-8 ({len} bytes)"
+                    )),
+                });
+            }
+            BoundedRead::NotFound | BoundedRead::IoError(_) => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!("edit {rel}")),
+                });
+            }
+        };
+
+        if args.old_string.is_empty() {
+            return ToolInspection::Preview(ApprovalPreview::Generic {
+                summary: truncate_generic(&format!(
+                    "edit {rel}: old_string is empty (edit will fail)"
+                )),
+            });
+        }
+        if args.old_string == args.new_string {
+            return ToolInspection::Preview(ApprovalPreview::Generic {
+                summary: truncate_generic(&format!(
+                    "edit {rel}: new_string equals old_string (edit will fail)"
+                )),
+            });
+        }
+        let match_count = original.matches(&args.old_string).count();
+        if match_count == 0 {
+            return ToolInspection::Preview(ApprovalPreview::Generic {
+                summary: truncate_generic(&format!(
+                    "edit {rel}: old_string not found (edit will fail)"
+                )),
+            });
+        }
+        if !args.replace_all && match_count > 1 {
+            return ToolInspection::Preview(ApprovalPreview::Generic {
+                summary: truncate_generic(&format!(
+                    "edit {rel}: conflict - old_string matched {match_count} times with replace_all=false (edit will fail)"
+                )),
+            });
+        }
+        if args.new_string.len() as u64 > MAX_PREVIEW_FILE_BYTES {
+            return ToolInspection::Preview(ApprovalPreview::Generic {
+                summary: truncate_generic(&format!(
+                    "edit {rel}: replacement exceeds preview limit ({} bytes)",
+                    args.new_string.len()
+                )),
+            });
+        }
+
+        let updated = if args.replace_all {
+            original.replace(&args.old_string, &args.new_string)
+        } else {
+            original.replacen(&args.old_string, &args.new_string, 1)
+        };
+        let diff = TextDiff::from_lines(&original, &updated)
+            .unified_diff()
+            .context_radius(3)
+            .header(&format!("a/{rel}"), &format!("b/{rel}"))
+            .to_string();
+        ToolInspection::Preview(ApprovalPreview::Diff {
+            path: rel,
+            unified_diff: truncate_diff(diff, MAX_PREVIEW_DIFF_BYTES),
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         input_json: &'a str,
@@ -59,50 +181,31 @@ impl Tool for EditTool {
                 };
                 let rel = workspace.display_relative(&target);
 
-                let meta = match fs::symlink_metadata(&target) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        return Ok(ToolOutput::err(format!("failed to inspect `{rel}`: {err}")));
+                let original = match read_regular_file_bounded(&target, MAX_EDIT_FILE_BYTES) {
+                    BoundedRead::Text(text) => text,
+                    BoundedRead::IsDir => {
+                        return Ok(ToolOutput::err(format!(
+                            "`{rel}` is a directory, not a file"
+                        )));
                     }
-                };
-                if meta.is_dir() {
-                    return Ok(ToolOutput::err(format!(
-                        "`{rel}` is a directory, not a file"
-                    )));
-                }
-                if !meta.file_type().is_file() {
-                    return Ok(ToolOutput::err(format!("`{rel}` is not a regular file")));
-                }
-                if meta.len() > MAX_EDIT_FILE_BYTES {
-                    return Ok(ToolOutput::err(format!(
-                        "`{rel}` exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
-                    )));
-                }
-
-                let file = match fs::File::open(&target) {
-                    Ok(f) => f,
-                    Err(err) => {
-                        return Ok(ToolOutput::err(format!("failed to read `{rel}`: {err}")));
+                    BoundedRead::NotRegularFile => {
+                        return Ok(ToolOutput::err(format!("`{rel}` is not a regular file")));
                     }
-                };
-                let mut raw_bytes = Vec::new();
-                if let Err(err) = file
-                    .take(MAX_EDIT_FILE_BYTES.saturating_add(1))
-                    .read_to_end(&mut raw_bytes)
-                {
-                    return Ok(ToolOutput::err(format!("failed to read `{rel}`: {err}")));
-                }
-                if raw_bytes.len() as u64 > MAX_EDIT_FILE_BYTES {
-                    return Ok(ToolOutput::err(format!(
-                        "`{rel}` exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
-                    )));
-                }
-                let original = match String::from_utf8(raw_bytes) {
-                    Ok(text) => text,
-                    Err(_) => {
+                    BoundedRead::TooLarge(_) => {
+                        return Ok(ToolOutput::err(format!(
+                            "`{rel}` exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
+                        )));
+                    }
+                    BoundedRead::Binary(_) => {
                         return Ok(ToolOutput::err(format!(
                             "`{rel}` is not valid UTF-8 text"
                         )));
+                    }
+                    BoundedRead::NotFound => {
+                        return Ok(ToolOutput::err(format!("failed to read `{rel}`: not found")));
+                    }
+                    BoundedRead::IoError(err) => {
+                        return Ok(ToolOutput::err(format!("failed to read `{rel}`: {err}")));
                     }
                 };
 
@@ -140,24 +243,9 @@ impl Tool for EditTool {
     }
 }
 
-fn truncate_diff(diff: String, max_bytes: usize) -> String {
-    if diff.len() <= max_bytes {
-        return diff;
-    }
-    let total = diff.len();
-    let cut = diff.floor_char_boundary(max_bytes);
-    let mut out = diff[..cut].to_owned();
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(&format!(
-        "[truncated: diff exceeded {max_bytes} bytes (total {total} bytes)]"
-    ));
-    out
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 

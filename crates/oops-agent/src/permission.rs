@@ -1,18 +1,9 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
-use std::path::Path;
 
-use oops_proto::{ApprovalPreview, OopsError, PermissionMode, ToolCallId};
-use serde::Deserialize;
-use similar::TextDiff;
+use oops_proto::{ApprovalPreview, PermissionMode, ToolCallId};
 
-use crate::tools::is_read_only_tool;
+use crate::tools::{ToolCapability, ToolInspection, ToolRegistry, truncate_generic};
 use crate::workspace::WorkspaceRoot;
-
-const MAX_PREVIEW_FILE_BYTES: u64 = 256 * 1024;
-const MAX_PREVIEW_DIFF_BYTES: usize = 16 * 1024;
-const MAX_GENERIC_PREVIEW_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionRequest {
@@ -32,14 +23,16 @@ pub enum PermissionOutcome {
 pub struct PermissionPolicy {
     mode: PermissionMode,
     workspace: WorkspaceRoot,
+    tools: ToolRegistry,
     session_allowed: HashSet<String>,
 }
 
 impl PermissionPolicy {
-    pub fn new(mode: PermissionMode, workspace: WorkspaceRoot) -> Self {
+    pub fn new(mode: PermissionMode, workspace: WorkspaceRoot, tools: ToolRegistry) -> Self {
         Self {
             mode,
             workspace,
+            tools,
             session_allowed: HashSet::new(),
         }
     }
@@ -55,38 +48,67 @@ impl PermissionPolicy {
         self.mode = mode;
     }
 
-    /// 记录当前会话内放行的工具；禁止对 `bash` 授予全会话无差别放行。
+    /// 记录当前会话内放行的工具；仅允许对非 `Restricted`（如 `FileEdit`）工具授予会话级放行。
     pub fn allow_for_session(&mut self, tool_name: &str) {
-        if tool_name == "bash" {
+        if self.tools.capability(tool_name) != ToolCapability::FileEdit {
             return;
         }
         self.session_allowed.insert(tool_name.to_owned());
     }
 
     pub fn evaluate(&self, request: &PermissionRequest) -> PermissionOutcome {
-        if is_read_only_tool(&request.tool_name) {
+        let tool = self.tools.get(&request.tool_name);
+        let capability = tool.map_or(ToolCapability::Restricted, |t| t.capability());
+        if capability == ToolCapability::ReadOnly {
             return PermissionOutcome::Allow;
         }
-        if let Some(reason) =
-            check_workspace_escape(&self.workspace, &request.tool_name, &request.input_json)
-        {
-            return PermissionOutcome::Deny(reason);
+
+        let auto_allowed = self.mode == PermissionMode::Yolo
+            || (capability == ToolCapability::FileEdit
+                && (self.mode == PermissionMode::AutoEdit
+                    || self.session_allowed.contains(&request.tool_name)));
+
+        let Some(tool) = tool else {
+            return if auto_allowed {
+                PermissionOutcome::Allow
+            } else {
+                PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!(
+                        "{} {}",
+                        request.tool_name, request.input_json
+                    )),
+                })
+            };
+        };
+
+        // 无论是否自动放行，都必须先由工具执行工作区越界预检；仅需审批时才生成预览。
+        match tool.inspect(&request.input_json, &self.workspace, !auto_allowed) {
+            ToolInspection::WorkspaceEscape(reason) => PermissionOutcome::Deny(reason),
+            ToolInspection::Safe => {
+                if auto_allowed {
+                    PermissionOutcome::Allow
+                } else {
+                    PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
+                        summary: truncate_generic(&format!(
+                            "{} {}",
+                            request.tool_name, request.input_json
+                        )),
+                    })
+                }
+            }
+            ToolInspection::Preview(preview) => {
+                if auto_allowed {
+                    PermissionOutcome::Allow
+                } else {
+                    PermissionOutcome::NeedApproval(preview)
+                }
+            }
         }
-        if self.mode == PermissionMode::Yolo {
-            return PermissionOutcome::Allow;
-        }
-        if request.tool_name != "bash" && self.session_allowed.contains(&request.tool_name) {
-            return PermissionOutcome::Allow;
-        }
-        if self.mode == PermissionMode::AutoEdit && is_file_edit_tool(&request.tool_name) {
-            return PermissionOutcome::Allow;
-        }
-        build_preview_outcome(&self.workspace, &request.tool_name, &request.input_json)
     }
 
     /// 异步评估权限，将阻塞文件读取与 diff 计算放到 blocking 线程池执行。
     pub async fn evaluate_async(&self, request: &PermissionRequest) -> PermissionOutcome {
-        if is_read_only_tool(&request.tool_name) {
+        if self.tools.is_read_only(&request.tool_name) {
             return PermissionOutcome::Allow;
         }
         let policy = self.clone();
@@ -105,335 +127,20 @@ fn mode_rank(mode: PermissionMode) -> u8 {
     }
 }
 
-fn is_file_edit_tool(name: &str) -> bool {
-    matches!(name, "write" | "edit")
-}
-
-#[derive(Deserialize)]
-struct EditPreviewArgs {
-    path: String,
-    old_string: String,
-    new_string: String,
-    #[serde(default)]
-    replace_all: bool,
-}
-
-#[derive(Deserialize)]
-struct WritePreviewArgs {
-    path: String,
-    content: String,
-}
-
-#[derive(Deserialize)]
-struct BashPreviewArgs {
-    command: String,
-    #[serde(default)]
-    workdir: Option<String>,
-}
-
-enum ReadPreviewOutcome {
-    NotFound,
-    NotRegularFile,
-    TooLarge(u64),
-    Binary(usize),
-    IoError(String),
-    Text(String),
-}
-
-fn check_workspace_escape(
-    workspace: &WorkspaceRoot,
-    tool_name: &str,
-    input_json: &str,
-) -> Option<String> {
-    match tool_name {
-        "edit" => {
-            let args = serde_json::from_str::<EditPreviewArgs>(input_json).ok()?;
-            match workspace.resolve_existing(&args.path) {
-                Err(OopsError::PermissionDenied(reason)) => Some(reason),
-                _ => None,
-            }
-        }
-        "write" => {
-            let args = serde_json::from_str::<WritePreviewArgs>(input_json).ok()?;
-            match workspace.resolve_for_write(&args.path) {
-                Err(OopsError::PermissionDenied(reason)) => Some(reason),
-                _ => None,
-            }
-        }
-        "bash" => {
-            let args = serde_json::from_str::<BashPreviewArgs>(input_json).ok()?;
-            let workdir = args.workdir.as_deref()?;
-            match workspace.resolve_existing(workdir) {
-                Err(OopsError::PermissionDenied(reason)) => Some(reason),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn build_preview_outcome(
-    workspace: &WorkspaceRoot,
-    tool_name: &str,
-    input_json: &str,
-) -> PermissionOutcome {
-    match tool_name {
-        "edit" => build_edit_preview(workspace, input_json),
-        "write" => build_write_preview(workspace, input_json),
-        "bash" => build_bash_preview(workspace, input_json),
-        _ => PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(&format!("{tool_name} {input_json}")),
-        }),
-    }
-}
-
-fn read_regular_file_bounded(path: &Path) -> ReadPreviewOutcome {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return ReadPreviewOutcome::NotFound,
-        Err(err) => return ReadPreviewOutcome::IoError(err.to_string()),
-    };
-    if !meta.file_type().is_file() {
-        return ReadPreviewOutcome::NotRegularFile;
-    }
-    if meta.len() > MAX_PREVIEW_FILE_BYTES {
-        return ReadPreviewOutcome::TooLarge(meta.len());
-    }
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return ReadPreviewOutcome::NotFound,
-        Err(err) => return ReadPreviewOutcome::IoError(err.to_string()),
-    };
-    let mut raw = Vec::new();
-    if let Err(err) = file
-        .take(MAX_PREVIEW_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut raw)
-    {
-        return ReadPreviewOutcome::IoError(err.to_string());
-    }
-    if raw.len() as u64 > MAX_PREVIEW_FILE_BYTES {
-        return ReadPreviewOutcome::TooLarge(raw.len() as u64);
-    }
-    match String::from_utf8(raw) {
-        Ok(text) => ReadPreviewOutcome::Text(text),
-        Err(err) => ReadPreviewOutcome::Binary(err.into_bytes().len()),
-    }
-}
-
-fn build_edit_preview(workspace: &WorkspaceRoot, input_json: &str) -> PermissionOutcome {
-    let Ok(args) = serde_json::from_str::<EditPreviewArgs>(input_json) else {
-        return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(input_json),
-        });
-    };
-    let resolved = match workspace.resolve_existing(&args.path) {
-        Ok(path) => path,
-        Err(OopsError::PermissionDenied(reason)) => return PermissionOutcome::Deny(reason),
-        Err(_) => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!("edit {}", args.path)),
-            });
-        }
-    };
-    let rel = workspace.display_relative(&resolved);
-    let original = match read_regular_file_bounded(&resolved) {
-        ReadPreviewOutcome::Text(text) => text,
-        ReadPreviewOutcome::NotRegularFile => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!("edit {rel}: target is not a regular file")),
-            });
-        }
-        ReadPreviewOutcome::TooLarge(len) => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "edit {rel}: file exceeds preview limit ({len} bytes)"
-                )),
-            });
-        }
-        ReadPreviewOutcome::Binary(len) => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "edit {rel}: target is binary/non-UTF-8 ({len} bytes)"
-                )),
-            });
-        }
-        ReadPreviewOutcome::NotFound | ReadPreviewOutcome::IoError(_) => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!("edit {rel}")),
-            });
-        }
-    };
-
-    if args.old_string.is_empty() {
-        return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(&format!("edit {rel}: old_string is empty (edit will fail)")),
-        });
-    }
-    let match_count = original.matches(&args.old_string).count();
-    if match_count == 0 {
-        return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(&format!(
-                "edit {rel}: old_string not found (edit will fail)"
-            )),
-        });
-    }
-    if !args.replace_all && match_count > 1 {
-        return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(&format!(
-                "edit {rel}: conflict - old_string matched {match_count} times with replace_all=false (edit will fail)"
-            )),
-        });
-    }
-    if args.new_string.len() as u64 > MAX_PREVIEW_FILE_BYTES {
-        return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(&format!(
-                "edit {rel}: replacement exceeds preview limit ({} bytes)",
-                args.new_string.len()
-            )),
-        });
-    }
-
-    let updated = if args.replace_all {
-        original.replace(&args.old_string, &args.new_string)
-    } else {
-        original.replacen(&args.old_string, &args.new_string, 1)
-    };
-    let diff = TextDiff::from_lines(&original, &updated)
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{rel}"), &format!("b/{rel}"))
-        .to_string();
-    PermissionOutcome::NeedApproval(ApprovalPreview::Diff {
-        path: rel,
-        unified_diff: truncate_diff(diff, MAX_PREVIEW_DIFF_BYTES),
-    })
-}
-
-fn build_write_preview(workspace: &WorkspaceRoot, input_json: &str) -> PermissionOutcome {
-    let Ok(args) = serde_json::from_str::<WritePreviewArgs>(input_json) else {
-        return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(input_json),
-        });
-    };
-    let target = match workspace.resolve_for_write(&args.path) {
-        Ok(path) => path,
-        Err(OopsError::PermissionDenied(reason)) => return PermissionOutcome::Deny(reason),
-        Err(_) => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!("write {}", args.path)),
-            });
-        }
-    };
-    let rel = workspace.display_relative(&target);
-    let original = match read_regular_file_bounded(&target) {
-        ReadPreviewOutcome::NotFound => String::new(),
-        ReadPreviewOutcome::Text(text) => text,
-        ReadPreviewOutcome::NotRegularFile => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "write {rel}: existing target is not a regular file"
-                )),
-            });
-        }
-        ReadPreviewOutcome::TooLarge(len) => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "overwrite existing file {rel} ({len} bytes) with {} bytes (diff omitted)",
-                    args.content.len()
-                )),
-            });
-        }
-        ReadPreviewOutcome::Binary(len) => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "overwrite existing binary/non-UTF-8 file {rel} ({len} bytes) with {} bytes",
-                    args.content.len()
-                )),
-            });
-        }
-        ReadPreviewOutcome::IoError(msg) => {
-            return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "overwrite existing file {rel} (unreadable: {msg}) with {} bytes",
-                    args.content.len()
-                )),
-            });
-        }
-    };
-
-    if args.content.len() as u64 > MAX_PREVIEW_FILE_BYTES {
-        let action = if original.is_empty() {
-            "write"
-        } else {
-            "overwrite"
-        };
-        return PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(&format!(
-                "{action} {rel} ({} bytes; diff omitted)",
-                args.content.len()
-            )),
-        });
-    }
-
-    let diff = TextDiff::from_lines(&original, &args.content)
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{rel}"), &format!("b/{rel}"))
-        .to_string();
-    PermissionOutcome::NeedApproval(ApprovalPreview::Diff {
-        path: rel,
-        unified_diff: truncate_diff(diff, MAX_PREVIEW_DIFF_BYTES),
-    })
-}
-
-fn build_bash_preview(workspace: &WorkspaceRoot, input_json: &str) -> PermissionOutcome {
-    match serde_json::from_str::<BashPreviewArgs>(input_json) {
-        Ok(args) => {
-            if let Some(ref workdir) = args.workdir
-                && let Err(OopsError::PermissionDenied(reason)) =
-                    workspace.resolve_existing(workdir)
-            {
-                return PermissionOutcome::Deny(reason);
-            }
-            PermissionOutcome::NeedApproval(ApprovalPreview::Command {
-                command: args.command,
-                workdir: args.workdir,
-            })
-        }
-        Err(_) => PermissionOutcome::NeedApproval(ApprovalPreview::Generic {
-            summary: truncate_generic(input_json),
-        }),
-    }
-}
-
-fn truncate_diff(diff: String, max_bytes: usize) -> String {
-    if diff.len() <= max_bytes {
-        return diff;
-    }
-    let total = diff.len();
-    let cut = diff.floor_char_boundary(max_bytes);
-    let mut out = diff[..cut].to_owned();
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(&format!(
-        "[truncated: diff exceeded {max_bytes} bytes (total {total} bytes)]"
-    ));
-    out
-}
-
-fn truncate_generic(raw: &str) -> String {
-    if raw.len() <= MAX_GENERIC_PREVIEW_BYTES {
-        return raw.to_owned();
-    }
-    let cut = raw.floor_char_boundary(MAX_GENERIC_PREVIEW_BYTES);
-    format!("{}...[truncated]", &raw[..cut])
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use oops_proto::{OopsError, ToolSpec};
+
+    use crate::llm::BoxFuture;
+    use crate::tools::{
+        MAX_GENERIC_PREVIEW_BYTES, MAX_PREVIEW_DIFF_BYTES, Tool, ToolContext, ToolOutput,
+        default_tools,
+    };
 
     use super::*;
 
@@ -456,11 +163,38 @@ mod tests {
         }
     }
 
+    struct CustomTool {
+        name: &'static str,
+        capability: ToolCapability,
+    }
+
+    impl Tool for CustomTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: "custom test tool".into(),
+                input_schema_json: r#"{"type":"object"}"#.into(),
+            }
+        }
+
+        fn capability(&self) -> ToolCapability {
+            self.capability
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input_json: &'a str,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
+            Box::pin(async { Ok(ToolOutput::ok("ok")) })
+        }
+    }
+
     #[test]
     fn enforces_mode_matrix_and_session_allowlist() {
         let (dir, ws) = temp_ws("matrix");
         fs::write(dir.join("a.rs"), "let x = 1;\n").unwrap();
-        let mut policy = PermissionPolicy::new(PermissionMode::Default, ws);
+        let mut policy = PermissionPolicy::new(PermissionMode::Default, ws, default_tools());
 
         assert_eq!(
             policy.evaluate(&req("read", r#"{"path":"a.rs"}"#)),
@@ -517,47 +251,92 @@ mod tests {
     }
 
     #[test]
+    fn honors_custom_tool_capabilities_without_hardcoded_names() {
+        let (dir, ws) = temp_ws("custom_caps");
+        let tools = ToolRegistry::new(vec![
+            Arc::new(CustomTool {
+                name: "inspect_ast",
+                capability: ToolCapability::ReadOnly,
+            }),
+            Arc::new(CustomTool {
+                name: "format_file",
+                capability: ToolCapability::FileEdit,
+            }),
+            Arc::new(CustomTool {
+                name: "deploy_script",
+                capability: ToolCapability::Restricted,
+            }),
+        ]);
+        let mut policy = PermissionPolicy::new(PermissionMode::Default, ws, tools);
+
+        assert_eq!(
+            policy.evaluate(&req("inspect_ast", "{}")),
+            PermissionOutcome::Allow
+        );
+        assert!(matches!(
+            policy.evaluate(&req("format_file", "{}")),
+            PermissionOutcome::NeedApproval(_)
+        ));
+        assert!(matches!(
+            policy.evaluate(&req("deploy_script", "{}")),
+            PermissionOutcome::NeedApproval(_)
+        ));
+
+        // Restricted 自定义工具同样禁止会话级免批。
+        policy.allow_for_session("deploy_script");
+        assert!(matches!(
+            policy.evaluate(&req("deploy_script", "{}")),
+            PermissionOutcome::NeedApproval(_)
+        ));
+
+        // FileEdit 自定义工具支持会话级免批与 AutoEdit。
+        policy.allow_for_session("format_file");
+        assert_eq!(
+            policy.evaluate(&req("format_file", "{}")),
+            PermissionOutcome::Allow
+        );
+        policy.set_mode(PermissionMode::Default);
+        assert!(matches!(
+            policy.evaluate(&req("format_file", "{}")),
+            PermissionOutcome::NeedApproval(_)
+        ));
+        policy.set_mode(PermissionMode::AutoEdit);
+        assert_eq!(
+            policy.evaluate(&req("format_file", "{}")),
+            PermissionOutcome::Allow
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn switching_to_stricter_mode_clears_session_allowlist() {
         let (dir, ws) = temp_ws("stricter_clears");
-        let mut policy = PermissionPolicy::new(PermissionMode::Default, ws);
+        let mut policy = PermissionPolicy::new(PermissionMode::Default, ws, default_tools());
 
         policy.allow_for_session("write");
-        policy.allow_for_session("custom_tool");
         assert_eq!(
             policy.evaluate(&req("write", r#"{"path":"a.txt","content":"1"}"#)),
             PermissionOutcome::Allow
         );
-        assert_eq!(
-            policy.evaluate(&req("custom_tool", "{}")),
-            PermissionOutcome::Allow
-        );
 
-        // 放宽至 AutoEdit 时保留既有非 bash 放行。
+        // 放宽至 AutoEdit 时保留既有会话放行。
         policy.set_mode(PermissionMode::AutoEdit);
-        assert_eq!(
-            policy.evaluate(&req("custom_tool", "{}")),
-            PermissionOutcome::Allow
-        );
+        assert!(policy.session_allowed.contains("write"));
 
         // 降回更严格的 Default 模式时清空 session_allowed。
         policy.set_mode(PermissionMode::Default);
+        assert!(policy.session_allowed.is_empty());
         assert!(matches!(
             policy.evaluate(&req("write", r#"{"path":"a.txt","content":"1"}"#)),
             PermissionOutcome::NeedApproval(_)
         ));
-        assert!(matches!(
-            policy.evaluate(&req("custom_tool", "{}")),
-            PermissionOutcome::NeedApproval(_)
-        ));
 
-        // 从 Yolo 切回 AutoEdit（更严格）同样清空。
-        policy.allow_for_session("custom_tool");
+        // 从 Yolo 切回 AutoEdit（更严格）同样清空 session_allowed。
+        policy.allow_for_session("write");
         policy.set_mode(PermissionMode::Yolo);
         policy.set_mode(PermissionMode::AutoEdit);
-        assert!(matches!(
-            policy.evaluate(&req("custom_tool", "{}")),
-            PermissionOutcome::NeedApproval(_)
-        ));
+        assert!(policy.session_allowed.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -565,7 +344,7 @@ mod tests {
     #[test]
     fn denies_workspace_escape_directly_across_modes() {
         let (dir, ws) = temp_ws("escape_deny");
-        let mut policy = PermissionPolicy::new(PermissionMode::Default, ws);
+        let mut policy = PermissionPolicy::new(PermissionMode::Default, ws, default_tools());
 
         for mode in [
             PermissionMode::Default,
@@ -600,9 +379,8 @@ mod tests {
     fn write_preview_distinguishes_binary_overwrite_and_new_file() {
         let (dir, ws) = temp_ws("binary_write");
         fs::write(dir.join("bin.dat"), [0xffu8, 0x00, 0xfe, 0x80]).unwrap();
-        let policy = PermissionPolicy::new(PermissionMode::Default, ws);
+        let policy = PermissionPolicy::new(PermissionMode::Default, ws, default_tools());
 
-        // 已有非 UTF-8 二进制文件不应被当作空新建文件生成全 '+' diff。
         let bin_outcome = policy.evaluate(&req(
             "write",
             r#"{"path":"bin.dat","content":"plain text"}"#,
@@ -613,7 +391,6 @@ mod tests {
                 if summary.contains("overwrite") && summary.contains("binary")
         ));
 
-        // 不存在的新文件正常生成 diff 预览。
         let new_outcome =
             policy.evaluate(&req("write", r#"{"path":"fresh.txt","content":"hello\n"}"#));
         assert!(matches!(
@@ -626,12 +403,32 @@ mod tests {
     }
 
     #[test]
-    fn edit_preview_reports_multi_match_conflict_and_caps_diff_and_generic() {
+    fn edit_preview_matches_execution_validation_and_caps_diff_and_generic() {
         let (dir, ws) = temp_ws("edit_conflict");
         fs::write(dir.join("dup.txt"), "foo\nbar\nfoo\n").unwrap();
         let big_lines: String = (0..1200).map(|i| format!("line-{i}-你好世界\n")).collect();
         fs::write(dir.join("big.txt"), &big_lines).unwrap();
-        let policy = PermissionPolicy::new(PermissionMode::Default, ws);
+        let policy = PermissionPolicy::new(PermissionMode::Default, ws, default_tools());
+
+        let same_str = policy.evaluate(&req(
+            "edit",
+            r#"{"path":"dup.txt","old_string":"bar","new_string":"bar"}"#,
+        ));
+        assert!(matches!(
+            same_str,
+            PermissionOutcome::NeedApproval(ApprovalPreview::Generic { ref summary })
+                if summary.contains("new_string equals old_string")
+        ));
+
+        // 未知字段与 execute 一致被 deny_unknown_fields 拒绝，降级为 Generic 预览而非假 diff。
+        let unknown_field = policy.evaluate(&req(
+            "edit",
+            r#"{"path":"dup.txt","old_string":"bar","new_string":"qux","unexpected":true}"#,
+        ));
+        assert!(matches!(
+            unknown_field,
+            PermissionOutcome::NeedApproval(ApprovalPreview::Generic { .. })
+        ));
 
         let conflict = policy.evaluate(&req(
             "edit",
@@ -688,7 +485,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let policy = PermissionPolicy::new(PermissionMode::Default, ws);
+        let policy = PermissionPolicy::new(PermissionMode::Default, ws, default_tools());
 
         let edit_fifo = policy
             .evaluate_async(&req(

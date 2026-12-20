@@ -3,14 +3,17 @@ use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Duration;
 
-use oops_proto::{OopsError, ToolSpec};
+use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolContext, ToolOutput, parse_args};
+use crate::tools::{
+    Tool, ToolCapability, ToolContext, ToolInspection, ToolOutput, parse_args, truncate_generic,
+};
+use crate::workspace::WorkspaceRoot;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
@@ -41,6 +44,44 @@ impl Tool for BashTool {
                 .into(),
             input_schema_json: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute via bash -c."},"workdir":{"type":"string","description":"Optional working directory inside the workspace."},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"description":"Timeout in seconds (default 120)."}},"required":["command"],"additionalProperties":false}"#
                 .into(),
+        }
+    }
+
+    fn capability(&self) -> ToolCapability {
+        ToolCapability::Restricted
+    }
+
+    fn inspect(
+        &self,
+        input_json: &str,
+        workspace: &WorkspaceRoot,
+        build_preview: bool,
+    ) -> ToolInspection {
+        match serde_json::from_str::<BashArgs>(input_json) {
+            Ok(args) => {
+                if let Some(ref workdir) = args.workdir
+                    && let Err(OopsError::PermissionDenied(reason)) =
+                        workspace.resolve_existing(workdir)
+                {
+                    return ToolInspection::WorkspaceEscape(reason);
+                }
+                if !build_preview {
+                    return ToolInspection::Safe;
+                }
+                ToolInspection::Preview(ApprovalPreview::Command {
+                    command: args.command,
+                    workdir: args.workdir,
+                })
+            }
+            Err(_) => {
+                if build_preview {
+                    ToolInspection::Preview(ApprovalPreview::Generic {
+                        summary: truncate_generic(input_json),
+                    })
+                } else {
+                    ToolInspection::Safe
+                }
+            }
         }
     }
 

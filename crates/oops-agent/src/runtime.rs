@@ -19,7 +19,7 @@ use crate::instructions::load_workspace_instructions;
 use crate::llm::{CompletionRequest, DEFAULT_SYSTEM_PROMPT, LlmProvider};
 use crate::permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
 use crate::session::SessionJournal;
-use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools, is_read_only_tool};
+use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools};
 use crate::workspace::WorkspaceRoot;
 
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
@@ -179,7 +179,11 @@ async fn run_actor(
         }
         _ => HistoryState::from_initial(initial_fallback),
     };
-    let mut policy = PermissionPolicy::new(config.permission_mode, config.workspace.clone());
+    let mut policy = PermissionPolicy::new(
+        config.permission_mode,
+        config.workspace.clone(),
+        config.tools.clone(),
+    );
     let tool_specs = config.tools.specs();
     let max_turns = config.max_turns.max(1);
     let mut turn_seq: u64 = 0;
@@ -750,7 +754,7 @@ async fn run_prompt_turn(
         let mut result_blocks: Vec<ContentBlock> = Vec::with_capacity(tool_calls.len() + 1);
         let all_read_only = tool_calls.len() > 1
             && tool_calls.iter().all(|c| {
-                is_read_only_tool(&c.name)
+                config.tools.is_read_only(&c.name)
                     && matches!(
                         policy.evaluate(&PermissionRequest {
                             tool_use_id: c.id.clone(),
@@ -2343,8 +2347,12 @@ mod tests {
             }
         }
 
-        fn is_read_only(&self) -> bool {
-            self.read_only
+        fn capability(&self) -> crate::tools::ToolCapability {
+            if self.read_only {
+                crate::tools::ToolCapability::ReadOnly
+            } else {
+                crate::tools::ToolCapability::Restricted
+            }
         }
 
         fn execute<'a>(

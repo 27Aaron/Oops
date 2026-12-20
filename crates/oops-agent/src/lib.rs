@@ -17,5 +17,7 @@ pub use llm::{
 pub use permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
 pub use runtime::{SessionConfig, SessionHandle, spawn_session};
 pub use session::{SessionJournal, SessionStore};
-pub use tools::{Tool, ToolContext, ToolOutput, ToolRegistry, default_tools, is_read_only_tool};
+pub use tools::{
+    Tool, ToolCapability, ToolContext, ToolInspection, ToolOutput, ToolRegistry, default_tools,
+};
 pub use workspace::WorkspaceRoot;
