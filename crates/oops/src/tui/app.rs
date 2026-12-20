@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_agent::SessionSummary;
 use oops_proto::{
     ApprovalDecision, ApprovalRequest, Command, Event, HistoryItem, ProviderKind, SessionId,
-    TokenUsage, ToolCallId, ToolKind, TurnId,
+    TokenUsage, ToolCallId, TurnId,
 };
 
 use crate::tui::composer::{Composer, MentionPopup, fuzzy_match_paths};
@@ -38,7 +38,6 @@ pub enum TranscriptItem {
     Assistant(String),
     Tool {
         tool_call_id: ToolCallId,
-        tool: ToolKind,
         summary: String,
         diff_preview: Option<String>,
         output: String,
@@ -79,7 +78,6 @@ pub struct AppState {
     pub busy: bool,
     pub retry_status: Option<String>,
     pub latest_step_usage: Option<TokenUsage>,
-    pub session_usage: TokenUsage,
     pub transcript: Vec<TranscriptItem>,
     pub composer: Composer,
     pub approval_modal: Option<ApprovalModal>,
@@ -113,7 +111,6 @@ impl AppState {
             busy: false,
             retry_status: None,
             latest_step_usage: None,
-            session_usage: TokenUsage::default(),
             transcript: Vec::new(),
             composer: Composer::default(),
             approval_modal: None,
@@ -139,7 +136,6 @@ impl AppState {
         self.busy = false;
         self.retry_status = None;
         self.latest_step_usage = None;
-        self.session_usage = TokenUsage::default();
         self.transcript.clear();
         self.approval_modal = None;
         self.sessions_modal = None;
@@ -198,14 +194,13 @@ impl AppState {
                         }
                         HistoryItem::Tool {
                             tool_call_id,
-                            tool,
                             summary,
                             ok,
                             output,
+                            ..
                         } => {
                             self.transcript.push(TranscriptItem::Tool {
                                 tool_call_id,
-                                tool,
                                 summary,
                                 diff_preview: None,
                                 output,
@@ -263,7 +258,6 @@ impl AppState {
             }
             Event::ToolCallStarted {
                 tool_call_id,
-                tool,
                 summary,
                 ..
             } => {
@@ -274,7 +268,6 @@ impl AppState {
                 let expanded = diff_preview.is_some();
                 self.transcript.push(TranscriptItem::Tool {
                     tool_call_id,
-                    tool,
                     summary,
                     diff_preview,
                     output: String::new(),
@@ -341,7 +334,6 @@ impl AppState {
                     };
                     self.transcript.push(TranscriptItem::Tool {
                         tool_call_id,
-                        tool,
                         summary,
                         diff_preview,
                         output,
@@ -364,13 +356,8 @@ impl AppState {
                     feedback_input: String::new(),
                 });
             }
-            Event::UsageUpdated {
-                step_usage,
-                session_usage,
-                ..
-            } => {
+            Event::UsageUpdated { step_usage, .. } => {
                 self.latest_step_usage = Some(step_usage);
-                self.session_usage = session_usage;
             }
             Event::TurnCompleted { turn_id } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
