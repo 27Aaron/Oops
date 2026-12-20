@@ -3,7 +3,7 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_proto::{
     ApprovalDecision, ApprovalRequest, Command, Event, ProviderKind, SessionId, ToolCallId,
-    ToolKind,
+    ToolKind, TurnId,
 };
 
 /// Side effect requested by the pure TUI state machine.
@@ -131,6 +131,7 @@ pub struct AppState {
     pub workspace_label: String,
     pub yolo: bool,
     pub session_id: Option<SessionId>,
+    pub active_turn_id: Option<TurnId>,
     pub busy: bool,
     pub transcript: Vec<TranscriptItem>,
     pub composer: Composer,
@@ -165,6 +166,7 @@ impl AppState {
             workspace_label,
             yolo,
             session_id: None,
+            active_turn_id: None,
             busy: false,
             transcript: Vec::new(),
             composer: Composer::default(),
@@ -182,7 +184,8 @@ impl AppState {
             Event::SessionStarted { session_id } => {
                 self.session_id = Some(session_id);
             }
-            Event::TurnStarted { .. } => {
+            Event::TurnStarted { turn_id } => {
+                self.active_turn_id = Some(turn_id);
                 self.busy = true;
             }
             Event::TextDelta { delta, .. } => {
@@ -259,13 +262,27 @@ impl AppState {
                 }
                 self.approval_modal = Some(ApprovalModal { request, scroll: 0 });
             }
-            Event::TurnCompleted { .. } => {
-                self.busy = false;
-                self.approval_modal = None;
+            Event::TurnCompleted { turn_id } => {
+                if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
+                    self.active_turn_id = None;
+                    self.busy = false;
+                    self.approval_modal = None;
+                    self.pending_diffs.clear();
+                }
             }
-            Event::TurnFailed { reason, .. } => {
-                self.busy = false;
-                self.approval_modal = None;
+            Event::TurnFailed { turn_id, reason } => {
+                if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
+                    self.active_turn_id = None;
+                    self.busy = false;
+                    self.approval_modal = None;
+                    self.pending_diffs.clear();
+                }
+                self.transcript.push(TranscriptItem::Error(reason));
+            }
+            Event::CommandRejected { reason } => {
+                if self.active_turn_id.is_none() {
+                    self.busy = false;
+                }
                 self.transcript.push(TranscriptItem::Error(reason));
             }
         }

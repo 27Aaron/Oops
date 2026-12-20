@@ -69,6 +69,12 @@ enum AdmitOutcome {
     Return(TurnStepOutcome),
 }
 
+enum ToolRecordOutcome {
+    Recorded,
+    JournalFailed(AgentError),
+    ChannelClosed,
+}
+
 pub(crate) struct SessionActor {
     pub(crate) session_id: SessionId,
     pub(crate) config: SessionConfig,
@@ -205,7 +211,7 @@ impl SessionActor {
                                         let tool_call = running.tool_call.clone();
                                         let tool = running.tool;
                                         let outcome = Self::abort_running_tool(running).await;
-                                        let _ = self
+                                        match self
                                             .record_and_emit_tool_result(
                                                 &turn.turn_id,
                                                 &tool_call,
@@ -213,9 +219,28 @@ impl SessionActor {
                                                 outcome,
                                                 &mut turn.turn_messages,
                                             )
-                                            .await;
-                                        if !self.fail_turn(turn.turn_id, "turn cancelled".to_string()).await {
-                                            break;
+                                            .await
+                                        {
+                                            ToolRecordOutcome::Recorded => {
+                                                if !self
+                                                    .fail_turn(
+                                                        turn.turn_id,
+                                                        "turn cancelled".to_string(),
+                                                    )
+                                                    .await
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                            ToolRecordOutcome::JournalFailed(err) => {
+                                                let reason = format!(
+                                                    "turn cancelled (failed to persist tool result: {err})"
+                                                );
+                                                if !self.fail_turn(turn.turn_id, reason).await {
+                                                    break;
+                                                }
+                                            }
+                                            ToolRecordOutcome::ChannelClosed => break,
                                         }
                                     }
                                     Some(Command::SubmitPrompt { .. }) => {
@@ -239,7 +264,7 @@ impl SessionActor {
                                     ok: false,
                                     output: "tool task terminated unexpectedly".to_string(),
                                 });
-                                if !self
+                                match self
                                     .record_and_emit_tool_result(
                                         &turn.turn_id,
                                         &running.tool_call,
@@ -249,7 +274,17 @@ impl SessionActor {
                                     )
                                     .await
                                 {
-                                    break;
+                                    ToolRecordOutcome::Recorded => {}
+                                    ToolRecordOutcome::JournalFailed(err) => {
+                                        if matches!(
+                                            self.emit_turn_failed_only(turn.turn_id, err.to_string()).await,
+                                            TurnStepOutcome::StopActor
+                                        ) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    ToolRecordOutcome::ChannelClosed => break,
                                 }
                                 match self
                                     .process_tool_queue(
@@ -290,20 +325,9 @@ impl SessionActor {
     async fn handle_idle_command(&mut self, command: Command) -> TurnStepOutcome {
         match command {
             Command::SubmitPrompt { prompt } => {
-                let turn_id = TurnId::generate();
-
                 if prompt.trim().is_empty() {
-                    if !self
-                        .emit(Event::TurnStarted {
-                            turn_id: turn_id.clone(),
-                        })
-                        .await
-                    {
-                        return TurnStepOutcome::StopActor;
-                    }
                     let ok = self
-                        .emit(Event::TurnFailed {
-                            turn_id,
+                        .emit(Event::CommandRejected {
                             reason: "prompt must not be empty".to_string(),
                         })
                         .await;
@@ -313,6 +337,8 @@ impl SessionActor {
                         TurnStepOutcome::StopActor
                     };
                 }
+
+                let turn_id = TurnId::generate();
 
                 // Durability ordering: persist the user prompt before emitting `TurnStarted`.
                 if let Err(err) = self
@@ -324,8 +350,7 @@ impl SessionActor {
                     .await
                 {
                     let ok = self
-                        .emit(Event::TurnFailed {
-                            turn_id,
+                        .emit(Event::CommandRejected {
                             reason: err.to_string(),
                         })
                         .await;
@@ -474,7 +499,7 @@ impl SessionActor {
             output: format!("user denied {}", pending.action.summary()),
         };
 
-        if !self
+        match self
             .record_and_emit_tool_result(
                 &turn_id,
                 &pending.tool_call,
@@ -484,7 +509,11 @@ impl SessionActor {
             )
             .await
         {
-            return TurnStepOutcome::StopActor;
+            ToolRecordOutcome::Recorded => {}
+            ToolRecordOutcome::JournalFailed(err) => {
+                return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+            }
+            ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
         }
 
         self.process_tool_queue(turn_id, step_count, turn_messages, pending.remaining_calls)
@@ -516,11 +545,15 @@ impl SessionActor {
         match action {
             PendingAction::Mutation(mutation) => {
                 let outcome = tools::apply_mutation(&self.workspace, &mutation).await;
-                if !self
+                match self
                     .record_and_emit_tool_result(&turn_id, &call, tool, outcome, &mut turn_messages)
                     .await
                 {
-                    return TurnStepOutcome::StopActor;
+                    ToolRecordOutcome::Recorded => {}
+                    ToolRecordOutcome::JournalFailed(err) => {
+                        return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                    }
+                    ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                 }
                 self.process_tool_queue(turn_id, step_count, turn_messages, remaining_calls)
                     .await
@@ -591,7 +624,7 @@ impl SessionActor {
                     {
                         return TurnStepOutcome::StopActor;
                     }
-                    if !self
+                    match self
                         .record_and_emit_tool_result(
                             &turn_id,
                             &call,
@@ -601,7 +634,11 @@ impl SessionActor {
                         )
                         .await
                     {
-                        return TurnStepOutcome::StopActor;
+                        ToolRecordOutcome::Recorded => {}
+                        ToolRecordOutcome::JournalFailed(err) => {
+                            return self.emit_turn_failed_only(turn_id, err.to_string()).await;
+                        }
+                        ToolRecordOutcome::ChannelClosed => return TurnStepOutcome::StopActor,
                     }
                 }
                 PreparedTool::Mutation(mutation) => {
@@ -688,7 +725,7 @@ impl SessionActor {
                 match action {
                     PendingAction::Mutation(mutation) => {
                         let outcome = tools::apply_mutation(&self.workspace, &mutation).await;
-                        if !self
+                        match self
                             .record_and_emit_tool_result(
                                 &turn_id,
                                 &call,
@@ -698,7 +735,15 @@ impl SessionActor {
                             )
                             .await
                         {
-                            return AdmitOutcome::Return(TurnStepOutcome::StopActor);
+                            ToolRecordOutcome::Recorded => {}
+                            ToolRecordOutcome::JournalFailed(err) => {
+                                return AdmitOutcome::Return(
+                                    self.emit_turn_failed_only(turn_id, err.to_string()).await,
+                                );
+                            }
+                            ToolRecordOutcome::ChannelClosed => {
+                                return AdmitOutcome::Return(TurnStepOutcome::StopActor);
+                            }
                         }
                         AdmitOutcome::ContinueLoop {
                             turn_id,
@@ -754,8 +799,10 @@ impl SessionActor {
         tool: oops_proto::ToolKind,
         outcome: ToolOutcome,
         turn_messages: &mut Vec<Message>,
-    ) -> bool {
-        let _ = self
+    ) -> ToolRecordOutcome {
+        // Durability ordering: persist the tool result before mutating in-memory
+        // turn history or emitting `ToolCallCompleted`.
+        if let Err(err) = self
             .journal
             .append(JournalPayload::ToolResult {
                 turn_id: turn_id.clone(),
@@ -764,21 +811,30 @@ impl SessionActor {
                 ok: outcome.ok,
                 output: outcome.output.clone(),
             })
-            .await;
+            .await
+        {
+            return ToolRecordOutcome::JournalFailed(err);
+        }
 
         turn_messages.push(Message::Tool {
             tool_call_id: call.id.clone(),
             content: outcome.output.clone(),
         });
 
-        self.emit(Event::ToolCallCompleted {
-            turn_id: turn_id.clone(),
-            tool_call_id: call.id.clone(),
-            tool,
-            ok: outcome.ok,
-            output: outcome.output,
-        })
-        .await
+        if self
+            .emit(Event::ToolCallCompleted {
+                turn_id: turn_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool,
+                ok: outcome.ok,
+                output: outcome.output,
+            })
+            .await
+        {
+            ToolRecordOutcome::Recorded
+        } else {
+            ToolRecordOutcome::ChannelClosed
+        }
     }
 
     fn spawn_model_step(&self, turn_messages: &[Message]) -> StreamingStep {
@@ -813,14 +869,22 @@ impl SessionActor {
     }
 
     async fn fail_turn(&mut self, turn_id: TurnId, reason: String) -> bool {
-        let _ = self
+        let emit_reason = match self
             .journal
             .append(JournalPayload::TurnFailed {
                 turn_id: turn_id.clone(),
                 reason: reason.clone(),
             })
-            .await;
-        self.emit(Event::TurnFailed { turn_id, reason }).await
+            .await
+        {
+            Ok(_) => reason,
+            Err(err) => format!("{reason} (failed to persist turn failure: {err})"),
+        };
+        self.emit(Event::TurnFailed {
+            turn_id,
+            reason: emit_reason,
+        })
+        .await
     }
 
     async fn emit_turn_failed_only(&self, turn_id: TurnId, reason: String) -> TurnStepOutcome {
@@ -832,8 +896,7 @@ impl SessionActor {
     }
 
     async fn reject_concurrent_prompt(&self) -> bool {
-        self.emit(Event::TurnFailed {
-            turn_id: TurnId::generate(),
+        self.emit(Event::CommandRejected {
             reason: "another turn is already in progress".to_string(),
         })
         .await

@@ -141,6 +141,13 @@ fn streaming_tool_collapse_and_approval_modal_dispatch_work_end_to_end() {
     });
     assert!(app.approval_modal.is_some());
 
+    // CommandRejected while a turn is active must not clear busy state or dismiss the modal.
+    app.apply_agent_event(Event::CommandRejected {
+        reason: "another turn is already in progress".to_string(),
+    });
+    assert!(app.busy);
+    assert!(app.approval_modal.is_some());
+
     let effects = app.handle_key(key(KeyCode::Char('s')));
     assert_eq!(
         effects,
