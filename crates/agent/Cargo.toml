@@ -1,0 +1,16 @@
+[package]
+name = "oops-agent"
+description = "Core agent runtime, provider adapters, workspace safety, and session engine for Oops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oops-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

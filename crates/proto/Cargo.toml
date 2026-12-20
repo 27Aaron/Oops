@@ -1,0 +1,18 @@
+[package]
+name = "oops-proto"
+description = "Shared domain types, event/command contracts, and error categories for Oops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
