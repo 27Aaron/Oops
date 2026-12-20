@@ -95,6 +95,11 @@ pub enum Event {
         /// Human-readable failure reason (never containing secret material).
         reason: String,
     },
+    /// Emitted when an incoming command is rejected without affecting any active turn.
+    CommandRejected {
+        /// Human-readable rejection reason (never containing secret material).
+        reason: String,
+    },
 }
 
 #[cfg(test)]
@@ -121,6 +126,15 @@ mod tests {
 
         let decoded: Event = serde_json::from_str(&json).expect("deserialize event");
         assert_eq!(decoded, event);
+
+        let rejected = Event::CommandRejected {
+            reason: "another turn is already in progress".to_string(),
+        };
+        let rejected_json = serde_json::to_string(&rejected).expect("serialize rejected");
+        assert!(rejected_json.contains("\"type\":\"command_rejected\""));
+        let decoded_rejected: Event =
+            serde_json::from_str(&rejected_json).expect("deserialize rejected");
+        assert_eq!(decoded_rejected, rejected);
     }
 
     #[test]
