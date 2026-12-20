@@ -2,7 +2,9 @@ use oops_proto::ToolKind;
 use serde::Deserialize;
 use tokio::fs;
 
-use crate::tools::{PreparedMutation, PreparedTool, ToolOutcome, render_unified_diff};
+use crate::tools::{
+    MAX_FILE_READ_BYTES, PreparedMutation, PreparedTool, ToolOutcome, render_unified_diff_async,
+};
 use crate::workspace::Workspace;
 
 #[derive(Deserialize)]
@@ -42,9 +44,47 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
     };
 
     let rel = workspace.display_relative(&target_path);
-    let old_content = match fs::read_to_string(&target_path).await {
-        Ok(existing) => existing,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let diff_preview = match fs::metadata(&target_path).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if input.content.len() as u64 > MAX_FILE_READ_BYTES {
+                format!(
+                    "(new file `{rel}` is {} bytes; diff preview omitted)",
+                    input.content.len()
+                )
+            } else {
+                render_unified_diff_async(rel.clone(), String::new(), input.content.clone()).await
+            }
+        }
+        Ok(meta)
+            if meta.len() > MAX_FILE_READ_BYTES
+                || input.content.len() as u64 > MAX_FILE_READ_BYTES =>
+        {
+            format!(
+                "(existing file `{rel}` is {} bytes -> {} bytes; diff preview omitted)",
+                meta.len(),
+                input.content.len()
+            )
+        }
+        Ok(_) => match fs::read(&target_path).await {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(existing) => {
+                    render_unified_diff_async(rel.clone(), existing, input.content.clone()).await
+                }
+                Err(_) => format!(
+                    "(existing binary file `{rel}` will be overwritten; diff preview unavailable)"
+                ),
+            },
+            Err(err) => {
+                return PreparedTool::Immediate {
+                    tool: ToolKind::Write,
+                    summary: format!("write {rel}"),
+                    outcome: ToolOutcome {
+                        ok: false,
+                        output: format!("failed to inspect existing `{rel}`: {err}"),
+                    },
+                };
+            }
+        },
         Err(err) => {
             return PreparedTool::Immediate {
                 tool: ToolKind::Write,
@@ -57,13 +97,12 @@ pub(crate) async fn prepare(workspace: &Workspace, arguments_json: &str) -> Prep
         }
     };
 
-    let diff_preview = render_unified_diff(&rel, &old_content, &input.content);
-
     PreparedTool::Mutation(PreparedMutation {
         tool: ToolKind::Write,
         summary: format!("write {rel}"),
         diff_preview,
-        target_path,
+        raw_path: input.path,
+        expected_existing: None,
         new_content: input.content,
         relative_display: rel,
     })

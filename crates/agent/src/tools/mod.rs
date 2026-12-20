@@ -8,9 +8,12 @@ use std::time::Duration;
 
 use oops_proto::{Config, ToolKind};
 use similar::TextDiff;
+use tokio::fs;
 use tokio_util::sync::CancellationToken;
 
 use crate::workspace::Workspace;
+
+pub(crate) const MAX_FILE_READ_BYTES: u64 = 1024 * 1024;
 
 /// Static tool contract advertised to model providers.
 ///
@@ -54,18 +57,6 @@ pub fn catalog() -> &'static [ToolDefinition] {
     TOOL_CATALOG
 }
 
-/// Maps a tool name string to its typed [`ToolKind`], if recognized.
-#[must_use]
-pub(crate) fn parse_tool_kind(name: &str) -> Option<ToolKind> {
-    match name {
-        "read" => Some(ToolKind::Read),
-        "write" => Some(ToolKind::Write),
-        "edit" => Some(ToolKind::Edit),
-        "bash" => Some(ToolKind::Bash),
-        _ => None,
-    }
-}
-
 /// Bounded execution outcome of a single tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolOutcome {
@@ -79,7 +70,8 @@ pub(crate) struct PreparedMutation {
     pub(crate) tool: ToolKind,
     pub(crate) summary: String,
     pub(crate) diff_preview: String,
-    pub(crate) target_path: PathBuf,
+    pub(crate) raw_path: String,
+    pub(crate) expected_existing: Option<String>,
     pub(crate) new_content: String,
     pub(crate) relative_display: String,
 }
@@ -159,7 +151,7 @@ pub(crate) async fn prepare_tool_call(
             config.bash_max_output_bytes,
         ),
         other => PreparedTool::Immediate {
-            tool: parse_tool_kind(other).unwrap_or(ToolKind::Read),
+            tool: ToolKind::Unknown,
             summary: format!("unknown tool `{other}`"),
             outcome: ToolOutcome {
                 ok: false,
@@ -170,12 +162,67 @@ pub(crate) async fn prepare_tool_call(
 }
 
 /// Applies an approved [`PreparedMutation`] to disk within `workspace`.
+///
+/// Re-validates the path boundary right before writing and, for targeted edits,
+/// ensures the file has not changed externally while awaiting approval.
 pub(crate) async fn apply_mutation(
     workspace: &Workspace,
     mutation: &PreparedMutation,
 ) -> ToolOutcome {
+    if let Some(expected) = &mutation.expected_existing {
+        let resolved = match workspace.resolve_existing_file(&mutation.raw_path).await {
+            Ok(path) => path,
+            Err(err) => {
+                return ToolOutcome {
+                    ok: false,
+                    output: err,
+                };
+            }
+        };
+        let meta = match fs::metadata(&resolved).await {
+            Ok(meta) => meta,
+            Err(err) => {
+                return ToolOutcome {
+                    ok: false,
+                    output: format!("failed to inspect `{}`: {err}", mutation.relative_display),
+                };
+            }
+        };
+        if meta.len() > MAX_FILE_READ_BYTES {
+            return ToolOutcome {
+                ok: false,
+                output: format!(
+                    "file `{}` ({} bytes) exceeds maximum edit limit ({MAX_FILE_READ_BYTES} bytes)",
+                    mutation.relative_display,
+                    meta.len()
+                ),
+            };
+        }
+        match fs::read_to_string(&resolved).await {
+            Ok(current) if current == *expected => {}
+            Ok(_) => {
+                return ToolOutcome {
+                    ok: false,
+                    output: format!(
+                        "file `{}` changed on disk while awaiting approval; re-read and retry edit",
+                        mutation.relative_display
+                    ),
+                };
+            }
+            Err(err) => {
+                return ToolOutcome {
+                    ok: false,
+                    output: format!(
+                        "failed to re-read `{}` before applying edit: {err}",
+                        mutation.relative_display
+                    ),
+                };
+            }
+        }
+    }
+
     match workspace
-        .write_file(&mutation.target_path, &mutation.new_content)
+        .write_file(&mutation.raw_path, &mutation.new_content)
         .await
     {
         Ok(()) => ToolOutcome {
@@ -205,6 +252,17 @@ pub(crate) async fn execute_command(
     cancel: CancellationToken,
 ) -> ToolOutcome {
     bash::execute(workspace_root, command, cancel).await
+}
+
+/// Computes a bounded unified diff preview off the async executor thread.
+pub(crate) async fn render_unified_diff_async(
+    relative_path: String,
+    old: String,
+    new: String,
+) -> String {
+    tokio::task::spawn_blocking(move || render_unified_diff(&relative_path, &old, &new))
+        .await
+        .unwrap_or_else(|_| "(diff preview unavailable)".to_string())
 }
 
 /// Computes a concise unified diff preview bounded to prevent oversized approval payloads.
