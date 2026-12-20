@@ -263,6 +263,18 @@ fn read_env_layer(
         None => None,
     };
 
+    let auto_compact_tokens = match env_non_empty("OOPS_AUTO_COMPACT_TOKENS") {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<u64>()
+                .map_err(|_| ProtoError::InvalidConfig {
+                    field: "auto_compact_tokens",
+                    reason: "must be a positive integer",
+                })?,
+        ),
+        None => None,
+    };
+
     Ok(ConfigLayer {
         provider,
         base_url,
@@ -275,6 +287,7 @@ fn read_env_layer(
         bash_max_output_bytes,
         system_prompt: None,
         reasoning_effort,
+        auto_compact_tokens,
         providers,
     })
 }
@@ -472,6 +485,7 @@ model = "claude-default"
             ("OOPS_MODEL", "env-openai-model"),
             ("OPENAI_API_KEY", "sk-openai-env"),
             ("ANTHROPIC_API_KEY", "sk-anthropic-env"),
+            ("OOPS_AUTO_COMPACT_TOKENS", "64000"),
         ]);
 
         let cfg = load_config_with_cli(
@@ -493,5 +507,6 @@ model = "claude-default"
             cfg.api_key.as_ref().map(SecretString::expose),
             Some("sk-anthropic-env")
         );
+        assert_eq!(cfg.auto_compact_tokens, Some(64_000));
     }
 }

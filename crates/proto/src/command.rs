@@ -48,6 +48,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    /// Compact prior conversation turns into a structured summary while preserving recent turns.
+    Compact {
+        /// Optional focus instructions guiding what details to preserve in the summary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+    },
 }
 
 #[cfg(test)]

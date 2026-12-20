@@ -52,6 +52,10 @@ pub enum TranscriptItem {
         status: ToolStatus,
         expanded: bool,
     },
+    Compacted {
+        summary: String,
+        expanded: bool,
+    },
     Notice(String),
     Error(String),
 }
@@ -315,6 +319,12 @@ impl AppState {
                                 expanded: false,
                             });
                         }
+                        HistoryItem::Compacted { summary } => {
+                            self.transcript.push(TranscriptItem::Compacted {
+                                summary,
+                                expanded: false,
+                            });
+                        }
                     }
                 }
             }
@@ -496,6 +506,16 @@ impl AppState {
                     "Active model: {}:{}",
                     self.provider_label, model
                 )));
+                self.follow_tail = true;
+            }
+            Event::ContextCompacted { summary } => {
+                if self.active_turn_id.is_none() {
+                    self.busy = false;
+                }
+                self.transcript.push(TranscriptItem::Compacted {
+                    summary,
+                    expanded: false,
+                });
                 self.follow_tail = true;
             }
         }
@@ -713,13 +733,17 @@ impl AppState {
                 } | TranscriptItem::Thinking {
                     expanded: false,
                     ..
+                } | TranscriptItem::Compacted {
+                    expanded: false,
+                    ..
                 }
             )
         });
         for item in &mut self.transcript {
             match item {
                 TranscriptItem::Tool { expanded, .. }
-                | TranscriptItem::Thinking { expanded, .. } => {
+                | TranscriptItem::Thinking { expanded, .. }
+                | TranscriptItem::Compacted { expanded, .. } => {
                     *expanded = any_collapsed;
                 }
                 _ => {}
@@ -770,6 +794,11 @@ impl AppState {
                     provider,
                     model,
                 })]
+            }
+            SlashAction::Compact(focus) => {
+                self.busy = true;
+                self.follow_tail = true;
+                vec![AppEffect::SendCommand(Command::Compact { focus })]
             }
             SlashAction::Invalid(msg) => {
                 self.push_error(msg);
