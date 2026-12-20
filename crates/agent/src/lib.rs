@@ -10,6 +10,8 @@ pub mod tools;
 mod workspace;
 
 #[cfg(test)]
+mod tests_actor_contracts;
+#[cfg(test)]
 mod tests_bash;
 #[cfg(test)]
 mod tests_compaction;

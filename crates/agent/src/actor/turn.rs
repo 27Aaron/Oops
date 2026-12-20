@@ -186,6 +186,16 @@ impl SessionActor {
         mut turn_messages: Vec<Message>,
         mut queue: VecDeque<ToolCallRequest>,
     ) -> TurnStepOutcome {
+        if step_count >= MAX_TOOL_STEPS_PER_TURN {
+            let reason =
+                format!("exceeded maximum tool steps per turn ({MAX_TOOL_STEPS_PER_TURN})");
+            return if self.fail_turn(turn_id, reason).await {
+                TurnStepOutcome::Finished
+            } else {
+                TurnStepOutcome::StopActor
+            };
+        }
+
         while let Some(call) = queue.pop_front() {
             match tools::prepare_tool_call(
                 &self.workspace,
@@ -286,16 +296,6 @@ impl SessionActor {
                     }
                 }
             }
-        }
-
-        if step_count >= MAX_TOOL_STEPS_PER_TURN {
-            let reason =
-                format!("exceeded maximum tool steps per turn ({MAX_TOOL_STEPS_PER_TURN})");
-            return if self.fail_turn(turn_id, reason).await {
-                TurnStepOutcome::Finished
-            } else {
-                TurnStepOutcome::StopActor
-            };
         }
 
         let next_step = self.spawn_model_step(&turn_messages);
