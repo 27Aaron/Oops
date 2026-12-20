@@ -6,7 +6,7 @@ use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
 use crate::AgentError;
-use crate::llm::{Message, Role};
+use crate::llm::{Message, ToolCallRequest};
 
 /// Resolves the default XDG sessions directory (`$XDG_DATA_HOME/oops/sessions`
 /// or `$HOME/.local/share/oops/sessions`).
@@ -170,18 +170,13 @@ impl SessionJournal {
     }
 }
 
-struct PendingTurn {
-    user_prompt: Option<String>,
-    assistant_reply: Option<String>,
-}
-
 fn parse_and_replay(
     expected_session_id: &SessionId,
     content: &str,
 ) -> Result<(EntryId, Vec<Message>), AgentError> {
     let mut seen_ids: HashSet<EntryId> = HashSet::new();
     let mut head_id: Option<EntryId> = None;
-    let mut pending: HashMap<TurnId, PendingTurn> = HashMap::new();
+    let mut pending: HashMap<TurnId, Vec<Message>> = HashMap::new();
     let mut history: Vec<Message> = Vec::new();
     let mut parsed_count: usize = 0;
 
@@ -256,33 +251,44 @@ fn parse_and_replay(
             JournalPayload::UserMessage { turn_id, content } => {
                 pending
                     .entry(turn_id)
-                    .or_insert_with(|| PendingTurn {
-                        user_prompt: None,
-                        assistant_reply: None,
-                    })
-                    .user_prompt = Some(content);
+                    .or_default()
+                    .push(Message::User { content });
             }
-            JournalPayload::AssistantMessage { turn_id, content } => {
+            JournalPayload::AssistantMessage {
+                turn_id,
+                content,
+                tool_calls,
+            } => {
+                let calls = tool_calls
+                    .into_iter()
+                    .map(|tc| ToolCallRequest {
+                        id: tc.id,
+                        name: tc.name,
+                        arguments_json: tc.arguments_json,
+                    })
+                    .collect();
                 pending
                     .entry(turn_id)
-                    .or_insert_with(|| PendingTurn {
-                        user_prompt: None,
-                        assistant_reply: None,
-                    })
-                    .assistant_reply = Some(content);
+                    .or_default()
+                    .push(Message::Assistant {
+                        content,
+                        tool_calls: calls,
+                    });
+            }
+            JournalPayload::ToolResult {
+                turn_id,
+                tool_call_id,
+                output,
+                ..
+            } => {
+                pending.entry(turn_id).or_default().push(Message::Tool {
+                    tool_call_id,
+                    content: output,
+                });
             }
             JournalPayload::TurnCompleted { turn_id } => {
-                if let Some(turn) = pending.remove(&turn_id)
-                    && let (Some(user), Some(assistant)) = (turn.user_prompt, turn.assistant_reply)
-                {
-                    history.push(Message {
-                        role: Role::User,
-                        content: user,
-                    });
-                    history.push(Message {
-                        role: Role::Assistant,
-                        content: assistant,
-                    });
+                if let Some(messages) = pending.remove(&turn_id) {
+                    history.extend(messages);
                 }
             }
             JournalPayload::TurnFailed { turn_id, .. } => {
