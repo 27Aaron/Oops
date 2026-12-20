@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use oops_proto::{Config, ProviderKind, ToolCallId};
+use oops_proto::{Config, ProviderKind, TokenUsage, ToolCallId};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -75,6 +75,8 @@ pub enum ProviderEvent {
     TextDelta(String),
     /// Completed tool call decoded from the assistant response stream.
     ToolCall(ToolCallRequest),
+    /// Normalized token and prompt-cache usage decoded from the provider stream.
+    Usage(TokenUsage),
     /// Ephemeral notice emitted before waiting to retry a transient pre-stream failure.
     RetryScheduled {
         /// 1-based retry attempt number.
