@@ -6,7 +6,10 @@ mod ui;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_lifecycle;
 
+use std::future::Future;
 use std::io::{self, Stdout};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,8 +24,10 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use oops_agent::{
-    AgentRuntime, SessionConfig, default_sessions_dir, list_sessions, list_workspace_files,
+    AgentError, AgentRuntime, SessionConfig, SessionHandle, default_sessions_dir, list_sessions,
+    list_workspace_files,
 };
+use oops_proto::SessionId;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::oneshot;
@@ -168,24 +173,7 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
                                     }
                                 }
                                 AppEffect::ClearSession => {
-                                    session.shutdown().await?;
-                                    config.resume_session = None;
-                                    match AgentRuntime::start_session(config.clone()).await {
-                                        Ok(next_session) => {
-                                            session = next_session;
-                                            app.reset_for_new_session(Some(
-                                                "Started a fresh session (previous session preserved)."
-                                                    .to_string(),
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            app.push_error(format!(
-                                                "failed to start new session: {err}"
-                                            ));
-                                            should_quit = true;
-                                            break;
-                                        }
-                                    }
+                                    clear_session(&mut session, &mut config, &mut app).await?;
                                 }
                                 AppEffect::OpenSessionsPicker => {
                                     let sessions_dir = match config.sessions_dir.clone() {
@@ -207,27 +195,8 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
                                     }
                                 }
                                 AppEffect::SwitchSession(target_id) => {
-                                    if app.session_id.as_ref() == Some(&target_id) {
-                                        app.push_notice(format!(
-                                            "Already viewing session {target_id}."
-                                        ));
-                                        continue;
-                                    }
-                                    session.shutdown().await?;
-                                    config.resume_session = Some(target_id.clone());
-                                    match AgentRuntime::start_session(config.clone()).await {
-                                        Ok(next_session) => {
-                                            session = next_session;
-                                            app.reset_for_new_session(None);
-                                        }
-                                        Err(err) => {
-                                            app.push_error(format!(
-                                                "failed to switch to session {target_id}: {err}"
-                                            ));
-                                            should_quit = true;
-                                            break;
-                                        }
-                                    }
+                                    switch_session(&mut session, &mut config, &mut app, target_id)
+                                        .await?;
                                 }
                                 AppEffect::Quit => {
                                     should_quit = true;
@@ -258,6 +227,79 @@ pub async fn run(mut config: SessionConfig) -> Result<()> {
     let _ = index_task.await;
     session.shutdown().await?;
     Ok(())
+}
+
+async fn clear_session(
+    session: &mut SessionHandle,
+    config: &mut SessionConfig,
+    app: &mut AppState,
+) -> Result<()> {
+    replace_session_with(
+        session,
+        config,
+        app,
+        None,
+        Some("Started a fresh session (previous session preserved).".to_string()),
+        "failed to start new session",
+        AgentRuntime::start_session,
+    )
+    .await
+}
+
+async fn switch_session(
+    session: &mut SessionHandle,
+    config: &mut SessionConfig,
+    app: &mut AppState,
+    target_id: SessionId,
+) -> Result<()> {
+    if session.session_id() == &target_id || app.session_id.as_ref() == Some(&target_id) {
+        app.push_notice(format!("Already viewing session {target_id}."));
+        return Ok(());
+    }
+    let error_prefix = format!("failed to switch to session {target_id}");
+    replace_session_with(
+        session,
+        config,
+        app,
+        Some(target_id),
+        None,
+        &error_prefix,
+        AgentRuntime::start_session,
+    )
+    .await
+}
+
+async fn replace_session_with<F, Fut>(
+    session: &mut SessionHandle,
+    config: &mut SessionConfig,
+    app: &mut AppState,
+    next_resume: Option<SessionId>,
+    initial_notice: Option<String>,
+    error_prefix: &str,
+    start: F,
+) -> Result<()>
+where
+    F: FnOnce(SessionConfig) -> Fut,
+    Fut: Future<Output = std::result::Result<SessionHandle, AgentError>>,
+{
+    let mut next_config = config.clone();
+    next_config.resume_session = next_resume;
+    match start(next_config.clone()).await {
+        Ok(mut next_session) => {
+            if let Err(err) = session.shutdown().await {
+                let _ = next_session.shutdown().await;
+                return Err(err.into());
+            }
+            *session = next_session;
+            *config = next_config;
+            app.reset_for_new_session(initial_notice);
+            Ok(())
+        }
+        Err(err) => {
+            app.push_error(format!("{error_prefix}: {err}"));
+            Ok(())
+        }
+    }
 }
 
 fn sync_runtime_config(config: &mut SessionConfig, event: &oops_proto::Event) {
