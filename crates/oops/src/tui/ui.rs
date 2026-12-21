@@ -49,12 +49,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
     render_footer(frame, chunks[3], app);
     render_transcript(frame, chunks[1], app);
 
-    if let Some(modal) = app.approval_modal.as_mut() {
+    if let Some(modal) = app.help_modal.as_mut() {
+        modals::render_help_modal(frame, area, modal);
+    } else if let Some(modal) = app.approval_modal.as_mut() {
         modals::render_approval_modal(frame, area, modal);
     } else if let Some(modal) = app.sessions_modal.as_ref() {
         modals::render_sessions_modal(frame, area, modal, app.session_id.as_ref());
-    } else if let Some(popup) = app.mention_popup.as_ref() {
-        modals::render_mention_popup(frame, chunks[2], popup);
+    } else if let Some(popup) = app.completion_popup.as_ref() {
+        modals::render_completion_popup(frame, chunks[2], popup);
     }
 }
 
@@ -556,7 +558,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         frame.render_widget(Paragraph::new(visible_lines), inner);
     }
 
-    if app.approval_modal.is_none() && app.sessions_modal.is_none() {
+    if app.help_modal.is_none() && app.approval_modal.is_none() && app.sessions_modal.is_none() {
         let vis_row = layout.cursor_row.saturating_sub(scroll_y);
         let cx = inner.x + (layout.cursor_col as u16).min(inner.width.saturating_sub(1));
         let cy = inner.y + (vis_row as u16).min(inner.height.saturating_sub(1));
@@ -574,14 +576,16 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
         return;
     }
 
-    let hint = if app.approval_modal.is_some() {
+    let hint = if app.help_modal.is_some() {
+        " [↑/↓/j/k/PgUp/PgDn] Scroll help · [?/Esc/q] Close "
+    } else if app.approval_modal.is_some() {
         " [a] Allow once · [s] Allow session · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll · [Ctrl+C] Cancel "
     } else if app.sessions_modal.is_some() {
         " [↑/↓/j/k] Select session · [Enter] Switch · [Esc/q/Ctrl+C] Close "
-    } else if app.mention_popup.is_some() {
-        " [↑/↓] Select file · [Tab/Enter] Insert @path · [Esc] Dismiss "
+    } else if app.completion_popup.is_some() {
+        " [↑/↓/Ctrl+P/N] Select · [Tab/Enter] Complete · [Esc] Dismiss "
     } else {
-        " Enter send · ↑/↓ lines/history · @path · Alt+↑/↓ & PgUp/PgDn scroll · Ctrl+T toggle · Ctrl+C cancel/quit "
+        " Enter send · / commands · @path · ? help · ↑/↓ history · Ctrl+T toggle · Ctrl+C cancel/quit "
     };
     let footer = Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     frame.render_widget(footer, area);

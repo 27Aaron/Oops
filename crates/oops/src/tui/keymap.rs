@@ -48,7 +48,18 @@ pub(super) enum ApprovalFeedbackAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MentionPopupAction {
+pub(super) enum HelpModalAction {
+    Close,
+    ScrollUp,
+    ScrollDown,
+    PageUp,
+    PageDown,
+    ScrollTop,
+    ScrollBottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompletionPopupAction {
     Dismiss,
     SelectPrev,
     SelectNext,
@@ -202,7 +213,25 @@ pub(super) fn resolve_approval_key(key: KeyEvent) -> Option<ApprovalAction> {
 }
 
 #[must_use]
-pub(super) fn resolve_mention_popup_key(key: KeyEvent) -> Option<MentionPopupAction> {
+pub(super) fn resolve_help_modal_key(key: KeyEvent) -> Option<HelpModalAction> {
+    let plain = is_plain(key.modifiers);
+    match key.code {
+        KeyCode::Esc => Some(HelpModalAction::Close),
+        KeyCode::Char('?' | 'q') if plain => Some(HelpModalAction::Close),
+        KeyCode::Up => Some(HelpModalAction::ScrollUp),
+        KeyCode::Char('k') if plain => Some(HelpModalAction::ScrollUp),
+        KeyCode::Down => Some(HelpModalAction::ScrollDown),
+        KeyCode::Char('j') if plain => Some(HelpModalAction::ScrollDown),
+        KeyCode::PageUp => Some(HelpModalAction::PageUp),
+        KeyCode::PageDown => Some(HelpModalAction::PageDown),
+        KeyCode::Home => Some(HelpModalAction::ScrollTop),
+        KeyCode::End => Some(HelpModalAction::ScrollBottom),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub(super) fn resolve_completion_popup_key(key: KeyEvent) -> Option<CompletionPopupAction> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -210,20 +239,20 @@ pub(super) fn resolve_mention_popup_key(key: KeyEvent) -> Option<MentionPopupAct
 
     if ctrl && !alt && !super_key {
         return match key.code {
-            KeyCode::Char('p' | 'P') => Some(MentionPopupAction::SelectPrev),
-            KeyCode::Char('n' | 'N') => Some(MentionPopupAction::SelectNext),
+            KeyCode::Char('p' | 'P') => Some(CompletionPopupAction::SelectPrev),
+            KeyCode::Char('n' | 'N') => Some(CompletionPopupAction::SelectNext),
             _ => None,
         };
     }
 
     match key.code {
-        KeyCode::Esc => Some(MentionPopupAction::Dismiss),
-        KeyCode::BackTab => Some(MentionPopupAction::SelectPrev),
-        KeyCode::Up if !alt => Some(MentionPopupAction::SelectPrev),
-        KeyCode::Down if !alt => Some(MentionPopupAction::SelectNext),
-        KeyCode::Tab if shift => Some(MentionPopupAction::SelectPrev),
-        KeyCode::Tab if !alt && !ctrl => Some(MentionPopupAction::AcceptTab),
-        KeyCode::Enter if !shift && !alt && !ctrl => Some(MentionPopupAction::AcceptEnter),
+        KeyCode::Esc => Some(CompletionPopupAction::Dismiss),
+        KeyCode::BackTab => Some(CompletionPopupAction::SelectPrev),
+        KeyCode::Up if !alt => Some(CompletionPopupAction::SelectPrev),
+        KeyCode::Down if !alt => Some(CompletionPopupAction::SelectNext),
+        KeyCode::Tab if shift => Some(CompletionPopupAction::SelectPrev),
+        KeyCode::Tab if !alt && !ctrl => Some(CompletionPopupAction::AcceptTab),
+        KeyCode::Enter if !shift && !alt && !ctrl => Some(CompletionPopupAction::AcceptEnter),
         _ => None,
     }
 }

@@ -5,11 +5,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::app::{ApprovalModal, SessionsModal};
-use crate::tui::composer::MentionPopup;
+use crate::tui::app::{ApprovalModal, HelpModal, SessionsModal};
+use crate::tui::completion::CompletionPopup;
+use crate::tui::slash::{SHORTCUT_HELP_ROWS, SLASH_COMMANDS};
 use crate::tui::ui::{strip_ansi_escapes, style_diff_line, wrap_styled_lines};
 
-const MAX_MENTION_POPUP_ROWS: u16 = 8;
+const MAX_COMPLETION_POPUP_ROWS: u16 = 8;
 
 pub(super) fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &mut ApprovalModal) {
     let popup_w = (area.width.saturating_mul(85) / 100)
@@ -229,26 +230,113 @@ pub(super) fn render_sessions_modal(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-pub(super) fn render_mention_popup(frame: &mut Frame, composer_area: Rect, popup: &MentionPopup) {
+pub(super) fn render_help_modal(frame: &mut Frame, area: Rect, modal: &mut HelpModal) {
+    let popup_w = (area.width.saturating_mul(88) / 100)
+        .clamp(30, 96)
+        .min(area.width.saturating_sub(2).max(1));
+    let popup_h = (area.height.saturating_mul(82) / 100)
+        .clamp(8, 28)
+        .min(area.height.saturating_sub(2).max(1));
+    let x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let popup_area = Rect::new(x, y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_area);
+    let inner = Block::default().borders(Borders::ALL).inner(popup_area);
+    if inner.width == 0 || inner.height == 0 {
+        let block = Block::default()
+            .title(" Help ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan));
+        frame.render_widget(block, popup_area);
+        return;
+    }
+
+    let mut logical_lines = vec![Line::from(Span::styled(
+        "Slash Commands",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    for spec in SLASH_COMMANDS {
+        let mut left = spec.name.to_string();
+        if let Some(hint) = spec.arg_hint {
+            left.push(' ');
+            left.push_str(hint);
+        }
+        let desc = if spec.aliases.is_empty() {
+            spec.description.to_string()
+        } else {
+            format!("{} (alias: {})", spec.description, spec.aliases.join(", "))
+        };
+        logical_lines.push(Line::from(vec![
+            Span::styled(format!("  {left:<26} "), Style::default().fg(Color::White)),
+            Span::styled(desc, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+
+    logical_lines.push(Line::from(""));
+    logical_lines.push(Line::from(Span::styled(
+        "Keyboard Shortcuts",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for &(keys, desc) in SHORTCUT_HELP_ROWS {
+        logical_lines.push(Line::from(vec![
+            Span::styled(format!("  {keys:<32} "), Style::default().fg(Color::Yellow)),
+            Span::styled(desc, Style::default().fg(Color::White)),
+        ]));
+    }
+
+    let wrapped = wrap_styled_lines(logical_lines, inner.width as usize);
+    let total = wrapped.len();
+    let visible_rows = inner.height as usize;
+    modal.max_scroll = total.saturating_sub(visible_rows);
+    if modal.scroll > modal.max_scroll {
+        modal.scroll = modal.max_scroll;
+    }
+
+    let title = if modal.max_scroll > 0 && visible_rows > 0 {
+        let start = modal.scroll.saturating_add(1).min(total);
+        let end = modal.scroll.saturating_add(visible_rows).min(total);
+        format!(" Oops Help ({start}-{end}/{total} ↑/↓, ?/Esc: close) ")
+    } else {
+        " Oops Help (?/Esc/q: close) ".to_string()
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    frame.render_widget(block, popup_area);
+
+    let visible: Vec<Line<'_>> = wrapped
+        .into_iter()
+        .skip(modal.scroll)
+        .take(visible_rows)
+        .collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+pub(super) fn render_completion_popup(
+    frame: &mut Frame,
+    composer_area: Rect,
+    popup: &CompletionPopup,
+) {
     let available_above = composer_area.y.saturating_sub(1);
     if available_above < 3 || composer_area.width < 12 {
         return;
     }
 
-    let row_count = (popup.matches.len().max(1) as u16).min(MAX_MENTION_POPUP_ROWS);
+    let row_count = (popup.items.len().max(1) as u16).min(MAX_COMPLETION_POPUP_ROWS);
     let popup_h = (row_count + 2).min(available_above);
-    let popup_w = composer_area.width.min(72);
+    let popup_w = composer_area.width.min(88);
     let popup_y = composer_area.y.saturating_sub(popup_h);
     let popup_area = Rect::new(composer_area.x, popup_y, popup_w, popup_h);
 
     frame.render_widget(Clear, popup_area);
-    let title = if popup.query.is_empty() {
-        " @path (Tab/Enter: insert, Esc: close) ".to_string()
-    } else {
-        format!(" @{} (Tab/Enter: insert, Esc: close) ", popup.query)
-    };
     let block = Block::default()
-        .title(title)
+        .title(popup.title.as_str())
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(popup_area);
@@ -258,9 +346,9 @@ pub(super) fn render_mention_popup(frame: &mut Frame, composer_area: Rect, popup
         return;
     }
 
-    if popup.matches.is_empty() {
+    if popup.items.is_empty() {
         let empty = Paragraph::new(Span::styled(
-            "  No matching workspace files",
+            popup.empty_hint,
             Style::default().fg(Color::DarkGray),
         ));
         frame.render_widget(empty, inner);
@@ -271,14 +359,25 @@ pub(super) fn render_mention_popup(frame: &mut Frame, composer_area: Rect, popup
     let start = popup
         .selected
         .saturating_sub(visible_rows.saturating_sub(1));
+    let inner_w = inner.width as usize;
+    let label_col_w = popup
+        .items
+        .iter()
+        .map(|it| UnicodeWidthStr::width(it.label.as_str()))
+        .max()
+        .unwrap_or(12)
+        .clamp(12, (inner_w / 2).max(12));
+
     let lines: Vec<Line<'_>> = popup
-        .matches
+        .items
         .iter()
         .enumerate()
         .skip(start)
         .take(visible_rows)
-        .map(|(idx, path)| {
-            let style = if idx == popup.selected {
+        .map(|(idx, item)| {
+            let is_selected = idx == popup.selected;
+            let clean_label = strip_ansi_escapes(&item.label);
+            let label_style = if is_selected {
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
@@ -286,10 +385,31 @@ pub(super) fn render_mention_popup(frame: &mut Frame, composer_area: Rect, popup
             } else {
                 Style::default().fg(Color::White)
             };
-            Line::from(Span::styled(
-                format!(" @{}", strip_ansi_escapes(path)),
-                style,
-            ))
+            let detail_style = if is_selected {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+
+            if let Some(detail) = &item.detail {
+                let clean_detail = strip_ansi_escapes(detail);
+                let label_w = UnicodeWidthStr::width(clean_label.as_ref());
+                let pad = label_col_w.saturating_sub(label_w) + 2;
+                let left_text = format!(" {clean_label}{}", " ".repeat(pad));
+                let left_w = UnicodeWidthStr::width(left_text.as_str());
+                let avail_detail = inner_w.saturating_sub(left_w + 1);
+                if avail_detail > 3 {
+                    let fitted = head_to_display_width(clean_detail.as_ref(), avail_detail);
+                    Line::from(vec![
+                        Span::styled(left_text, label_style),
+                        Span::styled(fitted.to_string(), detail_style),
+                    ])
+                } else {
+                    Line::from(Span::styled(format!(" {clean_label}"), label_style))
+                }
+            } else {
+                Line::from(Span::styled(format!(" {clean_label}"), label_style))
+            }
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
