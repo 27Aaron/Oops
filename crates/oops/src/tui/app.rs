@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use oops_agent::SessionSummary;
 use oops_proto::{
@@ -11,10 +12,12 @@ use crate::tui::completion::{
     build_completion_popup,
 };
 use crate::tui::composer::{Composer, LineInput};
+use crate::tui::markdown::{ExtractedCodeBlock, extract_code_blocks};
 use crate::tui::slash::{SlashAction, help_text};
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_APPROVAL_FEEDBACK_BYTES: usize = 1024;
+const COMPLETION_BELL_THRESHOLD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AppEffect {
@@ -22,6 +25,7 @@ pub(super) enum AppEffect {
     ClearSession,
     OpenSessionsPicker,
     SwitchSession(SessionId),
+    CopyToClipboard { label: String, content: String },
     Redraw,
     Quit,
 }
@@ -70,6 +74,12 @@ pub(super) struct HelpModal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CopyModal {
+    pub(super) entries: Vec<ExtractedCodeBlock>,
+    pub(super) selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ApprovalModal {
     pub(super) request: ApprovalRequest,
     pub(super) scroll: usize,
@@ -92,17 +102,21 @@ pub(super) struct AppState {
     pub(super) busy: bool,
     pub(super) retry_status: Option<String>,
     pub(super) latest_step_usage: Option<TokenUsage>,
+    pub(super) session_usage: TokenUsage,
     pub(super) transcript: Vec<TranscriptItem>,
     pub(super) composer: Composer,
     pub(super) approval_modal: Option<ApprovalModal>,
     pub(super) sessions_modal: Option<SessionsModal>,
     pub(super) help_modal: Option<HelpModal>,
+    pub(super) copy_modal: Option<CopyModal>,
     pub(super) completion_popup: Option<CompletionPopup>,
     pub(super) scroll_offset: usize,
     pub(super) max_scroll: usize,
     pub(super) transcript_viewport_height: usize,
     pub(super) follow_tail: bool,
     pub(super) footer_notice: Option<String>,
+    turn_started_at: Option<Instant>,
+    pending_bell: bool,
     workspace_files: Vec<String>,
     provider_profiles: Vec<ProviderProfileSummary>,
     recent_models: Vec<String>,
@@ -144,17 +158,21 @@ impl AppState {
             busy: false,
             retry_status: None,
             latest_step_usage: None,
+            session_usage: TokenUsage::default(),
             transcript: Vec::new(),
             composer: Composer::default(),
             approval_modal: None,
             sessions_modal: None,
             help_modal: None,
+            copy_modal: None,
             completion_popup: None,
             scroll_offset: 0,
             max_scroll: 0,
             transcript_viewport_height: 0,
             follow_tail: true,
             footer_notice: None,
+            turn_started_at: None,
+            pending_bell: false,
             workspace_files: Vec::new(),
             provider_profiles: Vec::new(),
             recent_models: initial_recent,
@@ -190,10 +208,12 @@ impl AppState {
         self.busy = false;
         self.retry_status = None;
         self.latest_step_usage = None;
+        self.session_usage = TokenUsage::default();
         self.transcript.clear();
         self.approval_modal = None;
         self.sessions_modal = None;
         self.help_modal = None;
+        self.copy_modal = None;
         self.completion_popup = None;
         self.dismissed_completion = None;
         self.pending_approvals.clear();
@@ -201,6 +221,8 @@ impl AppState {
         self.max_scroll = 0;
         self.follow_tail = true;
         self.footer_notice = None;
+        self.turn_started_at = None;
+        self.pending_bell = false;
         if let Some(notice) = initial_notice {
             self.transcript.push(TranscriptItem::Notice(notice));
         }
@@ -220,6 +242,15 @@ impl AppState {
     pub(super) fn push_notice(&mut self, notice: String) {
         self.transcript.push(TranscriptItem::Notice(notice));
         self.follow_tail = true;
+    }
+
+    pub(super) fn take_pending_bell(&mut self) -> bool {
+        std::mem::take(&mut self.pending_bell)
+    }
+
+    #[cfg(test)]
+    pub(super) fn backdate_turn_start(&mut self, elapsed: Duration) {
+        self.turn_started_at = Instant::now().checked_sub(elapsed);
     }
 
     pub(super) fn push_error(&mut self, error: String) {
@@ -293,6 +324,7 @@ impl AppState {
                 self.active_turn_id = Some(turn_id);
                 self.busy = true;
                 self.retry_status = None;
+                self.turn_started_at = Some(Instant::now());
             }
             Event::TextDelta { delta, .. } => {
                 self.retry_status = None;
@@ -423,15 +455,28 @@ impl AppState {
                     feedback_mode: false,
                     feedback_input: LineInput::new(MAX_APPROVAL_FEEDBACK_BYTES),
                 });
+                self.pending_bell = true;
             }
-            Event::UsageUpdated { step_usage, .. } => {
+            Event::UsageUpdated {
+                step_usage,
+                session_usage,
+                ..
+            } => {
                 self.latest_step_usage = Some(step_usage);
+                self.session_usage = session_usage;
             }
             Event::TurnCompleted {
                 turn_id,
                 auto_compacting,
             } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
+                    if self
+                        .turn_started_at
+                        .take()
+                        .is_some_and(|started| started.elapsed() >= COMPLETION_BELL_THRESHOLD)
+                    {
+                        self.pending_bell = true;
+                    }
                     self.active_turn_id = None;
                     self.compacting = auto_compacting;
                     self.busy = auto_compacting;
@@ -442,6 +487,7 @@ impl AppState {
             }
             Event::TurnFailed { turn_id, reason } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) || self.active_turn_id.is_none() {
+                    self.turn_started_at = None;
                     self.active_turn_id = None;
                     self.compacting = false;
                     self.busy = false;
@@ -617,6 +663,11 @@ impl AppState {
                 self.push_notice(help_text());
                 Vec::new()
             }
+            SlashAction::Status => {
+                self.push_notice(self.format_status_summary());
+                Vec::new()
+            }
+            SlashAction::Copy => self.handle_copy_slash(),
             SlashAction::Clear => vec![AppEffect::ClearSession],
             SlashAction::Sessions => vec![AppEffect::OpenSessionsPicker],
             SlashAction::SwitchModel(model) => {
@@ -644,6 +695,92 @@ impl AppState {
             }
         }
     }
+    fn handle_copy_slash(&mut self) -> Vec<AppEffect> {
+        let Some(latest_reply) = self.transcript.iter().rev().find_map(|item| match item {
+            TranscriptItem::Assistant(text) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        }) else {
+            self.push_notice(
+                "Nothing to copy yet (no assistant reply in this session).".to_string(),
+            );
+            return Vec::new();
+        };
+
+        let blocks = extract_code_blocks(&latest_reply);
+        if blocks.is_empty() {
+            return vec![AppEffect::CopyToClipboard {
+                label: "latest assistant reply".to_string(),
+                content: latest_reply,
+            }];
+        }
+
+        let mut entries = Vec::with_capacity(blocks.len() + 1);
+        let line_count = latest_reply.lines().count();
+        entries.push(ExtractedCodeBlock {
+            label: format!("Full assistant reply ({line_count} lines)"),
+            content: latest_reply,
+        });
+        entries.extend(blocks);
+        self.copy_modal = Some(CopyModal {
+            entries,
+            selected: 0,
+        });
+        Vec::new()
+    }
+
+    fn format_status_summary(&self) -> String {
+        let effort = self.reasoning_effort.map_or("off", ReasoningEffort::as_str);
+        let session_str = self
+            .session_id
+            .as_ref()
+            .map_or("starting", SessionId::as_str);
+        let yolo_str = if self.yolo { "enabled" } else { "disabled" };
+
+        let mut lines = vec![
+            format!("Provider / Model : {}:{}", self.provider_label, self.model),
+            format!("Reasoning Effort : {effort}"),
+            format!("Workspace        : {}", self.workspace_label),
+            format!("Session          : {session_str}"),
+            format!("Approval Bypass  : {yolo_str}"),
+        ];
+
+        if let Some(step) = self.latest_step_usage
+            && !step.is_empty()
+        {
+            let step_hit = cache_hit_pct(step.cache_read_tokens, step.input_tokens);
+            lines.push(format!(
+                "Latest Step      : {} ctx ({} in, {} out, {}% cache hit)",
+                step.context_tokens(),
+                step.input_tokens,
+                step.output_tokens,
+                step_hit
+            ));
+        }
+
+        if self.session_usage.is_empty() {
+            lines.push("Session Usage    : no model usage recorded yet".to_string());
+        } else {
+            let u = self.session_usage;
+            let hit = cache_hit_pct(u.cache_read_tokens, u.input_tokens);
+            lines.push(format!(
+                "Session Usage    : {} in / {} out (cache read: {}, cache write: {}, {}% hit)",
+                u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, hit
+            ));
+        }
+
+        lines.join("\n")
+    }
+}
+
+fn cache_hit_pct(cache_read: u64, input_tokens: u64) -> u64 {
+    if input_tokens == 0 {
+        return 0;
+    }
+    cache_read
+        .saturating_mul(100)
+        .checked_div(input_tokens)
+        .unwrap_or(0)
+        .min(100)
 }
 
 fn provider_display_name(provider: ProviderKind) -> &'static str {

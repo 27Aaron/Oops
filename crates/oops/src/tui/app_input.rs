@@ -26,6 +26,10 @@ impl AppState {
             return Vec::new();
         }
 
+        if self.copy_modal.is_some() {
+            return self.handle_copy_modal_key(key);
+        }
+
         if self.sessions_modal.is_some() {
             return self.handle_sessions_modal_key(key);
         }
@@ -45,7 +49,7 @@ impl AppState {
 
     pub(super) fn handle_paste(&mut self, text: &str) {
         self.footer_notice = None;
-        if self.help_modal.is_some() || self.sessions_modal.is_some() {
+        if self.help_modal.is_some() || self.copy_modal.is_some() || self.sessions_modal.is_some() {
             return;
         }
         if let Some(modal) = &mut self.approval_modal {
@@ -61,6 +65,10 @@ impl AppState {
     fn handle_ctrl_c(&mut self) -> Vec<AppEffect> {
         if self.help_modal.is_some() {
             self.help_modal = None;
+            return Vec::new();
+        }
+        if self.copy_modal.is_some() {
+            self.copy_modal = None;
             return Vec::new();
         }
         if self.sessions_modal.is_some() {
@@ -101,6 +109,39 @@ impl AppState {
             HelpModalAction::ScrollTop => modal.scroll = 0,
             HelpModalAction::ScrollBottom => modal.scroll = modal.max_scroll,
         }
+    }
+
+    fn handle_copy_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
+        let Some(modal) = &mut self.copy_modal else {
+            return Vec::new();
+        };
+        let Some(action) = resolve_sessions_modal_key(key) else {
+            return Vec::new();
+        };
+        match action {
+            SessionsModalAction::Close => {
+                self.copy_modal = None;
+            }
+            SessionsModalAction::SelectPrev => {
+                modal.selected = modal.selected.saturating_sub(1);
+            }
+            SessionsModalAction::SelectNext => {
+                if modal.selected + 1 < modal.entries.len() {
+                    modal.selected += 1;
+                }
+            }
+            SessionsModalAction::Confirm => {
+                if let Some(chosen) = modal.entries.get(modal.selected).cloned() {
+                    self.copy_modal = None;
+                    return vec![AppEffect::CopyToClipboard {
+                        label: chosen.label,
+                        content: chosen.content,
+                    }];
+                }
+                self.copy_modal = None;
+            }
+        }
+        Vec::new()
     }
 
     fn handle_sessions_modal_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {

@@ -53,6 +53,20 @@ pub(super) const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_mode: SlashArgMode::None,
     },
     SlashCommandSpec {
+        name: "/status",
+        aliases: &["/cost"],
+        arg_hint: None,
+        description: "Show active runtime settings and cumulative token/cache usage",
+        arg_mode: SlashArgMode::None,
+    },
+    SlashCommandSpec {
+        name: "/copy",
+        aliases: &[],
+        arg_hint: None,
+        description: "Copy latest assistant reply or code block to clipboard (OSC 52)",
+        arg_mode: SlashArgMode::None,
+    },
+    SlashCommandSpec {
         name: "/compact",
         aliases: &[],
         arg_hint: Some("[focus]"),
@@ -118,6 +132,8 @@ pub(super) fn find_command_spec(cmd: &str) -> Option<&'static SlashCommandSpec> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SlashAction {
     Help,
+    Status,
+    Copy,
     Clear,
     Sessions,
     SwitchModel(String),
@@ -143,6 +159,8 @@ pub(super) fn parse_slash_command(input: &str) -> Option<SlashAction> {
 
     Some(match cmd.as_str() {
         "/help" => SlashAction::Help,
+        "/status" | "/cost" => SlashAction::Status,
+        "/copy" => SlashAction::Copy,
         "/clear" => SlashAction::Clear,
         "/sessions" | "/resume" => SlashAction::Sessions,
         "/compact" => {
