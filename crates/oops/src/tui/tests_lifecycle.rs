@@ -528,7 +528,7 @@ fn bracketed_paste_is_ignored_while_sessions_modal_is_open() {
 
     app.handle_paste("@Cargo.toml leaked paste");
     assert!(app.composer.text().is_empty());
-    assert!(app.mention_popup.is_none());
+    assert!(app.completion_popup.is_none());
 }
 
 #[test]
@@ -578,11 +578,14 @@ fn mention_popup_scans_backward_for_active_boundary_at_in_same_token() {
 
     app.handle_paste("(@Cargo.toml,@main");
     let popup = app
-        .mention_popup
+        .completion_popup
         .as_ref()
         .expect("second @ after comma opens popup");
     assert_eq!(popup.query, "main");
-    assert_eq!(popup.selected_path(), Some("crates/oops/src/main.rs"));
+    assert_eq!(
+        popup.selected_item().map(|i| i.label.as_str()),
+        Some("@crates/oops/src/main.rs")
+    );
 
     assert!(
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
@@ -597,16 +600,19 @@ fn mention_popup_scans_backward_for_active_boundary_at_in_same_token() {
     app.composer.take_prompt();
     app.handle_paste("dev@example.com,(@Cargo");
     let popup = app
-        .mention_popup
+        .completion_popup
         .as_ref()
         .expect("boundary @ after email in same token opens popup");
     assert_eq!(popup.query, "Cargo");
-    assert_eq!(popup.selected_path(), Some("Cargo.toml"));
+    assert_eq!(
+        popup.selected_item().map(|i| i.label.as_str()),
+        Some("@Cargo.toml")
+    );
 
     // Non-boundary @ nearest cursor (email after a valid @) does not open popup.
     app.composer.take_prompt();
     app.handle_paste("(@Cargo.toml,dev@example");
-    assert!(app.mention_popup.is_none());
+    assert!(app.completion_popup.is_none());
 }
 
 #[test]
@@ -659,7 +665,7 @@ fn footer_shows_sessions_modal_hints_when_sessions_modal_is_open() {
     );
     app.set_workspace_files(vec!["Cargo.toml".to_string()]);
     app.handle_paste("@Cargo");
-    assert!(app.mention_popup.is_some());
+    assert!(app.completion_popup.is_some());
 
     app.open_sessions_modal(vec![oops_agent::SessionSummary {
         session_id: SessionId::parse("sess-footer").expect("id"),

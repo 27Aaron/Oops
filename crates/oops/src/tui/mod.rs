@@ -1,5 +1,6 @@
 mod app;
 mod app_input;
+mod completion;
 mod composer;
 mod keymap;
 mod modals;
@@ -8,6 +9,8 @@ mod ui;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_completion;
 #[cfg(test)]
 mod tests_coverage;
 #[cfg(test)]
@@ -42,6 +45,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use app::{AppEffect, AppState};
+use completion::ProviderProfileSummary;
 
 const MAX_INDEXED_WORKSPACE_FILES: usize = 5_000;
 
@@ -127,6 +131,18 @@ pub(crate) async fn run(mut config: SessionConfig, initial_prompt: Option<String
         config.yolo,
     );
     app.reasoning_effort = config.config.reasoning_effort;
+    app.set_provider_profiles(
+        config
+            .config
+            .provider_profiles
+            .iter()
+            .map(|(&provider, profile)| ProviderProfileSummary {
+                provider,
+                model: profile.model.clone(),
+                has_api_key: profile.api_key.is_some(),
+            })
+            .collect(),
+    );
 
     let mut session = AgentRuntime::start_session(config.clone()).await?;
     let index_cancel = CancellationToken::new();

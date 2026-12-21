@@ -6,7 +6,11 @@ use oops_proto::{
     TokenUsage, ToolCallId, TurnId,
 };
 
-use crate::tui::composer::{Composer, LineInput, MentionPopup, fuzzy_match_paths};
+use crate::tui::completion::{
+    CompletionContext, CompletionKind, CompletionPopup, ProviderProfileSummary,
+    build_completion_popup,
+};
+use crate::tui::composer::{Composer, LineInput};
 use crate::tui::slash::{SlashAction, help_text};
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -59,6 +63,12 @@ pub(super) struct SessionsModal {
     pub(super) selected: usize,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct HelpModal {
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ApprovalModal {
     pub(super) request: ApprovalRequest,
@@ -70,6 +80,7 @@ pub(super) struct ApprovalModal {
 
 #[derive(Debug)]
 pub(super) struct AppState {
+    pub(super) provider: ProviderKind,
     pub(super) provider_label: String,
     pub(super) model: String,
     pub(super) reasoning_effort: Option<ReasoningEffort>,
@@ -85,14 +96,17 @@ pub(super) struct AppState {
     pub(super) composer: Composer,
     pub(super) approval_modal: Option<ApprovalModal>,
     pub(super) sessions_modal: Option<SessionsModal>,
-    pub(super) mention_popup: Option<MentionPopup>,
+    pub(super) help_modal: Option<HelpModal>,
+    pub(super) completion_popup: Option<CompletionPopup>,
     pub(super) scroll_offset: usize,
     pub(super) max_scroll: usize,
     pub(super) transcript_viewport_height: usize,
     pub(super) follow_tail: bool,
     pub(super) footer_notice: Option<String>,
     workspace_files: Vec<String>,
-    pub(super) dismissed_mention_at: Option<usize>,
+    provider_profiles: Vec<ProviderProfileSummary>,
+    recent_models: Vec<String>,
+    pub(super) dismissed_completion: Option<(CompletionKind, usize)>,
     pending_approvals: Vec<(ToolCallId, String, Option<String>)>,
 }
 
@@ -111,7 +125,14 @@ impl AppState {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| workspace_root.display().to_string());
 
+        let initial_recent = if model.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![model.clone()]
+        };
+
         Self {
+            provider,
             provider_label: provider_display_name(provider).to_string(),
             model,
             reasoning_effort: None,
@@ -127,21 +148,39 @@ impl AppState {
             composer: Composer::default(),
             approval_modal: None,
             sessions_modal: None,
-            mention_popup: None,
+            help_modal: None,
+            completion_popup: None,
             scroll_offset: 0,
             max_scroll: 0,
             transcript_viewport_height: 0,
             follow_tail: true,
             footer_notice: None,
             workspace_files: Vec::new(),
-            dismissed_mention_at: None,
+            provider_profiles: Vec::new(),
+            recent_models: initial_recent,
+            dismissed_completion: None,
             pending_approvals: Vec::new(),
         }
     }
 
+    pub(super) fn set_provider_profiles(&mut self, profiles: Vec<ProviderProfileSummary>) {
+        self.provider_profiles = profiles;
+        self.sync_completion_popup();
+    }
+
+    pub(super) fn record_recent_model(&mut self, model: &str) {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_models.retain(|m| m != trimmed);
+        self.recent_models.insert(0, trimmed.to_string());
+        self.recent_models.truncate(12);
+    }
+
     pub(super) fn set_workspace_files(&mut self, files: Vec<String>) {
         self.workspace_files = files;
-        self.sync_mention_popup();
+        self.sync_completion_popup();
     }
 
     pub(super) fn reset_for_new_session(&mut self, initial_notice: Option<String>) {
@@ -154,8 +193,9 @@ impl AppState {
         self.transcript.clear();
         self.approval_modal = None;
         self.sessions_modal = None;
-        self.mention_popup = None;
-        self.dismissed_mention_at = None;
+        self.help_modal = None;
+        self.completion_popup = None;
+        self.dismissed_completion = None;
         self.pending_approvals.clear();
         self.scroll_offset = 0;
         self.max_scroll = 0;
@@ -422,9 +462,18 @@ impl AppState {
                 model,
                 reasoning_effort,
             } => {
+                self.provider = provider;
                 self.provider_label = provider_display_name(provider).to_string();
                 self.model = model.clone();
                 self.reasoning_effort = reasoning_effort;
+                self.record_recent_model(&model);
+                if let Some(profile) = self
+                    .provider_profiles
+                    .iter_mut()
+                    .find(|p| p.provider == provider)
+                {
+                    profile.model = model.clone();
+                }
                 let effort_suffix = match reasoning_effort {
                     Some(level) => format!(" (effort: {})", level.as_str()),
                     None => " (effort: off)".to_string(),
@@ -471,36 +520,40 @@ impl AppState {
         }
     }
 
-    pub(super) fn sync_mention_popup(&mut self) {
-        let Some((at_byte, query_slice)) = self.composer.active_mention_query() else {
-            self.mention_popup = None;
-            self.dismissed_mention_at = None;
+    pub(super) fn sync_completion_popup(&mut self) {
+        let ctx = CompletionContext {
+            active_provider: self.provider,
+            active_model: &self.model,
+            active_effort: self.reasoning_effort,
+            provider_profiles: &self.provider_profiles,
+            recent_models: &self.recent_models,
+            workspace_files: &self.workspace_files,
+        };
+        let Some(mut next) = build_completion_popup(&self.composer, &ctx) else {
+            self.completion_popup = None;
+            self.dismissed_completion = None;
             return;
         };
-        if self.dismissed_mention_at == Some(at_byte) {
-            self.mention_popup = None;
+
+        let trigger_key = (next.kind.clone(), next.replace_start);
+        if self.dismissed_completion.as_ref() == Some(&trigger_key) {
+            self.completion_popup = None;
             return;
         }
-        self.dismissed_mention_at = None;
-        let query = query_slice.to_string();
-        let matches = fuzzy_match_paths(&self.workspace_files, &query);
+        self.dismissed_completion = None;
+
         let prev_selected = self
-            .mention_popup
+            .completion_popup
             .as_ref()
-            .filter(|p| p.at_byte == at_byte)
+            .filter(|p| p.kind == next.kind && p.replace_start == next.replace_start)
             .map(|p| p.selected)
             .unwrap_or(0);
-        let selected = if matches.is_empty() {
+        next.selected = if next.items.is_empty() {
             0
         } else {
-            prev_selected.min(matches.len() - 1)
+            prev_selected.min(next.items.len() - 1)
         };
-        self.mention_popup = Some(MentionPopup {
-            at_byte,
-            query,
-            matches,
-            selected,
-        });
+        self.completion_popup = Some(next);
     }
 
     pub(super) fn toggle_collapsible_items(&mut self) {
