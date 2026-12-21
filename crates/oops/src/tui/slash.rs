@@ -100,6 +100,8 @@ pub(super) const SHORTCUT_HELP_ROWS: &[(&str, &str)] = &[
         "Delete word back / forward",
     ),
     ("Ctrl+U / Ctrl+K", "Delete to line start / end"),
+    ("Ctrl+S", "Stash or restore composer draft"),
+    ("Esc (empty input)", "Pop last queued prompt back to edit"),
     (
         "/cmd & @path",
         "Slash command and workspace path completion",
