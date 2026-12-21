@@ -99,6 +99,13 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
     ];
 
+    if let Some(effort) = app.reasoning_effort {
+        spans.push(Span::styled(
+            format!(" [{}]", effort.as_str()),
+            Style::default().fg(Color::Magenta),
+        ));
+    }
+
     if let Some(step) = app.latest_step_usage
         && !step.is_empty()
     {

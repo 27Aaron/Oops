@@ -2,8 +2,8 @@ use std::path::Path;
 
 use oops_agent::SessionSummary;
 use oops_proto::{
-    ApprovalRequest, Command, Event, HistoryItem, ProviderKind, SessionId, TokenUsage, ToolCallId,
-    TurnId,
+    ApprovalRequest, Command, Event, HistoryItem, ProviderKind, ReasoningEffort, SessionId,
+    TokenUsage, ToolCallId, TurnId,
 };
 
 use crate::tui::composer::{Composer, LineInput, MentionPopup, fuzzy_match_paths};
@@ -72,6 +72,7 @@ pub(super) struct ApprovalModal {
 pub(super) struct AppState {
     pub(super) provider_label: String,
     pub(super) model: String,
+    pub(super) reasoning_effort: Option<ReasoningEffort>,
     pub(super) workspace_label: String,
     pub(super) yolo: bool,
     pub(super) session_id: Option<SessionId>,
@@ -113,6 +114,7 @@ impl AppState {
         Self {
             provider_label: provider_display_name(provider).to_string(),
             model,
+            reasoning_effort: None,
             workspace_label,
             yolo,
             session_id: None,
@@ -403,12 +405,21 @@ impl AppState {
                 }
                 self.transcript.push(TranscriptItem::Error(reason));
             }
-            Event::ConfigUpdated { provider, model } => {
+            Event::ConfigUpdated {
+                provider,
+                model,
+                reasoning_effort,
+            } => {
                 self.provider_label = provider_display_name(provider).to_string();
                 self.model = model.clone();
+                self.reasoning_effort = reasoning_effort;
+                let effort_suffix = match reasoning_effort {
+                    Some(level) => format!(" (effort: {})", level.as_str()),
+                    None => " (effort: off)".to_string(),
+                };
                 self.transcript.push(TranscriptItem::Notice(format!(
-                    "Active model: {}:{}",
-                    self.provider_label, model
+                    "Active model: {}:{}{}",
+                    self.provider_label, model, effort_suffix
                 )));
                 self.follow_tail = true;
             }
@@ -550,6 +561,11 @@ impl AppState {
                 vec![AppEffect::SendCommand(Command::SwitchProvider {
                     provider,
                     model,
+                })]
+            }
+            SlashAction::SwitchEffort(effort) => {
+                vec![AppEffect::SendCommand(Command::SwitchReasoningEffort {
+                    effort,
                 })]
             }
             SlashAction::Compact(focus) => {

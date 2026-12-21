@@ -140,6 +140,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
         Some(Event::ConfigUpdated {
             provider: ProviderKind::Anthropic,
             model: "claude-opus-4".to_string(),
+            reasoning_effort: None,
         })
     );
 
@@ -295,6 +296,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
         Some(Event::ConfigUpdated {
             provider: ProviderKind::Anthropic,
             model: "claude-opus-4".to_string(),
+            reasoning_effort: None,
         })
     );
     resumed_same
@@ -356,6 +358,7 @@ async fn resume_respects_cli_provider_and_model_precedence_over_journal_config_c
         Some(Event::ConfigUpdated {
             provider: ProviderKind::Anthropic,
             model: "claude-haiku-cli".to_string(),
+            reasoning_effort: None,
         })
     );
     resumed_model

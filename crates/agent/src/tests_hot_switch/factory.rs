@@ -158,6 +158,7 @@ async fn hot_switch_rebuilds_real_provider_client_and_routes_to_switched_protoco
         Some(Event::ConfigUpdated {
             provider: ProviderKind::OpenaiResponses,
             model: "gpt-5".to_string(),
+            reasoning_effort: None,
         })
     );
 

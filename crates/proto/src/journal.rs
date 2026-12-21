@@ -1,6 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{EntryId, ProviderKind, SessionId, ToolCallId, TurnId};
+use crate::{EntryId, ProviderKind, ReasoningEffort, SessionId, ToolCallId, TurnId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +84,11 @@ pub enum JournalPayload {
         provider: ProviderKind,
         model: String,
     },
+    /// Appended when the user changes reasoning effort in place (`None` means `off`).
+    ReasoningEffortChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<ReasoningEffort>,
+    },
     /// Appended without mutating prior entries; `summary` anchors outbound model context and `preserved_turn_ids` remain verbatim.
     ContextCompacted {
         summary: String,
@@ -142,6 +147,10 @@ enum RawJournalPayload {
     ConfigChanged {
         provider: ProviderKind,
         model: String,
+    },
+    ReasoningEffortChanged {
+        #[serde(default)]
+        effort: Option<ReasoningEffort>,
     },
     ContextCompacted {
         summary: String,
@@ -229,6 +238,9 @@ impl From<RawJournalPayload> for JournalPayload {
             }
             RawJournalPayload::ConfigChanged { provider, model } => {
                 Self::ConfigChanged { provider, model }
+            }
+            RawJournalPayload::ReasoningEffortChanged { effort } => {
+                Self::ReasoningEffortChanged { effort }
             }
             RawJournalPayload::ContextCompacted {
                 summary,

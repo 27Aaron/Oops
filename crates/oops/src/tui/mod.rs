@@ -126,6 +126,7 @@ pub(crate) async fn run(mut config: SessionConfig) -> Result<()> {
         &config.workspace_root,
         config.yolo,
     );
+    app.reasoning_effort = config.config.reasoning_effort;
 
     let mut session = AgentRuntime::start_session(config.clone()).await?;
     let index_cancel = CancellationToken::new();
@@ -354,9 +355,15 @@ where
 }
 
 fn sync_runtime_config(config: &mut SessionConfig, event: &oops_proto::Event) {
-    if let oops_proto::Event::ConfigUpdated { provider, model } = event {
+    if let oops_proto::Event::ConfigUpdated {
+        provider,
+        model,
+        reasoning_effort,
+    } = event
+    {
         let _ = config
             .config
             .switch_provider(*provider, Some(model.clone()));
+        config.config.switch_reasoning_effort(*reasoning_effort);
     }
 }

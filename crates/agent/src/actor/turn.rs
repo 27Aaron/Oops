@@ -5,9 +5,8 @@ use oops_proto::{Event, JournalPayload, RecordedToolCall, ThinkingBlock, TurnId}
 use tokio::sync::mpsc;
 
 use super::{
-    ActiveTurn, AdmitOutcome, MAX_TOOL_STEPS_PER_TURN, PROVIDER_CHANNEL_CAPACITY, RunningToolStep,
-    SessionActor, StreamingStep, TOOL_OUTPUT_CHANNEL_CAPACITY, ToolRecordOutcome, TurnPhase,
-    TurnStepOutcome,
+    ActiveTurn, AdmitOutcome, PROVIDER_CHANNEL_CAPACITY, RunningToolStep, SessionActor,
+    StreamingStep, TOOL_OUTPUT_CHANNEL_CAPACITY, ToolRecordOutcome, TurnPhase, TurnStepOutcome,
 };
 use crate::journal::CompletedTurn;
 use crate::llm::{CompletionRequest, Message, ToolCallRequest};
@@ -187,9 +186,9 @@ impl SessionActor {
         mut turn_messages: Vec<Message>,
         mut queue: VecDeque<ToolCallRequest>,
     ) -> TurnStepOutcome {
-        if step_count >= MAX_TOOL_STEPS_PER_TURN {
-            let reason =
-                format!("exceeded maximum tool steps per turn ({MAX_TOOL_STEPS_PER_TURN})");
+        let max_steps = self.config.config.max_tool_steps;
+        if step_count >= max_steps {
+            let reason = format!("exceeded maximum tool steps per turn ({max_steps})");
             return if self.fail_turn(turn_id, reason).await {
                 TurnStepOutcome::Finished
             } else {

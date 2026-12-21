@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ProviderKind, ToolCallId};
+use crate::{ProviderKind, ReasoningEffort, ToolCallId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +36,11 @@ pub enum Command {
         /// Overrides the target profile's default model when set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+    },
+    /// Switches the active reasoning effort tier in place while idle (`None` disables explicit effort).
+    SwitchReasoningEffort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<ReasoningEffort>,
     },
     /// Compacts earlier turns into a summary while preserving recent turns.
     Compact {

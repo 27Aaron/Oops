@@ -12,6 +12,8 @@ pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const MAX_ALLOWED_RETRIES: u32 = 20;
+pub const DEFAULT_MAX_TOOL_STEPS: usize = 32;
+pub const MAX_ALLOWED_TOOL_STEPS: usize = 256;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
 /// Per-stream byte cap (stdout and stderr separately).
@@ -145,6 +147,8 @@ pub struct ConfigLayer {
     pub timeout_secs: Option<u64>,
     /// Pre-stream retries on transient HTTP/connection errors (`0` disables, max [`MAX_ALLOWED_RETRIES`]).
     pub max_retries: Option<u32>,
+    /// Maximum tool execution steps allowed in a single turn (max [`MAX_ALLOWED_TOOL_STEPS`]).
+    pub max_tool_steps: Option<usize>,
     pub max_response_bytes: Option<usize>,
     pub bash_timeout_secs: Option<u64>,
     /// Cap per stream (stdout and stderr separately).
@@ -177,6 +181,8 @@ pub struct Config {
     pub timeout_secs: u64,
     /// Pre-stream retries on transient HTTP/connection errors (`0` disables).
     pub max_retries: u32,
+    /// Maximum tool execution steps allowed in a single turn.
+    pub max_tool_steps: usize,
     pub max_response_bytes: usize,
     pub bash_timeout_secs: u64,
     /// Cap per stream (stdout and stderr separately).
@@ -199,6 +205,7 @@ impl Default for Config {
             api_key: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_retries: DEFAULT_MAX_RETRIES,
+            max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
             bash_max_output_bytes: DEFAULT_BASH_MAX_OUTPUT_BYTES,
@@ -264,6 +271,9 @@ impl Config {
             }
             if let Some(max_retries) = layer.max_retries {
                 resolved.max_retries = max_retries;
+            }
+            if let Some(max_tool_steps) = layer.max_tool_steps {
+                resolved.max_tool_steps = max_tool_steps;
             }
             if let Some(max_response_bytes) = layer.max_response_bytes {
                 resolved.max_response_bytes = max_response_bytes;
@@ -357,6 +367,14 @@ impl Config {
         Ok(())
     }
 
+    /// Updates the active reasoning effort and its retained provider profile.
+    pub fn switch_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
+        self.reasoning_effort = effort;
+        if let Some(profile) = self.provider_profiles.get_mut(&self.provider) {
+            profile.reasoning_effort = effort;
+        }
+    }
+
     /// Switches the active provider atomically using retained profiles; leaves `self` unchanged on error.
     pub fn switch_provider(
         &mut self,
@@ -405,6 +423,13 @@ impl Config {
             return Err(ProtoError::InvalidConfig {
                 field: "max_retries",
                 reason: "must be at most 20",
+            });
+        }
+
+        if self.max_tool_steps == 0 || self.max_tool_steps > MAX_ALLOWED_TOOL_STEPS {
+            return Err(ProtoError::InvalidConfig {
+                field: "max_tool_steps",
+                reason: "must be between 1 and 256",
             });
         }
 
