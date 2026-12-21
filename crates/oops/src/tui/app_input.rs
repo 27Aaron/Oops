@@ -1,14 +1,14 @@
 use crossterm::event::KeyEvent;
 use oops_proto::{ApprovalDecision, Command};
 
-use crate::tui::app::{AppEffect, AppState, HelpModal, TranscriptItem};
+use crate::tui::app::{AppEffect, AppState, HelpModal, MAX_QUEUED_PROMPTS};
+use crate::tui::composer::ManualStashOutcome;
 use crate::tui::keymap::{
     ApprovalAction, ApprovalFeedbackAction, CompletionPopupAction, ComposerAction, GlobalAction,
     HelpModalAction, SessionsModalAction, resolve_approval_feedback_key, resolve_approval_key,
     resolve_completion_popup_key, resolve_composer_key, resolve_global_key, resolve_help_modal_key,
     resolve_sessions_modal_key,
 };
-use crate::tui::slash::parse_slash_command;
 
 impl AppState {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
@@ -58,7 +58,10 @@ impl AppState {
             }
             return;
         }
-        self.composer.insert_str(text);
+        if self.composer.insert_paste(text) {
+            self.footer_notice =
+                Some("Collapsed large paste into badge (expands on send).".to_string());
+        }
         self.sync_completion_popup();
     }
 
@@ -77,6 +80,7 @@ impl AppState {
         }
         if self.busy || self.approval_modal.is_some() {
             self.approval_modal = None;
+            self.pause_queue_on_interruption();
             return vec![AppEffect::SendCommand(Command::CancelTurn)];
         }
         if !self.composer.is_empty() {
@@ -319,18 +323,32 @@ impl AppState {
 
     fn submit_composer_prompt(&mut self) -> Vec<AppEffect> {
         if self.busy {
+            if self.composer.text().trim().is_empty() {
+                return Vec::new();
+            }
+            if self.queued_prompts.len() >= MAX_QUEUED_PROMPTS {
+                self.footer_notice = Some(format!(
+                    "Prompt queue full (max {MAX_QUEUED_PROMPTS}). Press Esc on empty input to edit."
+                ));
+                return Vec::new();
+            }
+            let Some(prompt) = self.composer.take_prompt() else {
+                return Vec::new();
+            };
+            self.completion_popup = None;
+            self.dismissed_completion = None;
+            self.queued_prompts.push_back(prompt);
+            self.footer_notice = Some(format!(
+                "Queued prompt ({}/{}). Press Esc on empty input to edit.",
+                self.queued_prompts.len(),
+                MAX_QUEUED_PROMPTS
+            ));
             return Vec::new();
         }
         if let Some(prompt) = self.composer.take_prompt() {
             self.completion_popup = None;
             self.dismissed_completion = None;
-            if let Some(slash) = parse_slash_command(&prompt) {
-                return self.handle_slash_action(slash);
-            }
-            self.transcript.push(TranscriptItem::User(prompt.clone()));
-            self.follow_tail = true;
-            self.busy = true;
-            return vec![AppEffect::SendCommand(Command::SubmitPrompt { prompt })];
+            return self.dispatch_prompt(prompt);
         }
         Vec::new()
     }
@@ -341,6 +359,34 @@ impl AppState {
         };
         match action {
             ComposerAction::ToggleCollapsible => self.toggle_collapsible_items(),
+            ComposerAction::ToggleDraftStash => match self.composer.toggle_manual_stash() {
+                ManualStashOutcome::Stashed => {
+                    self.completion_popup = None;
+                    self.dismissed_completion = None;
+                    self.footer_notice =
+                        Some("Draft stashed. Press Ctrl+S on empty input to restore.".to_string());
+                }
+                ManualStashOutcome::Restored => {
+                    self.sync_completion_popup();
+                    self.footer_notice = Some("Restored stashed draft.".to_string());
+                }
+                ManualStashOutcome::Empty => {
+                    self.footer_notice = Some("Nothing to stash or restore.".to_string());
+                }
+            },
+            ComposerAction::PopQueuedPrompt => {
+                if self.composer.is_empty()
+                    && let Some(prompt) = self.queued_prompts.pop_back()
+                {
+                    self.composer.set_text(prompt);
+                    if self.queued_prompts.is_empty() {
+                        self.queue_paused = false;
+                    }
+                    self.sync_completion_popup();
+                    self.footer_notice =
+                        Some("Popped queued prompt back into composer.".to_string());
+                }
+            }
             ComposerAction::InsertNewline => {
                 self.composer.insert_newline();
                 self.sync_completion_popup();

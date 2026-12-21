@@ -33,21 +33,28 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
         .lines
         .len()
         .clamp(1, MAX_COMPOSER_VISIBLE_LINES) as u16;
-    let composer_height = (composer_lines + 2).min(area.height.saturating_sub(4).max(3));
+    let show_queue = !app.queued_prompts.is_empty() && area.height >= 8;
+    let queue_height = u16::from(show_queue);
+    let composer_height =
+        (composer_lines + 2).min(area.height.saturating_sub(4 + queue_height).max(3));
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(3),
+            Constraint::Length(queue_height),
             Constraint::Length(composer_height),
             Constraint::Length(1),
         ])
         .split(area);
 
     render_status_bar(frame, chunks[0], app);
-    render_composer(frame, chunks[2], app, &composer_layout);
-    render_footer(frame, chunks[3], app);
+    if show_queue {
+        render_queue_banner(frame, chunks[2], app);
+    }
+    render_composer(frame, chunks[3], app, &composer_layout);
+    render_footer(frame, chunks[4], app);
     render_transcript(frame, chunks[1], app);
 
     if let Some(modal) = app.help_modal.as_mut() {
@@ -59,7 +66,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState) {
     } else if let Some(modal) = app.sessions_modal.as_ref() {
         modals::render_sessions_modal(frame, area, modal, app.session_id.as_ref());
     } else if let Some(popup) = app.completion_popup.as_ref() {
-        modals::render_completion_popup(frame, chunks[2], popup);
+        modals::render_completion_popup(frame, chunks[3], popup);
     }
 }
 
@@ -510,13 +517,117 @@ pub(super) fn layout_composer(text: &str, cursor_byte: usize, width: usize) -> C
     }
 }
 
-fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &ComposerLayout<'_>) {
-    let title = if app.compacting {
-        " Prompt (compacting — Ctrl+C to cancel) "
-    } else if app.busy {
-        " Prompt (working — Ctrl+C to cancel) "
+fn render_queue_banner(frame: &mut Frame, area: Rect, app: &AppState) {
+    if area.width == 0 || area.height == 0 || app.queued_prompts.is_empty() {
+        return;
+    }
+    let count = app.queued_prompts.len();
+    let badge = if app.queue_paused {
+        format!(" [queued: {count} · paused] ")
     } else {
-        " Prompt "
+        format!(" [queued: {count}] ")
+    };
+    let badge_color = if app.queue_paused {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
+    let next_preview = app
+        .queued_prompts
+        .front()
+        .map(|s| {
+            let clean = strip_ansi_escapes(s);
+            clean.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .unwrap_or_default();
+    let hint = " (Esc pop)";
+    let used = UnicodeWidthStr::width(badge.as_str()) + UnicodeWidthStr::width(hint);
+    let avail = (area.width as usize).saturating_sub(used);
+    let preview_truncated = truncate_display_width(&next_preview, avail);
+
+    let line = Line::from(vec![
+        Span::styled(
+            badge,
+            Style::default()
+                .fg(badge_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(preview_truncated, Style::default().fg(Color::White)),
+        Span::styled(hint, Style::default().fg(Color::DarkGray)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn truncate_display_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 || text.is_empty() {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1;
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+fn style_composer_segment<'a>(seg: &'a str, tokens: &[&'a str]) -> Line<'a> {
+    if tokens.is_empty() {
+        return Line::from(seg);
+    }
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    while pos < seg.len() {
+        let rest = &seg[pos..];
+        let earliest = tokens
+            .iter()
+            .filter_map(|tok| rest.find(tok).map(|rel| (rel, *tok)))
+            .min_by_key(|(rel, _)| *rel);
+        if let Some((rel, tok)) = earliest {
+            if rel > 0 {
+                spans.push(Span::raw(&rest[..rel]));
+            }
+            spans.push(Span::styled(
+                tok,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            pos += rel + tok.len();
+        } else {
+            spans.push(Span::raw(rest));
+            break;
+        }
+    }
+    Line::from(spans)
+}
+
+fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &ComposerLayout<'_>) {
+    let stash_tag = if app.composer.has_manual_stash() {
+        "[stashed] "
+    } else {
+        ""
+    };
+    let title = if app.compacting {
+        format!(" Prompt {stash_tag}(compacting — Ctrl+C to cancel) ")
+    } else if app.busy {
+        format!(" Prompt {stash_tag}(working — Enter queues · Ctrl+C to cancel) ")
+    } else if app.composer.has_manual_stash() {
+        " Prompt [stashed] ".to_string()
+    } else {
+        " Prompt ".to_string()
     };
     let border_color = if app.approval_modal.is_some() {
         Color::DarkGray
@@ -549,12 +660,13 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
         ));
         frame.render_widget(placeholder, inner);
     } else {
+        let tokens = app.composer.active_paste_tokens();
         let visible_lines: Vec<Line<'_>> = layout
             .lines
             .iter()
             .skip(scroll_y)
             .take(visible_height)
-            .map(|&seg| Line::from(seg))
+            .map(|&seg| style_composer_segment(seg, &tokens))
             .collect();
         frame.render_widget(Paragraph::new(visible_lines), inner);
     }

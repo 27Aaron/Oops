@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use crate::tui::slash::{SlashAction, help_text};
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_APPROVAL_FEEDBACK_BYTES: usize = 1024;
 const COMPLETION_BELL_THRESHOLD: Duration = Duration::from_secs(5);
+pub(super) const MAX_QUEUED_PROMPTS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AppEffect {
@@ -115,6 +117,9 @@ pub(super) struct AppState {
     pub(super) transcript_viewport_height: usize,
     pub(super) follow_tail: bool,
     pub(super) footer_notice: Option<String>,
+    pub(super) queued_prompts: VecDeque<String>,
+    pub(super) queue_paused: bool,
+    pending_queue_dispatch: bool,
     turn_started_at: Option<Instant>,
     pending_bell: bool,
     workspace_files: Vec<String>,
@@ -171,6 +176,9 @@ impl AppState {
             transcript_viewport_height: 0,
             follow_tail: true,
             footer_notice: None,
+            queued_prompts: VecDeque::new(),
+            queue_paused: false,
+            pending_queue_dispatch: false,
             turn_started_at: None,
             pending_bell: false,
             workspace_files: Vec::new(),
@@ -221,6 +229,9 @@ impl AppState {
         self.max_scroll = 0;
         self.follow_tail = true;
         self.footer_notice = None;
+        self.queued_prompts.clear();
+        self.queue_paused = false;
+        self.pending_queue_dispatch = false;
         self.turn_started_at = None;
         self.pending_bell = false;
         if let Some(notice) = initial_notice {
@@ -246,6 +257,55 @@ impl AppState {
 
     pub(super) fn take_pending_bell(&mut self) -> bool {
         std::mem::take(&mut self.pending_bell)
+    }
+
+    pub(super) fn pause_queue_on_interruption(&mut self) {
+        self.pending_queue_dispatch = false;
+        if !self.queued_prompts.is_empty() {
+            self.queue_paused = true;
+            self.footer_notice = Some(format!(
+                "Queue paused ({} waiting). Press Esc on empty input to edit.",
+                self.queued_prompts.len()
+            ));
+        }
+    }
+
+    pub(super) fn dispatch_prompt(&mut self, prompt: String) -> Vec<AppEffect> {
+        if let Some(slash) = crate::tui::slash::parse_slash_command(&prompt) {
+            return self.handle_slash_action(slash);
+        }
+        self.transcript.push(TranscriptItem::User(prompt.clone()));
+        self.follow_tail = true;
+        self.busy = true;
+        vec![AppEffect::SendCommand(Command::SubmitPrompt { prompt })]
+    }
+
+    pub(super) fn take_queued_dispatch_effects(&mut self) -> Vec<AppEffect> {
+        if !self.pending_queue_dispatch {
+            return Vec::new();
+        }
+        self.pending_queue_dispatch = false;
+        let mut effects = Vec::new();
+        while !self.busy && !self.compacting && !self.queue_paused {
+            let Some(next) = self.queued_prompts.pop_front() else {
+                break;
+            };
+            let step_effects = self.dispatch_prompt(next);
+            let stops_drain = step_effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    AppEffect::ClearSession
+                        | AppEffect::OpenSessionsPicker
+                        | AppEffect::SwitchSession(_)
+                        | AppEffect::Quit
+                )
+            });
+            effects.extend(step_effects);
+            if stops_drain {
+                break;
+            }
+        }
+        effects
     }
 
     #[cfg(test)]
@@ -324,6 +384,8 @@ impl AppState {
                 self.active_turn_id = Some(turn_id);
                 self.busy = true;
                 self.retry_status = None;
+                self.queue_paused = false;
+                self.pending_queue_dispatch = false;
                 self.turn_started_at = Some(Instant::now());
             }
             Event::TextDelta { delta, .. } => {
@@ -483,6 +545,9 @@ impl AppState {
                     self.retry_status = None;
                     self.approval_modal = None;
                     self.pending_approvals.clear();
+                    if !auto_compacting && !self.queue_paused && !self.queued_prompts.is_empty() {
+                        self.pending_queue_dispatch = true;
+                    }
                 }
             }
             Event::TurnFailed { turn_id, reason } => {
@@ -494,6 +559,7 @@ impl AppState {
                     self.retry_status = None;
                     self.approval_modal = None;
                     self.pending_approvals.clear();
+                    self.pause_queue_on_interruption();
                 }
                 self.transcript.push(TranscriptItem::Error(reason));
             }
@@ -546,12 +612,16 @@ impl AppState {
                     expanded: false,
                 });
                 self.follow_tail = true;
+                if !self.busy && !self.queue_paused && !self.queued_prompts.is_empty() {
+                    self.pending_queue_dispatch = true;
+                }
             }
             Event::ContextCompactionFailed { reason, .. } => {
                 self.compacting = false;
                 if self.active_turn_id.is_none() {
                     self.busy = false;
                 }
+                self.pause_queue_on_interruption();
                 self.transcript.push(TranscriptItem::Error(reason));
                 self.follow_tail = true;
             }

@@ -832,7 +832,7 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
         "composer title must indicate compaction cancel hint:\n{rendered}"
     );
 
-    // Pressing Enter while auto-compacting must not strand the prompt in the transcript or send SubmitPrompt.
+    // Pressing Enter while auto-compacting queues the prompt instead of stranding it in the transcript or sending SubmitPrompt.
     app.handle_paste("next prompt while compacting");
     let transcript_len_before = app.transcript.len();
     assert!(
@@ -840,14 +840,19 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
             .is_empty()
     );
     assert_eq!(app.transcript.len(), transcript_len_before);
-    assert_eq!(app.composer.text(), "next prompt while compacting");
+    assert!(app.composer.is_empty());
+    assert_eq!(
+        app.queued_prompts.front().map(String::as_str),
+        Some("next prompt while compacting")
+    );
 
-    // Ctrl+C cancels compaction instead of quitting the TUI.
+    // Ctrl+C cancels compaction instead of quitting the TUI and pauses the queue.
     app.apply_agent_event(Event::ContextCompactionStarted { auto: true });
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         vec![AppEffect::SendCommand(Command::CancelTurn)]
     );
+    assert!(app.queue_paused);
 
     // A stray CommandRejected while compacting does not prematurely clear busy/compacting.
     app.apply_agent_event(Event::CommandRejected {
@@ -855,18 +860,24 @@ fn auto_compaction_keeps_tui_busy_blocks_prompts_and_routes_ctrl_c_to_cancel() {
     });
     assert!(app.busy && app.compacting);
 
-    // ContextCompactionFailed clears busy/compacting and displays the error.
+    // ContextCompactionFailed clears busy/compacting, keeps the queue paused, and displays the error.
     app.apply_agent_event(Event::ContextCompactionFailed {
         reason: "context compaction cancelled".to_string(),
         auto: true,
     });
     assert!(!app.busy && !app.compacting);
+    assert!(app.take_queued_dispatch_effects().is_empty());
     assert!(matches!(
         app.transcript.last(),
         Some(TranscriptItem::Error(msg)) if msg.contains("context compaction cancelled")
     ));
 
-    // Once idle with a non-empty draft, first Ctrl+C clears the draft and second Ctrl+C quits.
+    // Esc pops the paused queued prompt back into the composer; then first Ctrl+C clears it and second quits.
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .is_empty()
+    );
+    assert_eq!(app.composer.text(), "next prompt while compacting");
     assert!(
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
             .is_empty()
