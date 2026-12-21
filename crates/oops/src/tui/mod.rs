@@ -1,8 +1,10 @@
 mod app;
 mod app_input;
+mod clipboard;
 mod completion;
 mod composer;
 mod keymap;
+mod markdown;
 mod modals;
 mod slash;
 mod ui;
@@ -17,9 +19,11 @@ mod tests_coverage;
 mod tests_keymap;
 #[cfg(test)]
 mod tests_lifecycle;
+#[cfg(test)]
+mod tests_markdown;
 
 use std::future::Future;
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Once;
@@ -110,6 +114,12 @@ impl TerminalGuard {
 
     fn clear(&mut self) -> Result<()> {
         self.terminal.clear()?;
+        Ok(())
+    }
+
+    fn write_terminal_escape(&mut self, bytes: &[u8]) -> Result<()> {
+        self.terminal.backend_mut().write_all(bytes)?;
+        self.terminal.backend_mut().flush()?;
         Ok(())
     }
 }
@@ -264,6 +274,18 @@ fn should_refresh_workspace_index(event: &Event) -> bool {
     )
 }
 
+fn bell_enabled_from_env() -> bool {
+    !matches!(
+        std::env::var("OOPS_BELL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 async fn run_tui_loop(
     session: &mut SessionHandle,
     config: &mut SessionConfig,
@@ -272,6 +294,7 @@ async fn run_tui_loop(
     initial_prompt: Option<String>,
 ) -> Result<()> {
     let mut pending_initial_prompt = initial_prompt.filter(|p| !p.trim().is_empty());
+    let bell_enabled = bell_enabled_from_env();
     let mut guard = TerminalGuard::enter()?;
     let mut input_events = EventStream::new();
 
@@ -317,6 +340,9 @@ async fn run_tui_loop(
                     break;
                 }
                 guard.draw(app)?;
+                if bell_enabled && app.take_pending_bell() {
+                    let _ = guard.write_terminal_escape(b"\x07");
+                }
             }
             maybe_term_event = input_events.next() => {
                 let Some(term_res) = maybe_term_event else {
@@ -361,6 +387,25 @@ async fn run_tui_loop(
                                 AppEffect::SwitchSession(target_id) => {
                                     switch_session(session, config, app, target_id)
                                         .await?;
+                                }
+                                AppEffect::CopyToClipboard { label, content } => {
+                                    match clipboard::build_osc52_sequence(&content) {
+                                        Ok(seq) => {
+                                            if let Err(err) =
+                                                guard.write_terminal_escape(seq.as_bytes())
+                                            {
+                                                app.push_error(format!(
+                                                    "failed to write OSC 52 clipboard sequence: {err}"
+                                                ));
+                                            } else {
+                                                app.push_notice(format!(
+                                                    "Copied {label} ({} bytes) via OSC 52.",
+                                                    content.len()
+                                                ));
+                                            }
+                                        }
+                                        Err(reason) => app.push_error(reason),
+                                    }
                                 }
                                 AppEffect::Redraw => {
                                     guard.clear()?;
