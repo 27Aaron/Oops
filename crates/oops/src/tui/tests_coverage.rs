@@ -71,10 +71,15 @@ fn sync_runtime_config_updates_provider_and_model_only_on_config_updated() {
         &Event::ConfigUpdated {
             provider: ProviderKind::Anthropic,
             model: "claude-opus-4".to_string(),
+            reasoning_effort: Some(oops_proto::ReasoningEffort::Medium),
         },
     );
     assert_eq!(cfg.config.provider, ProviderKind::Anthropic);
     assert_eq!(cfg.config.model, "claude-opus-4");
+    assert_eq!(
+        cfg.config.reasoning_effort,
+        Some(oops_proto::ReasoningEffort::Medium)
+    );
     assert_eq!(
         cfg.config
             .provider_profiles
@@ -527,6 +532,24 @@ fn slash_parser_covers_invalid_commands_aliases_and_case_insensitivity() {
     assert!(matches!(
         parse_slash_command("/provider anthropic m1 extra"),
         Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /provider")
+    ));
+    assert_eq!(
+        parse_slash_command("/effort high"),
+        Some(SlashAction::SwitchEffort(Some(
+            oops_proto::ReasoningEffort::High
+        )))
+    );
+    assert_eq!(
+        parse_slash_command("/effort off"),
+        Some(SlashAction::SwitchEffort(None))
+    );
+    assert!(matches!(
+        parse_slash_command("/effort"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Usage: /effort")
+    ));
+    assert!(matches!(
+        parse_slash_command("/effort turbo"),
+        Some(SlashAction::Invalid(msg)) if msg.contains("Unknown reasoning effort")
     ));
     assert!(matches!(
         parse_slash_command("/unknown"),

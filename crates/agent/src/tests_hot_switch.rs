@@ -136,6 +136,7 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         Some(Event::ConfigUpdated {
             provider: ProviderKind::Anthropic,
             model: "claude-opus-4".to_string(),
+            reasoning_effort: None,
         })
     );
 
@@ -151,6 +152,7 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         Some(Event::ConfigUpdated {
             provider: ProviderKind::OpenaiResponses,
             model: "gpt-5".to_string(),
+            reasoning_effort: None,
         })
     );
 
@@ -216,6 +218,7 @@ async fn hot_switch_persists_config_strips_cross_provider_signatures_and_resumes
         Some(Event::ConfigUpdated {
             provider: ProviderKind::OpenaiResponses,
             model: "gpt-5".to_string(),
+            reasoning_effort: None,
         })
     );
     resumed

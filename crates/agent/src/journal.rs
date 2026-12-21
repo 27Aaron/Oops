@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oops_proto::{
-    EntryId, HistoryItem, JournalEntry, JournalPayload, ProviderKind, SessionId, ThinkingBlock,
-    ToolKind, TurnId,
+    EntryId, HistoryItem, JournalEntry, JournalPayload, ProviderKind, ReasoningEffort, SessionId,
+    ThinkingBlock, ToolKind, TurnId,
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -91,6 +91,7 @@ pub(crate) struct JournalReplay {
     pub(crate) transcript: Vec<HistoryItem>,
     pub(crate) active_provider: Option<ProviderKind>,
     pub(crate) last_config_change: Option<(ProviderKind, String)>,
+    pub(crate) last_reasoning_effort: Option<Option<ReasoningEffort>>,
 }
 
 impl SessionJournal {
@@ -412,6 +413,7 @@ fn parse_and_replay(
     let mut transcript: Vec<HistoryItem> = Vec::new();
     let mut active_provider: Option<ProviderKind> = None;
     let mut last_config_change: Option<(ProviderKind, String)> = None;
+    let mut last_reasoning_effort: Option<Option<ReasoningEffort>> = None;
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
@@ -531,8 +533,12 @@ fn parse_and_replay(
                         strip_thinking_signatures(&mut turn.messages);
                     }
                     active_provider = Some(provider);
+                    last_reasoning_effort = None;
                 }
                 last_config_change = Some((provider, model));
+            }
+            JournalPayload::ReasoningEffortChanged { effort } => {
+                last_reasoning_effort = Some(effort);
             }
             JournalPayload::ContextCompacted {
                 summary,
@@ -576,6 +582,7 @@ fn parse_and_replay(
             transcript,
             active_provider,
             last_config_change,
+            last_reasoning_effort,
         },
     ))
 }
@@ -775,6 +782,7 @@ fn summarize_journal_content(
             JournalPayload::AssistantMessage { .. }
             | JournalPayload::ToolResult { .. }
             | JournalPayload::TurnFailed { .. }
+            | JournalPayload::ReasoningEffortChanged { .. }
             | JournalPayload::ContextCompacted { .. } => {}
         }
     }

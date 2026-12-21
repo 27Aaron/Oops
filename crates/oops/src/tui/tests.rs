@@ -525,9 +525,22 @@ fn slash_commands_dispatch_hot_switch_clear_help_and_sessions_modal() {
     app.apply_agent_event(Event::ConfigUpdated {
         provider: ProviderKind::Anthropic,
         model: "claude-sonnet-4".to_string(),
+        reasoning_effort: Some(oops_proto::ReasoningEffort::High),
     });
     assert_eq!(app.provider_label, "anthropic");
     assert_eq!(app.model, "claude-sonnet-4");
+    assert_eq!(
+        app.reasoning_effort,
+        Some(oops_proto::ReasoningEffort::High)
+    );
+
+    app.handle_paste("/effort off");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        vec![AppEffect::SendCommand(Command::SwitchReasoningEffort {
+            effort: None,
+        })]
+    );
 
     app.handle_paste("/clear");
     assert_eq!(

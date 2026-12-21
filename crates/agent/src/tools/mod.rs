@@ -97,7 +97,7 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
     ToolDefinition {
         name: "grep",
         description: "Search UTF-8 text files inside the workspace using regex or literal matching.",
-        parameters_schema: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression (or literal text when literal=true) to search for."},"path":{"type":"string","description":"Optional workspace-relative file or directory path to scope the search."},"glob":{"type":"string","description":"Optional file glob filter such as *.rs or crates/**/*.toml."},"case_sensitive":{"type":"boolean","description":"Case-sensitive matching when true (defaults to true)."},"literal":{"type":"boolean","description":"Treat pattern as a literal string instead of a regex (defaults to false)."},"include_ignored":{"type":"boolean","description":"Include gitignored and hidden files when true (defaults to false)."}},"required":["pattern"],"additionalProperties":false}"#,
+        parameters_schema: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression (or literal text when literal=true) to search for."},"path":{"type":"string","description":"Optional workspace-relative file or directory path to scope the search."},"glob":{"type":"string","description":"Optional file glob filter such as *.rs or crates/**/*.toml."},"case_sensitive":{"type":"boolean","description":"Case-sensitive matching when true (defaults to true)."},"literal":{"type":"boolean","description":"Treat pattern as a literal string instead of a regex (defaults to false)."},"include_ignored":{"type":"boolean","description":"Include gitignored and hidden files when true (defaults to false)."},"context_lines":{"type":"integer","minimum":0,"maximum":10,"description":"Optional number of surrounding context lines before and after each match (only for output_mode=content, defaults to 0)."},"output_mode":{"type":"string","enum":["content","files_with_matches","count"],"description":"Result format: matching lines (content, default), matching file paths only (files_with_matches), or per-file match counts (count)."}},"required":["pattern"],"additionalProperties":false}"#,
     },
     ToolDefinition {
         name: "write",
@@ -106,8 +106,8 @@ static TOOL_CATALOG: &[ToolDefinition] = &[
     },
     ToolDefinition {
         name: "edit",
-        description: "Replace one exact text occurrence inside an existing workspace file.",
-        parameters_schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative file path to edit."},"old_text":{"type":"string","description":"Exact text snippet to replace (must match uniquely)."},"new_text":{"type":"string","description":"Replacement text."}},"required":["path","old_text","new_text"],"additionalProperties":false}"#,
+        description: "Replace exact text inside an existing workspace file (unique match by default, or all matches when replace_all=true).",
+        parameters_schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative file path to edit."},"old_text":{"type":"string","description":"Exact text snippet to replace."},"new_text":{"type":"string","description":"Replacement text."},"replace_all":{"type":"boolean","description":"Replace all non-overlapping occurrences instead of requiring a unique match (defaults to false)."}},"required":["path","old_text","new_text"],"additionalProperties":false}"#,
     },
     ToolDefinition {
         name: "bash",

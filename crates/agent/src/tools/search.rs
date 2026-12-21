@@ -15,10 +15,20 @@ use crate::workspace::{Workspace, display_relative_posix};
 const MAX_LS_ENTRIES: usize = 200;
 const MAX_GLOB_RESULTS: usize = 200;
 const MAX_GREP_MATCHES: usize = 200;
+const MAX_GREP_CONTEXT_LINES: usize = 10;
 const MAX_SEARCH_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 400;
 const MAX_REGEX_SIZE_BYTES: usize = 10 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GrepOutputMode {
+    #[default]
+    Content,
+    FilesWithMatches,
+    Count,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +59,10 @@ struct GrepInput {
     literal: bool,
     #[serde(default)]
     include_ignored: bool,
+    #[serde(default)]
+    context_lines: usize,
+    #[serde(default)]
+    output_mode: GrepOutputMode,
 }
 
 const fn default_true() -> bool {
@@ -75,6 +89,16 @@ impl PreparedSearch {
 }
 
 #[derive(Debug, Clone)]
+struct GrepTask {
+    target: PathBuf,
+    regex: regex::Regex,
+    file_glob: Option<(GlobMatcher, bool)>,
+    include_ignored: bool,
+    context_lines: usize,
+    output_mode: GrepOutputMode,
+}
+
+#[derive(Debug, Clone)]
 enum SearchKind {
     Ls {
         dir: PathBuf,
@@ -85,12 +109,7 @@ enum SearchKind {
         matcher: GlobMatcher,
         include_ignored: bool,
     },
-    Grep {
-        target: PathBuf,
-        regex: regex::Regex,
-        file_glob: Option<(GlobMatcher, bool)>,
-        include_ignored: bool,
-    },
+    Grep(GrepTask),
 }
 
 pub(crate) async fn prepare_ls(workspace: &Workspace, arguments_json: &str) -> PreparedTool {
@@ -211,6 +230,17 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
         };
     }
 
+    if input.context_lines > MAX_GREP_CONTEXT_LINES {
+        return PreparedTool::Immediate {
+            tool: ToolKind::Grep,
+            summary: format!("grep {}", input.pattern),
+            outcome: ToolOutcome {
+                ok: false,
+                output: format!("`context_lines` must be at most {MAX_GREP_CONTEXT_LINES}"),
+            },
+        };
+    }
+
     let regex_src = if input.literal {
         regex::escape(&input.pattern)
     } else {
@@ -283,12 +313,14 @@ pub(crate) async fn prepare_grep(workspace: &Workspace, arguments_json: &str) ->
     PreparedTool::Search(PreparedSearch {
         tool: ToolKind::Grep,
         summary,
-        kind: SearchKind::Grep {
+        kind: SearchKind::Grep(GrepTask {
             target,
             regex,
             file_glob,
             include_ignored: input.include_ignored,
-        },
+            context_lines: input.context_lines,
+            output_mode: input.output_mode,
+        }),
     })
 }
 
@@ -313,19 +345,7 @@ pub(crate) async fn execute(
             include_ignored,
             &cancel,
         ),
-        SearchKind::Grep {
-            target,
-            regex,
-            file_glob,
-            include_ignored,
-        } => run_grep(
-            &workspace_root,
-            &target,
-            &regex,
-            file_glob.as_ref(),
-            include_ignored,
-            &cancel,
-        ),
+        SearchKind::Grep(grep) => run_grep(&workspace_root, &grep, &cancel),
     })
     .await
     .unwrap_or_else(|_| ToolOutcome {
@@ -527,14 +547,13 @@ fn run_glob(
     )
 }
 
-fn run_grep(
-    workspace_root: &Path,
-    target: &Path,
-    regex: &regex::Regex,
-    file_glob: Option<&(GlobMatcher, bool)>,
-    include_ignored: bool,
-    cancel: &CancellationToken,
-) -> ToolOutcome {
+fn run_grep(workspace_root: &Path, task: &GrepTask, cancel: &CancellationToken) -> ToolOutcome {
+    let target = task.target.as_path();
+    let regex = &task.regex;
+    let file_glob = task.file_glob.as_ref();
+    let include_ignored = task.include_ignored;
+    let context_lines = task.context_lines;
+    let output_mode = task.output_mode;
     let mut output = String::new();
     let mut match_count = 0usize;
     let mut truncated = false;
@@ -564,27 +583,86 @@ fn run_grep(
         };
 
         let rel = display_relative_posix(workspace_root, file_path);
-        for (idx, line) in text.lines().enumerate() {
-            if idx % 256 == 0 && cancel.is_cancelled() {
-                return Err("grep cancelled");
+        match output_mode {
+            GrepOutputMode::FilesWithMatches => {
+                for (idx, line) in text.lines().enumerate() {
+                    if idx % 256 == 0 && cancel.is_cancelled() {
+                        return Err("grep cancelled");
+                    }
+                    if regex.is_match(line) {
+                        if match_count >= MAX_GREP_MATCHES {
+                            truncated = true;
+                            return Ok(false);
+                        }
+                        let formatted = format!("{rel}\n");
+                        if output.len() + formatted.len() > MAX_SEARCH_OUTPUT_BYTES {
+                            truncated = true;
+                            return Ok(false);
+                        }
+                        output.push_str(&formatted);
+                        match_count += 1;
+                        return Ok(true);
+                    }
+                }
+                Ok(true)
             }
-            if !regex.is_match(line) {
-                continue;
+            GrepOutputMode::Count => {
+                let mut file_matches = 0usize;
+                for (idx, line) in text.lines().enumerate() {
+                    if idx % 256 == 0 && cancel.is_cancelled() {
+                        return Err("grep cancelled");
+                    }
+                    if regex.is_match(line) {
+                        file_matches += 1;
+                    }
+                }
+                if file_matches > 0 {
+                    if match_count >= MAX_GREP_MATCHES {
+                        truncated = true;
+                        return Ok(false);
+                    }
+                    let formatted = format!("{rel}:{file_matches}\n");
+                    if output.len() + formatted.len() > MAX_SEARCH_OUTPUT_BYTES {
+                        truncated = true;
+                        return Ok(false);
+                    }
+                    output.push_str(&formatted);
+                    match_count += 1;
+                }
+                Ok(true)
             }
-            if match_count >= MAX_GREP_MATCHES {
-                truncated = true;
-                return Ok(false);
+            GrepOutputMode::Content if context_lines == 0 => {
+                for (idx, line) in text.lines().enumerate() {
+                    if idx % 256 == 0 && cancel.is_cancelled() {
+                        return Err("grep cancelled");
+                    }
+                    if !regex.is_match(line) {
+                        continue;
+                    }
+                    if match_count >= MAX_GREP_MATCHES {
+                        truncated = true;
+                        return Ok(false);
+                    }
+                    let preview = truncate_chars(line, MAX_GREP_LINE_CHARS);
+                    let formatted = format!("{rel}:{}: {preview}\n", idx + 1);
+                    if output.len() + formatted.len() > MAX_SEARCH_OUTPUT_BYTES {
+                        truncated = true;
+                        return Ok(false);
+                    }
+                    output.push_str(&formatted);
+                    match_count += 1;
+                }
+                Ok(true)
             }
-            let preview = truncate_chars(line, MAX_GREP_LINE_CHARS);
-            let formatted = format!("{rel}:{}: {preview}\n", idx + 1);
-            if output.len() + formatted.len() > MAX_SEARCH_OUTPUT_BYTES {
-                truncated = true;
-                return Ok(false);
+            GrepOutputMode::Content => {
+                let mut sink = GrepSink {
+                    output: &mut output,
+                    match_count: &mut match_count,
+                    truncated: &mut truncated,
+                };
+                emit_grep_with_context(&rel, text, regex, context_lines, cancel, &mut sink)
             }
-            output.push_str(&formatted);
-            match_count += 1;
         }
-        Ok(true)
     };
 
     if target.is_file() {
@@ -657,6 +735,98 @@ fn run_grep(
     }
 
     ToolOutcome { ok: true, output }
+}
+
+struct GrepSink<'a> {
+    output: &'a mut String,
+    match_count: &'a mut usize,
+    truncated: &'a mut bool,
+}
+
+fn emit_grep_with_context(
+    rel: &str,
+    text: &str,
+    regex: &regex::Regex,
+    context_lines: usize,
+    cancel: &CancellationToken,
+    sink: &mut GrepSink<'_>,
+) -> Result<bool, &'static str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut matched_indices: Vec<usize> = Vec::new();
+    let mut hit_match_cap = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if idx % 256 == 0 && cancel.is_cancelled() {
+            return Err("grep cancelled");
+        }
+        if !regex.is_match(line) {
+            continue;
+        }
+        if *sink.match_count + matched_indices.len() >= MAX_GREP_MATCHES {
+            hit_match_cap = true;
+            break;
+        }
+        matched_indices.push(idx);
+    }
+
+    if matched_indices.is_empty() {
+        if hit_match_cap {
+            *sink.truncated = true;
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for &idx in &matched_indices {
+        let start = idx.saturating_sub(context_lines);
+        let end = idx.saturating_add(context_lines).min(lines.len() - 1);
+        if let Some(last) = hunks.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+        } else {
+            hunks.push((start, end));
+        }
+    }
+
+    let mut m_pos = 0usize;
+    for (hunk_idx, (start, end)) in hunks.into_iter().enumerate() {
+        if hunk_idx > 0 || !sink.output.is_empty() {
+            let sep = "--\n";
+            if sink.output.len() + sep.len() > MAX_SEARCH_OUTPUT_BYTES {
+                *sink.truncated = true;
+                return Ok(false);
+            }
+            sink.output.push_str(sep);
+        }
+        for (line_idx, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+            let is_match = matched_indices.get(m_pos) == Some(&line_idx);
+            if is_match {
+                m_pos += 1;
+            }
+            let preview = truncate_chars(line, MAX_GREP_LINE_CHARS);
+            let formatted = if is_match {
+                format!("{rel}:{}: {preview}\n", line_idx + 1)
+            } else {
+                format!("{rel}-{}- {preview}\n", line_idx + 1)
+            };
+            if sink.output.len() + formatted.len() > MAX_SEARCH_OUTPUT_BYTES {
+                *sink.truncated = true;
+                return Ok(false);
+            }
+            sink.output.push_str(&formatted);
+            if is_match {
+                *sink.match_count += 1;
+            }
+        }
+    }
+
+    if hit_match_cap {
+        *sink.truncated = true;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn format_bounded_lines(
