@@ -81,8 +81,9 @@ pub(super) fn help_text() -> String {
         "  /compact [focus]                       Compact older turns into a summary\n",
         "  /clear                                 Start a fresh session (preserves prior session)\n",
         "Shortcuts:\n",
-        "  Enter send | Shift+Enter / Ctrl+J newline | ↑/↓ multi-line & history | @path complete\n",
-        "  Alt+↑/↓ & PgUp/PgDn scroll | Ctrl+T toggle tools/thinking/summaries | Ctrl+C cancel/quit"
+        "  Enter send | Shift+Enter / Alt+Enter / Ctrl+J / \\+Enter newline | ↑/↓ lines & history\n",
+        "  Ctrl+A/E line bounds | Alt+←/→ word jump | Ctrl+W/Alt+D/Ctrl+U/K edit | @path complete\n",
+        "  Alt+↑/↓, Alt+Home/End & PgUp/PgDn scroll | Ctrl+T toggle | Ctrl+L redraw | Ctrl+C/D cancel/quit"
     )
     .to_string()
 }

@@ -162,9 +162,11 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut AppState) {
     frame.render_widget(block, area);
 
     if inner.width == 0 || inner.height == 0 {
+        app.transcript_viewport_height = 0;
         return;
     }
 
+    app.transcript_viewport_height = inner.height as usize;
     let logical_lines = build_transcript_lines(&app.transcript);
     let wrapped = wrap_styled_lines(logical_lines, inner.width as usize);
     let total_visual_lines = wrapped.len();
@@ -556,6 +558,15 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &AppState, layout: &Compo
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
+    if let Some(notice) = &app.footer_notice {
+        let footer = Paragraph::new(Span::styled(
+            format!(" {notice} "),
+            Style::default().fg(Color::Yellow),
+        ));
+        frame.render_widget(footer, area);
+        return;
+    }
+
     let hint = if app.approval_modal.is_some() {
         " [a] Allow once · [s] Allow session · [d/Esc] Deny · [r] Reason · [↑/↓] Scroll · [Ctrl+C] Cancel "
     } else if app.sessions_modal.is_some() {

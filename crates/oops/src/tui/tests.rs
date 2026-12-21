@@ -690,11 +690,19 @@ fn multiline_cursor_navigation_draft_preserving_history_and_alt_scrolling() {
     assert_eq!(app.scroll_offset, bottom_scroll - 1);
     assert!(!app.follow_tail);
 
+    let expected_page = app.page_scroll_step();
+    assert!((1..10).contains(&expected_page));
     app.handle_key(key(KeyCode::PageUp));
-    assert_eq!(app.scroll_offset, bottom_scroll.saturating_sub(11));
+    assert_eq!(
+        app.scroll_offset,
+        bottom_scroll.saturating_sub(1 + expected_page)
+    );
 
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
-    assert_eq!(app.scroll_offset, bottom_scroll.saturating_sub(10));
+    assert_eq!(
+        app.scroll_offset,
+        bottom_scroll.saturating_sub(expected_page)
+    );
     assert_eq!(app.composer.text(), "你好世界\nabcd");
 }
 
