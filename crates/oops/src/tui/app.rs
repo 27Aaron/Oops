@@ -1,16 +1,16 @@
 use std::path::Path;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oops_agent::SessionSummary;
 use oops_proto::{
-    ApprovalDecision, ApprovalRequest, Command, Event, HistoryItem, ProviderKind, SessionId,
-    TokenUsage, ToolCallId, TurnId,
+    ApprovalRequest, Command, Event, HistoryItem, ProviderKind, SessionId, TokenUsage, ToolCallId,
+    TurnId,
 };
 
-use crate::tui::composer::{Composer, MentionPopup, fuzzy_match_paths};
-use crate::tui::slash::{SlashAction, help_text, parse_slash_command};
+use crate::tui::composer::{Composer, LineInput, MentionPopup, fuzzy_match_paths};
+use crate::tui::slash::{SlashAction, help_text};
 
 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_APPROVAL_FEEDBACK_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AppEffect {
@@ -18,6 +18,7 @@ pub(super) enum AppEffect {
     ClearSession,
     OpenSessionsPicker,
     SwitchSession(SessionId),
+    Redraw,
     Quit,
 }
 
@@ -64,7 +65,7 @@ pub(super) struct ApprovalModal {
     pub(super) scroll: usize,
     pub(super) max_scroll: usize,
     pub(super) feedback_mode: bool,
-    pub(super) feedback_input: String,
+    pub(super) feedback_input: LineInput,
 }
 
 #[derive(Debug)]
@@ -86,9 +87,11 @@ pub(super) struct AppState {
     pub(super) mention_popup: Option<MentionPopup>,
     pub(super) scroll_offset: usize,
     pub(super) max_scroll: usize,
+    pub(super) transcript_viewport_height: usize,
     pub(super) follow_tail: bool,
+    pub(super) footer_notice: Option<String>,
     workspace_files: Vec<String>,
-    dismissed_mention_at: Option<usize>,
+    pub(super) dismissed_mention_at: Option<usize>,
     pending_approvals: Vec<(ToolCallId, String, Option<String>)>,
 }
 
@@ -125,7 +128,9 @@ impl AppState {
             mention_popup: None,
             scroll_offset: 0,
             max_scroll: 0,
+            transcript_viewport_height: 0,
             follow_tail: true,
+            footer_notice: None,
             workspace_files: Vec::new(),
             dismissed_mention_at: None,
             pending_approvals: Vec::new(),
@@ -153,6 +158,7 @@ impl AppState {
         self.scroll_offset = 0;
         self.max_scroll = 0;
         self.follow_tail = true;
+        self.footer_notice = None;
         if let Some(notice) = initial_notice {
             self.transcript.push(TranscriptItem::Notice(notice));
         }
@@ -361,7 +367,7 @@ impl AppState {
                     scroll: 0,
                     max_scroll: 0,
                     feedback_mode: false,
-                    feedback_input: String::new(),
+                    feedback_input: LineInput::new(MAX_APPROVAL_FEEDBACK_BYTES),
                 });
             }
             Event::UsageUpdated { step_usage, .. } => {
@@ -434,286 +440,15 @@ impl AppState {
         }
     }
 
-    pub(super) fn handle_key(&mut self, key: KeyEvent) -> Vec<AppEffect> {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-        {
-            if self.sessions_modal.is_some() {
-                self.sessions_modal = None;
-                return Vec::new();
-            }
-            if self.busy || self.approval_modal.is_some() {
-                self.approval_modal = None;
-                return vec![AppEffect::SendCommand(Command::CancelTurn)];
-            }
-            return vec![AppEffect::Quit];
+    pub(super) fn page_scroll_step(&self) -> usize {
+        if self.transcript_viewport_height == 0 {
+            10
+        } else {
+            (self.transcript_viewport_height * 4 / 5).max(1)
         }
-
-        if let Some(modal) = &mut self.sessions_modal {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    self.sessions_modal = None;
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    modal.selected = modal.selected.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if modal.selected + 1 < modal.sessions.len() {
-                        modal.selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(chosen) = modal.sessions.get(modal.selected) {
-                        let target_id = chosen.session_id.clone();
-                        self.sessions_modal = None;
-                        return vec![AppEffect::SwitchSession(target_id)];
-                    }
-                    self.sessions_modal = None;
-                }
-                _ => {}
-            }
-            return Vec::new();
-        }
-
-        if let Some(modal) = &mut self.approval_modal {
-            if modal.feedback_mode {
-                match key.code {
-                    KeyCode::Esc => {
-                        modal.feedback_mode = false;
-                    }
-                    KeyCode::Enter => {
-                        let id = modal.request.tool_call_id.clone();
-                        let trimmed = modal.feedback_input.trim();
-                        let feedback = (!trimmed.is_empty()).then(|| trimmed.to_string());
-                        self.approval_modal = None;
-                        return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                            tool_call_id: id,
-                            decision: ApprovalDecision::Deny,
-                            feedback,
-                        })];
-                    }
-                    KeyCode::Backspace => {
-                        modal.feedback_input.pop();
-                    }
-                    KeyCode::Char(ch)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL)
-                            && !ch.is_control()
-                            && modal.feedback_input.len() + ch.len_utf8() <= 1024 =>
-                    {
-                        modal.feedback_input.push(ch);
-                    }
-                    _ => {}
-                }
-                return Vec::new();
-            }
-
-            let plain_key = !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-
-            match key.code {
-                KeyCode::Char('a' | 'A' | 'y' | 'Y') if plain_key => {
-                    let id = modal.request.tool_call_id.clone();
-                    self.approval_modal = None;
-                    return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                        tool_call_id: id,
-                        decision: ApprovalDecision::AllowOnce,
-                        feedback: None,
-                    })];
-                }
-                KeyCode::Char('s' | 'S') if plain_key => {
-                    let id = modal.request.tool_call_id.clone();
-                    self.approval_modal = None;
-                    return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                        tool_call_id: id,
-                        decision: ApprovalDecision::AllowSession,
-                        feedback: None,
-                    })];
-                }
-                KeyCode::Char('d' | 'D' | 'n' | 'N') | KeyCode::Esc if plain_key => {
-                    let id = modal.request.tool_call_id.clone();
-                    self.approval_modal = None;
-                    return vec![AppEffect::SendCommand(Command::ResolveApproval {
-                        tool_call_id: id,
-                        decision: ApprovalDecision::Deny,
-                        feedback: None,
-                    })];
-                }
-                KeyCode::Char('r' | 'R') if plain_key => {
-                    modal.feedback_mode = true;
-                }
-                KeyCode::Up => {
-                    modal.scroll = modal.scroll.saturating_sub(1);
-                }
-                KeyCode::Down => {
-                    modal.scroll = modal.scroll.saturating_add(1).min(modal.max_scroll);
-                }
-                KeyCode::PageUp => {
-                    modal.scroll = modal.scroll.saturating_sub(8);
-                }
-                KeyCode::PageDown => {
-                    modal.scroll = modal.scroll.saturating_add(8).min(modal.max_scroll);
-                }
-                KeyCode::Home => {
-                    modal.scroll = 0;
-                }
-                KeyCode::End => {
-                    modal.scroll = modal.max_scroll;
-                }
-                _ => {}
-            }
-            return Vec::new();
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T'))
-        {
-            self.toggle_collapsible_items();
-            return Vec::new();
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J'))
-        {
-            self.composer.insert_newline();
-            self.sync_mention_popup();
-            return Vec::new();
-        }
-
-        if let Some(popup) = &mut self.mention_popup {
-            match key.code {
-                KeyCode::Esc => {
-                    self.dismissed_mention_at = Some(popup.at_byte);
-                    self.mention_popup = None;
-                    return Vec::new();
-                }
-                KeyCode::Up if !key.modifiers.contains(KeyModifiers::ALT) => {
-                    popup.select_prev();
-                    return Vec::new();
-                }
-                KeyCode::Down if !key.modifiers.contains(KeyModifiers::ALT) => {
-                    popup.select_next();
-                    return Vec::new();
-                }
-                KeyCode::Tab | KeyCode::Enter
-                    if !key.modifiers.contains(KeyModifiers::SHIFT)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    if let Some(selected) = popup.selected_path().map(ToOwned::to_owned) {
-                        let start = popup.at_byte;
-                        let end = self.composer.cursor_byte();
-                        self.composer
-                            .replace_range(start, end, &format!("@{selected} "));
-                        self.mention_popup = None;
-                        self.dismissed_mention_at = None;
-                        return Vec::new();
-                    }
-                    // Fall through on Enter so unmatched `@` text still submits.
-                    if matches!(key.code, KeyCode::Tab) {
-                        self.mention_popup = None;
-                        return Vec::new();
-                    }
-                    self.mention_popup = None;
-                }
-                _ => {}
-            }
-        }
-
-        match key.code {
-            KeyCode::Enter => {
-                if key.modifiers.contains(KeyModifiers::SHIFT)
-                    || key.modifiers.contains(KeyModifiers::ALT)
-                {
-                    self.composer.insert_newline();
-                    self.sync_mention_popup();
-                    return Vec::new();
-                }
-                if self.busy {
-                    return Vec::new();
-                }
-                if let Some(prompt) = self.composer.take_prompt() {
-                    self.mention_popup = None;
-                    self.dismissed_mention_at = None;
-                    if let Some(action) = parse_slash_command(&prompt) {
-                        return self.handle_slash_action(action);
-                    }
-                    self.transcript.push(TranscriptItem::User(prompt.clone()));
-                    self.follow_tail = true;
-                    self.busy = true;
-                    return vec![AppEffect::SendCommand(Command::SubmitPrompt { prompt })];
-                }
-            }
-            KeyCode::Backspace => {
-                self.composer.backspace();
-                self.sync_mention_popup();
-            }
-            KeyCode::Delete => {
-                self.composer.delete();
-                self.sync_mention_popup();
-            }
-            KeyCode::Left => {
-                self.composer.move_left();
-                self.sync_mention_popup();
-            }
-            KeyCode::Right => {
-                self.composer.move_right();
-                self.sync_mention_popup();
-            }
-            KeyCode::Home => {
-                self.composer.move_home();
-                self.sync_mention_popup();
-            }
-            KeyCode::End => {
-                self.composer.move_end();
-                self.sync_mention_popup();
-            }
-            KeyCode::PageUp => self.scroll_up(10),
-            KeyCode::PageDown => self.scroll_down(10),
-            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_up(1),
-            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_down(1),
-            KeyCode::Up => {
-                self.composer.move_up_or_history();
-                self.sync_mention_popup();
-            }
-            KeyCode::Down => {
-                self.composer.move_down_or_history();
-                self.sync_mention_popup();
-            }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.composer.insert_char(ch);
-                self.sync_mention_popup();
-            }
-            _ => {}
-        }
-
-        Vec::new()
     }
 
-    pub(super) fn handle_paste(&mut self, text: &str) {
-        if self.sessions_modal.is_some() {
-            return;
-        }
-        if let Some(modal) = &mut self.approval_modal {
-            if modal.feedback_mode {
-                for ch in text.chars() {
-                    let mapped = match ch {
-                        '\r' | '\n' | '\t' => ' ',
-                        c if c.is_control() => continue,
-                        c => c,
-                    };
-                    if modal.feedback_input.len() + mapped.len_utf8() > 1024 {
-                        break;
-                    }
-                    modal.feedback_input.push(mapped);
-                }
-            }
-            return;
-        }
-        self.composer.insert_str(text);
-        self.sync_mention_popup();
-    }
-
-    fn sync_mention_popup(&mut self) {
+    pub(super) fn sync_mention_popup(&mut self) {
         let Some((at_byte, query_slice)) = self.composer.active_mention_query() else {
             self.mention_popup = None;
             self.dismissed_mention_at = None;
@@ -745,7 +480,7 @@ impl AppState {
         });
     }
 
-    fn toggle_collapsible_items(&mut self) {
+    pub(super) fn toggle_collapsible_items(&mut self) {
         let any_collapsed = self.transcript.iter().any(|item| {
             matches!(
                 item,
@@ -773,12 +508,12 @@ impl AppState {
         }
     }
 
-    fn scroll_up(&mut self, lines: usize) {
+    pub(super) fn scroll_up(&mut self, lines: usize) {
         self.follow_tail = false;
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
     }
 
-    fn scroll_down(&mut self, lines: usize) {
+    pub(super) fn scroll_down(&mut self, lines: usize) {
         let next = self.scroll_offset.saturating_add(lines);
         if next >= self.max_scroll {
             self.scroll_offset = self.max_scroll;
@@ -800,7 +535,7 @@ impl AppState {
         Some((summary, diff))
     }
 
-    fn handle_slash_action(&mut self, action: SlashAction) -> Vec<AppEffect> {
+    pub(super) fn handle_slash_action(&mut self, action: SlashAction) -> Vec<AppEffect> {
         match action {
             SlashAction::Help => {
                 self.push_notice(help_text());

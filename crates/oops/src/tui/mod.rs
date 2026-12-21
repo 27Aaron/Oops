@@ -1,5 +1,7 @@
 mod app;
+mod app_input;
 mod composer;
+mod keymap;
 mod modals;
 mod slash;
 mod ui;
@@ -8,6 +10,8 @@ mod ui;
 mod tests;
 #[cfg(test)]
 mod tests_coverage;
+#[cfg(test)]
+mod tests_keymap;
 #[cfg(test)]
 mod tests_lifecycle;
 
@@ -93,6 +97,11 @@ impl TerminalGuard {
 
     fn draw(&mut self, app: &mut AppState) -> Result<()> {
         self.terminal.draw(|frame| ui::render(frame, app))?;
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        self.terminal.clear()?;
         Ok(())
     }
 }
@@ -239,6 +248,9 @@ async fn run_tui_loop(
                                 AppEffect::SwitchSession(target_id) => {
                                     switch_session(session, config, app, target_id)
                                         .await?;
+                                }
+                                AppEffect::Redraw => {
+                                    guard.clear()?;
                                 }
                                 AppEffect::Quit => {
                                     should_quit = true;
