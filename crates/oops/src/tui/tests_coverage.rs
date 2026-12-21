@@ -599,3 +599,33 @@ fn tool_output_delta_rolling_tail_evicts_multibyte_utf8_cleanly() {
         other => panic!("expected tool transcript item, got {other:?}"),
     }
 }
+
+#[test]
+fn tui_initial_prompt_submits_raw_text_and_seeds_history() {
+    use oops_proto::Command;
+
+    let mut app = AppState::new(
+        ProviderKind::OpenaiChat,
+        "test-model".to_string(),
+        Path::new("/tmp/oops-initial"),
+        false,
+    );
+    app.apply_agent_event(Event::SessionStarted {
+        session_id: SessionId::parse("sess-init").expect("id"),
+    });
+
+    assert_eq!(app.submit_initial_prompt("   ".to_string()), None);
+    let cmd = app.submit_initial_prompt("/etc/hosts check".to_string());
+    assert_eq!(
+        cmd,
+        Some(Command::SubmitPrompt {
+            prompt: "/etc/hosts check".to_string(),
+        })
+    );
+    assert!(app.busy);
+    assert!(matches!(
+        app.transcript.last(),
+        Some(TranscriptItem::User(p)) if p == "/etc/hosts check"
+    ));
+    assert_eq!(app.submit_initial_prompt("second".to_string()), None);
+}

@@ -187,6 +187,18 @@ impl AppState {
         self.follow_tail = true;
     }
 
+    /// Submits an explicit user prompt directly (e.g. from a CLI startup argument).
+    pub(super) fn submit_initial_prompt(&mut self, prompt: String) -> Option<Command> {
+        if prompt.trim().is_empty() || self.busy {
+            return None;
+        }
+        self.composer.seed_history(&prompt);
+        self.transcript.push(TranscriptItem::User(prompt.clone()));
+        self.follow_tail = true;
+        self.busy = true;
+        Some(Command::SubmitPrompt { prompt })
+    }
+
     pub(super) fn apply_agent_event(&mut self, event: Event) {
         match event {
             Event::SessionStarted { session_id } => {

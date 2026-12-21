@@ -5,10 +5,12 @@ mod tui;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_PIPED_STDIN_BYTES: usize = 64 * 1024;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -47,16 +49,20 @@ struct Cli {
     #[arg(short = 'c', long = "continue", global = true)]
     continue_latest: bool,
 
+    /// Optional initial prompt to submit immediately upon opening the interactive TUI.
+    #[arg(value_name = "PROMPT")]
+    initial_prompt: Option<String>,
+
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Run a single prompt in headless mode.
+    /// Run a single prompt in headless mode (reads piped stdin when non-interactive).
     Run {
-        /// Prompt text to submit to the agent.
-        prompt: String,
+        /// Prompt text to submit to the agent (optional when piped stdin is provided).
+        prompt: Option<String>,
     },
     /// List, inspect, or delete persisted session journals.
     Sessions {
@@ -103,6 +109,10 @@ async fn run_cli() -> Result<ExitCode> {
         None => std::env::current_dir()?,
     };
 
+    if cli.initial_prompt.is_some() && cli.command.is_some() {
+        bail!("cannot combine a positional prompt with a subcommand");
+    }
+
     if let Some(CliCommand::Sessions { action }) = cli.command {
         return run_sessions_command(&workspace_root, action).await;
     }
@@ -139,7 +149,18 @@ async fn run_cli() -> Result<ExitCode> {
     };
 
     match cli.command {
-        Some(CliCommand::Run { prompt }) => run_headless(session_config, prompt).await,
+        Some(CliCommand::Run { prompt }) => {
+            let piped = if io::stdin().is_terminal() {
+                None
+            } else {
+                tokio::task::spawn_blocking(|| {
+                    read_bounded_stdin(io::stdin().lock(), MAX_PIPED_STDIN_BYTES)
+                })
+                .await??
+            };
+            let combined = compose_headless_prompt(prompt, piped)?;
+            run_headless(session_config, combined).await
+        }
         Some(CliCommand::Sessions { .. }) => unreachable!("handled above"),
         None => {
             if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
@@ -147,9 +168,62 @@ async fn run_cli() -> Result<ExitCode> {
                     "interactive TUI requires a terminal (use `oops run \"<prompt>\"` for headless mode)"
                 );
             }
-            tui::run(session_config).await?;
+            tui::run(session_config, cli.initial_prompt).await?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn read_bounded_stdin<R: Read>(reader: R, max_bytes: usize) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+
+    let truncated = buf.len() > max_bytes;
+    let slice = if truncated { &buf[..max_bytes] } else { &buf };
+
+    if slice.contains(&0) {
+        bail!("piped stdin contains binary NUL bytes and cannot be sent as UTF-8 text");
+    }
+
+    let valid_text = match std::str::from_utf8(slice) {
+        Ok(text) => text,
+        Err(err) if truncated && err.error_len().is_none() => {
+            std::str::from_utf8(&slice[..err.valid_up_to()])
+                .map_err(|_| anyhow::anyhow!("piped stdin must be valid UTF-8 text"))?
+        }
+        Err(_) => bail!("piped stdin must be valid UTF-8 text"),
+    };
+
+    if valid_text.trim().is_empty() && !truncated {
+        return Ok(None);
+    }
+
+    if truncated {
+        Ok(Some(format!(
+            "{valid_text}\n[stdin truncated at {max_bytes} bytes]"
+        )))
+    } else {
+        Ok(Some(valid_text.to_string()))
+    }
+}
+
+fn compose_headless_prompt(
+    positional: Option<String>,
+    piped_stdin: Option<String>,
+) -> Result<String> {
+    let positional = positional.filter(|p| !p.trim().is_empty());
+    let piped_stdin = piped_stdin.filter(|s| !s.trim().is_empty());
+
+    match (positional, piped_stdin) {
+        (Some(prompt), Some(stdin_text)) => {
+            let trimmed_stdin = stdin_text.trim_end_matches('\n');
+            Ok(format!("<stdin>\n{trimmed_stdin}\n</stdin>\n\n{prompt}"))
+        }
+        (Some(prompt), None) => Ok(prompt),
+        (None, Some(stdin_text)) => Ok(stdin_text),
+        (None, None) => bail!("oops run requires a prompt argument or non-empty piped stdin"),
     }
 }
 

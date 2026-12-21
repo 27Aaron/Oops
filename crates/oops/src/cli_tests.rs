@@ -32,8 +32,23 @@ fn parses_headless_run_with_global_flags_and_session() {
     assert!(!cli.continue_latest);
     assert!(matches!(
         cli.command,
-        Some(CliCommand::Run { prompt }) if prompt == "inspect repo"
+        Some(CliCommand::Run { prompt: Some(prompt) }) if prompt == "inspect repo"
     ));
+
+    let run_stdin_only = Cli::try_parse_from(["oops", "run"]).expect("run without positional");
+    assert!(matches!(
+        run_stdin_only.command,
+        Some(CliCommand::Run { prompt: None })
+    ));
+
+    let tui_initial =
+        Cli::try_parse_from(["oops", "-c", "Summarize this repo"]).expect("tui initial prompt");
+    assert!(tui_initial.continue_latest);
+    assert_eq!(
+        tui_initial.initial_prompt.as_deref(),
+        Some("Summarize this repo")
+    );
+    assert!(tui_initial.command.is_none());
 
     let cont = Cli::try_parse_from(["oops", "-c"]).expect("valid -c");
     assert!(cont.continue_latest);
@@ -628,4 +643,46 @@ async fn run_headless_awaits_auto_compaction_completion_and_failure_with_pure_st
     assert_eq!(fail_code, ExitCode::SUCCESS);
     assert_eq!(String::from_utf8(fail_out).expect("utf8"), "final answer\n");
     assert!(String::from_utf8_lossy(&fail_err).contains("auto compact failed upstream"));
+}
+
+#[test]
+fn piped_stdin_reader_enforces_utf8_bounds_and_composes_headless_prompts() {
+    assert_eq!(
+        read_bounded_stdin(&b"   \n\t "[..], 64).expect("whitespace only"),
+        None
+    );
+
+    assert_eq!(
+        read_bounded_stdin(&b"error: boom\n"[..], 64).expect("normal utf8"),
+        Some("error: boom\n".to_string())
+    );
+
+    // Truncation inside a multi-byte UTF-8 sequence trims cleanly to valid boundary.
+    let cjk = "你好世界";
+    let trunc = read_bounded_stdin(cjk.as_bytes(), 4).expect("truncated cjk");
+    assert_eq!(trunc, Some("你\n[stdin truncated at 4 bytes]".to_string()));
+
+    assert!(read_bounded_stdin(&b"abc\0def"[..], 64).is_err());
+    assert!(read_bounded_stdin(&[0xff, 0xfe][..], 64).is_err());
+
+    let both = compose_headless_prompt(
+        Some("Explain this error".to_string()),
+        Some("line 1\nline 2\n".to_string()),
+    )
+    .expect("both");
+    assert_eq!(
+        both,
+        "<stdin>\nline 1\nline 2\n</stdin>\n\nExplain this error"
+    );
+
+    assert_eq!(
+        compose_headless_prompt(None, Some("piped only".to_string())).expect("piped only"),
+        "piped only"
+    );
+    assert_eq!(
+        compose_headless_prompt(Some("arg only".to_string()), None).expect("arg only"),
+        "arg only"
+    );
+    assert!(compose_headless_prompt(None, None).is_err());
+    assert!(compose_headless_prompt(Some("  ".to_string()), Some("\n".to_string())).is_err());
 }
