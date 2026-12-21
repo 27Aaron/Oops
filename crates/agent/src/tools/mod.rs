@@ -366,6 +366,14 @@ async fn verify_expected_file_state(
     }
 }
 
+pub(crate) fn prepare_local_shell_command(
+    command: &str,
+    default_timeout: Duration,
+    max_output_bytes: usize,
+) -> PreparedCommand {
+    bash::prepare_local_shell(command, default_timeout, max_output_bytes)
+}
+
 pub(crate) async fn execute_command(
     workspace_root: PathBuf,
     command: PreparedCommand,

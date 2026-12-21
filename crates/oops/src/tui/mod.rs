@@ -7,6 +7,7 @@ mod keymap;
 mod markdown;
 mod modals;
 mod slash;
+mod transcript;
 mod ui;
 
 #[cfg(test)]
@@ -19,6 +20,8 @@ mod tests_coverage;
 mod tests_keymap;
 #[cfg(test)]
 mod tests_lifecycle;
+#[cfg(test)]
+mod tests_local_shell;
 #[cfg(test)]
 mod tests_markdown;
 #[cfg(test)]
@@ -272,7 +275,7 @@ fn should_refresh_workspace_index(event: &Event) -> bool {
             tool: ToolKind::Write | ToolKind::Bash,
             ok: true,
             ..
-        }
+        } | Event::LocalShellCompleted { ok: true, .. }
     )
 }
 

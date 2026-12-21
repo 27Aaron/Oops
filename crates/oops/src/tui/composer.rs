@@ -143,13 +143,22 @@ impl LineInput {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerMode {
+    #[default]
+    Prompt,
+    Shell,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Composer {
+    mode: ComposerMode,
     text: String,
     // Always on a UTF-8 char boundary in `text`.
     cursor: usize,
     preferred_col: Option<usize>,
     history: Vec<String>,
+    shell_history: Vec<String>,
     history_index: Option<usize>,
     draft_stash: Option<StashedDraft>,
     manual_stash: Option<StashedDraft>,
@@ -158,6 +167,45 @@ pub(super) struct Composer {
 }
 
 impl Composer {
+    #[must_use]
+    pub(super) fn is_shell_mode(&self) -> bool {
+        self.mode == ComposerMode::Shell
+    }
+
+    pub(super) fn enter_shell_mode(&mut self) {
+        self.mode = ComposerMode::Shell;
+        self.history_index = None;
+        self.draft_stash = None;
+        self.preferred_col = None;
+    }
+
+    pub(super) fn exit_shell_mode(&mut self) {
+        self.mode = ComposerMode::Prompt;
+        self.history_index = None;
+        self.draft_stash = None;
+        self.preferred_col = None;
+    }
+
+    #[must_use]
+    pub(super) fn shell_history(&self) -> &[String] {
+        &self.shell_history
+    }
+
+    pub(super) fn seed_shell_history(&mut self, command: &str) {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.shell_history.iter().position(|c| c == trimmed) {
+            self.shell_history.remove(pos);
+        }
+        self.shell_history.push(trimmed.to_string());
+        if self.shell_history.len() > MAX_HISTORY_ENTRIES {
+            let excess = self.shell_history.len() - MAX_HISTORY_ENTRIES;
+            self.shell_history.drain(..excess);
+        }
+    }
+
     #[must_use]
     pub(super) fn text(&self) -> &str {
         &self.text
@@ -516,7 +564,12 @@ impl Composer {
             return true;
         }
 
-        if self.history.is_empty() {
+        let active_history = if self.mode == ComposerMode::Shell {
+            &self.shell_history
+        } else {
+            &self.history
+        };
+        if active_history.is_empty() {
             return false;
         }
         let next_idx = match self.history_index {
@@ -526,13 +579,13 @@ impl Composer {
                     cursor: self.cursor,
                     pasted_segments: std::mem::take(&mut self.pasted_segments),
                 });
-                self.history.len() - 1
+                active_history.len() - 1
             }
             Some(0) => return false,
             Some(idx) => idx - 1,
         };
         self.history_index = Some(next_idx);
-        self.text = self.history[next_idx].clone();
+        self.text = active_history[next_idx].clone();
         // Place cursor at the end of the first line so repeated `Up` presses continue cycling.
         self.cursor = self.text.find('\n').unwrap_or(self.text.len());
         self.preferred_col = None;
@@ -556,10 +609,15 @@ impl Composer {
         let Some(idx) = self.history_index else {
             return false;
         };
-        if idx + 1 < self.history.len() {
+        let active_history = if self.mode == ComposerMode::Shell {
+            &self.shell_history
+        } else {
+            &self.history
+        };
+        if idx + 1 < active_history.len() {
             let next_idx = idx + 1;
             self.history_index = Some(next_idx);
-            self.text = self.history[next_idx].clone();
+            self.text = active_history[next_idx].clone();
             self.cursor = self.text.len();
         } else {
             self.history_index = None;
@@ -658,6 +716,22 @@ impl Composer {
         self.pasted_segments.clear();
         self.seed_history(&prompt);
         Some(prompt)
+    }
+
+    pub(super) fn take_shell_command(&mut self) -> Option<String> {
+        let command = self.expanded_text();
+        if command.trim().is_empty() {
+            return None;
+        }
+        self.mode = ComposerMode::Prompt;
+        self.text.clear();
+        self.cursor = 0;
+        self.preferred_col = None;
+        self.history_index = None;
+        self.draft_stash = None;
+        self.pasted_segments.clear();
+        self.seed_shell_history(&command);
+        Some(command)
     }
 
     fn detach_history(&mut self) {

@@ -95,6 +95,12 @@ pub enum JournalPayload {
         #[serde(default)]
         preserved_turn_ids: Vec<TurnId>,
     },
+    /// Appended after a user-initiated local shell command completes and before emitting completion.
+    LocalShell {
+        command: String,
+        ok: bool,
+        output: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -156,6 +162,11 @@ enum RawJournalPayload {
         summary: String,
         #[serde(default)]
         preserved_turn_ids: Vec<TurnId>,
+    },
+    LocalShell {
+        command: String,
+        ok: bool,
+        output: String,
     },
 }
 
@@ -249,6 +260,15 @@ impl From<RawJournalPayload> for JournalPayload {
                 summary,
                 preserved_turn_ids,
             },
+            RawJournalPayload::LocalShell {
+                command,
+                ok,
+                output,
+            } => Self::LocalShell {
+                command,
+                ok,
+                output,
+            },
         }
     }
 }
@@ -298,6 +318,22 @@ mod tests {
 
         let decoded: JournalEntry = serde_json::from_str(&json).expect("deserialize journal entry");
         assert_eq!(decoded, entry);
+
+        let local_shell = JournalEntry {
+            id: EntryId::parse("entry-3").expect("valid entry id"),
+            parent_id: Some(EntryId::parse("entry-2").expect("valid parent id")),
+            payload: JournalPayload::LocalShell {
+                command: "git status --short".to_string(),
+                ok: true,
+                output: "exit_code: 0\n--- stdout ---\nM Cargo.toml\n".to_string(),
+            },
+        };
+        let ls_json = serde_json::to_string(&local_shell).expect("serialize local shell entry");
+        assert!(ls_json.contains("\"type\":\"local_shell\""));
+        assert_eq!(
+            serde_json::from_str::<JournalEntry>(&ls_json).expect("deserialize local shell entry"),
+            local_shell
+        );
     }
 
     #[test]

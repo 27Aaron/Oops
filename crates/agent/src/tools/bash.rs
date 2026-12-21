@@ -78,6 +78,19 @@ pub(crate) fn prepare(
     })
 }
 
+pub(crate) fn prepare_local_shell(
+    command: &str,
+    default_timeout: Duration,
+    max_output_bytes: usize,
+) -> PreparedCommand {
+    PreparedCommand {
+        summary: format!("! {}", preview_command(command.trim())),
+        command: command.to_string(),
+        timeout: default_timeout.min(MAX_BASH_TIMEOUT),
+        max_output_bytes,
+    }
+}
+
 pub(crate) async fn execute(
     workspace_root: PathBuf,
     prepared: PreparedCommand,

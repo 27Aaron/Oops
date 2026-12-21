@@ -55,6 +55,12 @@ pub(super) enum TranscriptItem {
         status: ToolStatus,
         expanded: bool,
     },
+    LocalShell {
+        command: String,
+        output: String,
+        status: ToolStatus,
+        expanded: bool,
+    },
     Compacted {
         summary: String,
         expanded: bool,
@@ -377,6 +383,23 @@ impl AppState {
                                 expanded: false,
                             });
                         }
+                        HistoryItem::LocalShell {
+                            command,
+                            ok,
+                            output,
+                        } => {
+                            self.composer.seed_shell_history(&command);
+                            self.transcript.push(TranscriptItem::LocalShell {
+                                command,
+                                output,
+                                status: if ok {
+                                    ToolStatus::Succeeded
+                                } else {
+                                    ToolStatus::Failed
+                                },
+                                expanded: false,
+                            });
+                        }
                     }
                 }
             }
@@ -564,6 +587,20 @@ impl AppState {
                 self.transcript.push(TranscriptItem::Error(reason));
             }
             Event::CommandRejected { reason } => {
+                if let Some(TranscriptItem::LocalShell {
+                    status, expanded, ..
+                }) = self.transcript.iter_mut().rev().find(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::LocalShell {
+                            status: ToolStatus::Running,
+                            ..
+                        }
+                    )
+                }) {
+                    *status = ToolStatus::Failed;
+                    *expanded = true;
+                }
                 if self.active_turn_id.is_none() && !self.compacting {
                     self.busy = false;
                 }
@@ -625,6 +662,83 @@ impl AppState {
                 self.transcript.push(TranscriptItem::Error(reason));
                 self.follow_tail = true;
             }
+            Event::LocalShellStarted { command } => {
+                self.busy = true;
+                self.retry_status = None;
+                self.transcript.push(TranscriptItem::LocalShell {
+                    command,
+                    output: String::new(),
+                    status: ToolStatus::Running,
+                    expanded: false,
+                });
+                self.follow_tail = true;
+            }
+            Event::LocalShellOutputDelta { delta } => {
+                if let Some(TranscriptItem::LocalShell { output, .. }) =
+                    self.transcript.iter_mut().rev().find(|item| {
+                        matches!(
+                            item,
+                            TranscriptItem::LocalShell {
+                                status: ToolStatus::Running,
+                                ..
+                            }
+                        )
+                    })
+                {
+                    output.push_str(&delta);
+                    if output.len() > MAX_LIVE_TOOL_OUTPUT_BYTES {
+                        let excess = output.len() - MAX_LIVE_TOOL_OUTPUT_BYTES;
+                        let mut cut = excess;
+                        while cut < output.len() && !output.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        output.drain(..cut);
+                    }
+                }
+            }
+            Event::LocalShellCompleted {
+                command,
+                ok,
+                output,
+            } => {
+                let status = if ok {
+                    ToolStatus::Succeeded
+                } else {
+                    ToolStatus::Failed
+                };
+                if let Some(TranscriptItem::LocalShell {
+                    output: item_out,
+                    status: item_status,
+                    expanded,
+                    ..
+                }) = self.transcript.iter_mut().rev().find(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::LocalShell {
+                            status: ToolStatus::Running,
+                            ..
+                        }
+                    )
+                }) {
+                    *item_out = output;
+                    *item_status = status;
+                    *expanded = !ok;
+                } else {
+                    self.transcript.push(TranscriptItem::LocalShell {
+                        command,
+                        output,
+                        status,
+                        expanded: !ok,
+                    });
+                }
+                if self.active_turn_id.is_none() && !self.compacting {
+                    self.busy = false;
+                    if !self.queue_paused && !self.queued_prompts.is_empty() {
+                        self.pending_queue_dispatch = true;
+                    }
+                }
+                self.follow_tail = true;
+            }
         }
     }
 
@@ -679,6 +793,9 @@ impl AppState {
                 TranscriptItem::Tool {
                     expanded: false,
                     ..
+                } | TranscriptItem::LocalShell {
+                    expanded: false,
+                    ..
                 } | TranscriptItem::Thinking {
                     expanded: false,
                     ..
@@ -691,6 +808,7 @@ impl AppState {
         for item in &mut self.transcript {
             match item {
                 TranscriptItem::Tool { expanded, .. }
+                | TranscriptItem::LocalShell { expanded, .. }
                 | TranscriptItem::Thinking { expanded, .. }
                 | TranscriptItem::Compacted { expanded, .. } => {
                     *expanded = any_collapsed;

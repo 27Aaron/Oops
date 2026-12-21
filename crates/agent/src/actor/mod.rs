@@ -1,5 +1,6 @@
 mod approval;
 mod compact;
+mod local_shell;
 mod turn;
 
 use std::collections::VecDeque;
@@ -64,11 +65,13 @@ struct ActiveTurn {
 enum ActiveWork {
     Turn(Box<ActiveTurn>),
     Compacting(compact::CompactingStep),
+    LocalShell(local_shell::RunningLocalShell),
 }
 
 enum TurnStepOutcome {
     Continue(Box<ActiveTurn>),
     StartCompaction(Box<compact::CompactingStep>),
+    StartLocalShell(local_shell::RunningLocalShell),
     Finished,
     StopActor,
 }
@@ -166,6 +169,7 @@ impl SessionActor {
                                     }
                                     Some(
                                         cmd @ (Command::SubmitPrompt { .. }
+                                        | Command::RunLocalShell { .. }
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
@@ -274,6 +278,7 @@ impl SessionActor {
                                         match self.finish_streaming_step(turn.turn_id, turn.step_count, turn.turn_messages, step).await {
                                             TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
                                             TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
+                                            TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
                                             TurnStepOutcome::Finished => {}
                                             TurnStepOutcome::StopActor => break,
                                         }
@@ -295,6 +300,7 @@ impl SessionActor {
                                     }
                                     Some(
                                         cmd @ (Command::SubmitPrompt { .. }
+                                        | Command::RunLocalShell { .. }
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
@@ -328,6 +334,7 @@ impl SessionActor {
                                         {
                                             TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
                                             TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
+                                            TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
                                             TurnStepOutcome::Finished => {}
                                             TurnStepOutcome::StopActor => break,
                                         }
@@ -386,6 +393,7 @@ impl SessionActor {
                                     }
                                     Some(
                                         cmd @ (Command::SubmitPrompt { .. }
+                                        | Command::RunLocalShell { .. }
                                         | Command::SwitchModel { .. }
                                         | Command::SwitchProvider { .. }
                                         | Command::SwitchReasoningEffort { .. }
@@ -487,6 +495,7 @@ impl SessionActor {
                                 {
                                     TurnStepOutcome::Continue(next_turn) => active_work = Some(ActiveWork::Turn(next_turn)),
                                     TurnStepOutcome::StartCompaction(compact_step) => active_work = Some(ActiveWork::Compacting(*compact_step)),
+                                    TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
                                     TurnStepOutcome::Finished => {}
                                     TurnStepOutcome::StopActor => break,
                                 }
@@ -521,6 +530,7 @@ impl SessionActor {
                                 }
                                 Some(
                                     cmd @ (Command::SubmitPrompt { .. }
+                                    | Command::RunLocalShell { .. }
                                     | Command::SwitchModel { .. }
                                     | Command::SwitchProvider { .. }
                                     | Command::SwitchReasoningEffort { .. }
@@ -559,6 +569,88 @@ impl SessionActor {
                         }
                     }
                 }
+                Some(ActiveWork::LocalShell(mut running)) => {
+                    tokio::select! {
+                        () = self.cancel.cancelled() => {
+                            let _ = Self::abort_local_shell(running).await;
+                            break;
+                        }
+                        maybe_cmd = self.cmd_rx.recv() => {
+                            match maybe_cmd {
+                                None => {
+                                    let _ = Self::abort_local_shell(running).await;
+                                    break;
+                                }
+                                Some(Command::CancelTurn) => {
+                                    let command = running.command.clone();
+                                    let outcome = Self::abort_local_shell(running).await;
+                                    if !self.finish_local_shell(command, outcome).await {
+                                        break;
+                                    }
+                                }
+                                Some(
+                                    Command::SubmitPrompt { .. }
+                                    | Command::RunLocalShell { .. }
+                                    | Command::SwitchModel { .. }
+                                    | Command::SwitchProvider { .. }
+                                    | Command::SwitchReasoningEffort { .. }
+                                    | Command::Compact { .. },
+                                ) => {
+                                    if !self
+                                        .emit(Event::CommandRejected {
+                                            reason: "a local shell command is already running"
+                                                .to_string(),
+                                        })
+                                        .await
+                                    {
+                                        let _ = Self::abort_local_shell(running).await;
+                                        break;
+                                    }
+                                    active_work = Some(ActiveWork::LocalShell(running));
+                                }
+                                Some(Command::ResolveApproval { .. }) => {
+                                    active_work = Some(ActiveWork::LocalShell(running));
+                                }
+                            }
+                        }
+                        maybe_delta = recv_optional_output(&mut running.output_rx), if running.output_rx.is_some() => {
+                            match maybe_delta {
+                                Some(delta) => {
+                                    if !self.emit(Event::LocalShellOutputDelta { delta }).await {
+                                        let _ = Self::abort_local_shell(running).await;
+                                        break;
+                                    }
+                                    active_work = Some(ActiveWork::LocalShell(running));
+                                }
+                                None => {
+                                    running.output_rx = None;
+                                    active_work = Some(ActiveWork::LocalShell(running));
+                                }
+                            }
+                        }
+                        join_res = &mut running.task => {
+                            let mut channel_alive = true;
+                            if let Some(rx) = &mut running.output_rx {
+                                while let Ok(delta) = rx.try_recv() {
+                                    if !self.emit(Event::LocalShellOutputDelta { delta }).await {
+                                        channel_alive = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !channel_alive {
+                                break;
+                            }
+                            let outcome = join_res.unwrap_or_else(|_| ToolOutcome {
+                                ok: false,
+                                output: "local shell task terminated unexpectedly".to_string(),
+                            });
+                            if !self.finish_local_shell(running.command, outcome).await {
+                                break;
+                            }
+                        }
+                    }
+                }
                 None => {
                     tokio::select! {
                         () = self.cancel.cancelled() => break,
@@ -569,6 +661,7 @@ impl SessionActor {
                             match self.handle_idle_command(cmd).await {
                                 TurnStepOutcome::Continue(turn) => active_work = Some(ActiveWork::Turn(turn)),
                                 TurnStepOutcome::StartCompaction(step) => active_work = Some(ActiveWork::Compacting(*step)),
+                                TurnStepOutcome::StartLocalShell(shell) => active_work = Some(ActiveWork::LocalShell(shell)),
                                 TurnStepOutcome::Finished => {}
                                 TurnStepOutcome::StopActor => break,
                             }
@@ -672,6 +765,7 @@ impl SessionActor {
                 }
                 Err(reason) => self.reject_command(reason).await,
             },
+            Command::RunLocalShell { command } => self.start_local_shell(command).await,
             Command::ResolveApproval { .. } | Command::CancelTurn => TurnStepOutcome::Finished,
         }
     }
@@ -796,6 +890,9 @@ impl SessionActor {
                 "cannot change reasoning effort while a turn is in progress"
             }
             Command::Compact { .. } => "cannot compact context while a turn is in progress",
+            Command::RunLocalShell { .. } => {
+                "cannot run local shell command while a turn is in progress"
+            }
             Command::SubmitPrompt { .. }
             | Command::ResolveApproval { .. }
             | Command::CancelTurn => "another turn is already in progress",
@@ -810,6 +907,9 @@ impl SessionActor {
         let reason = match command {
             Command::SubmitPrompt { .. } => {
                 "cannot submit prompt while context compaction is in progress"
+            }
+            Command::RunLocalShell { .. } => {
+                "cannot run local shell command while context compaction is in progress"
             }
             Command::SwitchModel { .. } => {
                 "cannot switch model while context compaction is in progress"

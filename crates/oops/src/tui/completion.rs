@@ -17,6 +17,7 @@ pub(super) enum CompletionKind {
     SlashCommand,
     SlashArg { command: &'static str },
     FileMention,
+    ShellHistory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub(super) struct CompletionPopup {
     pub(super) empty_hint: &'static str,
     pub(super) items: Vec<CompletionItem>,
     pub(super) selected: usize,
+    pub(super) navigated: bool,
 }
 
 impl CompletionPopup {
@@ -50,6 +52,7 @@ impl CompletionPopup {
         if self.items.is_empty() {
             return;
         }
+        self.navigated = true;
         if self.selected == 0 {
             self.selected = self.items.len() - 1;
         } else {
@@ -61,6 +64,7 @@ impl CompletionPopup {
         if self.items.is_empty() {
             return;
         }
+        self.navigated = true;
         self.selected = (self.selected + 1) % self.items.len();
     }
 }
@@ -79,10 +83,86 @@ pub(super) fn build_completion_popup(
     composer: &Composer,
     ctx: &CompletionContext<'_>,
 ) -> Option<CompletionPopup> {
+    if composer.is_shell_mode() {
+        return build_shell_history_completion(composer);
+    }
     if let Some(slash_popup) = build_slash_completion(composer, ctx) {
         return Some(slash_popup);
     }
     build_mention_completion(composer, ctx.workspace_files)
+}
+
+fn build_shell_history_completion(composer: &Composer) -> Option<CompletionPopup> {
+    let history = composer.shell_history();
+    if history.is_empty() {
+        return None;
+    }
+    let cursor = composer.cursor_byte();
+    let prefix = &composer.text()[..cursor];
+    if prefix.contains('\n') {
+        return None;
+    }
+
+    let query = prefix.trim();
+    let mut scored: Vec<(i32, usize, &str)> = Vec::new();
+    if query.is_empty() {
+        for (recency, cmd) in history.iter().rev().enumerate() {
+            scored.push((10_000 - recency as i32, recency, cmd.as_str()));
+        }
+    } else {
+        let query_lower = query.to_ascii_lowercase();
+        let query_chars: Vec<char> = query_lower.chars().collect();
+        for (recency, cmd) in history.iter().rev().enumerate() {
+            let cmd_lower = cmd.to_ascii_lowercase();
+            let base = if cmd_lower == query_lower {
+                Some(12_000)
+            } else if cmd_lower.starts_with(&query_lower) {
+                Some(8_000 - cmd.len() as i32)
+            } else if cmd_lower.contains(&query_lower) {
+                Some(4_000 - cmd.len() as i32)
+            } else {
+                fuzzy_score(&cmd_lower, &query_chars)
+            };
+            if let Some(score) = base {
+                scored.push((score - recency as i32, recency, cmd.as_str()));
+            }
+        }
+    }
+
+    if scored.is_empty() {
+        return None;
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let items: Vec<CompletionItem> = scored
+        .into_iter()
+        .take(MAX_COMPLETION_RESULTS)
+        .map(|(_, _, cmd)| CompletionItem {
+            insert_text: cmd.to_string(),
+            label: format!("! {}", crate::sanitize_command_line(cmd, false)),
+            detail: Some("history".to_string()),
+            submit_on_enter: false,
+            reopen_after_insert: false,
+        })
+        .collect();
+
+    let title = if query.is_empty() {
+        " ! shell history (Tab: insert, Enter: run, Esc: close) ".to_string()
+    } else {
+        format!(" ! {query} (Tab: insert, Enter: run, Esc: close) ")
+    };
+
+    Some(CompletionPopup {
+        kind: CompletionKind::ShellHistory,
+        replace_start: 0,
+        replace_end: cursor,
+        query: query.to_string(),
+        title,
+        empty_hint: "  No matching shell history",
+        items,
+        selected: 0,
+        navigated: false,
+    })
 }
 
 fn build_slash_completion(
@@ -126,6 +206,7 @@ fn build_slash_completion(
         empty_hint: "  No matching slash command (run /help)",
         items,
         selected: 0,
+        navigated: false,
     })
 }
 
@@ -244,6 +325,7 @@ fn build_slash_arg_completion(
                 empty_hint: "  Press Enter to switch to custom model",
                 items,
                 selected: 0,
+                navigated: false,
             })
         }
         "/effort" => {
@@ -289,6 +371,7 @@ fn build_slash_arg_completion(
                 empty_hint: "  Expected: off, low, medium, or high",
                 items,
                 selected: 0,
+                navigated: false,
             })
         }
         _ => None,
@@ -323,6 +406,7 @@ fn build_provider_arg_completion(
             empty_hint: "  Press Enter to switch with custom model",
             items,
             selected: 0,
+            navigated: false,
         });
     }
 
@@ -377,6 +461,7 @@ fn build_provider_arg_completion(
         empty_hint: "  Expected: openai_chat, openai_responses, or anthropic",
         items,
         selected: 0,
+        navigated: false,
     })
 }
 
@@ -466,6 +551,7 @@ fn build_mention_completion(
         empty_hint: "  No matching workspace files",
         items,
         selected: 0,
+        navigated: false,
     })
 }
 
