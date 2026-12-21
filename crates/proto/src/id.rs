@@ -81,6 +81,12 @@ define_id!(
     "Unique identifier for a durable journal entry node."
 );
 
+impl From<&EntryId> for TurnId {
+    fn from(entry_id: &EntryId) -> Self {
+        Self(entry_id.0.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

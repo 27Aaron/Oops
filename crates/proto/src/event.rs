@@ -96,6 +96,11 @@ pub enum HistoryItem {
     Compacted {
         summary: String,
     },
+    LocalShell {
+        command: String,
+        ok: bool,
+        output: String,
+    },
 }
 
 /// Notifications emitted from `oops-agent` to a frontend surface.
@@ -194,6 +199,20 @@ pub enum Event {
     ContextCompactionFailed {
         reason: String,
         auto: bool,
+    },
+    /// Emitted when a user-initiated local shell command starts running.
+    LocalShellStarted {
+        command: String,
+    },
+    /// Ephemeral live output chunk streamed while a local shell command is running.
+    LocalShellOutputDelta {
+        delta: String,
+    },
+    /// Emitted after a local shell command completes and is durably persisted to the journal.
+    LocalShellCompleted {
+        command: String,
+        ok: bool,
+        output: String,
     },
 }
 
@@ -331,6 +350,37 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Event>(&failed_json).expect("deserialize failed"),
             failed
+        );
+
+        let shell_started = Event::LocalShellStarted {
+            command: "cargo check".to_string(),
+        };
+        let shell_delta = Event::LocalShellOutputDelta {
+            delta: "Checking...\n".to_string(),
+        };
+        let shell_done = Event::LocalShellCompleted {
+            command: "cargo check".to_string(),
+            ok: true,
+            output: "exit_code: 0".to_string(),
+        };
+        for ev in [shell_started, shell_delta, shell_done] {
+            let encoded = serde_json::to_string(&ev).expect("serialize local shell event");
+            let decoded: Event = serde_json::from_str(&encoded).expect("deserialize local shell");
+            assert_eq!(decoded, ev);
+        }
+
+        let shell_history = Event::SessionHistory {
+            items: vec![HistoryItem::LocalShell {
+                command: "ls".to_string(),
+                ok: true,
+                output: "exit_code: 0".to_string(),
+            }],
+        };
+        let sh_json = serde_json::to_string(&shell_history).expect("serialize shell history");
+        assert!(sh_json.contains("\"type\":\"local_shell\""));
+        assert_eq!(
+            serde_json::from_str::<Event>(&sh_json).expect("deserialize shell history"),
+            shell_history
         );
     }
 

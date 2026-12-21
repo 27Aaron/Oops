@@ -22,6 +22,8 @@ mod tests_hot_switch;
 #[cfg(test)]
 mod tests_instructions;
 #[cfg(test)]
+mod tests_local_shell;
+#[cfg(test)]
 mod tests_mentions;
 #[cfg(test)]
 mod tests_resume;
