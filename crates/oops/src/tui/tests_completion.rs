@@ -223,3 +223,64 @@ fn question_mark_on_empty_composer_toggles_scrollable_help_overlay_without_pollu
     assert_eq!(app.composer.text(), "why?");
     assert!(app.transcript.is_empty());
 }
+
+#[test]
+fn mention_directory_tab_drills_down_and_enter_accepts_directory() {
+    let mut app = sample_app_with_profiles();
+    app.set_workspace_files(vec![
+        "crates/".to_string(),
+        "crates/oops/".to_string(),
+        "crates/oops/src/main.rs".to_string(),
+    ]);
+
+    app.handle_paste("@cra");
+    let popup = app.completion_popup.as_ref().expect("dir popup");
+    assert_eq!(
+        popup.selected_item().map(|i| i.label.as_str()),
+        Some("@crates/")
+    );
+    assert_eq!(
+        popup.selected_item().and_then(|i| i.detail.as_deref()),
+        Some("dir")
+    );
+
+    // Tab inserts `@crates/` without trailing space and reopens popup for child entries.
+    assert!(app.handle_key(key(KeyCode::Tab)).is_empty());
+    assert_eq!(app.composer.text(), "@crates/");
+    let child_popup = app
+        .completion_popup
+        .as_ref()
+        .expect("drill-down popup remains open");
+    assert!(
+        child_popup
+            .items
+            .iter()
+            .any(|i| i.label == "@crates/oops/src/main.rs")
+    );
+
+    // Enter on directory candidate inserts trailing space and closes popup.
+    assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.composer.text(), "@crates/ ");
+    assert!(app.completion_popup.is_none());
+}
+
+#[tokio::test]
+async fn workspace_indexer_refreshes_newly_created_files_and_shuts_down_cleanly() {
+    let dir = std::env::temp_dir().join(format!("oops-indexer-refresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    std::fs::write(dir.join("src/first.rs"), "pub fn a() {}\n").expect("write first");
+
+    let mut indexer = crate::tui::WorkspaceIndexer::new(dir.clone());
+    let initial = indexer.rx.recv().await.expect("initial scan");
+    assert!(initial.contains(&"src/".to_string()));
+    assert!(initial.contains(&"src/first.rs".to_string()));
+
+    std::fs::write(dir.join("src/created_later.rs"), "pub fn b() {}\n").expect("write second");
+    indexer.spawn_scan();
+    let refreshed = indexer.rx.recv().await.expect("refreshed scan");
+    assert!(refreshed.contains(&"src/created_later.rs".to_string()));
+
+    indexer.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

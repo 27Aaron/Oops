@@ -55,7 +55,7 @@ pub use journal::{
 use llm::Provider;
 pub use mentions::MAX_MENTION_INLINE_BYTES;
 use permission::PermissionGate;
-pub use tools::list_workspace_files;
+pub use tools::{list_workspace_files, list_workspace_paths};
 use workspace::Workspace;
 
 const COMMAND_CHANNEL_CAPACITY: usize = 32;

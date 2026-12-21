@@ -361,13 +361,32 @@ pub async fn list_workspace_files(
     max_entries: usize,
     cancel: CancellationToken,
 ) -> Result<Vec<String>, AgentError> {
+    walk_workspace_paths(workspace_root, max_entries, false, cancel).await
+}
+
+/// Lists `.gitignore`-aware workspace-relative file and directory paths (directories suffixed
+/// with `/`), up to `max_entries`, skipping `.git` and symlinks escaping the workspace.
+pub async fn list_workspace_paths(
+    workspace_root: &Path,
+    max_entries: usize,
+    cancel: CancellationToken,
+) -> Result<Vec<String>, AgentError> {
+    walk_workspace_paths(workspace_root, max_entries, true, cancel).await
+}
+
+async fn walk_workspace_paths(
+    workspace_root: &Path,
+    max_entries: usize,
+    include_dirs: bool,
+    cancel: CancellationToken,
+) -> Result<Vec<String>, AgentError> {
     let workspace = Workspace::new(workspace_root).await?;
     if max_entries == 0 {
         return Ok(Vec::new());
     }
     let root = workspace.root().to_path_buf();
 
-    let files = tokio::task::spawn_blocking(move || {
+    let entries = tokio::task::spawn_blocking(move || {
         let mut results = Vec::new();
         for entry in build_walker(&root, false).build().flatten() {
             if cancel.is_cancelled() || results.len() >= max_entries {
@@ -377,17 +396,18 @@ pub async fn list_workspace_files(
             if path == root {
                 continue;
             }
-            if !is_safe_workspace_regular_file(&root, path, entry.path_is_symlink()) {
-                continue;
+            if is_safe_workspace_regular_file(&root, path, entry.path_is_symlink()) {
+                results.push(display_relative_posix(&root, path));
+            } else if include_dirs && is_safe_workspace_dir(&root, path, entry.path_is_symlink()) {
+                results.push(format!("{}/", display_relative_posix(&root, path)));
             }
-            results.push(display_relative_posix(&root, path));
         }
         results
     })
     .await
     .map_err(|_| AgentError::SessionPanicked)?;
 
-    Ok(files)
+    Ok(entries)
 }
 
 fn invalid_args(tool: ToolKind, name: &str, err: serde_json::Error) -> PreparedTool {
@@ -423,6 +443,19 @@ fn is_safe_workspace_regular_file(workspace_root: &Path, path: &Path, is_symlink
         return fs::metadata(&canonical).is_ok_and(|meta| meta.is_file());
     }
     path.starts_with(workspace_root) && fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+fn is_safe_workspace_dir(workspace_root: &Path, path: &Path, is_symlink: bool) -> bool {
+    if is_symlink {
+        let Ok(canonical) = fs::canonicalize(path) else {
+            return false;
+        };
+        if !canonical.starts_with(workspace_root) {
+            return false;
+        }
+        return fs::metadata(&canonical).is_ok_and(|meta| meta.is_dir());
+    }
+    path.starts_with(workspace_root) && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 fn run_ls(

@@ -13,8 +13,24 @@ pub(crate) const MAX_LINE_COUNT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DIR_ENTRIES_COUNT: usize = 500;
 const LINE_COUNT_BUF_BYTES: usize = 8 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ParsedMention {
+    pub(crate) path: String,
+    /// Optional 1-based inclusive line range `(start, end)`.
+    pub(crate) line_range: Option<(usize, usize)>,
+}
+
+#[cfg(test)]
 #[must_use]
 pub(crate) fn extract_mentions(prompt: &str) -> Vec<String> {
+    extract_parsed_mentions(prompt)
+        .into_iter()
+        .map(|m| m.path)
+        .collect()
+}
+
+#[must_use]
+pub(crate) fn extract_parsed_mentions(prompt: &str) -> Vec<ParsedMention> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut iter = prompt.char_indices().peekable();
@@ -40,12 +56,50 @@ pub(crate) fn extract_mentions(prompt: &str) -> Vec<String> {
             iter.next();
         }
         let raw = trim_trailing_punctuation(&prompt[start..end]).trim();
-        if !raw.is_empty() && seen.insert(raw.to_string()) {
-            out.push(raw.to_string());
+        if raw.is_empty() {
+            continue;
+        }
+        let parsed = parse_mention_token(raw);
+        if !parsed.path.is_empty() && seen.insert(parsed.clone()) {
+            out.push(parsed);
         }
     }
 
     out
+}
+
+fn parse_mention_token(raw: &str) -> ParsedMention {
+    if let Some((path_part, fragment)) = raw.rsplit_once("#L")
+        && !path_part.is_empty()
+        && let Some(range) = parse_line_range_fragment(fragment)
+    {
+        return ParsedMention {
+            path: path_part.to_string(),
+            line_range: Some(range),
+        };
+    }
+    ParsedMention {
+        path: raw.to_string(),
+        line_range: None,
+    }
+}
+
+fn parse_line_range_fragment(fragment: &str) -> Option<(usize, usize)> {
+    if let Some((start_raw, end_raw)) = fragment.split_once('-') {
+        let start: usize = start_raw.parse().ok()?;
+        let end_trimmed = end_raw.strip_prefix('L').unwrap_or(end_raw);
+        let end: usize = end_trimmed.parse().ok()?;
+        if start == 0 || end < start {
+            return None;
+        }
+        Some((start, end))
+    } else {
+        let line: usize = fragment.parse().ok()?;
+        if line == 0 {
+            return None;
+        }
+        Some((line, line))
+    }
 }
 
 fn is_mention_boundary(prev: Option<char>) -> bool {
@@ -78,23 +132,23 @@ fn trim_trailing_punctuation(mut token: &str) -> &str {
 }
 
 pub(crate) async fn expand_prompt_mentions(workspace: &Workspace, prompt: &str) -> String {
-    let mentions = extract_mentions(prompt);
+    let mentions = extract_parsed_mentions(prompt);
     if mentions.is_empty() {
         return prompt.to_string();
     }
 
     let mut remaining_budget = MAX_MENTION_INLINE_BYTES;
-    let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
+    let mut seen_canonical: HashSet<(PathBuf, Option<(usize, usize)>)> = HashSet::new();
     let mut blocks: Vec<String> = Vec::new();
 
-    for raw in mentions {
-        if raw.trim().is_empty() {
+    for mention in mentions {
+        if mention.path.trim().is_empty() {
             continue;
         }
-        let Ok(canonical) = workspace.resolve_existing_entry(Some(&raw)).await else {
+        let Ok(canonical) = workspace.resolve_existing_entry(Some(&mention.path)).await else {
             continue;
         };
-        if !seen_canonical.insert(canonical.clone()) {
+        if !seen_canonical.insert((canonical.clone(), mention.line_range)) {
             continue;
         }
         let Ok(meta) = fs::metadata(&canonical).await else {
@@ -108,12 +162,32 @@ pub(crate) async fn expand_prompt_mentions(workspace: &Workspace, prompt: &str) 
             if let Some(dir_block) = summarize_directory(&canonical, rel_display).await {
                 blocks.push(dir_block);
             }
-        } else if meta.is_file()
-            && let Some(file_block) =
-                summarize_or_inline_file(&canonical, rel_display, meta.len(), &mut remaining_budget)
+        } else if meta.is_file() {
+            let block = match mention.line_range {
+                Some((start_line, end_line)) => {
+                    summarize_or_inline_file_range(
+                        &canonical,
+                        rel_display,
+                        meta.len(),
+                        start_line,
+                        end_line,
+                        &mut remaining_budget,
+                    )
                     .await
-        {
-            blocks.push(file_block);
+                }
+                None => {
+                    summarize_or_inline_file(
+                        &canonical,
+                        rel_display,
+                        meta.len(),
+                        &mut remaining_budget,
+                    )
+                    .await
+                }
+            };
+            if let Some(file_block) = block {
+                blocks.push(file_block);
+            }
         }
     }
 
@@ -126,6 +200,80 @@ pub(crate) async fn expand_prompt_mentions(workspace: &Workspace, prompt: &str) 
     combined.push_str("\n\n[Referenced workspace context]\n");
     combined.push_str(&blocks.join("\n"));
     combined
+}
+
+async fn summarize_or_inline_file_range(
+    canonical: &Path,
+    rel: &str,
+    byte_len: u64,
+    start_line: usize,
+    end_line: usize,
+    remaining_budget: &mut usize,
+) -> Option<String> {
+    if byte_len > MAX_LINE_COUNT_FILE_BYTES {
+        return Some(format!(
+            "<file path=\"{rel}\" bytes=\"{byte_len}\" \
+             omitted=\"file exceeds 4 MiB range-read limit; use read(offset/limit) or grep to inspect\" />"
+        ));
+    }
+
+    let file = fs::File::open(canonical).await.ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LINE_COUNT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() as u64 > MAX_LINE_COUNT_FILE_BYTES {
+        return Some(format!(
+            "<file path=\"{rel}\" bytes=\"{}\" \
+             omitted=\"file exceeds 4 MiB range-read limit; use read(offset/limit) or grep to inspect\" />",
+            bytes.len()
+        ));
+    }
+    if bytes.contains(&0) {
+        return Some(format!(
+            "<file path=\"{rel}\" bytes=\"{}\" omitted=\"binary file\" />",
+            bytes.len()
+        ));
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => {
+            return Some(format!(
+                "<file path=\"{rel}\" bytes=\"{byte_len}\" omitted=\"non-utf8 file\" />"
+            ));
+        }
+    };
+
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 || start_line > total_lines {
+        return Some(format!(
+            "<file path=\"{rel}\" lines=\"{total_lines}\" \
+             omitted=\"requested line range L{start_line}-L{end_line} is out of bounds\" />"
+        ));
+    }
+
+    let actual_end = end_line.min(total_lines);
+    let mut slice = String::new();
+    for (offset, line) in lines[start_line - 1..actual_end].iter().enumerate() {
+        let line_no = start_line + offset;
+        slice.push_str(&format!("{line_no}| {line}\n"));
+    }
+
+    if slice.len() <= *remaining_budget {
+        *remaining_budget = remaining_budget.saturating_sub(slice.len());
+        Some(format!(
+            "<file path=\"{rel}\" lines=\"{start_line}-{actual_end}\" bytes=\"{}\">\n{slice}</file>",
+            slice.len()
+        ))
+    } else {
+        Some(format!(
+            "<file path=\"{rel}\" lines=\"{start_line}-{actual_end}\" bytes=\"{}\" \
+             omitted=\"exceeds 24 KiB pre-injection budget; use read(offset/limit) or grep to inspect\" />",
+            slice.len()
+        ))
+    }
 }
 
 pub(crate) async fn summarize_or_inline_file(

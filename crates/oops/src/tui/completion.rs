@@ -441,12 +441,19 @@ fn build_mention_completion(
 
     let items = matches
         .into_iter()
-        .map(|path| CompletionItem {
-            insert_text: format!("@{path} "),
-            label: format!("@{path}"),
-            detail: None,
-            submit_on_enter: false,
-            reopen_after_insert: false,
+        .map(|path| {
+            let is_dir = path.ends_with('/');
+            CompletionItem {
+                insert_text: if is_dir {
+                    format!("@{path}")
+                } else {
+                    format!("@{path} ")
+                },
+                label: format!("@{path}"),
+                detail: is_dir.then(|| "dir".to_string()),
+                submit_on_enter: false,
+                reopen_after_insert: is_dir,
+            }
         })
         .collect();
 
