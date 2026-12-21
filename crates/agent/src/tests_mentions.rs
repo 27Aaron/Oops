@@ -220,3 +220,72 @@ async fn mentions_handle_unicode_whitespace_and_enforce_stream_read_caps() {
     std::fs::write(&huge_path, vec![b'a'; huge_size]).expect("write huge");
     assert_eq!(count_file_lines_bounded(&huge_path, 0).await, None);
 }
+
+#[tokio::test]
+async fn line_range_mentions_extract_bounded_slices_from_large_files_and_list_workspace_paths_includes_dirs()
+ {
+    let ws_dir = TempDir::new().expect("ws");
+    let outside = TempDir::new().expect("outside");
+    std::fs::create_dir_all(ws_dir.path().join("src/nested")).expect("mkdir nested");
+    std::fs::write(ws_dir.path().join(".gitignore"), "ignored_dir/\n").expect("gitignore");
+    std::fs::create_dir_all(ws_dir.path().join("ignored_dir")).expect("ignored_dir");
+    std::fs::write(ws_dir.path().join("ignored_dir/secret.txt"), "skip\n").expect("ignored");
+
+    // Create a > 30 KiB UTF-8 file so full-file mention would exceed the 24 KiB budget.
+    let mut big = String::new();
+    for i in 1..=500 {
+        big.push_str(&format!(
+            "line_{i:03}_padding_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789\n"
+        ));
+    }
+    assert!(big.len() > 30 * 1024);
+    std::fs::write(ws_dir.path().join("src/big.rs"), &big).expect("write big");
+    std::fs::write(
+        ws_dir.path().join("src/nested/leaf.rs"),
+        "pub fn leaf() {}\n",
+    )
+    .expect("leaf");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        std::fs::write(outside.path().join("outside.txt"), "secret\n").expect("outside");
+        symlink(outside.path(), ws_dir.path().join("src/escape_dir")).expect("symlink dir");
+        symlink(
+            outside.path().join("outside.txt"),
+            ws_dir.path().join("src/escape_file.txt"),
+        )
+        .expect("symlink file");
+    }
+
+    let workspace = crate::workspace::Workspace::new(ws_dir.path())
+        .await
+        .expect("workspace");
+    let expanded = crate::mentions::expand_prompt_mentions(
+        &workspace,
+        "Inspect @src/big.rs#L10-L12 and @src/big.rs#L50 and @src/big.rs#L999 and @src/escape_file.txt#L1",
+    )
+    .await;
+    assert!(expanded.contains("lines=\"10-12\""));
+    assert!(expanded.contains("10| line_010_padding_"));
+    assert!(expanded.contains("12| line_012_padding_"));
+    assert!(expanded.contains("lines=\"50-50\""));
+    assert!(expanded.contains("50| line_050_padding_"));
+    assert!(expanded.contains("L999-L999 is out of bounds"));
+    assert!(!expanded.contains("secret"));
+
+    let paths = crate::list_workspace_paths(
+        ws_dir.path(),
+        100,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("list paths");
+    assert!(paths.contains(&"src/".to_string()));
+    assert!(paths.contains(&"src/nested/".to_string()));
+    assert!(paths.contains(&"src/big.rs".to_string()));
+    assert!(paths.contains(&"src/nested/leaf.rs".to_string()));
+    assert!(!paths.iter().any(|p| p.contains("ignored_dir")));
+    assert!(!paths.iter().any(|p| p.contains("escape_dir")));
+    assert!(!paths.iter().any(|p| p.contains("escape_file")));
+}

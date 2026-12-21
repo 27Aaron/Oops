@@ -5,7 +5,7 @@ mod search;
 mod write;
 
 pub(crate) use search::PreparedSearch;
-pub use search::list_workspace_files;
+pub use search::{list_workspace_files, list_workspace_paths};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
