@@ -71,6 +71,7 @@ pub(super) enum CompletionPopupAction {
 pub(super) enum ComposerAction {
     ToggleCollapsible,
     ToggleDraftStash,
+    OpenExternalEditor,
     PopQueuedPrompt,
     Submit,
     InsertNewline,
@@ -270,6 +271,7 @@ pub(super) fn resolve_composer_key(key: KeyEvent) -> Option<ComposerAction> {
         return match key.code {
             KeyCode::Char('t' | 'T') => Some(ComposerAction::ToggleCollapsible),
             KeyCode::Char('s' | 'S') => Some(ComposerAction::ToggleDraftStash),
+            KeyCode::Char('g' | 'G') => Some(ComposerAction::OpenExternalEditor),
             KeyCode::Char('j' | 'J') => Some(ComposerAction::InsertNewline),
             KeyCode::Char('a' | 'A') => Some(ComposerAction::MoveLineStart),
             KeyCode::Char('e' | 'E') => Some(ComposerAction::MoveLineEnd),

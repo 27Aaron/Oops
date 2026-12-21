@@ -3,6 +3,7 @@ mod app_input;
 mod clipboard;
 mod completion;
 mod composer;
+mod editor;
 mod keymap;
 mod markdown;
 mod modals;
@@ -16,6 +17,8 @@ mod tests;
 mod tests_completion;
 #[cfg(test)]
 mod tests_coverage;
+#[cfg(test)]
+mod tests_editor;
 #[cfg(test)]
 mod tests_keymap;
 #[cfg(test)]
@@ -125,6 +128,29 @@ impl TerminalGuard {
     fn write_terminal_escape(&mut self, bytes: &[u8]) -> Result<()> {
         self.terminal.backend_mut().write_all(bytes)?;
         self.terminal.backend_mut().flush()?;
+        Ok(())
+    }
+
+    fn suspend(&mut self) -> Result<()> {
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        disable_raw_mode()?;
+        write_terminal_restore(self.terminal.backend_mut())?;
+        self.terminal.backend_mut().flush()?;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        enable_raw_mode()?;
+        if let Err(err) = execute!(
+            self.terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableBracketedPaste
+        ) {
+            let _ = disable_raw_mode();
+            return Err(err.into());
+        }
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        self.terminal.clear()?;
         Ok(())
     }
 }
@@ -301,7 +327,7 @@ async fn run_tui_loop(
     let mut pending_initial_prompt = initial_prompt.filter(|p| !p.trim().is_empty());
     let bell_enabled = bell_enabled_from_env();
     let mut guard = TerminalGuard::enter()?;
-    let mut input_events = EventStream::new();
+    let mut input_events = Some(EventStream::new());
 
     guard.draw(app)?;
 
@@ -345,7 +371,16 @@ async fn run_tui_loop(
                     break;
                 }
                 let queued_effects = app.take_queued_dispatch_effects();
-                if execute_app_effects(queued_effects, session, config, app, &mut guard).await? {
+                if execute_app_effects(
+                    queued_effects,
+                    session,
+                    config,
+                    app,
+                    &mut guard,
+                    &mut input_events,
+                )
+                .await?
+                {
                     break;
                 }
                 guard.draw(app)?;
@@ -353,7 +388,7 @@ async fn run_tui_loop(
                     let _ = guard.write_terminal_escape(b"\x07");
                 }
             }
-            maybe_term_event = input_events.next() => {
+            maybe_term_event = next_terminal_event(&mut input_events) => {
                 let Some(term_res) = maybe_term_event else {
                     break;
                 };
@@ -362,7 +397,16 @@ async fn run_tui_loop(
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
                         let effects = app.handle_key(key);
-                        if execute_app_effects(effects, session, config, app, &mut guard).await? {
+                        if execute_app_effects(
+                            effects,
+                            session,
+                            config,
+                            app,
+                            &mut guard,
+                            &mut input_events,
+                        )
+                        .await?
+                        {
                             break;
                         }
                         guard.draw(app)?;
@@ -383,12 +427,22 @@ async fn run_tui_loop(
     Ok(())
 }
 
+async fn next_terminal_event(
+    stream: &mut Option<EventStream>,
+) -> Option<io::Result<CrosstermEvent>> {
+    match stream {
+        Some(events) => events.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn execute_app_effects(
     effects: Vec<AppEffect>,
     session: &mut SessionHandle,
     config: &mut SessionConfig,
     app: &mut AppState,
     guard: &mut TerminalGuard,
+    input_events: &mut Option<EventStream>,
 ) -> Result<bool> {
     for effect in effects {
         match effect {
@@ -433,6 +487,33 @@ async fn execute_app_effects(
                     Err(reason) => app.push_error(reason),
                 }
             }
+            AppEffect::OpenExternalEditor => match editor::resolve_editor_command() {
+                Ok(cmd) => {
+                    let initial_draft = app.composer.expanded_text();
+                    *input_events = None;
+                    guard.suspend()?;
+                    let outcome = editor::edit_draft_with_editor(&cmd, &initial_draft).await;
+                    let resume_res = guard.resume();
+                    *input_events = Some(EventStream::new());
+                    resume_res?;
+                    match outcome {
+                        Ok(edited) => {
+                            app.composer.apply_external_editor_text(&edited);
+                            app.sync_completion_popup();
+                            app.footer_notice = Some(
+                                "Loaded draft from external editor (press Enter to send)."
+                                    .to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            app.push_error(format!("external editor failed: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    app.push_error(format!("invalid external editor configuration: {err}"));
+                }
+            },
             AppEffect::Redraw => {
                 guard.clear()?;
             }
