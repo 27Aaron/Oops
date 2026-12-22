@@ -92,7 +92,7 @@ pub fn spawn_session(provider: Arc<dyn LlmProvider>, config: SessionConfig) -> S
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
-    let task = tokio::spawn(run_actor(provider, config, cmd_rx, event_tx));
+    let task = tokio::spawn(SessionActor::new(provider, config, cmd_rx, event_tx).run());
 
     SessionHandle {
         commands: cmd_tx,
@@ -120,1073 +120,1058 @@ enum CompactionOutcome {
     Shutdown,
 }
 
-async fn run_actor(
+struct SessionActor {
     provider: Arc<dyn LlmProvider>,
-    mut config: SessionConfig,
-    mut cmd_rx: mpsc::Receiver<Command>,
+    config: SessionConfig,
+    timeline: SessionTimeline,
+    policy: PermissionPolicy,
+    tool_specs: Vec<oops_proto::ToolSpec>,
+    max_turns: usize,
+    turn_seq: u64,
+    follow_ups: VecDeque<String>,
+    cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<Event>,
-) {
-    let mut timeline = std::mem::take(&mut config.timeline);
-    let mut policy = PermissionPolicy::new(
-        config.permission_mode,
-        config.workspace.clone(),
-        config.tools.clone(),
-    );
-    let tool_specs = config.tools.specs();
-    let max_turns = config.max_turns.max(1);
-    let mut turn_seq: u64 = 0;
-    let mut follow_ups: VecDeque<String> = VecDeque::new();
+    cmd_closed: bool,
+    event_closed: bool,
+    shutdown: bool,
+}
 
-    if let Some(session_id) = timeline.session_id().cloned()
-        && !send_event(&event_tx, Event::SessionOpened { session_id }).await
-    {
-        return;
+impl SessionActor {
+    fn new(
+        provider: Arc<dyn LlmProvider>,
+        mut config: SessionConfig,
+        cmd_rx: mpsc::Receiver<Command>,
+        event_tx: mpsc::Sender<Event>,
+    ) -> Self {
+        let timeline = std::mem::take(&mut config.timeline);
+        let policy = PermissionPolicy::new(
+            config.permission_mode,
+            config.workspace.clone(),
+            config.tools.clone(),
+        );
+        let tool_specs = config.tools.specs();
+        let max_turns = config.max_turns.max(1);
+        Self {
+            provider,
+            config,
+            timeline,
+            policy,
+            tool_specs,
+            max_turns,
+            turn_seq: 0,
+            follow_ups: VecDeque::new(),
+            cmd_rx,
+            event_tx,
+            cmd_closed: false,
+            event_closed: false,
+            shutdown: false,
+        }
     }
 
-    loop {
-        if event_tx.is_closed() {
-            break;
+    async fn run(mut self) {
+        if let Some(session_id) = self.timeline.session_id().cloned()
+            && !self.send_event(Event::SessionOpened { session_id }).await
+        {
+            return;
         }
-        let prompt_text = if let Some(next) = follow_ups.pop_front() {
-            next
-        } else {
-            let next_cmd = tokio::select! {
-                _ = event_tx.closed() => break,
-                cmd = cmd_rx.recv() => cmd,
-            };
-            match next_cmd {
-                Some(Command::Prompt { text })
-                | Some(Command::FollowUp { text })
-                | Some(Command::Steer { text }) => text,
-                Some(Command::SetPermissionMode { mode }) => {
-                    policy.set_mode(mode);
-                    continue;
-                }
-                Some(Command::Compact) => {
-                    let mut cmd_closed = false;
-                    match run_compaction(
-                        &provider,
-                        &mut timeline,
-                        config.keep_recent_tokens,
-                        true,
-                        &mut cmd_rx,
-                        &event_tx,
-                        &mut policy,
-                        &mut follow_ups,
-                        &mut cmd_closed,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(CompactionOutcome::Completed) => {}
-                        Ok(CompactionOutcome::Cancelled) => {
-                            follow_ups.clear();
-                            if !emit_warning(&event_tx, "compaction cancelled").await {
-                                break;
+
+        loop {
+            if self.shutdown || self.event_tx.is_closed() {
+                break;
+            }
+            let prompt_text = if let Some(next) = self.follow_ups.pop_front() {
+                next
+            } else {
+                let next_cmd = tokio::select! {
+                    _ = self.event_tx.closed() => break,
+                    cmd = self.cmd_rx.recv() => cmd,
+                };
+                match next_cmd {
+                    Some(Command::Prompt { text })
+                    | Some(Command::FollowUp { text })
+                    | Some(Command::Steer { text }) => text,
+                    Some(Command::SetPermissionMode { mode }) => {
+                        self.policy.set_mode(mode);
+                        continue;
+                    }
+                    Some(Command::Compact) => {
+                        match self.run_compaction(true, None).await {
+                            Ok(CompactionOutcome::Completed) => {}
+                            Ok(CompactionOutcome::Cancelled) => {
+                                self.follow_ups.clear();
+                                if !self.emit_warning("compaction cancelled").await {
+                                    break;
+                                }
+                            }
+                            Ok(CompactionOutcome::Shutdown) => break,
+                            Err(err) => {
+                                if !self.emit_error(&err).await {
+                                    break;
+                                }
                             }
                         }
-                        Ok(CompactionOutcome::Shutdown) => break,
-                        Err(err) => {
-                            if !emit_error(&event_tx, &err).await {
-                                break;
-                            }
+                        if self.cmd_closed || self.shutdown {
+                            break;
                         }
+                        continue;
                     }
-                    if cmd_closed {
-                        break;
-                    }
-                    continue;
-                }
-                Some(Command::Tree) => {
-                    let ok = match timeline.list_tree() {
-                        Ok((session_id, head, nodes)) => {
-                            send_event(
-                                &event_tx,
-                                Event::SessionTree {
+                    Some(Command::Tree) => {
+                        let ok = match self.timeline.list_tree() {
+                            Ok((session_id, head, nodes)) => {
+                                self.send_event(Event::SessionTree {
                                     session_id,
                                     head,
                                     nodes,
-                                },
-                            )
-                            .await
+                                })
+                                .await
+                            }
+                            Err(err) => self.emit_error(&err).await,
+                        };
+                        if !ok {
+                            break;
                         }
-                        Err(err) => emit_error(&event_tx, &err).await,
-                    };
-                    if !ok {
-                        break;
+                        continue;
                     }
-                    continue;
-                }
-                Some(Command::Fork { entry_id }) => {
-                    let ok = match timeline.checkout(&entry_id) {
-                        Ok(message_count) => {
-                            send_event(
-                                &event_tx,
-                                Event::BranchSwitched {
+                    Some(Command::Fork { entry_id }) => {
+                        let ok = match self.timeline.checkout(&entry_id) {
+                            Ok(message_count) => {
+                                self.send_event(Event::BranchSwitched {
                                     head: entry_id,
                                     message_count,
-                                },
-                            )
-                            .await
+                                })
+                                .await
+                            }
+                            Err(err) => self.emit_error(&err).await,
+                        };
+                        if !ok {
+                            break;
                         }
-                        Err(err) => emit_error(&event_tx, &err).await,
-                    };
-                    if !ok {
-                        break;
+                        continue;
                     }
-                    continue;
+                    Some(Command::Shutdown) | None => break,
+                    Some(Command::Cancel) | Some(Command::ApproveTool { .. }) => continue,
                 }
-                Some(Command::Shutdown) | None => break,
-                Some(Command::Cancel) | Some(Command::ApproveTool { .. }) => continue,
+            };
+
+            self.turn_seq += 1;
+            let turn_id = TurnId::new(format!("turn-{}", self.turn_seq));
+            if !self
+                .send_event(Event::TurnStarted {
+                    turn_id: turn_id.clone(),
+                })
+                .await
+            {
+                break;
             }
-        };
 
-        turn_seq += 1;
-        let turn_id = TurnId::new(format!("turn-{turn_seq}"));
-        if !send_event(
-            &event_tx,
-            Event::TurnStarted {
-                turn_id: turn_id.clone(),
-            },
-        )
-        .await
-        {
-            break;
-        }
-
-        let shutdown = run_prompt_turn(
-            &provider,
-            &config,
-            &mut policy,
-            &tool_specs,
-            max_turns,
-            &turn_id,
-            prompt_text,
-            &mut timeline,
-            &mut follow_ups,
-            &mut cmd_rx,
-            &event_tx,
-        )
-        .await;
-
-        if shutdown {
-            break;
+            if self.run_prompt_turn(&turn_id, prompt_text).await {
+                break;
+            }
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-async fn run_prompt_turn(
-    provider: &Arc<dyn LlmProvider>,
-    config: &SessionConfig,
-    policy: &mut PermissionPolicy,
-    tool_specs: &[oops_proto::ToolSpec],
-    max_turns: usize,
-    turn_id: &TurnId,
-    prompt_text: String,
-    timeline: &mut SessionTimeline,
-    follow_ups: &mut VecDeque<String>,
-    cmd_rx: &mut mpsc::Receiver<Command>,
-    event_tx: &mpsc::Sender<Event>,
-) -> bool {
-    let mut turn_usage = TokenUsage::default();
-    let mut pending_steer: Option<String> = None;
-    let mut shutdown = false;
-    let mut cmd_closed = false;
-    let mut event_closed = false;
+    async fn run_prompt_turn(&mut self, turn_id: &TurnId, prompt_text: String) -> bool {
+        let mut turn_usage = TokenUsage::default();
+        let mut pending_steer: Option<String> = None;
 
-    if timeline.should_auto_compact(config.context_window) {
-        match run_compaction(
-            provider,
-            timeline,
-            config.keep_recent_tokens,
-            false,
-            cmd_rx,
-            event_tx,
-            policy,
-            follow_ups,
-            &mut cmd_closed,
-            Some(&mut pending_steer),
-        )
-        .await
+        if let Some(stop_actor) = self
+            .maybe_auto_compact(turn_id, turn_usage, false, &mut pending_steer)
+            .await
         {
-            Ok(CompactionOutcome::Completed) => {}
-            Ok(CompactionOutcome::Cancelled) => {
-                follow_ups.clear();
-                let _ = pending_steer.take();
-                if !send_event(
-                    event_tx,
-                    Event::TurnCompleted {
-                        turn_id: turn_id.clone(),
-                        stop_reason: StopReason::Cancelled,
-                        usage: turn_usage,
-                    },
-                )
-                .await
-                {
-                    return true;
-                }
-                return shutdown || cmd_closed;
-            }
-            Ok(CompactionOutcome::Shutdown) => {
-                follow_ups.clear();
-                let _ = pending_steer.take();
-                if !event_tx.is_closed() {
-                    let _ = send_event(
-                        event_tx,
-                        Event::TurnCompleted {
-                            turn_id: turn_id.clone(),
-                            stop_reason: StopReason::Cancelled,
-                            usage: turn_usage,
-                        },
-                    )
-                    .await;
-                }
+            return stop_actor;
+        }
+
+        self.timeline.stage_user(Message::user_text(prompt_text));
+        let mut initial_user_persisted = false;
+
+        for step in 0..self.max_turns {
+            if self.event_tx.is_closed() {
                 return true;
             }
-            Err(err) => {
-                if !emit_warning(event_tx, format!("auto compaction failed: {err}")).await {
-                    return true;
-                }
-            }
-        }
-    }
-
-    timeline.stage_user(Message::user_text(prompt_text));
-    let mut initial_user_persisted = false;
-
-    for step in 0..max_turns {
-        if event_tx.is_closed() {
-            return true;
-        }
-        // 多步工具循环中每步前检查是否达到自动压缩阈值。
-        if step > 0 && timeline.should_auto_compact(config.context_window) {
-            match run_compaction(
-                provider,
-                timeline,
-                config.keep_recent_tokens,
-                false,
-                cmd_rx,
-                event_tx,
-                policy,
-                follow_ups,
-                &mut cmd_closed,
-                Some(&mut pending_steer),
-            )
-            .await
+            // 多步工具循环中每步前检查是否达到自动压缩阈值。
+            if step > 0
+                && let Some(stop_actor) = self
+                    .maybe_auto_compact(turn_id, turn_usage, true, &mut pending_steer)
+                    .await
             {
-                Ok(CompactionOutcome::Completed) => {}
-                Ok(CompactionOutcome::Cancelled) => {
-                    let _ = timeline.close_trailing_user("[turn cancelled by user]");
-                    follow_ups.clear();
-                    let _ = pending_steer.take();
-                    if !send_event(
-                        event_tx,
-                        Event::TurnCompleted {
+                return stop_actor;
+            }
+
+            let request = CompletionRequest {
+                system_prompt: self.config.system_prompt.clone(),
+                messages: self.timeline.messages().to_vec(),
+                tools: self.tool_specs.clone(),
+                max_tokens: self.config.max_tokens,
+                thinking: self.config.thinking,
+            };
+
+            let cancel = CancellationToken::new();
+            let mut cancelled = false;
+            let provider = Arc::clone(&self.provider);
+            let event_tx = self.event_tx.clone();
+            let cancel_for_stream = cancel.clone();
+            let llm_res = self
+                .poll_cancellable(
+                    async move {
+                        provider
+                            .stream_completion(&request, &event_tx, cancel_for_stream)
+                            .await
+                    },
+                    &cancel,
+                    &mut cancelled,
+                    Some(&mut pending_steer),
+                )
+                .await;
+
+            let resp = match llm_res {
+                Ok(r) => r,
+                Err(OopsError::Cancelled) => {
+                    if !initial_user_persisted {
+                        self.timeline.unstage_user();
+                    } else {
+                        let _ = self
+                            .timeline
+                            .close_trailing_user("[turn cancelled by user]");
+                    }
+                    self.follow_ups.clear();
+                    if !self
+                        .send_event(Event::TurnCompleted {
                             turn_id: turn_id.clone(),
                             stop_reason: StopReason::Cancelled,
                             usage: turn_usage,
-                        },
-                    )
-                    .await
+                        })
+                        .await
                     {
                         return true;
                     }
-                    return shutdown || cmd_closed;
-                }
-                Ok(CompactionOutcome::Shutdown) => {
-                    let _ = timeline.close_trailing_user("[turn cancelled by user]");
-                    follow_ups.clear();
-                    let _ = pending_steer.take();
-                    if !event_tx.is_closed() {
-                        let _ = send_event(
-                            event_tx,
-                            Event::TurnCompleted {
-                                turn_id: turn_id.clone(),
-                                stop_reason: StopReason::Cancelled,
-                                usage: turn_usage,
-                            },
-                        )
-                        .await;
-                    }
-                    return true;
+                    return self.shutdown;
                 }
                 Err(err) => {
-                    if !emit_warning(event_tx, format!("auto compaction failed: {err}")).await {
-                        return true;
-                    }
-                }
-            }
-        }
-        let request = CompletionRequest {
-            system_prompt: config.system_prompt.clone(),
-            messages: timeline.messages().to_vec(),
-            tools: tool_specs.to_vec(),
-            max_tokens: config.max_tokens,
-            thinking: config.thinking,
-        };
-
-        let cancel = CancellationToken::new();
-        let mut stream_fut = provider.stream_completion(&request, event_tx, cancel.clone());
-        let mut cancelled = false;
-
-        let llm_res = loop {
-            tokio::select! {
-                res = &mut stream_fut => break res,
-                _ = event_tx.closed(), if !event_closed => {
-                    event_closed = true;
-                    shutdown = true;
-                    cancelled = true;
-                    cancel.cancel();
-                }
-                next_cmd = cmd_rx.recv(), if !cmd_closed => {
-                    match next_cmd {
-                        Some(Command::Cancel) => {
-                            cancelled = true;
-                            cancel.cancel();
-                        }
-                        Some(Command::Steer { text }) => {
-                            append_steer(&mut pending_steer, text);
-                        }
-                        Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
-                            follow_ups.push_back(text);
-                        }
-                        Some(Command::SetPermissionMode { mode }) => {
-                            policy.set_mode(mode);
-                        }
-                        Some(Command::Shutdown) => {
-                            shutdown = true;
-                            cancelled = true;
-                            cancel.cancel();
-                        }
-                        None => {
-                            cmd_closed = true;
-                            shutdown = true;
-                            cancelled = true;
-                            cancel.cancel();
-                        }
-                        Some(cmd @ (Command::ApproveTool { .. }
-                        | Command::Compact
-                        | Command::Tree
-                        | Command::Fork { .. })) => {
-                            if let Some(msg) = active_turn_ignored_warning(&cmd)
-                                && !emit_warning(event_tx, msg).await
-                            {
-                                event_closed = true;
-                                shutdown = true;
-                                cancelled = true;
-                                cancel.cancel();
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
-        let resp = match llm_res {
-            Ok(r) => r,
-            Err(OopsError::Cancelled) => {
-                if !initial_user_persisted {
-                    timeline.unstage_user();
-                } else {
-                    let _ = timeline.close_trailing_user("[turn cancelled by user]");
-                }
-                follow_ups.clear();
-                if !send_event(
-                    event_tx,
-                    Event::TurnCompleted {
-                        turn_id: turn_id.clone(),
-                        stop_reason: StopReason::Cancelled,
-                        usage: turn_usage,
-                    },
-                )
-                .await
-                {
-                    return true;
-                }
-                return shutdown;
-            }
-            Err(err) => {
-                if !initial_user_persisted {
-                    timeline.unstage_user();
-                } else {
-                    let _ = timeline.close_trailing_user("[turn aborted due to error]");
-                }
-                follow_ups.clear();
-                if !emit_error(event_tx, &err).await {
-                    return true;
-                }
-                return shutdown;
-            }
-        };
-
-        turn_usage.accumulate(resp.usage);
-        timeline.record_input_tokens(resp.usage.input_tokens);
-
-        // 先将 user + assistant 成对落盘并 flush，避免首轮中途取消留下悬空 user 记录。
-        let persist_res = if !initial_user_persisted {
-            let res = timeline.commit_staged_user_and_assistant(resp.message.clone());
-            if res.is_ok() {
-                initial_user_persisted = true;
-            }
-            res
-        } else {
-            timeline.append_assistant(resp.message.clone())
-        };
-        if let Err(err) = persist_res {
-            follow_ups.clear();
-            if !emit_error(event_tx, &err).await {
-                return true;
-            }
-            return shutdown;
-        }
-
-        let tool_calls = extract_tool_calls(&resp.message);
-        if tool_calls.is_empty() {
-            if cancelled {
-                follow_ups.clear();
-                let _ = pending_steer.take();
-            } else if let Some(steer_text) = pending_steer.take() {
-                follow_ups.push_front(steer_text);
-            }
-            if !send_event(
-                event_tx,
-                Event::TurnCompleted {
-                    turn_id: turn_id.clone(),
-                    stop_reason: if cancelled {
-                        StopReason::Cancelled
+                    if !initial_user_persisted {
+                        self.timeline.unstage_user();
                     } else {
-                        resp.stop_reason
-                    },
-                    usage: turn_usage,
-                },
-            )
-            .await
-            {
-                return true;
-            }
-            return shutdown;
-        }
-
-        // 达到轮次上限时补齐错误 ToolResult 与合成 Assistant 并落盘，确保恢复会话时协议配对合法。
-        if step + 1 >= max_turns {
-            let mut blocks = Vec::with_capacity(tool_calls.len());
-            for call in tool_calls {
-                let msg = format!("max_turns limit reached ({max_turns})");
-                blocks.push(ContentBlock::ToolResult {
-                    tool_use_id: call.id.clone(),
-                    content: msg.clone(),
-                    is_error: true,
-                });
-                if !send_event(
-                    event_tx,
-                    Event::ToolExecutionCompleted {
-                        id: call.id,
-                        name: call.name,
-                        output: msg,
-                        is_error: true,
-                    },
-                )
-                .await
-                {
-                    return true;
+                        let _ = self
+                            .timeline
+                            .close_trailing_user("[turn aborted due to error]");
+                    }
+                    self.follow_ups.clear();
+                    if !self.emit_error(&err).await {
+                        return true;
+                    }
+                    return self.shutdown;
                 }
-            }
-            let result_msg = Message {
-                role: Role::User,
-                content: blocks,
             };
-            if let Err(err) = timeline.append_tool_result_or_close(result_msg) {
-                follow_ups.clear();
-                if !emit_error(event_tx, &err).await {
-                    return true;
-                }
-                return shutdown;
-            }
-            if let Err(err) = timeline.close_trailing_user(format!(
-                "[turn stopped: max_turns limit reached ({max_turns})]"
-            )) {
-                follow_ups.clear();
-                if !emit_error(event_tx, &err).await {
-                    return true;
-                }
-                return shutdown;
-            }
-            if !send_event(
-                event_tx,
-                Event::TurnCompleted {
-                    turn_id: turn_id.clone(),
-                    stop_reason: StopReason::Unknown("max_turns".into()),
-                    usage: turn_usage,
-                },
-            )
-            .await
-            {
-                return true;
-            }
-            return shutdown;
-        }
 
-        let mut result_blocks: Vec<ContentBlock> = Vec::with_capacity(tool_calls.len() + 1);
-        let all_read_only = tool_calls.len() > 1
-            && tool_calls.iter().all(|c| {
-                config.tools.is_read_only(&c.name)
-                    && matches!(
-                        policy.evaluate(&PermissionRequest {
-                            tool_use_id: c.id.clone(),
-                            tool_name: c.name.clone(),
-                            input_json: c.input_json.clone(),
-                        }),
-                        PermissionOutcome::Allow
-                    )
-            });
+            turn_usage.accumulate(resp.usage);
+            self.timeline.record_input_tokens(resp.usage.input_tokens);
 
-        if all_read_only {
-            if !drain_pending_commands(
-                cmd_rx,
-                event_tx,
-                policy,
-                &mut cancelled,
-                &mut shutdown,
-                &mut cmd_closed,
-                &mut pending_steer,
-                follow_ups,
-            )
-            .await
-            {
-                return true;
-            }
-            if event_tx.is_closed() {
-                return true;
-            }
-            if cancelled {
-                if !fill_skipped_tools(
-                    &tool_calls,
-                    "cancelled by user",
-                    &mut result_blocks,
-                    event_tx,
-                )
-                .await
-                {
-                    return true;
+            // 先将 user + assistant 成对落盘并 flush，避免首轮中途取消留下悬空 user 记录。
+            let persist_res = if !initial_user_persisted {
+                let res = self
+                    .timeline
+                    .commit_staged_user_and_assistant(resp.message.clone());
+                if res.is_ok() {
+                    initial_user_persisted = true;
                 }
-            } else if pending_steer.is_some() {
-                if !fill_skipped_tools(
-                    &tool_calls,
-                    "skipped due to user steering",
-                    &mut result_blocks,
-                    event_tx,
-                )
-                .await
-                {
-                    return true;
-                }
+                res
             } else {
-                let batch_cancel = CancellationToken::new();
-                let mut batch_fut = Box::pin(join_all(tool_calls.iter().map(|call| {
-                    let tool = config.tools.get(&call.name).cloned();
-                    let ctx = ToolContext {
-                        workspace: config.workspace.clone(),
-                        cancel: batch_cancel.clone(),
-                    };
-                    async move {
-                        match tool {
-                            Some(t) => t.execute(&call.input_json, &ctx).await,
-                            None => Ok(ToolOutput::err(format!("unknown tool `{}`", call.name))),
-                        }
-                    }
-                })));
-
-                let batch_results = loop {
-                    tokio::select! {
-                        results = &mut batch_fut => break results,
-                        _ = event_tx.closed(), if !event_closed => {
-                            event_closed = true;
-                            shutdown = true;
-                            cancelled = true;
-                            batch_cancel.cancel();
-                        }
-                        next_cmd = cmd_rx.recv(), if !cmd_closed => {
-                            match next_cmd {
-                                Some(Command::Cancel) => {
-                                    cancelled = true;
-                                    batch_cancel.cancel();
-                                }
-                                Some(Command::Steer { text }) => {
-                                    append_steer(&mut pending_steer, text);
-                                }
-                                Some(Command::FollowUp { text })
-                                | Some(Command::Prompt { text }) => follow_ups.push_back(text),
-                                Some(Command::SetPermissionMode { mode }) => policy.set_mode(mode),
-                                Some(Command::Shutdown) => {
-                                    shutdown = true;
-                                    cancelled = true;
-                                    batch_cancel.cancel();
-                                }
-                                None => {
-                                    cmd_closed = true;
-                                    shutdown = true;
-                                    cancelled = true;
-                                    batch_cancel.cancel();
-                                }
-                                Some(cmd @ (Command::ApproveTool { .. }
-                                | Command::Compact
-                                | Command::Tree
-                                | Command::Fork { .. })) => {
-                                    if let Some(msg) = active_turn_ignored_warning(&cmd)
-                                        && !emit_warning(event_tx, msg).await
-                                    {
-                                        event_closed = true;
-                                        shutdown = true;
-                                        cancelled = true;
-                                        batch_cancel.cancel();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-
-                for (call, res) in tool_calls.iter().zip(batch_results) {
-                    let out = match res {
-                        Ok(o) => o,
-                        Err(OopsError::Cancelled) => {
-                            cancelled = true;
-                            ToolOutput::err("cancelled by user")
-                        }
-                        Err(err) => ToolOutput::err(err.to_string()),
-                    };
-                    result_blocks.push(ContentBlock::ToolResult {
-                        tool_use_id: call.id.clone(),
-                        content: out.content.clone(),
-                        is_error: out.is_error,
-                    });
-                    if !send_event(
-                        event_tx,
-                        Event::ToolExecutionCompleted {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            output: out.content,
-                            is_error: out.is_error,
-                        },
-                    )
-                    .await
-                    {
-                        return true;
-                    }
+                self.timeline.append_assistant(resp.message.clone())
+            };
+            if let Err(err) = persist_res {
+                self.follow_ups.clear();
+                if !self.emit_error(&err).await {
+                    return true;
                 }
+                return self.shutdown;
             }
-        } else {
-            for (idx, call) in tool_calls.iter().enumerate() {
-                if !drain_pending_commands(
-                    cmd_rx,
-                    event_tx,
-                    policy,
-                    &mut cancelled,
-                    &mut shutdown,
-                    &mut cmd_closed,
-                    &mut pending_steer,
-                    follow_ups,
-                )
-                .await
+
+            let tool_calls = extract_tool_calls(&resp.message);
+            if tool_calls.is_empty() {
+                if cancelled {
+                    self.follow_ups.clear();
+                    let _ = pending_steer.take();
+                } else if let Some(steer_text) = pending_steer.take() {
+                    self.follow_ups.push_front(steer_text);
+                }
+                if !self
+                    .send_event(Event::TurnCompleted {
+                        turn_id: turn_id.clone(),
+                        stop_reason: if cancelled {
+                            StopReason::Cancelled
+                        } else {
+                            resp.stop_reason
+                        },
+                        usage: turn_usage,
+                    })
+                    .await
                 {
                     return true;
                 }
-                if event_tx.is_closed() {
+                return self.shutdown;
+            }
+
+            // 达到轮次上限时补齐错误 ToolResult 与合成 Assistant 并落盘，确保恢复会话时协议配对合法。
+            if step + 1 >= self.max_turns {
+                let mut blocks = Vec::with_capacity(tool_calls.len());
+                for call in tool_calls {
+                    let msg = format!("max_turns limit reached ({})", self.max_turns);
+                    blocks.push(ContentBlock::ToolResult {
+                        tool_use_id: call.id.clone(),
+                        content: msg.clone(),
+                        is_error: true,
+                    });
+                    if !self
+                        .send_event(Event::ToolExecutionCompleted {
+                            id: call.id,
+                            name: call.name,
+                            output: msg,
+                            is_error: true,
+                        })
+                        .await
+                    {
+                        return true;
+                    }
+                }
+                let result_msg = Message {
+                    role: Role::User,
+                    content: blocks,
+                };
+                if let Err(err) = self.timeline.append_tool_result_or_close(result_msg) {
+                    self.follow_ups.clear();
+                    if !self.emit_error(&err).await {
+                        return true;
+                    }
+                    return self.shutdown;
+                }
+                if let Err(err) = self.timeline.close_trailing_user(format!(
+                    "[turn stopped: max_turns limit reached ({})]",
+                    self.max_turns
+                )) {
+                    self.follow_ups.clear();
+                    if !self.emit_error(&err).await {
+                        return true;
+                    }
+                    return self.shutdown;
+                }
+                if !self
+                    .send_event(Event::TurnCompleted {
+                        turn_id: turn_id.clone(),
+                        stop_reason: StopReason::Unknown("max_turns".into()),
+                        usage: turn_usage,
+                    })
+                    .await
+                {
                     return true;
                 }
+                return self.shutdown;
+            }
 
+            let mut result_blocks: Vec<ContentBlock> = Vec::with_capacity(tool_calls.len() + 1);
+            let all_read_only = tool_calls.len() > 1
+                && tool_calls.iter().all(|c| {
+                    self.config.tools.is_read_only(&c.name)
+                        && matches!(
+                            self.policy.evaluate(&PermissionRequest {
+                                tool_use_id: c.id.clone(),
+                                tool_name: c.name.clone(),
+                                input_json: c.input_json.clone(),
+                            }),
+                            PermissionOutcome::Allow
+                        )
+                });
+
+            if all_read_only {
+                if !self
+                    .drain_pending_commands(&mut cancelled, &mut pending_steer)
+                    .await
+                {
+                    return true;
+                }
+                if self.event_tx.is_closed() {
+                    return true;
+                }
                 if cancelled {
-                    if !fill_skipped_tools(
-                        &tool_calls[idx..],
-                        "cancelled by user",
-                        &mut result_blocks,
-                        event_tx,
-                    )
-                    .await
+                    if !self
+                        .fill_skipped_tools(&tool_calls, "cancelled by user", &mut result_blocks)
+                        .await
                     {
                         return true;
                     }
-                    break;
-                }
-
-                if pending_steer.is_some() {
-                    if !fill_skipped_tools(
-                        &tool_calls[idx..],
-                        "skipped due to user steering",
-                        &mut result_blocks,
-                        event_tx,
-                    )
-                    .await
-                    {
-                        return true;
-                    }
-                    break;
-                }
-
-                let perm_req = PermissionRequest {
-                    tool_use_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    input_json: call.input_json.clone(),
-                };
-                let approved_to_run = match policy.evaluate_async(&perm_req).await {
-                    PermissionOutcome::Allow => Ok(()),
-                    PermissionOutcome::Deny(reason) => Err(format!("permission denied: {reason}")),
-                    PermissionOutcome::NeedApproval(preview) => {
-                        if !send_event(
-                            event_tx,
-                            Event::ApprovalRequired {
-                                tool_use_id: call.id.clone(),
-                                tool_name: call.name.clone(),
-                                preview,
-                            },
+                } else if pending_steer.is_some() {
+                    if !self
+                        .fill_skipped_tools(
+                            &tool_calls,
+                            "skipped due to user steering",
+                            &mut result_blocks,
                         )
                         .await
+                    {
+                        return true;
+                    }
+                } else {
+                    let batch_cancel = CancellationToken::new();
+                    let batch_fut = join_all(tool_calls.iter().map(|call| {
+                        let tool = self.config.tools.get(&call.name).cloned();
+                        let ctx = ToolContext {
+                            workspace: self.config.workspace.clone(),
+                            cancel: batch_cancel.clone(),
+                        };
+                        async move {
+                            match tool {
+                                Some(t) => t.execute(&call.input_json, &ctx).await,
+                                None => {
+                                    Ok(ToolOutput::err(format!("unknown tool `{}`", call.name)))
+                                }
+                            }
+                        }
+                    }));
+
+                    let batch_results = self
+                        .poll_cancellable(
+                            batch_fut,
+                            &batch_cancel,
+                            &mut cancelled,
+                            Some(&mut pending_steer),
+                        )
+                        .await;
+
+                    for (call, res) in tool_calls.iter().zip(batch_results) {
+                        let out = match res {
+                            Ok(o) => o,
+                            Err(OopsError::Cancelled) => {
+                                cancelled = true;
+                                ToolOutput::err("cancelled by user")
+                            }
+                            Err(err) => ToolOutput::err(err.to_string()),
+                        };
+                        result_blocks.push(ContentBlock::ToolResult {
+                            tool_use_id: call.id.clone(),
+                            content: out.content.clone(),
+                            is_error: out.is_error,
+                        });
+                        if !self
+                            .send_event(Event::ToolExecutionCompleted {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                output: out.content,
+                                is_error: out.is_error,
+                            })
+                            .await
                         {
                             return true;
                         }
-                        match wait_for_approval(
-                            &perm_req,
-                            policy,
-                            cmd_rx,
-                            event_tx,
-                            &mut shutdown,
-                            &mut cmd_closed,
-                            &mut pending_steer,
-                            follow_ups,
-                        )
-                        .await
-                        {
-                            ApprovalWaitResult::Approved => Ok(()),
-                            ApprovalWaitResult::Denied(reason) => Err(reason),
-                            ApprovalWaitResult::Cancelled => {
-                                cancelled = true;
-                                if event_tx.is_closed() {
-                                    return true;
-                                }
-                                if !fill_skipped_tools(
-                                    &tool_calls[idx..],
-                                    "cancelled by user",
-                                    &mut result_blocks,
-                                    event_tx,
-                                )
-                                .await
-                                {
-                                    return true;
-                                }
-                                break;
-                            }
-                            ApprovalWaitResult::Steered => {
-                                if !fill_skipped_tools(
-                                    &tool_calls[idx..],
-                                    "skipped due to user steering",
-                                    &mut result_blocks,
-                                    event_tx,
-                                )
-                                .await
-                                {
-                                    return true;
-                                }
-                                break;
-                            }
-                        }
                     }
-                };
+                }
+            } else {
+                for (idx, call) in tool_calls.iter().enumerate() {
+                    if !self
+                        .drain_pending_commands(&mut cancelled, &mut pending_steer)
+                        .await
+                    {
+                        return true;
+                    }
+                    if self.event_tx.is_closed() {
+                        return true;
+                    }
 
-                let tool_output = match approved_to_run {
-                    Err(reason) => ToolOutput::err(reason),
-                    Ok(()) => match config.tools.get(&call.name) {
-                        None => ToolOutput::err(format!("unknown tool `{}`", call.name)),
-                        Some(tool) => {
-                            let tool_cancel = CancellationToken::new();
-                            let ctx = ToolContext {
-                                workspace: config.workspace.clone(),
-                                cancel: tool_cancel.clone(),
-                            };
-                            let mut exec_fut = tool.execute(&call.input_json, &ctx);
+                    if cancelled {
+                        if !self
+                            .fill_skipped_tools(
+                                &tool_calls[idx..],
+                                "cancelled by user",
+                                &mut result_blocks,
+                            )
+                            .await
+                        {
+                            return true;
+                        }
+                        break;
+                    }
 
-                            let exec_res = loop {
-                                tokio::select! {
-                                    res = &mut exec_fut => break res,
-                                    _ = event_tx.closed(), if !event_closed => {
-                                        event_closed = true;
-                                        shutdown = true;
-                                        cancelled = true;
-                                        tool_cancel.cancel();
-                                    }
-                                    next_cmd = cmd_rx.recv(), if !cmd_closed => {
-                                        match next_cmd {
-                                            Some(Command::Cancel) => {
-                                                cancelled = true;
-                                                tool_cancel.cancel();
-                                            }
-                                            Some(Command::Steer { text }) => {
-                                                append_steer(&mut pending_steer, text);
-                                            }
-                                            Some(Command::FollowUp { text })
-                                            | Some(Command::Prompt { text }) => {
-                                                follow_ups.push_back(text);
-                                            }
-                                            Some(Command::SetPermissionMode { mode }) => {
-                                                policy.set_mode(mode);
-                                            }
-                                            Some(Command::Shutdown) => {
-                                                shutdown = true;
-                                                cancelled = true;
-                                                tool_cancel.cancel();
-                                            }
-                                            None => {
-                                                cmd_closed = true;
-                                                shutdown = true;
-                                                cancelled = true;
-                                                tool_cancel.cancel();
-                                            }
-                                            Some(cmd @ (Command::ApproveTool { .. }
-                                            | Command::Compact
-                                            | Command::Tree
-                                            | Command::Fork { .. })) => {
-                                                if let Some(msg) = active_turn_ignored_warning(&cmd)
-                                                    && !emit_warning(event_tx, msg).await
-                                                {
-                                                    event_closed = true;
-                                                    shutdown = true;
-                                                    cancelled = true;
-                                                    tool_cancel.cancel();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            };
+                    if pending_steer.is_some() {
+                        if !self
+                            .fill_skipped_tools(
+                                &tool_calls[idx..],
+                                "skipped due to user steering",
+                                &mut result_blocks,
+                            )
+                            .await
+                        {
+                            return true;
+                        }
+                        break;
+                    }
 
-                            match exec_res {
-                                Ok(out) => out,
-                                Err(OopsError::Cancelled) => {
+                    let perm_req = PermissionRequest {
+                        tool_use_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        input_json: call.input_json.clone(),
+                    };
+                    let approved_to_run = match self.policy.evaluate_async(&perm_req).await {
+                        PermissionOutcome::Allow => Ok(()),
+                        PermissionOutcome::Deny(reason) => {
+                            Err(format!("permission denied: {reason}"))
+                        }
+                        PermissionOutcome::NeedApproval(preview) => {
+                            if !self
+                                .send_event(Event::ApprovalRequired {
+                                    tool_use_id: call.id.clone(),
+                                    tool_name: call.name.clone(),
+                                    preview,
+                                })
+                                .await
+                            {
+                                return true;
+                            }
+                            match self.wait_for_approval(&perm_req, &mut pending_steer).await {
+                                ApprovalWaitResult::Approved => Ok(()),
+                                ApprovalWaitResult::Denied(reason) => Err(reason),
+                                ApprovalWaitResult::Cancelled => {
                                     cancelled = true;
-                                    if event_tx.is_closed() {
+                                    if self.event_tx.is_closed() {
                                         return true;
                                     }
-                                    if !fill_skipped_tools(
-                                        &tool_calls[idx..],
-                                        "cancelled by user",
-                                        &mut result_blocks,
-                                        event_tx,
-                                    )
-                                    .await
+                                    if !self
+                                        .fill_skipped_tools(
+                                            &tool_calls[idx..],
+                                            "cancelled by user",
+                                            &mut result_blocks,
+                                        )
+                                        .await
                                     {
                                         return true;
                                     }
                                     break;
                                 }
-                                Err(err) => ToolOutput::err(err.to_string()),
+                                ApprovalWaitResult::Steered => {
+                                    if !self
+                                        .fill_skipped_tools(
+                                            &tool_calls[idx..],
+                                            "skipped due to user steering",
+                                            &mut result_blocks,
+                                        )
+                                        .await
+                                    {
+                                        return true;
+                                    }
+                                    break;
+                                }
                             }
                         }
-                    },
-                };
+                    };
 
-                result_blocks.push(ContentBlock::ToolResult {
-                    tool_use_id: call.id.clone(),
-                    content: tool_output.content.clone(),
-                    is_error: tool_output.is_error,
-                });
-                if !send_event(
-                    event_tx,
-                    Event::ToolExecutionCompleted {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        output: tool_output.content,
+                    let tool_output = match approved_to_run {
+                        Err(reason) => ToolOutput::err(reason),
+                        Ok(()) => match self.config.tools.get(&call.name).cloned() {
+                            None => ToolOutput::err(format!("unknown tool `{}`", call.name)),
+                            Some(tool) => {
+                                let tool_cancel = CancellationToken::new();
+                                let ctx = ToolContext {
+                                    workspace: self.config.workspace.clone(),
+                                    cancel: tool_cancel.clone(),
+                                };
+                                let input_json = call.input_json.clone();
+                                let exec_res = self
+                                    .poll_cancellable(
+                                        async move { tool.execute(&input_json, &ctx).await },
+                                        &tool_cancel,
+                                        &mut cancelled,
+                                        Some(&mut pending_steer),
+                                    )
+                                    .await;
+
+                                match exec_res {
+                                    Ok(out) => out,
+                                    Err(OopsError::Cancelled) => {
+                                        cancelled = true;
+                                        if self.event_tx.is_closed() {
+                                            return true;
+                                        }
+                                        if !self
+                                            .fill_skipped_tools(
+                                                &tool_calls[idx..],
+                                                "cancelled by user",
+                                                &mut result_blocks,
+                                            )
+                                            .await
+                                        {
+                                            return true;
+                                        }
+                                        break;
+                                    }
+                                    Err(err) => ToolOutput::err(err.to_string()),
+                                }
+                            }
+                        },
+                    };
+
+                    result_blocks.push(ContentBlock::ToolResult {
+                        tool_use_id: call.id.clone(),
+                        content: tool_output.content.clone(),
                         is_error: tool_output.is_error,
-                    },
-                )
-                .await
+                    });
+                    if !self
+                        .send_event(Event::ToolExecutionCompleted {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            output: tool_output.content,
+                            is_error: tool_output.is_error,
+                        })
+                        .await
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if cancelled {
+                let result_msg = Message {
+                    role: Role::User,
+                    content: result_blocks,
+                };
+                if let Err(err) = self.timeline.append_tool_result_or_close(result_msg) {
+                    self.follow_ups.clear();
+                    let _ = self.emit_error(&err).await;
+                    return true;
+                }
+                if let Err(err) = self
+                    .timeline
+                    .close_trailing_user("[turn cancelled by user]")
+                {
+                    self.follow_ups.clear();
+                    let _ = self.emit_error(&err).await;
+                    return true;
+                }
+                self.follow_ups.clear();
+                if !self
+                    .send_event(Event::TurnCompleted {
+                        turn_id: turn_id.clone(),
+                        stop_reason: StopReason::Cancelled,
+                        usage: turn_usage,
+                    })
+                    .await
                 {
                     return true;
                 }
+                return self.shutdown;
             }
-        }
 
-        if cancelled {
+            // 拼入同一条 user 消息，保持角色严格交替。
+            if let Some(steer_text) = pending_steer.take() {
+                result_blocks.push(ContentBlock::Text { text: steer_text });
+            }
+
             let result_msg = Message {
                 role: Role::User,
                 content: result_blocks,
             };
-            if let Err(err) = timeline.append_tool_result_or_close(result_msg) {
-                follow_ups.clear();
-                let _ = emit_error(event_tx, &err).await;
-                return true;
+            if let Err(err) = self.timeline.append_tool_result_or_close(result_msg) {
+                self.follow_ups.clear();
+                if !self.emit_error(&err).await {
+                    return true;
+                }
+                return self.shutdown;
             }
-            if let Err(err) = timeline.close_trailing_user("[turn cancelled by user]") {
-                follow_ups.clear();
-                let _ = emit_error(event_tx, &err).await;
-                return true;
-            }
-            follow_ups.clear();
-            if !send_event(
-                event_tx,
-                Event::TurnCompleted {
-                    turn_id: turn_id.clone(),
-                    stop_reason: StopReason::Cancelled,
-                    usage: turn_usage,
-                },
-            )
-            .await
-            {
-                return true;
-            }
-            return shutdown;
         }
 
-        // 拼入同一条 user 消息，保持角色严格交替。
-        if let Some(steer_text) = pending_steer.take() {
-            result_blocks.push(ContentBlock::Text { text: steer_text });
-        }
+        self.shutdown
+    }
 
-        let result_msg = Message {
-            role: Role::User,
-            content: result_blocks,
-        };
-        if let Err(err) = timeline.append_tool_result_or_close(result_msg) {
-            follow_ups.clear();
-            if !emit_error(event_tx, &err).await {
-                return true;
+    /// 统一驱动所有可取消异步操作（流式推理、并发/串行工具执行、上下文压缩）并泵取运行中命令。
+    async fn poll_cancellable<F, T>(
+        &mut self,
+        fut: F,
+        cancel: &CancellationToken,
+        cancelled: &mut bool,
+        mut pending_steer: Option<&mut Option<String>>,
+    ) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                res = &mut fut => return res,
+                _ = self.event_tx.closed(), if !self.event_closed => {
+                    self.event_closed = true;
+                    self.shutdown = true;
+                    *cancelled = true;
+                    cancel.cancel();
+                }
+                next_cmd = self.cmd_rx.recv(), if !self.cmd_closed => {
+                    self.handle_active_command(
+                        next_cmd,
+                        Some(cancel),
+                        cancelled,
+                        pending_steer.as_deref_mut(),
+                    )
+                    .await;
+                }
             }
-            return shutdown;
         }
     }
 
-    shutdown
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn wait_for_approval(
-    request: &PermissionRequest,
-    policy: &mut PermissionPolicy,
-    cmd_rx: &mut mpsc::Receiver<Command>,
-    event_tx: &mpsc::Sender<Event>,
-    shutdown: &mut bool,
-    cmd_closed: &mut bool,
-    pending_steer: &mut Option<String>,
-    follow_ups: &mut VecDeque<String>,
-) -> ApprovalWaitResult {
-    if *cmd_closed || event_tx.is_closed() {
-        *shutdown = true;
-        return ApprovalWaitResult::Cancelled;
-    }
-    loop {
-        let next_cmd = tokio::select! {
-            _ = event_tx.closed() => {
-                *shutdown = true;
-                return ApprovalWaitResult::Cancelled;
-            }
-            cmd = cmd_rx.recv() => cmd,
-        };
-        let Some(cmd) = next_cmd else {
-            *cmd_closed = true;
-            *shutdown = true;
-            return ApprovalWaitResult::Cancelled;
-        };
-        match cmd {
-            Command::ApproveTool {
-                tool_use_id,
-                decision,
-            } if tool_use_id == request.tool_use_id => match decision {
-                ApprovalDecision::AllowOnce => return ApprovalWaitResult::Approved,
-                ApprovalDecision::AllowSession => {
-                    policy.allow_for_session(&request.tool_name);
-                    return ApprovalWaitResult::Approved;
-                }
-                ApprovalDecision::Deny { reason } => {
-                    let msg = match reason.filter(|r| !r.trim().is_empty()) {
-                        Some(r) => format!("permission denied by user: {r}"),
-                        None => "permission denied by user".to_owned(),
-                    };
-                    return ApprovalWaitResult::Denied(msg);
-                }
-            },
-            Command::SetPermissionMode { mode } => {
-                policy.set_mode(mode);
-                if matches!(
-                    policy.evaluate_async(request).await,
-                    PermissionOutcome::Allow
-                ) {
-                    return ApprovalWaitResult::Approved;
+    async fn handle_active_command(
+        &mut self,
+        next_cmd: Option<Command>,
+        cancel: Option<&CancellationToken>,
+        cancelled: &mut bool,
+        pending_steer: Option<&mut Option<String>>,
+    ) -> bool {
+        match next_cmd {
+            Some(Command::Cancel) => {
+                *cancelled = true;
+                if let Some(token) = cancel {
+                    token.cancel();
                 }
             }
-            Command::Cancel => return ApprovalWaitResult::Cancelled,
-            Command::Steer { text } => {
-                append_steer(pending_steer, text);
-                return ApprovalWaitResult::Steered;
+            Some(Command::Steer { text }) => {
+                if let Some(slot) = pending_steer {
+                    append_steer(slot, text);
+                } else {
+                    self.follow_ups.push_back(text);
+                }
             }
-            Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
-            Command::Shutdown => {
-                *shutdown = true;
-                return ApprovalWaitResult::Cancelled;
+            Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
+                self.follow_ups.push_back(text);
             }
-            cmd @ (Command::ApproveTool { .. }
-            | Command::Compact
-            | Command::Tree
-            | Command::Fork { .. }) => {
+            Some(Command::SetPermissionMode { mode }) => {
+                self.policy.set_mode(mode);
+            }
+            Some(Command::Shutdown) => {
+                self.shutdown = true;
+                *cancelled = true;
+                if let Some(token) = cancel {
+                    token.cancel();
+                }
+            }
+            None => {
+                self.cmd_closed = true;
+                self.shutdown = true;
+                *cancelled = true;
+                if let Some(token) = cancel {
+                    token.cancel();
+                }
+            }
+            Some(
+                cmd @ (Command::ApproveTool { .. }
+                | Command::Compact
+                | Command::Tree
+                | Command::Fork { .. }),
+            ) => {
                 if let Some(msg) = active_turn_ignored_warning(&cmd)
-                    && !emit_warning(event_tx, msg).await
+                    && !self.emit_warning(msg).await
                 {
-                    *shutdown = true;
+                    self.event_closed = true;
+                    self.shutdown = true;
+                    *cancelled = true;
+                    if let Some(token) = cancel {
+                        token.cancel();
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    async fn drain_pending_commands(
+        &mut self,
+        cancelled: &mut bool,
+        pending_steer: &mut Option<String>,
+    ) -> bool {
+        if self.cmd_closed {
+            self.shutdown = true;
+            *cancelled = true;
+            return !self.event_tx.is_closed();
+        }
+        loop {
+            match self.cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    if !self
+                        .handle_active_command(Some(cmd), None, cancelled, Some(pending_steer))
+                        .await
+                    {
+                        return false;
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.cmd_closed = true;
+                    self.shutdown = true;
+                    *cancelled = true;
+                    break;
+                }
+            }
+        }
+        !self.event_tx.is_closed()
+    }
+
+    async fn wait_for_approval(
+        &mut self,
+        request: &PermissionRequest,
+        pending_steer: &mut Option<String>,
+    ) -> ApprovalWaitResult {
+        if self.cmd_closed || self.event_tx.is_closed() {
+            self.shutdown = true;
+            return ApprovalWaitResult::Cancelled;
+        }
+        loop {
+            let next_cmd = tokio::select! {
+                _ = self.event_tx.closed() => {
+                    self.event_closed = true;
+                    self.shutdown = true;
                     return ApprovalWaitResult::Cancelled;
                 }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drain_pending_commands(
-    cmd_rx: &mut mpsc::Receiver<Command>,
-    event_tx: &mpsc::Sender<Event>,
-    policy: &mut PermissionPolicy,
-    cancelled: &mut bool,
-    shutdown: &mut bool,
-    cmd_closed: &mut bool,
-    pending_steer: &mut Option<String>,
-    follow_ups: &mut VecDeque<String>,
-) -> bool {
-    if *cmd_closed {
-        *shutdown = true;
-        *cancelled = true;
-        return !event_tx.is_closed();
-    }
-    loop {
-        match cmd_rx.try_recv() {
-            Ok(cmd) => match cmd {
-                Command::Cancel => *cancelled = true,
-                Command::Steer { text } => append_steer(pending_steer, text),
-                Command::FollowUp { text } | Command::Prompt { text } => follow_ups.push_back(text),
-                Command::SetPermissionMode { mode } => policy.set_mode(mode),
+                cmd = self.cmd_rx.recv() => cmd,
+            };
+            let Some(cmd) = next_cmd else {
+                self.cmd_closed = true;
+                self.shutdown = true;
+                return ApprovalWaitResult::Cancelled;
+            };
+            match cmd {
+                Command::ApproveTool {
+                    tool_use_id,
+                    decision,
+                } if tool_use_id == request.tool_use_id => match decision {
+                    ApprovalDecision::AllowOnce => return ApprovalWaitResult::Approved,
+                    ApprovalDecision::AllowSession => {
+                        self.policy.allow_for_session(&request.tool_name);
+                        return ApprovalWaitResult::Approved;
+                    }
+                    ApprovalDecision::Deny { reason } => {
+                        let msg = match reason.filter(|r| !r.trim().is_empty()) {
+                            Some(r) => format!("permission denied by user: {r}"),
+                            None => "permission denied by user".to_owned(),
+                        };
+                        return ApprovalWaitResult::Denied(msg);
+                    }
+                },
+                Command::SetPermissionMode { mode } => {
+                    self.policy.set_mode(mode);
+                    if matches!(
+                        self.policy.evaluate_async(request).await,
+                        PermissionOutcome::Allow
+                    ) {
+                        return ApprovalWaitResult::Approved;
+                    }
+                }
+                Command::Cancel => return ApprovalWaitResult::Cancelled,
+                Command::Steer { text } => {
+                    append_steer(pending_steer, text);
+                    return ApprovalWaitResult::Steered;
+                }
+                Command::FollowUp { text } | Command::Prompt { text } => {
+                    self.follow_ups.push_back(text);
+                }
                 Command::Shutdown => {
-                    *shutdown = true;
-                    *cancelled = true;
+                    self.shutdown = true;
+                    return ApprovalWaitResult::Cancelled;
                 }
                 cmd @ (Command::ApproveTool { .. }
                 | Command::Compact
                 | Command::Tree
                 | Command::Fork { .. }) => {
                     if let Some(msg) = active_turn_ignored_warning(&cmd)
-                        && !emit_warning(event_tx, msg).await
+                        && !self.emit_warning(msg).await
                     {
-                        *shutdown = true;
-                        *cancelled = true;
-                        return false;
+                        self.event_closed = true;
+                        self.shutdown = true;
+                        return ApprovalWaitResult::Cancelled;
                     }
                 }
-            },
-            Err(mpsc::error::TryRecvError::Empty) => break,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                *cmd_closed = true;
-                *shutdown = true;
-                *cancelled = true;
-                break;
             }
         }
     }
-    !event_tx.is_closed()
+
+    async fn maybe_auto_compact(
+        &mut self,
+        turn_id: &TurnId,
+        turn_usage: TokenUsage,
+        close_trailing_on_cancel: bool,
+        pending_steer: &mut Option<String>,
+    ) -> Option<bool> {
+        if !self
+            .timeline
+            .should_auto_compact(self.config.context_window)
+        {
+            return None;
+        }
+        match self.run_compaction(false, Some(pending_steer)).await {
+            Ok(CompactionOutcome::Completed) => None,
+            Ok(CompactionOutcome::Cancelled) => {
+                if close_trailing_on_cancel {
+                    let _ = self
+                        .timeline
+                        .close_trailing_user("[turn cancelled by user]");
+                }
+                self.follow_ups.clear();
+                let _ = pending_steer.take();
+                if !self
+                    .send_event(Event::TurnCompleted {
+                        turn_id: turn_id.clone(),
+                        stop_reason: StopReason::Cancelled,
+                        usage: turn_usage,
+                    })
+                    .await
+                {
+                    return Some(true);
+                }
+                Some(self.shutdown || self.cmd_closed)
+            }
+            Ok(CompactionOutcome::Shutdown) => {
+                if close_trailing_on_cancel {
+                    let _ = self
+                        .timeline
+                        .close_trailing_user("[turn cancelled by user]");
+                }
+                self.follow_ups.clear();
+                let _ = pending_steer.take();
+                if !self.event_tx.is_closed() {
+                    let _ = self
+                        .send_event(Event::TurnCompleted {
+                            turn_id: turn_id.clone(),
+                            stop_reason: StopReason::Cancelled,
+                            usage: turn_usage,
+                        })
+                        .await;
+                }
+                Some(true)
+            }
+            Err(err) => {
+                if !self
+                    .emit_warning(format!("auto compaction failed: {err}"))
+                    .await
+                {
+                    return Some(true);
+                }
+                None
+            }
+        }
+    }
+
+    async fn run_compaction(
+        &mut self,
+        emit_noop: bool,
+        pending_steer: Option<&mut Option<String>>,
+    ) -> Result<CompactionOutcome, OopsError> {
+        if self.event_tx.is_closed() {
+            return Ok(CompactionOutcome::Shutdown);
+        }
+        let Some(split) = self
+            .timeline
+            .select_compaction_split(self.config.keep_recent_tokens)
+        else {
+            if emit_noop
+                && !self
+                    .send_event(Event::Compacted {
+                        entry_id: None,
+                        summary: "nothing to compact yet".into(),
+                        kept_messages: self.timeline.messages().len(),
+                    })
+                    .await
+            {
+                return Ok(CompactionOutcome::Shutdown);
+            }
+            return Ok(CompactionOutcome::Completed);
+        };
+
+        let cancel = CancellationToken::new();
+        let mut cancelled = false;
+        let provider = Arc::clone(&self.provider);
+        let prefix = self.timeline.messages()[..split].to_vec();
+        let cancel_for_sum = cancel.clone();
+
+        let sum_res = self
+            .poll_cancellable(
+                async move { summarize_messages(&provider, &prefix, cancel_for_sum).await },
+                &cancel,
+                &mut cancelled,
+                pending_steer,
+            )
+            .await;
+
+        let summary = match sum_res {
+            Ok(_) if self.shutdown => return Ok(CompactionOutcome::Shutdown),
+            Ok(_) if cancelled => return Ok(CompactionOutcome::Cancelled),
+            Ok(summary) => summary,
+            Err(OopsError::Cancelled) => {
+                return Ok(if self.shutdown {
+                    CompactionOutcome::Shutdown
+                } else {
+                    CompactionOutcome::Cancelled
+                });
+            }
+            Err(err) => {
+                if self.shutdown {
+                    return Ok(CompactionOutcome::Shutdown);
+                }
+                return Err(err);
+            }
+        };
+
+        let compacted = self.timeline.commit_compaction(split, &summary)?;
+
+        if !self
+            .send_event(Event::Compacted {
+                entry_id: compacted.entry_id,
+                summary,
+                kept_messages: compacted.kept_messages,
+            })
+            .await
+        {
+            return Ok(CompactionOutcome::Shutdown);
+        }
+        Ok(CompactionOutcome::Completed)
+    }
+
+    async fn fill_skipped_tools(
+        &self,
+        calls: &[PendingToolCall],
+        reason: &str,
+        out_blocks: &mut Vec<ContentBlock>,
+    ) -> bool {
+        for call in calls {
+            out_blocks.push(ContentBlock::ToolResult {
+                tool_use_id: call.id.clone(),
+                content: reason.to_owned(),
+                is_error: true,
+            });
+            if !self
+                .send_event(Event::ToolExecutionCompleted {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: reason.to_owned(),
+                    is_error: true,
+                })
+                .await
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn send_event(&self, event: Event) -> bool {
+        self.event_tx.send(event).await.is_ok()
+    }
+
+    async fn emit_error(&self, err: &OopsError) -> bool {
+        self.send_event(Event::Error {
+            code: err.code(),
+            message: err.to_string(),
+            retryable: err.is_retryable(),
+        })
+        .await
+    }
+
+    async fn emit_warning(&self, message: impl Into<String>) -> bool {
+        self.send_event(Event::Warning {
+            message: message.into(),
+        })
+        .await
+    }
 }
 
 fn append_steer(pending_steer: &mut Option<String>, text: String) {
@@ -1213,35 +1198,6 @@ fn active_turn_ignored_warning(cmd: &Command) -> Option<&'static str> {
     }
 }
 
-async fn fill_skipped_tools(
-    calls: &[PendingToolCall],
-    reason: &str,
-    out_blocks: &mut Vec<ContentBlock>,
-    event_tx: &mpsc::Sender<Event>,
-) -> bool {
-    for call in calls {
-        out_blocks.push(ContentBlock::ToolResult {
-            tool_use_id: call.id.clone(),
-            content: reason.to_owned(),
-            is_error: true,
-        });
-        if !send_event(
-            event_tx,
-            Event::ToolExecutionCompleted {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                output: reason.to_owned(),
-                is_error: true,
-            },
-        )
-        .await
-        {
-            return false;
-        }
-    }
-    true
-}
-
 fn extract_tool_calls(message: &Message) -> Vec<PendingToolCall> {
     message
         .content
@@ -1259,170 +1215,6 @@ fn extract_tool_calls(message: &Message) -> Vec<PendingToolCall> {
             _ => None,
         })
         .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_compaction(
-    provider: &Arc<dyn LlmProvider>,
-    timeline: &mut SessionTimeline,
-    keep_recent_tokens: u64,
-    emit_noop: bool,
-    cmd_rx: &mut mpsc::Receiver<Command>,
-    event_tx: &mpsc::Sender<Event>,
-    policy: &mut PermissionPolicy,
-    follow_ups: &mut VecDeque<String>,
-    cmd_closed: &mut bool,
-    mut pending_steer: Option<&mut Option<String>>,
-) -> Result<CompactionOutcome, OopsError> {
-    if event_tx.is_closed() {
-        return Ok(CompactionOutcome::Shutdown);
-    }
-    let Some(split) = timeline.select_compaction_split(keep_recent_tokens) else {
-        if emit_noop
-            && !send_event(
-                event_tx,
-                Event::Compacted {
-                    entry_id: None,
-                    summary: "nothing to compact yet".into(),
-                    kept_messages: timeline.messages().len(),
-                },
-            )
-            .await
-        {
-            return Ok(CompactionOutcome::Shutdown);
-        }
-        return Ok(CompactionOutcome::Completed);
-    };
-
-    let cancel = CancellationToken::new();
-    let mut cancelled = false;
-    let mut shutdown = false;
-    let mut event_closed = false;
-
-    let sum_res = {
-        let mut sum_fut = Box::pin(summarize_messages(
-            provider,
-            &timeline.messages()[..split],
-            cancel.clone(),
-        ));
-        loop {
-            tokio::select! {
-                res = &mut sum_fut => break res,
-                _ = event_tx.closed(), if !event_closed => {
-                    event_closed = true;
-                    shutdown = true;
-                    cancelled = true;
-                    cancel.cancel();
-                }
-                next_cmd = cmd_rx.recv(), if !*cmd_closed => {
-                    match next_cmd {
-                        Some(Command::Cancel) => {
-                            cancelled = true;
-                            cancel.cancel();
-                        }
-                        Some(Command::Shutdown) => {
-                            shutdown = true;
-                            cancelled = true;
-                            cancel.cancel();
-                        }
-                        None => {
-                            *cmd_closed = true;
-                            shutdown = true;
-                            cancelled = true;
-                            cancel.cancel();
-                        }
-                        Some(Command::SetPermissionMode { mode }) => {
-                            policy.set_mode(mode);
-                        }
-                        Some(Command::Steer { text }) => {
-                            if let Some(slot) = pending_steer.as_deref_mut() {
-                                append_steer(slot, text);
-                            } else {
-                                follow_ups.push_back(text);
-                            }
-                        }
-                        Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
-                            follow_ups.push_back(text);
-                        }
-                        Some(cmd @ (Command::ApproveTool { .. }
-                        | Command::Compact
-                        | Command::Tree
-                        | Command::Fork { .. })) => {
-                            if let Some(msg) = active_turn_ignored_warning(&cmd)
-                                && !emit_warning(event_tx, msg).await
-                            {
-                                event_closed = true;
-                                shutdown = true;
-                                cancelled = true;
-                                cancel.cancel();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    let summary = match sum_res {
-        Ok(_) if shutdown => return Ok(CompactionOutcome::Shutdown),
-        Ok(_) if cancelled => return Ok(CompactionOutcome::Cancelled),
-        Ok(summary) => summary,
-        Err(OopsError::Cancelled) => {
-            return Ok(if shutdown {
-                CompactionOutcome::Shutdown
-            } else {
-                CompactionOutcome::Cancelled
-            });
-        }
-        Err(err) => {
-            if shutdown {
-                return Ok(CompactionOutcome::Shutdown);
-            }
-            return Err(err);
-        }
-    };
-
-    let compacted = timeline.commit_compaction(split, &summary)?;
-
-    if !send_event(
-        event_tx,
-        Event::Compacted {
-            entry_id: compacted.entry_id,
-            summary,
-            kept_messages: compacted.kept_messages,
-        },
-    )
-    .await
-    {
-        return Ok(CompactionOutcome::Shutdown);
-    }
-    Ok(CompactionOutcome::Completed)
-}
-
-async fn send_event(event_tx: &mpsc::Sender<Event>, event: Event) -> bool {
-    event_tx.send(event).await.is_ok()
-}
-
-async fn emit_error(event_tx: &mpsc::Sender<Event>, err: &OopsError) -> bool {
-    send_event(
-        event_tx,
-        Event::Error {
-            code: err.code(),
-            message: err.to_string(),
-            retryable: err.is_retryable(),
-        },
-    )
-    .await
-}
-
-async fn emit_warning(event_tx: &mpsc::Sender<Event>, message: impl Into<String>) -> bool {
-    send_event(
-        event_tx,
-        Event::Warning {
-            message: message.into(),
-        },
-    )
-    .await
 }
 
 #[cfg(test)]
