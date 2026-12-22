@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::join_all;
 use oops_proto::{
@@ -37,13 +38,23 @@ pub struct SessionConfig {
 
 impl SessionConfig {
     pub fn from_provider_config(config: &ResolvedProviderConfig, workspace: WorkspaceRoot) -> Self {
+        let instructions = load_workspace_instructions(&workspace);
+        Self::from_provider_config_with_instructions(config, workspace, instructions.as_deref())
+    }
+
+    /// 使用调用方已加载的 `AGENTS.md` 文本构造配置，避免启动阶段重复读盘。
+    pub fn from_provider_config_with_instructions(
+        config: &ResolvedProviderConfig,
+        workspace: WorkspaceRoot,
+        instructions: Option<&str>,
+    ) -> Self {
         let mut system_prompt = format!(
             "{DEFAULT_SYSTEM_PROMPT}\nWorkspace root: {}",
             workspace.path().display()
         );
-        if let Some(instructions) = load_workspace_instructions(&workspace) {
+        if let Some(instructions) = instructions {
             system_prompt.push_str("\n\n# Project Instructions (AGENTS.md)\n");
-            system_prompt.push_str(&instructions);
+            system_prompt.push_str(instructions);
         }
         Self {
             workspace,
@@ -76,13 +87,79 @@ impl SessionHandle {
         }
     }
 
-    /// 发送关机指令并等待 Session Actor 任务优雅退出。
+    /// 发送关机指令并等待 Session Actor 任务优雅退出（发送期间并发排空事件防止通道满死锁）。
     pub async fn shutdown(self) {
-        let _ = self.commands.send(Command::Shutdown).await;
-        drop(self.commands);
-        drop(self.events);
-        if let Some(task) = self.task {
+        let Self {
+            commands,
+            mut events,
+            task,
+        } = self;
+        let mut queue = VecDeque::from([Command::Shutdown]);
+        drain_and_send_commands(&commands, &mut events, &mut queue).await;
+        drop(commands);
+        drop(events);
+        if let Some(task) = task {
             let _ = task.await;
+        }
+    }
+
+    /// 在超时预算内排空事件、发送 `Command::Shutdown` 并等待 Actor 退出。
+    pub async fn shutdown_with_timeout(self, timeout: Duration) {
+        self.shutdown_with_pending(std::iter::empty(), timeout)
+            .await;
+    }
+
+    /// 在超时预算内先冲刷待发命令队列再确保发送 `Command::Shutdown`，期间并发排空事件避免双向背压死锁。
+    pub async fn shutdown_with_pending(
+        self,
+        pending: impl IntoIterator<Item = Command>,
+        timeout: Duration,
+    ) {
+        let Self {
+            commands,
+            mut events,
+            task,
+        } = self;
+        let mut queue: VecDeque<Command> = pending.into_iter().collect();
+        if !queue.iter().any(|cmd| matches!(cmd, Command::Shutdown)) {
+            queue.push_back(Command::Shutdown);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _ = tokio::time::timeout_at(
+            deadline,
+            drain_and_send_commands(&commands, &mut events, &mut queue),
+        )
+        .await;
+        drop(commands);
+        drop(events);
+        if let Some(task) = task {
+            let _ = tokio::time::timeout_at(deadline, task).await;
+        }
+    }
+}
+
+async fn drain_and_send_commands(
+    commands: &mpsc::Sender<Command>,
+    events: &mut mpsc::Receiver<Event>,
+    queue: &mut VecDeque<Command>,
+) {
+    while !queue.is_empty() {
+        tokio::select! {
+            permit = commands.reserve() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(cmd) = queue.pop_front() {
+                            permit.send(cmd);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            maybe_ev = events.recv() => {
+                if maybe_ev.is_none() {
+                    break;
+                }
+            }
         }
     }
 }

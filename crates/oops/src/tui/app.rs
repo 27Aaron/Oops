@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oops_proto::{
-    ApprovalDecision, ApprovalPreview, Command, ContentBlock, EntryId, Event, Message,
-    PermissionMode, Role, SessionId, StopReason, TokenUsage, ToolCallId,
+    ApprovalDecision, ApprovalPreview, Command, ContentBlock, Event, Message, PermissionMode, Role,
+    SessionId, StopReason, TokenUsage, ToolCallId,
 };
+
+use crate::interactive::{SlashCommand, format_tree_node, parse_slash_command};
 
 /// 弹窗弹出后的短防误触窗口，避免 busy 态打字瞬间误授权。
 pub const APPROVAL_KEY_GUARD: Duration = Duration::from_millis(250);
@@ -294,14 +295,8 @@ impl App {
                     });
                 } else {
                     for node in nodes {
-                        let mark = if node.is_head { "*" } else { " " };
-                        let parent = node
-                            .parent_id
-                            .as_ref()
-                            .map(|p| p.as_str())
-                            .unwrap_or("root");
                         self.transcript.push(TranscriptItem::Notice {
-                            text: format!("{mark} {} <- {parent}: {}", node.id, node.preview),
+                            text: format_tree_node(&node),
                             is_error: false,
                         });
                     }
@@ -539,95 +534,63 @@ impl App {
         self.cursor = 0;
         self.scroll_from_bottom = 0;
 
-        let mut parts = text.split_whitespace();
-        let first = parts.next();
-
-        if matches!(first, Some("/quit" | "/exit")) && parts.next().is_none() {
+        let parsed = parse_slash_command(&text, true);
+        if matches!(parsed, Some(SlashCommand::Exit)) {
             return vec![UiAction::Send(Command::Shutdown), UiAction::Quit];
+        }
+        if matches!(
+            parsed,
+            Some(SlashCommand::Error(ref msg)) if msg == "usage: /exit"
+        ) {
+            self.transcript.push(TranscriptItem::Notice {
+                text: "usage: /exit".into(),
+                is_error: true,
+            });
+            return Vec::new();
         }
 
         if !self.busy {
-            let mut parts = text.split_whitespace();
-            match parts.next() {
-                Some("/clear") => {
-                    if parts.next().is_some() {
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: "usage: /clear".into(),
-                            is_error: true,
-                        });
-                    } else {
+            if let Some(slash) = parsed {
+                match slash {
+                    SlashCommand::Exit => {
+                        return vec![UiAction::Send(Command::Shutdown), UiAction::Quit];
+                    }
+                    SlashCommand::Clear => {
                         self.transcript.clear();
+                        return Vec::new();
                     }
-                    return Vec::new();
+                    SlashCommand::Compact => {
+                        self.busy = true;
+                        self.compacting = true;
+                        self.cancel_requested = false;
+                        self.transcript.push(TranscriptItem::Notice {
+                            text: "compacting context...".into(),
+                            is_error: false,
+                        });
+                        return vec![UiAction::Send(Command::Compact)];
+                    }
+                    SlashCommand::Tree => {
+                        return vec![UiAction::Send(Command::Tree)];
+                    }
+                    SlashCommand::Fork(entry_id) => {
+                        return vec![UiAction::Send(Command::Fork { entry_id })];
+                    }
+                    SlashCommand::Mode(mode) => {
+                        self.permission_mode = mode;
+                        self.transcript.push(TranscriptItem::Notice {
+                            text: format!("permission mode -> {mode}"),
+                            is_error: false,
+                        });
+                        return vec![UiAction::Send(Command::SetPermissionMode { mode })];
+                    }
+                    SlashCommand::Error(err) => {
+                        self.transcript.push(TranscriptItem::Notice {
+                            text: err,
+                            is_error: true,
+                        });
+                        return Vec::new();
+                    }
                 }
-                Some("/compact") => {
-                    if parts.next().is_some() {
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: "usage: /compact".into(),
-                            is_error: true,
-                        });
-                        return Vec::new();
-                    }
-                    self.busy = true;
-                    self.compacting = true;
-                    self.cancel_requested = false;
-                    self.transcript.push(TranscriptItem::Notice {
-                        text: "compacting context...".into(),
-                        is_error: false,
-                    });
-                    return vec![UiAction::Send(Command::Compact)];
-                }
-                Some("/tree") => {
-                    if parts.next().is_some() {
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: "usage: /tree".into(),
-                            is_error: true,
-                        });
-                        return Vec::new();
-                    }
-                    return vec![UiAction::Send(Command::Tree)];
-                }
-                Some("/fork") => match (parts.next(), parts.next()) {
-                    (Some(target), None) => {
-                        return vec![UiAction::Send(Command::Fork {
-                            entry_id: EntryId::new(target),
-                        })];
-                    }
-                    _ => {
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: "usage: /fork <entry_id>".into(),
-                            is_error: true,
-                        });
-                        return Vec::new();
-                    }
-                },
-                Some("/mode") => match (parts.next(), parts.next()) {
-                    (Some(arg), None) => match PermissionMode::from_str(arg) {
-                        Ok(mode) => {
-                            self.permission_mode = mode;
-                            self.transcript.push(TranscriptItem::Notice {
-                                text: format!("permission mode -> {mode}"),
-                                is_error: false,
-                            });
-                            return vec![UiAction::Send(Command::SetPermissionMode { mode })];
-                        }
-                        Err(err) => {
-                            self.transcript.push(TranscriptItem::Notice {
-                                text: err,
-                                is_error: true,
-                            });
-                            return Vec::new();
-                        }
-                    },
-                    _ => {
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: "usage: /mode <default|auto-edit|yolo>".into(),
-                            is_error: true,
-                        });
-                        return Vec::new();
-                    }
-                },
-                _ => {}
             }
             self.transcript.push(TranscriptItem::User(text.clone()));
             self.busy = true;
@@ -725,7 +688,7 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use oops_proto::TurnId;
+    use oops_proto::{EntryId, TurnId};
 
     use super::*;
 
@@ -809,6 +772,8 @@ mod tests {
         assert!(type_and_enter(&mut app, "/mode").is_empty());
         assert!(!app.busy);
         assert!(type_and_enter(&mut app, "/fork a b").is_empty());
+        assert!(!app.busy);
+        assert!(type_and_enter(&mut app, "/quit extra").is_empty());
         assert!(!app.busy);
     }
 

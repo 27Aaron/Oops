@@ -273,28 +273,9 @@ where
         if !shutdown_queued {
             pending_cmds.push_back(Command::Shutdown);
         }
-        let _ = tokio::time::timeout(SHUTDOWN_SEND_TIMEOUT, async {
-            while !pending_cmds.is_empty() {
-                tokio::select! {
-                    permit = handle.commands.reserve() => {
-                        match permit {
-                            Ok(permit) => {
-                                if let Some(cmd) = pending_cmds.pop_front() {
-                                    permit.send(cmd);
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    maybe_ev = handle.events.recv() => {
-                        if maybe_ev.is_none() {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-        .await;
+        handle
+            .shutdown_with_pending(pending_cmds, SHUTDOWN_SEND_TIMEOUT)
+            .await;
     }
 
     if actor_closed && !clean_quit {

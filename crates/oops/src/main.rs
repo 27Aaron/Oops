@@ -1,9 +1,9 @@
+mod interactive;
 mod serve;
 mod tui;
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +13,12 @@ use oops_agent::{
     build_provider, load_provider_config, spawn_session, try_load_workspace_instructions,
 };
 use oops_proto::{
-    ApprovalDecision, ApprovalPreview, Command, EntryId, Event, PermissionMode, ProviderKind,
-    SecretString, SessionId, StopReason,
+    ApprovalDecision, ApprovalPreview, Command, Event, PermissionMode, ProviderKind, SecretString,
+    SessionId, StopReason,
 };
 use tokio::sync::mpsc;
+
+use crate::interactive::{SlashCommand, format_tree_node, parse_slash_command};
 
 const TOOL_PREVIEW_CHARS: usize = 120;
 const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
@@ -129,10 +131,18 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     let resolved = load_provider_config(&cwd, &overrides).map_err(|err| err.to_string())?;
     let provider = build_provider(&resolved).map_err(|err| err.to_string())?;
     let workspace = WorkspaceRoot::new(&cwd).map_err(|err| err.to_string())?;
-    if let Err(err) = try_load_workspace_instructions(&workspace) {
-        let _ = writeln!(io::stderr(), "warning: failed to load AGENTS.md: {err}");
-    }
-    let mut session_cfg = SessionConfig::from_provider_config(&resolved, workspace.clone());
+    let instructions = match try_load_workspace_instructions(&workspace) {
+        Ok(text) => text,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "warning: failed to load AGENTS.md: {err}");
+            None
+        }
+    };
+    let mut session_cfg = SessionConfig::from_provider_config_with_instructions(
+        &resolved,
+        workspace.clone(),
+        instructions.as_deref(),
+    );
     session_cfg.permission_mode = permission_mode;
 
     if !cli.provider.no_session {
@@ -166,10 +176,6 @@ fn spawn_ctrl_c_listener() -> (mpsc::Receiver<()>, tokio::task::JoinHandle<()>) 
         }
     });
     (rx, task)
-}
-
-async fn send_shutdown_best_effort(commands: &mpsc::Sender<Command>) {
-    let _ = tokio::time::timeout(SHUTDOWN_SEND_TIMEOUT, commands.send(Command::Shutdown)).await;
 }
 
 async fn run_once(
@@ -283,60 +289,9 @@ where
     }
 
     if saw_terminal {
-        send_shutdown_best_effort(&handle.commands).await;
+        handle.shutdown_with_timeout(SHUTDOWN_SEND_TIMEOUT).await;
     }
     Ok(exit_code)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ReplSlashCommand {
-    Exit,
-    Compact,
-    Tree,
-    Fork(EntryId),
-    Mode(PermissionMode),
-    Error(String),
-}
-
-fn parse_repl_slash_command(trimmed: &str) -> Option<ReplSlashCommand> {
-    let mut parts = trimmed.split_whitespace();
-    match parts.next()? {
-        "/exit" | "/quit" => {
-            if parts.next().is_some() {
-                Some(ReplSlashCommand::Error("usage: /exit".into()))
-            } else {
-                Some(ReplSlashCommand::Exit)
-            }
-        }
-        "/compact" => {
-            if parts.next().is_some() {
-                Some(ReplSlashCommand::Error("usage: /compact".into()))
-            } else {
-                Some(ReplSlashCommand::Compact)
-            }
-        }
-        "/tree" => {
-            if parts.next().is_some() {
-                Some(ReplSlashCommand::Error("usage: /tree".into()))
-            } else {
-                Some(ReplSlashCommand::Tree)
-            }
-        }
-        "/fork" => match (parts.next(), parts.next()) {
-            (Some(target), None) => Some(ReplSlashCommand::Fork(EntryId::new(target))),
-            _ => Some(ReplSlashCommand::Error("usage: /fork <entry_id>".into())),
-        },
-        "/mode" => match (parts.next(), parts.next()) {
-            (Some(arg), None) => match PermissionMode::from_str(arg) {
-                Ok(mode) => Some(ReplSlashCommand::Mode(mode)),
-                Err(err) => Some(ReplSlashCommand::Error(err)),
-            },
-            _ => Some(ReplSlashCommand::Error(
-                "usage: /mode <default|auto-edit|yolo>".into(),
-            )),
-        },
-        _ => None,
-    }
 }
 
 enum ReplOpOutcome {
@@ -395,17 +350,17 @@ async fn run_repl(
     config: SessionConfig,
 ) -> Result<ExitCode, String> {
     let has_journal = config.timeline.has_journal();
-    let mut handle = spawn_session(provider, config);
+    let handle = spawn_session(provider, config);
     let mut renderer = OutputRenderer::new(false);
     let (mut ctrl_c_rx, ctrl_c_task) = spawn_ctrl_c_listener();
 
-    let result = run_repl_inner(&mut handle, has_journal, &mut renderer, &mut ctrl_c_rx).await;
+    let result = run_repl_inner(handle, has_journal, &mut renderer, &mut ctrl_c_rx).await;
     ctrl_c_task.abort();
     result
 }
 
 async fn run_repl_inner(
-    handle: &mut SessionHandle,
+    mut handle: SessionHandle,
     has_journal: bool,
     renderer: &mut OutputRenderer,
     ctrl_c_rx: &mut mpsc::Receiver<()>,
@@ -447,14 +402,15 @@ async fn run_repl_inner(
             continue;
         }
 
-        if let Some(slash) = parse_repl_slash_command(trimmed) {
+        if let Some(slash) = parse_slash_command(trimmed, false) {
             match slash {
-                ReplSlashCommand::Exit => break,
-                ReplSlashCommand::Error(err) => {
+                SlashCommand::Exit => break,
+                SlashCommand::Clear => continue,
+                SlashCommand::Error(err) => {
                     let _ = writeln!(io::stderr(), "error: {err}");
                     continue;
                 }
-                ReplSlashCommand::Mode(mode) => {
+                SlashCommand::Mode(mode) => {
                     if handle
                         .commands
                         .send(Command::SetPermissionMode { mode })
@@ -468,35 +424,43 @@ async fn run_repl_inner(
                     let _ = writeln!(io::stderr(), "[mode] {mode}");
                     continue;
                 }
-                ReplSlashCommand::Compact => {
-                    match run_repl_slash_op(handle, Command::Compact, renderer, ctrl_c_rx).await? {
-                        ReplOpOutcome::Done => continue,
-                        ReplOpOutcome::ActorClosed => {
-                            let _ = writeln!(
-                                io::stderr(),
-                                "error: session actor terminated unexpectedly"
-                            );
-                            return Ok(ExitCode::FAILURE);
-                        }
-                        ReplOpOutcome::ForceQuit => return Ok(ExitCode::from(130)),
-                    }
-                }
-                ReplSlashCommand::Tree => {
-                    match run_repl_slash_op(handle, Command::Tree, renderer, ctrl_c_rx).await? {
-                        ReplOpOutcome::Done => continue,
-                        ReplOpOutcome::ActorClosed => {
-                            let _ = writeln!(
-                                io::stderr(),
-                                "error: session actor terminated unexpectedly"
-                            );
-                            return Ok(ExitCode::FAILURE);
-                        }
-                        ReplOpOutcome::ForceQuit => return Ok(ExitCode::from(130)),
-                    }
-                }
-                ReplSlashCommand::Fork(entry_id) => {
-                    match run_repl_slash_op(handle, Command::Fork { entry_id }, renderer, ctrl_c_rx)
+                SlashCommand::Compact => {
+                    match run_repl_slash_op(&mut handle, Command::Compact, renderer, ctrl_c_rx)
                         .await?
+                    {
+                        ReplOpOutcome::Done => continue,
+                        ReplOpOutcome::ActorClosed => {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "error: session actor terminated unexpectedly"
+                            );
+                            return Ok(ExitCode::FAILURE);
+                        }
+                        ReplOpOutcome::ForceQuit => return Ok(ExitCode::from(130)),
+                    }
+                }
+                SlashCommand::Tree => {
+                    match run_repl_slash_op(&mut handle, Command::Tree, renderer, ctrl_c_rx).await?
+                    {
+                        ReplOpOutcome::Done => continue,
+                        ReplOpOutcome::ActorClosed => {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "error: session actor terminated unexpectedly"
+                            );
+                            return Ok(ExitCode::FAILURE);
+                        }
+                        ReplOpOutcome::ForceQuit => return Ok(ExitCode::from(130)),
+                    }
+                }
+                SlashCommand::Fork(entry_id) => {
+                    match run_repl_slash_op(
+                        &mut handle,
+                        Command::Fork { entry_id },
+                        renderer,
+                        ctrl_c_rx,
+                    )
+                    .await?
                     {
                         ReplOpOutcome::Done => continue,
                         ReplOpOutcome::ActorClosed => {
@@ -609,7 +573,7 @@ async fn run_repl_inner(
         }
     }
 
-    send_shutdown_best_effort(&handle.commands).await;
+    handle.shutdown_with_timeout(SHUTDOWN_SEND_TIMEOUT).await;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -820,13 +784,7 @@ impl OutputRenderer {
             Event::SessionTree { nodes, .. } => {
                 self.flush_line_break(out)?;
                 for node in nodes {
-                    let mark = if node.is_head { "*" } else { " " };
-                    let parent = node
-                        .parent_id
-                        .as_ref()
-                        .map(|p| p.as_str())
-                        .unwrap_or("root");
-                    writeln!(err, "{mark} {} <- {parent}: {}", node.id, node.preview)?;
+                    writeln!(err, "{}", format_tree_node(node))?;
                 }
                 Ok(false)
             }
@@ -922,47 +880,6 @@ mod tests {
             cli.provider.api_key.as_ref().map(SecretString::expose),
             Some("sk-super-secret")
         );
-    }
-
-    #[test]
-    fn parses_repl_slash_commands_strictly() {
-        assert_eq!(
-            parse_repl_slash_command("/exit"),
-            Some(ReplSlashCommand::Exit)
-        );
-        assert_eq!(
-            parse_repl_slash_command("/quit"),
-            Some(ReplSlashCommand::Exit)
-        );
-        assert_eq!(
-            parse_repl_slash_command("/compact"),
-            Some(ReplSlashCommand::Compact)
-        );
-        assert_eq!(
-            parse_repl_slash_command("/tree"),
-            Some(ReplSlashCommand::Tree)
-        );
-        assert_eq!(
-            parse_repl_slash_command("/fork e42"),
-            Some(ReplSlashCommand::Fork(EntryId::new("e42")))
-        );
-        assert_eq!(
-            parse_repl_slash_command("/mode yolo"),
-            Some(ReplSlashCommand::Mode(PermissionMode::Yolo))
-        );
-        assert!(matches!(
-            parse_repl_slash_command("/fork"),
-            Some(ReplSlashCommand::Error(_))
-        ));
-        assert!(matches!(
-            parse_repl_slash_command("/mode"),
-            Some(ReplSlashCommand::Error(_))
-        ));
-        assert!(matches!(
-            parse_repl_slash_command("/fork a b"),
-            Some(ReplSlashCommand::Error(_))
-        ));
-        assert_eq!(parse_repl_slash_command("hello world"), None);
     }
 
     #[test]
