@@ -124,7 +124,7 @@ pub async fn run_tui(
         model,
         workspace_display,
         config.permission_mode,
-        &config.initial_history,
+        config.timeline.messages(),
     );
     let handle = spawn_session(provider, config);
     let mut guard = TerminalGuard::enter().map_err(|err| format!("failed to init TUI: {err}"))?;

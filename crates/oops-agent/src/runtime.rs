@@ -3,22 +3,19 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use oops_proto::{
-    ApprovalDecision, Command, ContentBlock, DEFAULT_KEEP_RECENT_TOKENS, EntryId, Event, Message,
-    OopsError, PermissionMode, ResolvedProviderConfig, Role, StopReason, ThinkingConfig,
-    TokenUsage, ToolCallId, TurnId,
+    ApprovalDecision, Command, ContentBlock, DEFAULT_KEEP_RECENT_TOKENS, Event, Message, OopsError,
+    PermissionMode, ResolvedProviderConfig, Role, StopReason, ThinkingConfig, TokenUsage,
+    ToolCallId, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::compact::{
-    build_compacted_history, estimate_messages_tokens, select_compaction_split,
-    should_auto_compact, summarize_messages,
-};
+use crate::compact::summarize_messages;
 use crate::instructions::load_workspace_instructions;
 use crate::llm::{CompletionRequest, DEFAULT_SYSTEM_PROMPT, LlmProvider};
 use crate::permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
-use crate::session::SessionJournal;
+use crate::session::SessionTimeline;
 use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools};
 use crate::workspace::WorkspaceRoot;
 
@@ -35,8 +32,7 @@ pub struct SessionConfig {
     pub thinking: Option<ThinkingConfig>,
     pub tools: ToolRegistry,
     pub permission_mode: PermissionMode,
-    pub journal: Option<SessionJournal>,
-    pub initial_history: Vec<Message>,
+    pub timeline: SessionTimeline,
 }
 
 impl SessionConfig {
@@ -59,8 +55,7 @@ impl SessionConfig {
             thinking: config.thinking,
             tools: default_tools(),
             permission_mode: PermissionMode::Default,
-            journal: None,
-            initial_history: Vec::new(),
+            timeline: SessionTimeline::default(),
         }
     }
 }
@@ -125,60 +120,13 @@ enum CompactionOutcome {
     Shutdown,
 }
 
-struct HistoryState {
-    messages: Vec<Message>,
-    entry_ids: Vec<Option<EntryId>>,
-    last_input_tokens: u64,
-}
-
-impl HistoryState {
-    fn from_initial(messages: Vec<Message>) -> Self {
-        let len = messages.len();
-        Self {
-            messages,
-            entry_ids: vec![None; len],
-            last_input_tokens: 0,
-        }
-    }
-
-    fn from_pairs(pairs: Vec<(Message, Option<EntryId>)>) -> Self {
-        let (messages, entry_ids) = pairs.into_iter().unzip();
-        Self {
-            messages,
-            entry_ids,
-            last_input_tokens: 0,
-        }
-    }
-
-    fn push(&mut self, message: Message, entry_id: Option<EntryId>) {
-        self.messages.push(message);
-        self.entry_ids.push(entry_id);
-    }
-
-    fn pop(&mut self) {
-        self.messages.pop();
-        self.entry_ids.pop();
-    }
-}
-
 async fn run_actor(
     provider: Arc<dyn LlmProvider>,
     mut config: SessionConfig,
     mut cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<Event>,
 ) {
-    let mut journal = config.journal.take();
-    let initial_fallback = std::mem::take(&mut config.initial_history);
-    // 优先从 journal 恢复带真实 EntryId 的活动分支，避免重开后压缩丢失 kept_from_entry_id。
-    let mut history = match journal
-        .as_ref()
-        .and_then(|j| j.replay_active_branch_with_ids().ok())
-    {
-        Some(pairs) if !pairs.is_empty() || initial_fallback.is_empty() => {
-            HistoryState::from_pairs(pairs)
-        }
-        _ => HistoryState::from_initial(initial_fallback),
-    };
+    let mut timeline = std::mem::take(&mut config.timeline);
     let mut policy = PermissionPolicy::new(
         config.permission_mode,
         config.workspace.clone(),
@@ -189,14 +137,8 @@ async fn run_actor(
     let mut turn_seq: u64 = 0;
     let mut follow_ups: VecDeque<String> = VecDeque::new();
 
-    if let Some(j) = journal.as_ref()
-        && !send_event(
-            &event_tx,
-            Event::SessionOpened {
-                session_id: j.session_id().clone(),
-            },
-        )
-        .await
+    if let Some(session_id) = timeline.session_id().cloned()
+        && !send_event(&event_tx, Event::SessionOpened { session_id }).await
     {
         return;
     }
@@ -224,8 +166,7 @@ async fn run_actor(
                     let mut cmd_closed = false;
                     match run_compaction(
                         &provider,
-                        &mut history,
-                        &mut journal,
+                        &mut timeline,
                         config.keep_recent_tokens,
                         true,
                         &mut cmd_rx,
@@ -257,28 +198,19 @@ async fn run_actor(
                     continue;
                 }
                 Some(Command::Tree) => {
-                    let ok = match journal.as_ref() {
-                        Some(j) => match j.list_tree() {
-                            Ok(nodes) => {
-                                send_event(
-                                    &event_tx,
-                                    Event::SessionTree {
-                                        session_id: j.session_id().clone(),
-                                        head: j.head().cloned(),
-                                        nodes,
-                                    },
-                                )
-                                .await
-                            }
-                            Err(err) => emit_error(&event_tx, &err).await,
-                        },
-                        None => {
-                            emit_error(
+                    let ok = match timeline.list_tree() {
+                        Ok((session_id, head, nodes)) => {
+                            send_event(
                                 &event_tx,
-                                &OopsError::Config("session persistence is disabled".into()),
+                                Event::SessionTree {
+                                    session_id,
+                                    head,
+                                    nodes,
+                                },
                             )
                             .await
                         }
+                        Err(err) => emit_error(&event_tx, &err).await,
                     };
                     if !ok {
                         break;
@@ -286,31 +218,18 @@ async fn run_actor(
                     continue;
                 }
                 Some(Command::Fork { entry_id }) => {
-                    let ok = match journal.as_mut() {
-                        Some(j) => match j.checkout(&entry_id) {
-                            Ok((messages, entry_ids)) => {
-                                let count = messages.len();
-                                history.last_input_tokens = estimate_messages_tokens(&messages);
-                                history.messages = messages;
-                                history.entry_ids = entry_ids;
-                                send_event(
-                                    &event_tx,
-                                    Event::BranchSwitched {
-                                        head: entry_id,
-                                        message_count: count,
-                                    },
-                                )
-                                .await
-                            }
-                            Err(err) => emit_error(&event_tx, &err).await,
-                        },
-                        None => {
-                            emit_error(
+                    let ok = match timeline.checkout(&entry_id) {
+                        Ok(message_count) => {
+                            send_event(
                                 &event_tx,
-                                &OopsError::Config("session persistence is disabled".into()),
+                                Event::BranchSwitched {
+                                    head: entry_id,
+                                    message_count,
+                                },
                             )
                             .await
                         }
+                        Err(err) => emit_error(&event_tx, &err).await,
                     };
                     if !ok {
                         break;
@@ -343,8 +262,7 @@ async fn run_actor(
             max_turns,
             &turn_id,
             prompt_text,
-            &mut history,
-            &mut journal,
+            &mut timeline,
             &mut follow_ups,
             &mut cmd_rx,
             &event_tx,
@@ -366,8 +284,7 @@ async fn run_prompt_turn(
     max_turns: usize,
     turn_id: &TurnId,
     prompt_text: String,
-    history: &mut HistoryState,
-    journal: &mut Option<SessionJournal>,
+    timeline: &mut SessionTimeline,
     follow_ups: &mut VecDeque<String>,
     cmd_rx: &mut mpsc::Receiver<Command>,
     event_tx: &mpsc::Sender<Event>,
@@ -378,15 +295,10 @@ async fn run_prompt_turn(
     let mut cmd_closed = false;
     let mut event_closed = false;
 
-    if should_auto_compact(
-        &history.messages,
-        history.last_input_tokens,
-        config.context_window,
-    ) {
+    if timeline.should_auto_compact(config.context_window) {
         match run_compaction(
             provider,
-            history,
-            journal,
+            timeline,
             config.keep_recent_tokens,
             false,
             cmd_rx,
@@ -440,8 +352,7 @@ async fn run_prompt_turn(
         }
     }
 
-    let initial_user_msg = Message::user_text(prompt_text);
-    history.push(initial_user_msg.clone(), None);
+    timeline.stage_user(Message::user_text(prompt_text));
     let mut initial_user_persisted = false;
 
     for step in 0..max_turns {
@@ -449,17 +360,10 @@ async fn run_prompt_turn(
             return true;
         }
         // 多步工具循环中每步前检查是否达到自动压缩阈值。
-        if step > 0
-            && should_auto_compact(
-                &history.messages,
-                history.last_input_tokens,
-                config.context_window,
-            )
-        {
+        if step > 0 && timeline.should_auto_compact(config.context_window) {
             match run_compaction(
                 provider,
-                history,
-                journal,
+                timeline,
                 config.keep_recent_tokens,
                 false,
                 cmd_rx,
@@ -473,7 +377,7 @@ async fn run_prompt_turn(
             {
                 Ok(CompactionOutcome::Completed) => {}
                 Ok(CompactionOutcome::Cancelled) => {
-                    let _ = close_trailing_user(history, journal, "[turn cancelled by user]");
+                    let _ = timeline.close_trailing_user("[turn cancelled by user]");
                     follow_ups.clear();
                     let _ = pending_steer.take();
                     if !send_event(
@@ -491,7 +395,7 @@ async fn run_prompt_turn(
                     return shutdown || cmd_closed;
                 }
                 Ok(CompactionOutcome::Shutdown) => {
-                    let _ = close_trailing_user(history, journal, "[turn cancelled by user]");
+                    let _ = timeline.close_trailing_user("[turn cancelled by user]");
                     follow_ups.clear();
                     let _ = pending_steer.take();
                     if !event_tx.is_closed() {
@@ -516,7 +420,7 @@ async fn run_prompt_turn(
         }
         let request = CompletionRequest {
             system_prompt: config.system_prompt.clone(),
-            messages: history.messages.clone(),
+            messages: timeline.messages().to_vec(),
             tools: tool_specs.to_vec(),
             max_tokens: config.max_tokens,
             thinking: config.thinking,
@@ -583,9 +487,9 @@ async fn run_prompt_turn(
             Ok(r) => r,
             Err(OopsError::Cancelled) => {
                 if !initial_user_persisted {
-                    history.pop();
+                    timeline.unstage_user();
                 } else {
-                    let _ = close_trailing_user(history, journal, "[turn cancelled by user]");
+                    let _ = timeline.close_trailing_user("[turn cancelled by user]");
                 }
                 follow_ups.clear();
                 if !send_event(
@@ -604,9 +508,9 @@ async fn run_prompt_turn(
             }
             Err(err) => {
                 if !initial_user_persisted {
-                    history.pop();
+                    timeline.unstage_user();
                 } else {
-                    let _ = close_trailing_user(history, journal, "[turn aborted due to error]");
+                    let _ = timeline.close_trailing_user("[turn aborted due to error]");
                 }
                 follow_ups.clear();
                 if !emit_error(event_tx, &err).await {
@@ -617,51 +521,25 @@ async fn run_prompt_turn(
         };
 
         turn_usage.accumulate(resp.usage);
-        if resp.usage.input_tokens > 0 {
-            history.last_input_tokens = resp.usage.input_tokens;
-        }
+        timeline.record_input_tokens(resp.usage.input_tokens);
 
         // 先将 user + assistant 成对落盘并 flush，避免首轮中途取消留下悬空 user 记录。
-        if !initial_user_persisted {
-            match persist_message(journal, &initial_user_msg) {
-                Ok(entry_id) => {
-                    if let Some(slot) = history.entry_ids.last_mut() {
-                        *slot = entry_id;
-                    }
-                }
-                Err(err) => {
-                    history.pop();
-                    follow_ups.clear();
-                    if !emit_error(event_tx, &err).await {
-                        return true;
-                    }
-                    return shutdown;
-                }
+        let persist_res = if !initial_user_persisted {
+            let res = timeline.commit_staged_user_and_assistant(resp.message.clone());
+            if res.is_ok() {
+                initial_user_persisted = true;
             }
-            initial_user_persisted = true;
-        }
-        let assistant_entry_id = match persist_message(journal, &resp.message) {
-            Ok(id) => id,
-            Err(err) => {
-                // 保持内存历史以 Assistant 结尾，避免后续 Prompt 触发连续 User。
-                if history
-                    .messages
-                    .last()
-                    .is_some_and(|m| m.role == Role::User)
-                {
-                    history.push(
-                        synthetic_assistant_message("[turn aborted due to persistence error]"),
-                        None,
-                    );
-                }
-                follow_ups.clear();
-                if !emit_error(event_tx, &err).await {
-                    return true;
-                }
-                return shutdown;
-            }
+            res
+        } else {
+            timeline.append_assistant(resp.message.clone())
         };
-        history.push(resp.message.clone(), assistant_entry_id);
+        if let Err(err) = persist_res {
+            follow_ups.clear();
+            if !emit_error(event_tx, &err).await {
+                return true;
+            }
+            return shutdown;
+        }
 
         let tool_calls = extract_tool_calls(&resp.message);
         if tool_calls.is_empty() {
@@ -718,18 +596,16 @@ async fn run_prompt_turn(
                 role: Role::User,
                 content: blocks,
             };
-            if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+            if let Err(err) = timeline.append_tool_result_or_close(result_msg) {
                 follow_ups.clear();
                 if !emit_error(event_tx, &err).await {
                     return true;
                 }
                 return shutdown;
             }
-            if let Err(err) = close_trailing_user(
-                history,
-                journal,
-                format!("[turn stopped: max_turns limit reached ({max_turns})]"),
-            ) {
+            if let Err(err) = timeline.close_trailing_user(format!(
+                "[turn stopped: max_turns limit reached ({max_turns})]"
+            )) {
                 follow_ups.clear();
                 if !emit_error(event_tx, &err).await {
                     return true;
@@ -1134,12 +1010,12 @@ async fn run_prompt_turn(
                 role: Role::User,
                 content: result_blocks,
             };
-            if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+            if let Err(err) = timeline.append_tool_result_or_close(result_msg) {
                 follow_ups.clear();
                 let _ = emit_error(event_tx, &err).await;
                 return true;
             }
-            if let Err(err) = close_trailing_user(history, journal, "[turn cancelled by user]") {
+            if let Err(err) = timeline.close_trailing_user("[turn cancelled by user]") {
                 follow_ups.clear();
                 let _ = emit_error(event_tx, &err).await;
                 return true;
@@ -1169,7 +1045,7 @@ async fn run_prompt_turn(
             role: Role::User,
             content: result_blocks,
         };
-        if let Err(err) = persist_tool_result_and_close_on_err(history, journal, result_msg) {
+        if let Err(err) = timeline.append_tool_result_or_close(result_msg) {
             follow_ups.clear();
             if !emit_error(event_tx, &err).await {
                 return true;
@@ -1388,8 +1264,7 @@ fn extract_tool_calls(message: &Message) -> Vec<PendingToolCall> {
 #[allow(clippy::too_many_arguments)]
 async fn run_compaction(
     provider: &Arc<dyn LlmProvider>,
-    history: &mut HistoryState,
-    journal: &mut Option<SessionJournal>,
+    timeline: &mut SessionTimeline,
     keep_recent_tokens: u64,
     emit_noop: bool,
     cmd_rx: &mut mpsc::Receiver<Command>,
@@ -1402,14 +1277,14 @@ async fn run_compaction(
     if event_tx.is_closed() {
         return Ok(CompactionOutcome::Shutdown);
     }
-    let Some(split) = select_compaction_split(&history.messages, keep_recent_tokens) else {
+    let Some(split) = timeline.select_compaction_split(keep_recent_tokens) else {
         if emit_noop
             && !send_event(
                 event_tx,
                 Event::Compacted {
                     entry_id: None,
                     summary: "nothing to compact yet".into(),
-                    kept_messages: history.messages.len(),
+                    kept_messages: timeline.messages().len(),
                 },
             )
             .await
@@ -1427,7 +1302,7 @@ async fn run_compaction(
     let sum_res = {
         let mut sum_fut = Box::pin(summarize_messages(
             provider,
-            &history.messages[..split],
+            &timeline.messages()[..split],
             cancel.clone(),
         ));
         loop {
@@ -1507,31 +1382,14 @@ async fn run_compaction(
         }
     };
 
-    let kept_from = history.entry_ids.get(split).cloned().flatten();
-    let entry_id = if let Some(j) = journal.as_mut() {
-        Some(j.append_compaction(&summary, kept_from)?)
-    } else {
-        None
-    };
-
-    let kept_tail = history.messages.split_off(split);
-    let kept_entry_ids = history.entry_ids.split_off(split);
-    let kept_count = kept_tail.len();
-    let compacted_msgs = build_compacted_history(&summary, kept_tail);
-    let synthetic_prefix = compacted_msgs.len().saturating_sub(kept_count);
-    let mut new_ids = vec![None; synthetic_prefix];
-    new_ids.extend(kept_entry_ids);
-
-    history.last_input_tokens = estimate_messages_tokens(&compacted_msgs);
-    history.messages = compacted_msgs;
-    history.entry_ids = new_ids;
+    let compacted = timeline.commit_compaction(split, &summary)?;
 
     if !send_event(
         event_tx,
         Event::Compacted {
-            entry_id,
+            entry_id: compacted.entry_id,
             summary,
-            kept_messages: kept_count,
+            kept_messages: compacted.kept_messages,
         },
     )
     .await
@@ -1539,67 +1397,6 @@ async fn run_compaction(
         return Ok(CompactionOutcome::Shutdown);
     }
     Ok(CompactionOutcome::Completed)
-}
-
-fn synthetic_assistant_message(text: impl Into<String>) -> Message {
-    Message::assistant(vec![ContentBlock::Text { text: text.into() }])
-}
-
-fn close_trailing_user(
-    history: &mut HistoryState,
-    journal: &mut Option<SessionJournal>,
-    note: impl Into<String>,
-) -> Result<(), OopsError> {
-    if !history
-        .messages
-        .last()
-        .is_some_and(|m| m.role == Role::User)
-    {
-        return Ok(());
-    }
-    let closing = synthetic_assistant_message(note);
-    match persist_message(journal, &closing) {
-        Ok(entry_id) => {
-            history.push(closing, entry_id);
-            Ok(())
-        }
-        Err(err) => {
-            history.push(closing, None);
-            Err(err)
-        }
-    }
-}
-
-fn persist_tool_result_and_close_on_err(
-    history: &mut HistoryState,
-    journal: &mut Option<SessionJournal>,
-    result_msg: Message,
-) -> Result<(), OopsError> {
-    match persist_message(journal, &result_msg) {
-        Ok(entry_id) => {
-            history.push(result_msg, entry_id);
-            Ok(())
-        }
-        Err(err) => {
-            // 落盘失败时在内存补齐 ToolResult 与合成 Assistant，防止残留悬空 ToolUse。
-            history.push(result_msg, None);
-            history.push(
-                synthetic_assistant_message("[turn aborted due to persistence error]"),
-                None,
-            );
-            Err(err)
-        }
-    }
-}
-
-fn persist_message(
-    journal: &mut Option<SessionJournal>,
-    message: &Message,
-) -> Result<Option<EntryId>, OopsError> {
-    if let Some(j) = journal.as_mut() {
-        return Ok(Some(j.append_message(message)?));
-    }
-    Ok(None)
 }
 
 async fn send_event(event_tx: &mpsc::Sender<Event>, event: Event) -> bool {
@@ -1631,6 +1428,8 @@ async fn emit_warning(event_tx: &mpsc::Sender<Event>, message: impl Into<String>
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use oops_proto::EntryId;
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1767,8 +1566,8 @@ mod tests {
         let (dir, ws) = temp_ws("loop");
         fs::write(dir.join("hello.txt"), "world\n").unwrap();
         let store = SessionStore::new(dir.join("sessions"));
-        let journal = store.create(&ws, "test-model").unwrap();
-        let session_id = journal.session_id().clone();
+        let timeline = store.create(&ws, "test-model").unwrap();
+        let session_id = timeline.session_id().unwrap().clone();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             (
@@ -1790,8 +1589,7 @@ mod tests {
                 thinking: None,
                 tools: default_tools(),
                 permission_mode: PermissionMode::Default,
-                journal: Some(journal),
-                initial_history: Vec::new(),
+                timeline,
             },
         );
 
@@ -1824,8 +1622,8 @@ mod tests {
                 } => {
                     assert_eq!(usage.input_tokens, 15);
                     assert_eq!(usage.output_tokens, 7);
-                    let (_, reopened) = store.open(&ws, &session_id).unwrap();
-                    assert_eq!(reopened.len(), 4);
+                    let reopened = store.open(&ws, &session_id).unwrap();
+                    assert_eq!(reopened.messages().len(), 4);
                     break;
                 }
                 _ => {}
@@ -1863,8 +1661,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
 
@@ -1939,8 +1736,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
 
@@ -1996,8 +1792,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 10 })]),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
 
@@ -2032,8 +1827,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 5_000 })]),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         handle2
@@ -2086,8 +1880,7 @@ mod tests {
                 thinking: None,
                 tools: default_tools(),
                 permission_mode: PermissionMode::Default,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
 
@@ -2163,8 +1956,7 @@ mod tests {
                 thinking: None,
                 tools: default_tools(),
                 permission_mode: PermissionMode::Default,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
 
@@ -2202,8 +1994,8 @@ mod tests {
     async fn manual_and_auto_compaction_persists_entry() {
         let (dir, ws) = temp_ws("compact_rt");
         let store = SessionStore::new(dir.join("sessions"));
-        let journal = store.create(&ws, "test-model").unwrap();
-        let session_id = journal.session_id().clone();
+        let timeline = store.create(&ws, "test-model").unwrap();
+        let session_id = timeline.session_id().unwrap().clone();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             (0, text_resp("reply 1")),
@@ -2224,8 +2016,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: Some(journal),
-                initial_history: Vec::new(),
+                timeline,
             },
         );
 
@@ -2273,13 +2064,13 @@ mod tests {
             }
         }
 
-        let (_, reopened) = store.open(&ws, &session_id).unwrap();
+        let reopened = store.open(&ws, &session_id).unwrap();
         assert!(matches!(
-            &reopened[0].content[0],
+            &reopened.messages()[0].content[0],
             ContentBlock::Text { text } if text.contains("compacted summary text")
         ));
         assert_eq!(
-            reopened.last().unwrap(),
+            reopened.messages().last().unwrap(),
             &Message::assistant(vec![ContentBlock::Text {
                 text: "reply 3".into(),
             }])
@@ -2397,8 +2188,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         let SessionHandle {
@@ -2458,8 +2248,7 @@ mod tests {
                     polls: Arc::clone(&batch_polls),
                 })]),
                 permission_mode: PermissionMode::Default,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         let SessionHandle {
@@ -2517,8 +2306,7 @@ mod tests {
                     polls: Arc::clone(&single_polls),
                 })]),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         let SessionHandle {
@@ -2560,36 +2348,37 @@ mod tests {
     async fn reopen_and_fork_preserve_entry_ids_for_compaction_kept_tail() {
         let (dir, ws) = temp_ws("reopen_fork_compact");
         let store = SessionStore::new(dir.join("sessions"));
-        let mut journal = store.create(&ws, "test-model").unwrap();
-        let _e1 = journal
-            .append_message(&Message::user_text("turn 1"))
+        let mut timeline = store.create(&ws, "test-model").unwrap();
+        let _e1 = timeline
+            .append_message(Message::user_text("turn 1"))
             .unwrap();
-        let _e2 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let _e2 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "reply 1".into(),
             }]))
             .unwrap();
-        let _e3 = journal
-            .append_message(&Message::user_text("turn 2"))
+        let _e3 = timeline
+            .append_message(Message::user_text("turn 2"))
             .unwrap();
-        let e4 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let e4 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "reply 2".into(),
             }]))
+            .unwrap()
             .unwrap();
-        let _e5 = journal
-            .append_message(&Message::user_text("turn 3"))
+        let _e5 = timeline
+            .append_message(Message::user_text("turn 3"))
             .unwrap();
-        let _e6 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let _e6 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "reply 3".into(),
             }]))
             .unwrap();
-        let session_id = journal.session_id().clone();
-        drop(journal);
+        let session_id = timeline.session_id().unwrap().clone();
+        drop(timeline);
 
         // 1. 重开会话后直接压缩，验证 kept_from_entry_id 未丢失，再次重开仍保留尾部。
-        let (reopened_journal, reopened_history) = store.open(&ws, &session_id).unwrap();
+        let reopened_timeline = store.open(&ws, &session_id).unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             (0, text_resp("summary after reopen")),
             (0, text_resp("summary after fork")),
@@ -2606,8 +2395,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: Some(reopened_journal),
-                initial_history: reopened_history,
+                timeline: reopened_timeline,
             },
         );
         assert!(matches!(
@@ -2626,12 +2414,14 @@ mod tests {
             }
         ));
 
-        let (_, after_reopen_compact) = store.open(&ws, &session_id).unwrap();
+        let after_reopen_compact = store.open(&ws, &session_id).unwrap();
         assert!(
             after_reopen_compact
+                .messages()
                 .iter()
                 .any(|m| *m == Message::user_text("turn 3")),
-            "expected kept tail turn 3 after reopen+compact, got: {after_reopen_compact:?}"
+            "expected kept tail turn 3 after reopen+compact, got: {:?}",
+            after_reopen_compact.messages()
         );
 
         // 2. 分叉到 e4 后压缩，验证分叉后的压缩同样保留 kept tail。
@@ -2664,12 +2454,14 @@ mod tests {
         handle.commands.send(Command::Shutdown).await.unwrap();
         while handle.events.recv().await.is_some() {}
 
-        let (_, after_fork_compact) = store.open(&ws, &session_id).unwrap();
+        let after_fork_compact = store.open(&ws, &session_id).unwrap();
         assert!(
             after_fork_compact
+                .messages()
                 .iter()
                 .any(|m| *m == Message::user_text("turn 2")),
-            "expected kept tail turn 2 after fork+compact, got: {after_fork_compact:?}"
+            "expected kept tail turn 2 after fork+compact, got: {:?}",
+            after_fork_compact.messages()
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -2768,8 +2560,8 @@ mod tests {
     async fn multi_turn_continuation_preserves_alternation_after_max_turns_cancel_and_step_error() {
         let (dir, ws) = temp_ws("h7_alternation");
         let store = SessionStore::new(dir.join("sessions"));
-        let journal = store.create(&ws, "test-model").unwrap();
-        let session_id = journal.session_id().clone();
+        let timeline = store.create(&ws, "test-model").unwrap();
+        let session_id = timeline.session_id().unwrap().clone();
 
         // 1. max_turns 触发后继续下一轮 Prompt。
         let provider = Arc::new(ResultScriptedProvider::new(vec![
@@ -2788,8 +2580,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 5 })]),
                 permission_mode: PermissionMode::Yolo,
-                journal: Some(journal),
-                initial_history: Vec::new(),
+                timeline,
             },
         );
         assert!(matches!(
@@ -2823,8 +2614,8 @@ mod tests {
         }
         handle.commands.send(Command::Shutdown).await.unwrap();
         while handle.events.recv().await.is_some() {}
-        let (_, reopened) = store.open(&ws, &session_id).unwrap();
-        assert_strict_alternation_and_paired_tools(&reopened);
+        let reopened = store.open(&ws, &session_id).unwrap();
+        assert_strict_alternation_and_paired_tools(reopened.messages());
 
         // 2. step > 0 LLM 报错 + 工具期取消后继续下一轮 Prompt。
         let provider2 = Arc::new(ResultScriptedProvider::new(vec![
@@ -2848,8 +2639,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         handle2
@@ -2928,8 +2718,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: vec![
+                timeline: SessionTimeline::in_memory(vec![
                     Message::user_text("a".repeat(200)),
                     Message::assistant(vec![ContentBlock::Text {
                         text: "b".repeat(200),
@@ -2938,7 +2727,7 @@ mod tests {
                     Message::assistant(vec![ContentBlock::Text {
                         text: "recent a".into(),
                     }]),
-                ],
+                ]),
             },
         );
 
@@ -2992,8 +2781,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         handle2
@@ -3060,8 +2848,7 @@ mod tests {
                 thinking: None,
                 tools: default_tools(),
                 permission_mode: PermissionMode::Default,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         let SessionHandle {
@@ -3104,8 +2891,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         let SessionHandle {
@@ -3156,8 +2942,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(SlowEchoTool { delay_ms: 80 })]),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
 
@@ -3242,8 +3027,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         handle2
@@ -3337,13 +3121,12 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::new(vec![Arc::new(LargeOutputTool)]),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: vec![
+                timeline: SessionTimeline::in_memory(vec![
                     Message::user_text("old turn"),
                     Message::assistant(vec![ContentBlock::Text {
                         text: "old reply".into(),
                     }]),
-                ],
+                ]),
             },
         );
 
@@ -3402,13 +3185,12 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: vec![
+                timeline: SessionTimeline::in_memory(vec![
                     Message::user_text("u1"),
                     Message::assistant(vec![ContentBlock::Text { text: "a1".into() }]),
                     Message::user_text("u2"),
                     Message::assistant(vec![ContentBlock::Text { text: "a2".into() }]),
-                ],
+                ]),
             },
         );
 
@@ -3477,8 +3259,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         tokio::time::timeout(Duration::from_secs(2), idle_handle.shutdown())
@@ -3501,8 +3282,7 @@ mod tests {
                 thinking: None,
                 tools: ToolRegistry::default(),
                 permission_mode: PermissionMode::Yolo,
-                journal: None,
-                initial_history: Vec::new(),
+                timeline: SessionTimeline::default(),
             },
         );
         active_handle

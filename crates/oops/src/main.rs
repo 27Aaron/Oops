@@ -137,18 +137,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
 
     if !cli.provider.no_session {
         let store = SessionStore::default_root().map_err(|err| err.to_string())?;
-        if let Some(resume_id) = cli.provider.resume {
-            let (journal, history) = store
+        session_cfg.timeline = if let Some(resume_id) = cli.provider.resume {
+            store
                 .open(&workspace, &SessionId::new(resume_id))
-                .map_err(|err| err.to_string())?;
-            session_cfg.journal = Some(journal);
-            session_cfg.initial_history = history;
+                .map_err(|err| err.to_string())?
         } else {
-            let journal = store
+            store
                 .create(&workspace, &resolved.model)
-                .map_err(|err| err.to_string())?;
-            session_cfg.journal = Some(journal);
-        }
+                .map_err(|err| err.to_string())?
+        };
     }
 
     match cli.command {
@@ -397,7 +394,7 @@ async fn run_repl(
     provider: Arc<dyn LlmProvider>,
     config: SessionConfig,
 ) -> Result<ExitCode, String> {
-    let has_journal = config.journal.is_some();
+    let has_journal = config.timeline.has_journal();
     let mut handle = spawn_session(provider, config);
     let mut renderer = OutputRenderer::new(false);
     let (mut ctrl_c_rx, ctrl_c_task) = spawn_ctrl_c_listener();

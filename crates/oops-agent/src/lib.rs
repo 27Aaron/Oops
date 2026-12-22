@@ -16,7 +16,7 @@ pub use llm::{
 };
 pub use permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
 pub use runtime::{SessionConfig, SessionHandle, spawn_session};
-pub use session::{SessionJournal, SessionStore};
+pub use session::{CompactionResult, SessionStore, SessionTimeline};
 pub use tools::{
     Tool, ToolCapability, ToolContext, ToolInspection, ToolOutput, ToolRegistry, default_tools,
 };

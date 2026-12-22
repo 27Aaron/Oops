@@ -11,6 +11,9 @@ use oops_proto::{
     SESSION_SCHEMA_VERSION, SessionEntry, SessionHeader, SessionId,
 };
 
+use crate::compact::{
+    build_compacted_history, estimate_messages_tokens, select_compaction_split, should_auto_compact,
+};
 use crate::workspace::WorkspaceRoot;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -37,7 +40,7 @@ impl SessionStore {
         &self,
         workspace: &WorkspaceRoot,
         model: &str,
-    ) -> Result<SessionJournal, OopsError> {
+    ) -> Result<SessionTimeline, OopsError> {
         let dir = self.workspace_dir(workspace);
         fs::create_dir_all(&dir).map_err(|err| {
             OopsError::Io(format!(
@@ -79,14 +82,14 @@ impl SessionStore {
             created_at_ms: now_ms,
         });
         journal.write_record(&header)?;
-        Ok(journal)
+        Ok(SessionTimeline::from_journal(journal, Vec::new()))
     }
 
     pub fn open(
         &self,
         workspace: &WorkspaceRoot,
         session_id: &SessionId,
-    ) -> Result<(SessionJournal, Vec<Message>), OopsError> {
+    ) -> Result<SessionTimeline, OopsError> {
         validate_session_id(session_id)?;
         let path = self
             .workspace_dir(workspace)
@@ -119,7 +122,7 @@ impl SessionStore {
 
         let head = parsed.entries.last().map(|e| e.id.clone());
         let next_entry_seq = compute_next_entry_seq(&parsed.entries);
-        let messages = replay_active_branch(&parsed.entries, head.as_ref());
+        let pairs = replay_entries_with_ids(&parsed.entries, head.as_ref());
 
         let append_file = OpenOptions::new().append(true).open(&path).map_err(|err| {
             OopsError::Io(format!(
@@ -135,7 +138,7 @@ impl SessionStore {
             head,
             next_entry_seq,
         };
-        Ok((journal, messages))
+        Ok(SessionTimeline::from_journal(journal, pairs))
     }
 
     fn workspace_dir(&self, workspace: &WorkspaceRoot) -> PathBuf {
@@ -144,7 +147,259 @@ impl SessionStore {
     }
 }
 
-pub struct SessionJournal {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionResult {
+    pub entry_id: Option<EntryId>,
+    pub kept_messages: usize,
+}
+
+/// 统一管理活跃分支消息、真实 `EntryId` 对齐、树状 JSONL 落盘与压缩提交。
+#[derive(Default)]
+pub struct SessionTimeline {
+    journal: Option<SessionJournal>,
+    messages: Vec<Message>,
+    entry_ids: Vec<Option<EntryId>>,
+    last_input_tokens: u64,
+}
+
+impl SessionTimeline {
+    pub fn in_memory(messages: Vec<Message>) -> Self {
+        let len = messages.len();
+        Self {
+            journal: None,
+            messages,
+            entry_ids: vec![None; len],
+            last_input_tokens: 0,
+        }
+    }
+
+    fn from_journal(journal: SessionJournal, pairs: Vec<(Message, Option<EntryId>)>) -> Self {
+        let (messages, entry_ids) = pairs.into_iter().unzip();
+        Self {
+            journal: Some(journal),
+            messages,
+            entry_ids,
+            last_input_tokens: 0,
+        }
+    }
+
+    pub fn has_journal(&self) -> bool {
+        self.journal.is_some()
+    }
+
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.journal.as_ref().map(|j| &j.session_id)
+    }
+
+    pub fn head(&self) -> Option<&EntryId> {
+        self.journal.as_ref().and_then(|j| j.head.as_ref())
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.journal.as_ref().map(|j| j.path.as_path())
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    pub fn record_input_tokens(&mut self, input_tokens: u64) {
+        if input_tokens > 0 {
+            self.last_input_tokens = input_tokens;
+        }
+    }
+
+    pub fn should_auto_compact(&self, context_window: u64) -> bool {
+        should_auto_compact(&self.messages, self.last_input_tokens, context_window)
+    }
+
+    pub fn select_compaction_split(&self, keep_recent_tokens: u64) -> Option<usize> {
+        select_compaction_split(&self.messages, keep_recent_tokens)
+    }
+
+    /// 暂存首步 user 消息到内存（尚未落盘），防止首轮中途取消留下悬空 user 记录。
+    pub(crate) fn stage_user(&mut self, message: Message) {
+        self.messages.push(message);
+        self.entry_ids.push(None);
+    }
+
+    pub(crate) fn unstage_user(&mut self) {
+        self.messages.pop();
+        self.entry_ids.pop();
+    }
+
+    /// 成对落盘已暂存的首步 user 与其 assistant 回复，确保 flush 后再返回。
+    pub(crate) fn commit_staged_user_and_assistant(
+        &mut self,
+        assistant: Message,
+    ) -> Result<(), OopsError> {
+        let staged_user = self
+            .messages
+            .last()
+            .cloned()
+            .ok_or_else(|| OopsError::Internal("no staged user message to commit".into()))?;
+        match self.persist_message(&staged_user) {
+            Ok(entry_id) => {
+                if let Some(slot) = self.entry_ids.last_mut() {
+                    *slot = entry_id;
+                }
+            }
+            Err(err) => {
+                self.unstage_user();
+                return Err(err);
+            }
+        }
+        self.append_assistant(assistant)
+    }
+
+    pub(crate) fn append_assistant(&mut self, assistant: Message) -> Result<(), OopsError> {
+        match self.persist_message(&assistant) {
+            Ok(entry_id) => {
+                self.push(assistant, entry_id);
+                Ok(())
+            }
+            Err(err) => {
+                // 保持内存历史以 Assistant 结尾，避免后续 Prompt 触发连续 User。
+                if self.messages.last().is_some_and(|m| m.role == Role::User) {
+                    self.push(
+                        synthetic_assistant_message("[turn aborted due to persistence error]"),
+                        None,
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn append_tool_result_or_close(
+        &mut self,
+        result_msg: Message,
+    ) -> Result<(), OopsError> {
+        match self.persist_message(&result_msg) {
+            Ok(entry_id) => {
+                self.push(result_msg, entry_id);
+                Ok(())
+            }
+            Err(err) => {
+                // 落盘失败时在内存补齐 ToolResult 与合成 Assistant，防止残留悬空 ToolUse。
+                self.push(result_msg, None);
+                self.push(
+                    synthetic_assistant_message("[turn aborted due to persistence error]"),
+                    None,
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn close_trailing_user(&mut self, note: impl Into<String>) -> Result<(), OopsError> {
+        if !self.messages.last().is_some_and(|m| m.role == Role::User) {
+            return Ok(());
+        }
+        let closing = synthetic_assistant_message(note);
+        match self.persist_message(&closing) {
+            Ok(entry_id) => {
+                self.push(closing, entry_id);
+                Ok(())
+            }
+            Err(err) => {
+                self.push(closing, None);
+                Err(err)
+            }
+        }
+    }
+
+    /// 追加单条消息并 `flush` 落盘。
+    pub fn append_message(&mut self, message: Message) -> Result<Option<EntryId>, OopsError> {
+        let entry_id = self.persist_message(&message)?;
+        self.push(message, entry_id.clone());
+        Ok(entry_id)
+    }
+
+    /// 先落盘 `Compaction` 节点并 `flush`，再重建对齐的活跃历史。
+    pub fn commit_compaction(
+        &mut self,
+        split: usize,
+        summary: &str,
+    ) -> Result<CompactionResult, OopsError> {
+        if split > self.messages.len() {
+            return Err(OopsError::Internal("compaction split out of bounds".into()));
+        }
+        let kept_from = self.entry_ids.get(split).cloned().flatten();
+        let entry_id = if let Some(j) = self.journal.as_mut() {
+            Some(j.append_compaction(summary, kept_from)?)
+        } else {
+            None
+        };
+
+        let kept_tail = self.messages.split_off(split);
+        let kept_entry_ids = self.entry_ids.split_off(split);
+        let kept_messages = kept_tail.len();
+        let (compacted_msgs, compacted_ids) =
+            rebuild_compacted_pairs(summary, kept_tail, kept_entry_ids);
+
+        self.last_input_tokens = estimate_messages_tokens(&compacted_msgs);
+        self.messages = compacted_msgs;
+        self.entry_ids = compacted_ids;
+
+        Ok(CompactionResult {
+            entry_id,
+            kept_messages,
+        })
+    }
+
+    pub fn list_tree(&self) -> Result<(SessionId, Option<EntryId>, Vec<BranchNode>), OopsError> {
+        let Some(j) = self.journal.as_ref() else {
+            return Err(OopsError::Config("session persistence is disabled".into()));
+        };
+        let nodes = j.list_tree()?;
+        Ok((j.session_id.clone(), j.head.clone(), nodes))
+    }
+
+    /// 切换活动分支头指针到 `target`，重算活跃消息与 token 估算，后续追加将从该节点分叉。
+    pub fn checkout(&mut self, target: &EntryId) -> Result<usize, OopsError> {
+        let Some(j) = self.journal.as_mut() else {
+            return Err(OopsError::Config("session persistence is disabled".into()));
+        };
+        let (messages, entry_ids) = j.checkout(target)?;
+        let count = messages.len();
+        self.last_input_tokens = estimate_messages_tokens(&messages);
+        self.messages = messages;
+        self.entry_ids = entry_ids;
+        Ok(count)
+    }
+
+    fn push(&mut self, message: Message, entry_id: Option<EntryId>) {
+        self.messages.push(message);
+        self.entry_ids.push(entry_id);
+    }
+
+    fn persist_message(&mut self, message: &Message) -> Result<Option<EntryId>, OopsError> {
+        if let Some(j) = self.journal.as_mut() {
+            return Ok(Some(j.append_message(message)?));
+        }
+        Ok(None)
+    }
+}
+
+fn synthetic_assistant_message(text: impl Into<String>) -> Message {
+    Message::assistant(vec![ContentBlock::Text { text: text.into() }])
+}
+
+fn rebuild_compacted_pairs(
+    summary: &str,
+    kept_tail: Vec<Message>,
+    kept_entry_ids: Vec<Option<EntryId>>,
+) -> (Vec<Message>, Vec<Option<EntryId>>) {
+    let kept_count = kept_entry_ids.len();
+    let compacted_msgs = build_compacted_history(summary, kept_tail);
+    let synthetic_prefix = compacted_msgs.len().saturating_sub(kept_count);
+    let mut new_ids = vec![None; synthetic_prefix];
+    new_ids.extend(kept_entry_ids);
+    (compacted_msgs, new_ids)
+}
+
+struct SessionJournal {
     session_id: SessionId,
     path: PathBuf,
     writer: BufWriter<File>,
@@ -153,27 +408,13 @@ pub struct SessionJournal {
 }
 
 impl SessionJournal {
-    pub fn session_id(&self) -> &SessionId {
-        &self.session_id
-    }
-
-    pub fn head(&self) -> Option<&EntryId> {
-        self.head.as_ref()
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// 追加消息并 `flush` 落盘。
-    pub fn append_message(&mut self, message: &Message) -> Result<EntryId, OopsError> {
+    fn append_message(&mut self, message: &Message) -> Result<EntryId, OopsError> {
         self.append_kind(EntryKind::Message {
             message: message.clone(),
         })
     }
 
-    /// 追加压缩摘要节点并 `flush` 落盘。
-    pub fn append_compaction(
+    fn append_compaction(
         &mut self,
         summary: &str,
         kept_from_entry_id: Option<EntryId>,
@@ -198,7 +439,7 @@ impl SessionJournal {
         Ok(entry_id)
     }
 
-    pub fn list_tree(&self) -> Result<Vec<BranchNode>, OopsError> {
+    fn list_tree(&self) -> Result<Vec<BranchNode>, OopsError> {
         let entries = read_entries_from_path(&self.path)?;
         Ok(entries
             .into_iter()
@@ -224,16 +465,8 @@ impl SessionJournal {
             .collect())
     }
 
-    /// 回放当前活动分支，保留每条消息对应的真实 `EntryId`（合成摘要消息为 `None`）。
-    pub fn replay_active_branch_with_ids(
-        &self,
-    ) -> Result<Vec<(Message, Option<EntryId>)>, OopsError> {
-        let entries = read_entries_from_path(&self.path)?;
-        Ok(replay_entries_with_ids(&entries, self.head.as_ref()))
-    }
-
     /// 切换活动分支头指针到 `target`，后续追加将从该节点分叉。
-    pub fn checkout(
+    fn checkout(
         &mut self,
         target: &EntryId,
     ) -> Result<(Vec<Message>, Vec<Option<EntryId>>), OopsError> {
@@ -407,13 +640,6 @@ fn has_unclosed_tool_use(message: &Message) -> bool {
             .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
 }
 
-fn replay_active_branch(entries: &[SessionEntry], leaf: Option<&EntryId>) -> Vec<Message> {
-    replay_entries_with_ids(entries, leaf)
-        .into_iter()
-        .map(|(msg, _)| msg)
-        .collect()
-}
-
 fn replay_entries_with_ids(
     entries: &[SessionEntry],
     leaf: Option<&EntryId>,
@@ -478,20 +704,8 @@ fn replay_entries_with_ids(
         }
     }
 
-    let kept_count = tail_ids.len();
-    let compacted = crate::compact::build_compacted_history(summary, tail_msgs);
-    let synthetic_prefix = compacted.len().saturating_sub(kept_count);
-    let mut out = Vec::with_capacity(compacted.len());
-    let mut msg_iter = compacted.into_iter();
-    for _ in 0..synthetic_prefix {
-        if let Some(msg) = msg_iter.next() {
-            out.push((msg, None));
-        }
-    }
-    for (msg, id) in msg_iter.zip(tail_ids) {
-        out.push((msg, id));
-    }
-    out
+    let (compacted, ids) = rebuild_compacted_pairs(summary, tail_msgs, tail_ids);
+    compacted.into_iter().zip(ids).collect()
 }
 
 fn read_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>, OopsError> {
@@ -574,23 +788,28 @@ mod tests {
     #[test]
     fn create_append_flush_and_reopen_restores_messages() {
         let (base, ws, store) = temp_dirs("roundtrip");
-        let mut journal = store.create(&ws, "test-model").unwrap();
-        assert!(!journal.path().starts_with(ws.path()));
+        let mut timeline = store.create(&ws, "test-model").unwrap();
+        assert!(!timeline.path().unwrap().starts_with(ws.path()));
 
-        let e1 = journal.append_message(&Message::user_text("hi")).unwrap();
-        let e2 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let e1 = timeline
+            .append_message(Message::user_text("hi"))
+            .unwrap()
+            .unwrap();
+        let e2 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "hello".into(),
             }]))
+            .unwrap()
             .unwrap();
-        assert_eq!(journal.head(), Some(&e2));
-        let id = journal.session_id().clone();
-        drop(journal);
+        assert_eq!(timeline.head(), Some(&e2));
+        let id = timeline.session_id().unwrap().clone();
+        drop(timeline);
 
-        let (reopened, history) = store.open(&ws, &id).unwrap();
+        let reopened = store.open(&ws, &id).unwrap();
         assert_eq!(reopened.head(), Some(&e2));
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0], Message::user_text("hi"));
+        assert_eq!(reopened.messages().len(), 2);
+        assert_eq!(reopened.messages()[0], Message::user_text("hi"));
+        assert_eq!(reopened.entry_ids, vec![Some(e1.clone()), Some(e2)]);
         assert_eq!(e1, EntryId::new("e-1"));
 
         let _ = fs::remove_dir_all(&base);
@@ -625,7 +844,10 @@ mod tests {
             },
         ];
 
-        let history = replay_active_branch(&entries, Some(&EntryId::new("e-3")));
+        let history: Vec<Message> = replay_entries_with_ids(&entries, Some(&EntryId::new("e-3")))
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect();
         assert_eq!(
             history,
             vec![
@@ -638,44 +860,51 @@ mod tests {
     #[test]
     fn compaction_appends_without_deleting_history_and_replays_tail() {
         let (base, ws, store) = temp_dirs("compact");
-        let mut journal = store.create(&ws, "test-model").unwrap();
-        let _e1 = journal
-            .append_message(&Message::user_text("old 1"))
+        let mut timeline = store.create(&ws, "test-model").unwrap();
+        let _e1 = timeline
+            .append_message(Message::user_text("old 1"))
             .unwrap();
-        let _e2 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let _e2 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "old 2".into(),
             }]))
             .unwrap();
-        let e3 = journal
-            .append_message(&Message::user_text("recent 1"))
+        let e3 = timeline
+            .append_message(Message::user_text("recent 1"))
+            .unwrap()
             .unwrap();
-        let _e4 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let e4 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "recent 2".into(),
             }]))
+            .unwrap()
             .unwrap();
-        let _c = journal
-            .append_compaction("earlier summary", Some(e3))
+        let comp = timeline.commit_compaction(2, "earlier summary").unwrap();
+        assert_eq!(comp.kept_messages, 2);
+        assert!(comp.entry_id.is_some());
+        let e6 = timeline
+            .append_message(Message::user_text("after"))
+            .unwrap()
             .unwrap();
-        let _e6 = journal
-            .append_message(&Message::user_text("after"))
-            .unwrap();
-        let id = journal.session_id().clone();
-        let path = journal.path().to_path_buf();
-        drop(journal);
+        let id = timeline.session_id().unwrap().clone();
+        let path = timeline.path().unwrap().to_path_buf();
+        drop(timeline);
 
         let line_count = fs::read_to_string(&path).unwrap().lines().count();
         assert_eq!(line_count, 7);
 
-        let (_, history) = store.open(&ws, &id).unwrap();
-        assert_eq!(history.len(), 5);
+        let reopened = store.open(&ws, &id).unwrap();
+        assert_eq!(reopened.messages().len(), 5);
         assert!(matches!(
-            &history[0].content[0],
+            &reopened.messages()[0].content[0],
             ContentBlock::Text { text } if text.contains("earlier summary")
         ));
-        assert_eq!(history[2], Message::user_text("recent 1"));
-        assert_eq!(history[4], Message::user_text("after"));
+        assert_eq!(reopened.messages()[2], Message::user_text("recent 1"));
+        assert_eq!(reopened.messages()[4], Message::user_text("after"));
+        assert_eq!(
+            reopened.entry_ids,
+            vec![None, None, Some(e3), Some(e4), Some(e6)]
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -683,24 +912,29 @@ mod tests {
     #[test]
     fn checkout_forks_from_earlier_entry_without_losing_original_branch() {
         let (base, ws, store) = temp_dirs("fork");
-        let mut journal = store.create(&ws, "test-model").unwrap();
-        let e1 = journal.append_message(&Message::user_text("root")).unwrap();
-        let _e2 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let mut timeline = store.create(&ws, "test-model").unwrap();
+        let e1 = timeline
+            .append_message(Message::user_text("root"))
+            .unwrap()
+            .unwrap();
+        let _e2 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "branch A".into(),
             }]))
             .unwrap();
 
-        let (fork_msgs, fork_ids) = journal.checkout(&e1).unwrap();
-        assert_eq!(fork_msgs, vec![Message::user_text("root")]);
-        assert_eq!(fork_ids, vec![Some(e1.clone())]);
-        let e3 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let count = timeline.checkout(&e1).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(timeline.messages(), &[Message::user_text("root")]);
+        assert_eq!(timeline.entry_ids, vec![Some(e1.clone())]);
+        let e3 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "branch B".into(),
             }]))
+            .unwrap()
             .unwrap();
 
-        let tree = journal.list_tree().unwrap();
+        let (_, _, tree) = timeline.list_tree().unwrap();
         assert_eq!(tree.len(), 3);
         assert_eq!(tree[1].parent_id, Some(e1.clone()));
         assert_eq!(tree[2].parent_id, Some(e1));
@@ -713,11 +947,14 @@ mod tests {
     #[test]
     fn tolerates_single_truncated_trailing_line_and_rejects_midfile_corruption() {
         let (base, ws, store) = temp_dirs("truncated_tail");
-        let mut journal = store.create(&ws, "test-model").unwrap();
-        let e1 = journal.append_message(&Message::user_text("ok 1")).unwrap();
-        let id = journal.session_id().clone();
-        let path = journal.path().to_path_buf();
-        drop(journal);
+        let mut timeline = store.create(&ws, "test-model").unwrap();
+        let e1 = timeline
+            .append_message(Message::user_text("ok 1"))
+            .unwrap()
+            .unwrap();
+        let id = timeline.session_id().unwrap().clone();
+        let path = timeline.path().unwrap().to_path_buf();
+        drop(timeline);
 
         // 追加半截残行（模拟崩溃中断，不含换行符）。
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
@@ -725,21 +962,22 @@ mod tests {
             .unwrap();
         drop(f);
 
-        let (mut reopened, msgs) = store.open(&ws, &id).unwrap();
-        assert_eq!(msgs, vec![Message::user_text("ok 1")]);
+        let mut reopened = store.open(&ws, &id).unwrap();
+        assert_eq!(reopened.messages(), &[Message::user_text("ok 1")]);
         assert_eq!(reopened.head(), Some(&e1));
 
         // 截断修复后继续追加应写入干净的新行并可再次重开。
         let e2 = reopened
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "ok 2".into(),
             }]))
+            .unwrap()
             .unwrap();
         assert_eq!(e2, EntryId::new("e-2"));
         drop(reopened);
 
-        let (_, msgs2) = store.open(&ws, &id).unwrap();
-        assert_eq!(msgs2.len(), 2);
+        let reopened2 = store.open(&ws, &id).unwrap();
+        assert_eq!(reopened2.messages().len(), 2);
 
         // 文件中间损坏仍必须报错。
         let mut raw = fs::read_to_string(&path).unwrap();
@@ -775,17 +1013,17 @@ mod tests {
             },
         ];
 
-        let msgs = replay_active_branch(&entries, Some(&EntryId::new("e-2")));
+        let msgs = replay_entries_with_ids(&entries, Some(&EntryId::new("e-2")));
         assert_eq!(msgs.len(), 2);
     }
 
     #[test]
     fn next_entry_seq_uses_max_existing_seq_plus_one() {
         let (base, ws, store) = temp_dirs("seq_gap");
-        let journal = store.create(&ws, "test-model").unwrap();
-        let id = journal.session_id().clone();
-        let path = journal.path().to_path_buf();
-        drop(journal);
+        let timeline = store.create(&ws, "test-model").unwrap();
+        let id = timeline.session_id().unwrap().clone();
+        let path = timeline.path().unwrap().to_path_buf();
+        drop(timeline);
 
         // 手动写入跳跃序号 e-10。
         let gap_entry = JournalRecord::Entry(SessionEntry {
@@ -800,11 +1038,12 @@ mod tests {
         writeln!(f, "{}", serde_json::to_string(&gap_entry).unwrap()).unwrap();
         drop(f);
 
-        let (mut reopened, _) = store.open(&ws, &id).unwrap();
+        let mut reopened = store.open(&ws, &id).unwrap();
         let next = reopened
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "after gap".into(),
             }]))
+            .unwrap()
             .unwrap();
         assert_eq!(next, EntryId::new("e-11"));
 
@@ -814,12 +1053,16 @@ mod tests {
     #[test]
     fn session_id_includes_pid_and_xdg_data_home_requires_absolute_path() {
         let (base, ws, store) = temp_dirs("pid_xdg");
-        let journal = store.create(&ws, "test-model").unwrap();
+        let timeline = store.create(&ws, "test-model").unwrap();
         let pid_segment = format!("-{}-", std::process::id());
         assert!(
-            journal.session_id().as_str().contains(&pid_segment),
+            timeline
+                .session_id()
+                .unwrap()
+                .as_str()
+                .contains(&pid_segment),
             "expected pid segment {pid_segment} in {}",
-            journal.session_id()
+            timeline.session_id().unwrap()
         );
 
         let home = Some(PathBuf::from("/home/tester"));
@@ -844,40 +1087,50 @@ mod tests {
     }
 
     #[test]
-    fn replay_active_branch_with_ids_preserves_ids_across_compaction_and_checkout() {
+    fn open_and_checkout_preserve_ids_across_compaction_in_single_pass() {
         let (base, ws, store) = temp_dirs("replay_ids");
-        let mut journal = store.create(&ws, "test-model").unwrap();
-        let e1 = journal.append_message(&Message::user_text("u1")).unwrap();
-        let _e2 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let mut timeline = store.create(&ws, "test-model").unwrap();
+        let e1 = timeline
+            .append_message(Message::user_text("u1"))
+            .unwrap()
+            .unwrap();
+        let _e2 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "a1".into(),
             }]))
             .unwrap();
-        let e3 = journal.append_message(&Message::user_text("u2")).unwrap();
-        let e4 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let e3 = timeline
+            .append_message(Message::user_text("u2"))
+            .unwrap()
+            .unwrap();
+        let e4 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "a2".into(),
             }]))
+            .unwrap()
             .unwrap();
-        let _c = journal.append_compaction("sum", Some(e3.clone())).unwrap();
-        let e6 = journal.append_message(&Message::user_text("u3")).unwrap();
-        let id = journal.session_id().clone();
-        drop(journal);
+        let _c = timeline.commit_compaction(2, "sum").unwrap();
+        let e6 = timeline
+            .append_message(Message::user_text("u3"))
+            .unwrap()
+            .unwrap();
+        let id = timeline.session_id().unwrap().clone();
+        drop(timeline);
 
-        let (mut reopened, _) = store.open(&ws, &id).unwrap();
-        let pairs = reopened.replay_active_branch_with_ids().unwrap();
-        assert_eq!(pairs.len(), 5);
-        assert_eq!(pairs[0].1, None);
-        assert_eq!(pairs[1].1, None);
-        assert_eq!(pairs[2], (Message::user_text("u2"), Some(e3.clone())));
-        assert_eq!(pairs[3].1, Some(e4.clone()));
-        assert_eq!(pairs[4], (Message::user_text("u3"), Some(e6)));
+        let mut reopened = store.open(&ws, &id).unwrap();
+        assert_eq!(reopened.messages().len(), 5);
+        assert_eq!(
+            reopened.entry_ids,
+            vec![None, None, Some(e3.clone()), Some(e4.clone()), Some(e6)]
+        );
+        assert_eq!(reopened.messages()[2], Message::user_text("u2"));
+        assert_eq!(reopened.messages()[4], Message::user_text("u3"));
 
-        let (msgs, ids) = reopened.checkout(&e4).unwrap();
-        assert_eq!(msgs.len(), 4);
-        assert_eq!(ids[0], Some(e1));
-        assert_eq!(ids[2], Some(e3));
-        assert_eq!(ids[3], Some(e4));
+        let count = reopened.checkout(&e4).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(reopened.entry_ids[0], Some(e1));
+        assert_eq!(reopened.entry_ids[2], Some(e3));
+        assert_eq!(reopened.entry_ids[3], Some(e4));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -885,17 +1138,18 @@ mod tests {
     #[test]
     fn checkout_rejects_unclosed_assistant_tool_use_entry() {
         let (base, ws, store) = temp_dirs("checkout_tool_use");
-        let mut journal = store.create(&ws, "test-model").unwrap();
-        let _e1 = journal.append_message(&Message::user_text("run")).unwrap();
-        let e2 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::ToolUse {
+        let mut timeline = store.create(&ws, "test-model").unwrap();
+        let _e1 = timeline.append_message(Message::user_text("run")).unwrap();
+        let e2 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::ToolUse {
                 id: oops_proto::ToolCallId::new("c1"),
                 name: "read".into(),
                 input_json: "{}".into(),
             }]))
+            .unwrap()
             .unwrap();
-        let e3 = journal
-            .append_message(&Message {
+        let e3 = timeline
+            .append_message(Message {
                 role: Role::User,
                 content: vec![ContentBlock::ToolResult {
                     tool_use_id: oops_proto::ToolCallId::new("c1"),
@@ -903,23 +1157,53 @@ mod tests {
                     is_error: false,
                 }],
             })
+            .unwrap()
             .unwrap();
-        let e4 = journal
-            .append_message(&Message::assistant(vec![ContentBlock::Text {
+        let e4 = timeline
+            .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "done".into(),
             }]))
+            .unwrap()
             .unwrap();
 
-        let err = journal.checkout(&e2).unwrap_err();
+        let err = timeline.checkout(&e2).unwrap_err();
         assert!(matches!(err, OopsError::Config(_)));
-        assert_eq!(journal.head(), Some(&e4));
+        assert_eq!(timeline.head(), Some(&e4));
 
-        // 停在已闭合的最终文本节点允许 checkout。
-        assert!(journal.checkout(&e4).is_ok());
-        assert_eq!(journal.head(), Some(&e4));
-        // 停在 ToolResult 节点后的 e4 也正常，验证 e3 已使用。
+        assert!(timeline.checkout(&e4).is_ok());
+        assert_eq!(timeline.head(), Some(&e4));
         assert_eq!(e3, EntryId::new("e-3"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn in_memory_timeline_maintains_staged_turn_alternation_and_disables_tree_ops() {
+        let mut timeline = SessionTimeline::in_memory(Vec::new());
+        assert!(!timeline.has_journal());
+        assert!(matches!(timeline.list_tree(), Err(OopsError::Config(_))));
+        assert!(matches!(
+            timeline.checkout(&EntryId::new("e-1")),
+            Err(OopsError::Config(_))
+        ));
+
+        timeline.stage_user(Message::user_text("cancelled first"));
+        timeline.unstage_user();
+        assert!(timeline.messages().is_empty());
+
+        timeline.stage_user(Message::user_text("hello"));
+        timeline
+            .commit_staged_user_and_assistant(Message::assistant(vec![ContentBlock::Text {
+                text: "world".into(),
+            }]))
+            .unwrap();
+        assert_eq!(timeline.messages().len(), 2);
+
+        timeline
+            .append_tool_result_or_close(Message::user_text("trailing user"))
+            .unwrap();
+        timeline.close_trailing_user("[closed]").unwrap();
+        assert_eq!(timeline.messages().len(), 4);
+        assert_eq!(timeline.messages().last().unwrap().role, Role::Assistant);
     }
 }
