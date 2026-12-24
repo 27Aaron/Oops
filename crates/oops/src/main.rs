@@ -1147,7 +1147,7 @@ mod tests {
         let (_ev_tx, ev_rx) = mpsc::channel(8);
         let handle = SessionHandle::from_channels(cmd_tx, ev_rx);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
-        let errs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let errs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let errs_clone = Arc::clone(&errs);
 
         let task = tokio::spawn(async move {

@@ -679,7 +679,7 @@ async fn run_with_retries<T, F, Fut>(
 ) -> Result<T, OopsError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, AttemptError>>,
+    Fut: Future<Output = Result<T, AttemptError>>,
 {
     let mut attempt = 0usize;
     loop {

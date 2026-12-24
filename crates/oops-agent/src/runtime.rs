@@ -863,7 +863,7 @@ impl SessionActor {
         mut pending_steer: Option<&mut Option<String>>,
     ) -> T
     where
-        F: std::future::Future<Output = T>,
+        F: Future<Output = T>,
     {
         tokio::pin!(fut);
         loop {
@@ -1954,7 +1954,7 @@ mod tests {
         polls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl std::future::Future for CountingSleep {
+    impl Future for CountingSleep {
         type Output = ();
 
         fn poll(

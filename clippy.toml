@@ -1,0 +1,18 @@
+msrv = "1.100"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = false
+too-many-arguments-threshold = 7
+doc-valid-idents = [
+    "Anthropic",
+    "CLI",
+    "GitHub",
+    "JSONL",
+    "NDJSON",
+    "NixOS",
+    "OpenAI",
+    "REPL",
+    "SSE",
+    "TUI",
+    "..",
+]

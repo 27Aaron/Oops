@@ -251,24 +251,24 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<(
     let existing_perms = match fs::symlink_metadata(target) {
         Ok(meta) if meta.is_dir() => {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::IsADirectory,
+                ErrorKind::IsADirectory,
                 "target is a directory",
             ));
         }
         Ok(meta) if !meta.file_type().is_file() => {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+                ErrorKind::InvalidInput,
                 "target is not a regular file",
             ));
         }
         Ok(meta) => Some(meta.permissions()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
 
-    let parent = target.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
-    })?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "target has no parent"))?;
 
     let pid = std::process::id();
     let nanos = SystemTime::now()
@@ -289,13 +289,13 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<(
                 created = Some((file, candidate));
                 break;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
     }
     let (mut file, tmp_path) = created.ok_or_else(|| {
         std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
+            ErrorKind::AlreadyExists,
             "failed to allocate unique temporary file",
         )
     })?;

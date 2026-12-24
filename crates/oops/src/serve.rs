@@ -112,7 +112,7 @@ pub(crate) async fn run_serve_with_io<R, W, F>(
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
-    F: std::future::Future<Output = ()>,
+    F: Future<Output = ()>,
 {
     let (out_tx, writer_handle) = spawn_async_writer(writer);
     let mut out_queue: VecDeque<String> = VecDeque::new();
