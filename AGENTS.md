@@ -7,7 +7,7 @@ Root engineering contract for `oops`, a Rust terminal coding agent (CLI / REPL /
 - Keep this file limited to stable, repeatable repository rules as a regular UTF-8 file (never a symlink).
 - **Authoritative sources** (verify against these before acting; report stale rules instead of guessing):
   - `Cargo.toml`, `rustfmt.toml`, `clippy.toml` — workspace members, Rust `edition = "2024"`, resolver `3`, MSRV `1.100`, shared dependencies, formatting rules, and workspace lints (`unsafe_code = "forbid"`, production `unwrap_used`/`expect_used` denied via `-D warnings`).
-  - `flake.nix` & `.github/workflows/ci.yml` — local Nix devShell toolchain (`rustc 1.100.1`) and GitHub Actions CI gates (Linux + macOS).
+  - `flake.nix` & `.github/workflows/ci.yml` — local Nix devShell toolchain (`rustc 1.100.1`) and GitHub Actions CI gates (Linux).
   - Current source and tests under `crates/`.
 - **Workflow & change discipline**:
   1. Check `git status --short --branch` first and preserve dirty worktree changes.

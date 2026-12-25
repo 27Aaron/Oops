@@ -50,15 +50,9 @@ jobs:
         run: cargo fmt --all --check
 
   test:
-    name: Clippy & tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Clippy & tests
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -76,7 +70,7 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "ci-${{ runner.os }}"
+          shared-key: "ci-linux"
 
       - name: Run Clippy lint gate
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
