@@ -1,6 +1,8 @@
-# 架构设计与开发指南
+# 架构边界与运行时不变量
 
-本文面向参与 `oops` 维护与扩展的开发者，梳理三层 Crate 依赖边界、运行时核心不变量、流式传输机制、标准扩展切口与本地 CI 验证门禁。领域术语定义见 [`docs/glossary.md`](../glossary.md)，日常编码规范以 [`AGENTS.md`](../../AGENTS.md) 为准。
+> **读取时机**：修改跨 Crate 依赖边界、`SessionActor` 状态机、工具并发调度、会话树持久化或 `SseTransport` 流式传输逻辑之前。
+
+本文梳理 `oops` 的三层 Crate 职责边界、六条不可约简架构不变量以及运行时调度与流式重试机制。领域术语定义见 [`docs/glossary.md`](../glossary.md)，扩展步骤与 CI 门禁见 [功能扩展与验证门禁](extending-and-ci.md)，日常编码红线以 [`AGENTS.md`](../../AGENTS.md) 为准。
 
 ## Workspace 分层与模块地图
 
@@ -33,7 +35,7 @@ oops (二进制入口与四种薄前端)
 
 ## 核心架构不变量与决策记录
 
-修改任何跨模块代码时，必须同时守住以下 6 条硬约束（背后的取舍记录于 `docs/adr/`）：
+修改任何跨模块代码时，必须同时守住以下 6 条硬约束（取舍背景记录于 `docs/adr/`）：
 
 1. **单一状态所有者（[ADR 0001](../adr/0001-single-owner-session-actor.md)）**：`SessionTimeline`、`PermissionPolicy` 与跟进队列仅由 `SessionActor` 任务独占，前后端仅通过有界 `mpsc` 通道（`Command: 32`，`Event: 256`）通信，严禁引入共享锁状态或全局可变单例。
 2. **模型可见即日志可重放（[ADR 0002](../adr/0002-append-only-tree-session-journal.md)）**：发往模型的每一次请求都必须能由会话固定的 `system_prompt` 加 `SessionTimeline` 当前活跃分支无损重建；严禁注入未记录的隐式提示词，也不依赖服务端的 `store` / `previous_response_id` 远端会话状态。
@@ -59,52 +61,3 @@ oops (二进制入口与四种薄前端)
 - **超时、重定向、流内存与错误体限额**：TCP/TLS 连接超时 `30s`，TCP keepalive `30s`，流式分块读取超时 `120s`，显式禁用 HTTP 自动重定向（防止认证头在 3xx 跳转时透传）；SSE 解析器限制单行 `4 MiB`、单帧 `16 MiB`，单次 SSE 响应累计载荷上限 `32 MiB`（单文本/思考块 `8 MiB`，单工具参数 JSON `4 MiB`；Anthropic 内容块与 OpenAI 工具调用数上限均为 `256`）；错误响应体读取含密钥长度余量的有界字节后经 `redact_secret` 脱敏并截断至 `8 KiB`。
 - **重试范围与退避**：对单次流式请求（单个推理步或单次压缩请求）在建流前遇到的连接瞬断、请求超时、HTTP `408`、可恢复 `429` / `529`（命中 `insufficient_quota`、`billing_hard_limit_reached`、`invalid_api_key` 等不可重试错误码时立即终止）及 `5xx` 执行带约 `±14%` 抖动的指数退避重试（基数 `500ms`，指数退避单次上限 `16s`，**单次流式请求总重试时间预算 `120s`**）；服务端给出的 `retry-after-ms`、`Retry-After` 以及 HTTP `429` 下的限流重置头/JSON 提示（上限 `24h`，`0ms` 保底 `250ms`）在剩余预算内原样遵守，超出剩余预算时立即快速失败；每次等待前发出 `Event::RetryScheduled` 且全程响应 `CancellationToken`。
 - **流式零重放**：响应状态码为 2xx 且通过 `text/event-stream` 校验进入 SSE 帧消费阶段后，一旦连接中断直接报错返回，**绝不自动重试**，防止前端收到重复增量文本或重复触发工具执行。
-
-## 标准扩展指南
-
-中心编排器（`SessionActor`、`PermissionPolicy`、`SseTransport`）禁止编写按工具名或模型协议名硬编码的分支判断，所有扩展通过各自注册切口接入。
-
-### 1. 新增内置工具
-
-1. 在 `crates/oops-agent/src/tools/` 下新建工具模块，为参数结构体标注 `#[serde(deny_unknown_fields)]`，实现 `Tool` trait：
-   - `spec()`：将单工具用法、1-based 行号约定与参数限额完整写入 `ToolSpec::description` 与 `input_schema_json`（不往全局 `DEFAULT_SYSTEM_PROMPT` 堆单工具说明）。
-   - `capability()`：按副作用边界声明 `ReadOnly`、`FileEdit` 或 `Restricted`。
-   - `inspect()`：使用同一参数结构体校验 `WorkspaceRoot` 路径边界（越界返回 `ToolInspection::WorkspaceEscape`），并在 `build_preview == true` 时构造结构化 `ApprovalPreview`。
-   - `execute()`：所有路径经 `ctx.workspace` 解析，阻塞文件或目录操作放入 `tokio::task::spawn_blocking`，长循环与子进程监听 `ctx.cancel`。
-   - `is_concurrent_safe()` / `shutdown()`（按需覆盖）：若只读工具会消费或推进会话内状态，返回 `false` 使其串行调度；若工具持有后台子进程等跨回合资源，在 `shutdown()` 中实现幂等回收。
-2. 在 [`crates/oops-agent/src/tools/mod.rs`](../../crates/oops-agent/src/tools/mod.rs) 的 `default_tools_with_scrubbed_env` **末尾**追加注册，保持既有工具顺序稳定。
-3. 同步更新 [内置工具参考](../reference/tools.md)、[权限模型与安全边界](../reference/security-and-permissions.md) 与 [`docs/README.md`](../README.md) 中的内置工具清单，补齐正常、未知字段、工作区符号链接逃逸、取消与预览截断的接口测试。
-
-### 2. 新增模型协议适配器
-
-1. 在 [`crates/oops-proto/src/config.rs`](../../crates/oops-proto/src/config.rs) 为 `ProviderKind` 增加枚举变体、`as_str`、`FromStr` 及往返序列化测试。
-2. 在 [`crates/oops-agent/src/config.rs`](../../crates/oops-agent/src/config.rs) 补充该模型协议的默认 `base_url` 与默认环境变量映射（`*_BASE_URL` / `*_API_KEY`）。
-3. 在 `crates/oops-agent/src/llm/` 下新建私有模块，将协议请求/响应 wire 结构体保持在模块私有作用域内，组合 `SseTransport` 实现 `SseFrameHandler` 与 `LlmProvider`，并在 [`crates/oops-agent/src/llm/mod.rs`](../../crates/oops-agent/src/llm/mod.rs) 的 `build_provider` 中挂载。
-4. 使用本地回环 HTTP/SSE 桩覆盖正常流式文本/思考/工具调用、取消、畸形帧、限流重试与错误密钥脱敏测试。
-
-### 3. 新增 `Command` 或 `Event` 变体
-
-消息契约变体影响全部前端，必须在同一变更中同步更新：
-
-1. [`crates/oops-proto/src/command.rs`](../../crates/oops-proto/src/command.rs)（同步更新 `Command::tag` 与 `Command::is_known_tag`）或 [`crates/oops-proto/src/event.rs`](../../crates/oops-proto/src/event.rs)，并补充 JSON 往返单测。
-2. [`crates/oops-agent/src/runtime/mod.rs`](../../crates/oops-agent/src/runtime/mod.rs) 与 [`turn.rs`](../../crates/oops-agent/src/runtime/turn.rs)：同时覆盖空闲态、活跃回合态、手动压缩态与排空态的状态迁移。
-3. 四个前端消费点与契约文档：
-   - [`crates/oops/src/run.rs`](../../crates/oops/src/run.rs) 与 [`crates/oops/src/render.rs`](../../crates/oops/src/render.rs)
-   - [`crates/oops/src/repl.rs`](../../crates/oops/src/repl.rs) 与 [`crates/oops/src/interactive.rs`](../../crates/oops/src/interactive.rs)
-   - [`crates/oops/src/tui/app.rs`](../../crates/oops/src/tui/app.rs) 与 [`crates/oops/src/tui/ui.rs`](../../crates/oops/src/tui/ui.rs)
-   - [`crates/oops/src/serve.rs`](../../crates/oops/src/serve.rs)
-   - [消息与会话持久化契约](../reference/wire-contracts.md) 中的 `Command` / `Event` 全表。
-
-## 本地开发与 CI 验证门禁
-
-所有测试必须 100% 离线确定性运行（文件系统测试使用临时目录 `TestDir`，异步同步使用通道或 `CancellationToken`，禁止依赖外部网络或脆弱 `sleep`）。每次完成代码或文档改动后，按序运行与 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) 一致的全套门禁：
-
-```bash
-git diff --check
-nix develop -c cargo fmt --all --check
-nix develop -c cargo deny check
-nix develop -c cargo clippy --locked --workspace --all-targets -- -D warnings
-nix develop -c cargo nextest run --locked --no-fail-fast --workspace
-nix develop -c cargo test --locked --workspace --doc
-RUSTDOCFLAGS="-D warnings" nix develop -c cargo doc --locked --no-deps --workspace
-```

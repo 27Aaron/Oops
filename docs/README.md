@@ -28,7 +28,8 @@
 
 ## 架构规范与工程决策（`dev-rules/` & `adr/`）
 
-- [架构设计与开发指南](dev-rules/architecture.md)：三层 Crate 单向依赖、六条核心运行时不变量、工具调度与 `SseTransport` 重试机制、标准扩展切口及本地 CI 验证门禁。
+- [架构边界与运行时不变量](dev-rules/architecture-invariants.md)：三层 Crate 单向依赖、六条核心架构不变量、`SessionActor` 推理步调度与 `SseTransport` 流式重试机制。
+- [功能扩展与验证门禁](dev-rules/extending-and-ci.md)：新增内置工具、模型协议适配器与 `Command` / `Event` 变体的标准步骤，以及离线测试与本地 CI 门禁。
 - 架构决策记录（`adr/`）：
   - [0001：单所有者 SessionActor 与有界双工消息通道](adr/0001-single-owner-session-actor.md)
   - [0002：追加式树状 JSONL 会话日志作为唯一上下文真值](adr/0002-append-only-tree-session-journal.md)
