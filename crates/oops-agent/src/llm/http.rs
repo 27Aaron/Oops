@@ -1,8 +1,9 @@
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use oops_proto::{Event, OopsError, SecretString};
+use oops_proto::{Event, OopsError, SecretString, ToolCallId};
 use reqwest::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -16,11 +17,50 @@ use crate::llm::retry_after::{MAX_RETRY_DELAY_MS, extract_retry_after_ms};
 use crate::llm::sse::{SseFrame, SseParser};
 
 const DEFAULT_RETRY_BASE_MS: u64 = 500;
+const MIN_CLOCK_SKEW_RETRY_MS: u64 = 250;
 const DEFAULT_MAX_RETRY_ELAPSED: Duration = Duration::from_secs(120);
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_STREAM_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_ACCUMULATED_TEXT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_TOOL_INPUT_JSON_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_STREAM_BLOCKS: usize = 256;
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 const TCP_KEEPALIVE_SECS: u64 = 30;
 const READ_TIMEOUT_SECS: u64 = 120;
+
+static SYNTHETIC_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_synthetic_tool_call_id(index: usize) -> ToolCallId {
+    let seq = SYNTHETIC_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    ToolCallId::parse(format!("call_{seq}_{index}"))
+        .unwrap_or_else(|_| ToolCallId::from_index(index))
+}
+
+pub(crate) fn push_bounded_text(
+    target: &mut String,
+    delta: &str,
+    limit: usize,
+    label: &str,
+) -> Result<(), OopsError> {
+    if target.len().saturating_add(delta.len()) > limit {
+        return Err(OopsError::Protocol(format!(
+            "streamed {label} exceeds limit of {limit} bytes"
+        )));
+    }
+    target.push_str(delta);
+    Ok(())
+}
+
+pub(crate) fn parse_sse_json<T: for<'de> Deserialize<'de>>(
+    data: &str,
+    kind: &str,
+    api_key: &SecretString,
+) -> Result<T, OopsError> {
+    serde_json::from_str(data).map_err(|err| {
+        let safe = redact_secret(&err.to_string(), api_key);
+        OopsError::Protocol(format!("invalid `{kind}` SSE payload: {safe}"))
+    })
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum TransportAuth {
@@ -56,6 +96,7 @@ pub(crate) struct SseTransport {
     max_retries: usize,
     retry_base_ms: u64,
     max_retry_elapsed: Duration,
+    max_stream_bytes: usize,
 }
 
 impl SseTransport {
@@ -72,12 +113,19 @@ impl SseTransport {
             max_retries: config.max_retries,
             retry_base_ms: DEFAULT_RETRY_BASE_MS,
             max_retry_elapsed: DEFAULT_MAX_RETRY_ELAPSED,
+            max_stream_bytes: MAX_STREAM_TOTAL_BYTES,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn with_retry_base_ms(mut self, retry_base_ms: u64) -> Self {
         self.retry_base_ms = retry_base_ms;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_stream_bytes(mut self, max_stream_bytes: usize) -> Self {
+        self.max_stream_bytes = max_stream_bytes;
         self
     }
 
@@ -175,17 +223,30 @@ impl SseTransport {
     ) -> Result<H::Output, OopsError> {
         let mut byte_stream = response.bytes_stream();
         let mut parser = SseParser::default();
+        let mut total_bytes = 0usize;
 
         loop {
             let next_chunk = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return Err(OopsError::Cancelled),
                 chunk = byte_stream.next() => chunk,
             };
 
             match next_chunk {
                 Some(Ok(bytes)) => {
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    if total_bytes > self.max_stream_bytes {
+                        return Err(OopsError::Protocol(format!(
+                            "SSE stream exceeds limit of {} bytes",
+                            self.max_stream_bytes
+                        )));
+                    }
                     for frame in parser.push(&bytes)? {
-                        handler.handle_frame(frame, &self.api_key, events).await?;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(OopsError::Cancelled),
+                            res = handler.handle_frame(frame, &self.api_key, events) => res?,
+                        }
                     }
                 }
                 Some(Err(err)) => {
@@ -194,14 +255,22 @@ impl SseTransport {
                 }
                 None => {
                     for frame in parser.finish()? {
-                        handler.handle_frame(frame, &self.api_key, events).await?;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(OopsError::Cancelled),
+                            res = handler.handle_frame(frame, &self.api_key, events) => res?,
+                        }
                     }
                     break;
                 }
             }
         }
 
-        handler.finalize(events).await
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(OopsError::Cancelled),
+            res = handler.finalize(events) => res,
+        }
     }
 }
 
@@ -269,8 +338,8 @@ async fn read_error_body(
     max_bytes: usize,
 ) -> Result<String, OopsError> {
     let mut stream = response.bytes_stream();
-    // 预留余量，防止截断边界撕裂多字节 UTF-8 或密钥片段。
-    let raw_limit = max_bytes.saturating_add(api_key.expose().len().clamp(4, 256));
+    // 预留充足余量，防止截断边界撕裂多字节 UTF-8、长 JWT 密钥或内嵌凭据 URL。
+    let raw_limit = max_bytes.saturating_add(api_key.expose().len().clamp(64, 4096));
     let mut buf = Vec::with_capacity(max_bytes.min(1024));
 
     loop {
@@ -390,12 +459,12 @@ pub(crate) fn classify_error_code(
         | "permission_error"
         | "invalid_api_key"
         | "unauthorized"
-        | "forbidden" => OopsError::Auth(detail),
-        "rate_limit_error"
-        | "rate_limit_exceeded"
-        | "overloaded_error"
+        | "forbidden"
         | "insufficient_quota"
-        | "too_many_requests" => OopsError::RateLimited(detail),
+        | "billing_hard_limit_reached" => OopsError::Auth(detail),
+        "rate_limit_error" | "rate_limit_exceeded" | "overloaded_error" | "too_many_requests" => {
+            OopsError::RateLimited(detail)
+        }
         "server_error" | "internal_error" | "api_error" | "timeout" | "service_unavailable" => {
             OopsError::Network(detail)
         }
@@ -429,12 +498,19 @@ async fn validate_sse_response(
     } else {
         raw_ct.to_owned()
     };
+    let headers = response.headers().clone();
     let body = read_error_body(response, cancel, api_key, MAX_ERROR_BODY_BYTES)
         .await
         .map_err(AttemptError::fatal)?;
 
     if let Some(err) = parse_json_error_body(&body, api_key) {
-        return Err(AttemptError::fatal(err));
+        return Err(if err.is_retryable() {
+            let retry_after =
+                extract_retry_after_ms(StatusCode::TOO_MANY_REQUESTS, &headers, &body);
+            AttemptError::retryable(err, retry_after)
+        } else {
+            AttemptError::fatal(err)
+        });
     }
 
     let detail = if body.is_empty() {
@@ -474,6 +550,11 @@ pub(crate) fn validate_tool_input_json(raw: &str) -> Result<String, OopsError> {
     if trimmed.is_empty() {
         return Ok("{}".to_owned());
     }
+    if trimmed.len() > MAX_TOOL_INPUT_JSON_BYTES {
+        return Err(OopsError::Protocol(format!(
+            "tool_use input JSON exceeds limit of {MAX_TOOL_INPUT_JSON_BYTES} bytes"
+        )));
+    }
     let val: Value = serde_json::from_str(trimmed)
         .map_err(|err| OopsError::Protocol(format!("invalid tool_use input JSON: {err}")))?;
     if !val.is_object() {
@@ -494,6 +575,12 @@ fn classify_http_error(
         return AttemptError::fatal(OopsError::Protocol(format!(
             "HTTP {status}: redirects are disabled for LLM endpoints"
         )));
+    }
+    if matches!(status.as_u16(), 429 | 529)
+        && let Some(parsed) = parse_json_error_body(body, api_key)
+        && !parsed.is_retryable()
+    {
+        return AttemptError::fatal(parsed);
     }
     let safe_body = truncate_utf8(&redact_secret(body.trim(), api_key), MAX_ERROR_BODY_BYTES);
     let detail = if safe_body.is_empty() {
@@ -555,23 +642,30 @@ where
             Ok(resp) => return Ok(resp),
             Err(err) if err.retryable && attempt < max_retries => {
                 let next_attempt = attempt + 1;
-                let delay_ms = err.retry_after_ms.unwrap_or_else(|| {
-                    compute_backoff_ms(retry_base_ms, next_attempt, jitter_seed(next_attempt))
-                });
+                let delay_ms = match err.retry_after_ms {
+                    Some(0) if retry_base_ms > 0 => retry_base_ms.min(MIN_CLOCK_SKEW_RETRY_MS),
+                    Some(ms) => ms,
+                    None => {
+                        compute_backoff_ms(retry_base_ms, next_attempt, jitter_seed(next_attempt))
+                    }
+                };
                 let remaining = max_retry_elapsed.saturating_sub(started.elapsed());
                 if Duration::from_millis(delay_ms) > remaining {
                     return Err(err.error);
                 }
                 attempt = next_attempt;
-                let _ = events
-                    .send(Event::RetryScheduled {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(OopsError::Cancelled),
+                    _ = events.send(Event::RetryScheduled {
                         attempt,
                         max_attempts: max_retries,
                         delay_ms,
                         reason: err.error.to_string(),
-                    })
-                    .await;
+                    }) => {}
+                }
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => return Err(OopsError::Cancelled),
                     _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                 }

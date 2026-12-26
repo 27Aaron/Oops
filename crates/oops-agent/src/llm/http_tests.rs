@@ -493,14 +493,21 @@ async fn transport_cancels_during_backoff_send_and_stream_read() {
 
 #[tokio::test]
 async fn transport_rejects_non_sse_json_and_html_and_never_retries_after_stream_starts() {
-    let json_body = r#"{"error":{"type":"rate_limit_error","message":"slow down sk-secret"}}"#;
-    let json_resp = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-        json_body.len(),
-        json_body
-    );
+    let json_calls = Arc::new(AtomicUsize::new(0));
+    let json_calls_clone = Arc::clone(&json_calls);
+    let json_url = spawn_mock_server(move |_, _| {
+        json_calls_clone.fetch_add(1, Ordering::SeqCst);
+        let json_body = r#"{"error":{"type":"rate_limit_error","message":"slow down sk-secret"}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        async move { resp }
+    })
+    .await;
     let json_transport = SseTransport::new(
-        &transport_config(serve_single_http(json_resp).await, "sk-secret", 2),
+        &transport_config(json_url, "sk-secret", 2),
         "messages",
         TransportAuth::Bearer,
     )
@@ -517,6 +524,7 @@ async fn transport_rejects_non_sse_json_and_html_and_never_retries_after_stream_
         .await
         .unwrap_err();
     assert!(matches!(err, OopsError::RateLimited(_)));
+    assert_eq!(json_calls.load(Ordering::SeqCst), 3);
     assert!(!err.to_string().contains("sk-secret"));
     assert!(err.to_string().contains("[REDACTED]"));
 
@@ -788,4 +796,150 @@ fn validate_tool_input_json_accepts_objects_and_rejects_invalid() {
         validate_tool_input_json(r#"{"path":"a.rs""#),
         Err(OopsError::Protocol(_))
     ));
+    let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(4 * 1024 * 1024 + 32));
+    assert!(matches!(
+        validate_tool_input_json(&oversized),
+        Err(OopsError::Protocol(_))
+    ));
+}
+
+struct EmitOnFrameHandler;
+
+impl SseFrameHandler for EmitOnFrameHandler {
+    type Output = ();
+
+    async fn handle_frame(
+        &mut self,
+        frame: SseFrame,
+        _api_key: &SecretString,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<(), OopsError> {
+        let _ = events.send(Event::TextDelta { text: frame.data }).await;
+        Ok(())
+    }
+
+    async fn finalize(self, _events: &mpsc::Sender<Event>) -> Result<Self::Output, OopsError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn transport_cancels_under_events_backpressure_and_fast_fails_quota_or_huge_retry_after() {
+    // 1. events 通道写满背压时，cancel 必须立即中断 handle_frame，不得永久挂起。
+    let url = serve_single_http(sse_response("data: blocked-delta\n\n")).await;
+    let transport = SseTransport::new(
+        &transport_config(url, "sk-test", 0),
+        "messages",
+        TransportAuth::Bearer,
+    )
+    .unwrap();
+    let (full_tx, _full_rx) = mpsc::channel(1);
+    full_tx
+        .try_send(Event::TextDelta {
+            text: "prefill".into(),
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        cancel_trigger.cancel();
+    });
+    let res = tokio::time::timeout(
+        Duration::from_millis(400),
+        transport.stream_sse(&serde_json::json!({}), &full_tx, &cancel, || {
+            EmitOnFrameHandler
+        }),
+    )
+    .await
+    .expect("stream_sse deadlocked on full events channel despite cancellation");
+    assert!(matches!(res, Err(OopsError::Cancelled)));
+
+    // 2. HTTP 429 insufficient_quota 属于账户配额耗尽，不得浪费重试预算。
+    let quota_calls = Arc::new(AtomicUsize::new(0));
+    let quota_calls_clone = Arc::clone(&quota_calls);
+    let quota_url = spawn_mock_server(move |_, _| {
+        quota_calls_clone.fetch_add(1, Ordering::SeqCst);
+        let body = r#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        let resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        async move { resp }
+    })
+    .await;
+    let quota_transport = SseTransport::new(
+        &transport_config(quota_url, "sk-test", 3),
+        "chat/completions",
+        TransportAuth::Bearer,
+    )
+    .unwrap()
+    .with_retry_base_ms(1);
+    let (tx, _rx) = mpsc::channel(8);
+    let quota_err = quota_transport
+        .stream_sse(
+            &serde_json::json!({}),
+            &tx,
+            &CancellationToken::new(),
+            CollectFrames::default,
+        )
+        .await
+        .unwrap_err();
+    assert!(!quota_err.is_retryable());
+    assert_eq!(quota_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Retry-After: 600 超过 120s 总重试预算时必须立即失败，不得被截断为 16s 白等。
+    let long_calls = Arc::new(AtomicUsize::new(0));
+    let long_calls_clone = Arc::clone(&long_calls);
+    let long_url = spawn_mock_server(move |_, _| {
+        long_calls_clone.fetch_add(1, Ordering::SeqCst);
+        async move {
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 600\r\ncontent-length: 4\r\nconnection: close\r\n\r\nslow"
+                .to_owned()
+        }
+    })
+    .await;
+    let long_transport = SseTransport::new(
+        &transport_config(long_url, "sk-test", 3),
+        "messages",
+        TransportAuth::Bearer,
+    )
+    .unwrap();
+    let long_err = tokio::time::timeout(
+        Duration::from_millis(400),
+        long_transport.stream_sse(
+            &serde_json::json!({}),
+            &tx,
+            &CancellationToken::new(),
+            CollectFrames::default,
+        ),
+    )
+    .await
+    .expect("Retry-After: 600 should fail fast instead of sleeping 16s")
+    .unwrap_err();
+    assert!(matches!(long_err, OopsError::RateLimited(_)));
+    assert_eq!(long_calls.load(Ordering::SeqCst), 1);
+
+    // 4. 跨帧累计 SSE 流量超过 max_stream_bytes 时必须确定性中止，防止多小帧累积导致 OOM。
+    let many_frames = "data: 0123456789abcdef\n\n".repeat(32);
+    let cap_url = serve_single_http(sse_response(&many_frames)).await;
+    let cap_transport = SseTransport::new(
+        &transport_config(cap_url, "sk-test", 0),
+        "messages",
+        TransportAuth::Bearer,
+    )
+    .unwrap()
+    .with_max_stream_bytes(256);
+    let cap_err = cap_transport
+        .stream_sse(
+            &serde_json::json!({}),
+            &tx,
+            &CancellationToken::new(),
+            CollectFrames::default,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cap_err, OopsError::Protocol(_)));
+    assert!(cap_err.to_string().contains("SSE stream exceeds limit"));
 }

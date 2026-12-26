@@ -12,8 +12,10 @@ use tokio_util::sync::CancellationToken;
 use crate::config::ResolvedProviderConfig;
 
 use crate::llm::http::{
-    MAX_ERROR_BODY_BYTES, SseFrameHandler, SseTransport, TransportAuth, classify_error_code,
-    deserialize_null_default, truncate_utf8, validate_tool_input_json,
+    MAX_ACCUMULATED_TEXT_BYTES, MAX_ERROR_BODY_BYTES, MAX_STREAM_BLOCKS, MAX_TOOL_INPUT_JSON_BYTES,
+    SseFrameHandler, SseTransport, TransportAuth, classify_error_code, deserialize_null_default,
+    next_synthetic_tool_call_id, parse_sse_json, push_bounded_text, truncate_utf8,
+    validate_tool_input_json,
 };
 use crate::llm::sse::SseFrame;
 use crate::llm::{
@@ -172,6 +174,17 @@ fn build_wire_request<'a>(
             }
         }
         if !text_parts.is_empty() {
+            if role == "user"
+                && matches!(
+                    input.last(),
+                    Some(WireInputItem::Message { role: "user", .. })
+                )
+            {
+                input.push(WireInputItem::Message {
+                    role: "assistant",
+                    content: "...".to_owned(),
+                });
+            }
             input.push(WireInputItem::Message {
                 role,
                 content: text_parts.join("\n"),
@@ -337,6 +350,7 @@ struct WireInputDetails {
 
 struct PartialFnCall {
     id: ToolCallId,
+    has_explicit_id: bool,
     name: String,
     arguments: String,
     started: bool,
@@ -376,39 +390,68 @@ impl ResponsesAccumulator {
 
         match kind.as_str() {
             "response.output_text.delta" => {
-                let parsed: WireTextDelta = parse_json(trimmed, &kind)?;
+                let parsed: WireTextDelta = parse_sse_json(trimmed, &kind, api_key)?;
                 if !parsed.delta.is_empty() {
-                    self.text.push_str(&parsed.delta);
+                    push_bounded_text(
+                        &mut self.text,
+                        &parsed.delta,
+                        MAX_ACCUMULATED_TEXT_BYTES,
+                        "text",
+                    )?;
                     let _ = events.send(Event::TextDelta { text: parsed.delta }).await;
                 }
             }
             "response.reasoning_summary_text.delta" => {
-                let parsed: WireTextDelta = parse_json(trimmed, &kind)?;
+                let parsed: WireTextDelta = parse_sse_json(trimmed, &kind, api_key)?;
                 if !parsed.delta.is_empty() {
-                    self.thinking.push_str(&parsed.delta);
+                    push_bounded_text(
+                        &mut self.thinking,
+                        &parsed.delta,
+                        MAX_ACCUMULATED_TEXT_BYTES,
+                        "thinking",
+                    )?;
                     let _ = events
                         .send(Event::ThinkingDelta { text: parsed.delta })
                         .await;
                 }
             }
             "response.output_item.added" => {
-                let parsed: WireItemEvent = parse_json(trimmed, &kind)?;
+                let parsed: WireItemEvent = parse_sse_json(trimmed, &kind, api_key)?;
                 if parsed.item.kind == "function_call" {
-                    let id = resolve_call_id(parsed.item.call_id, parsed.output_index);
+                    if !self.calls.contains_key(&parsed.output_index)
+                        && self.calls.len() >= MAX_STREAM_BLOCKS
+                    {
+                        return Err(OopsError::Protocol(format!(
+                            "OpenAI responses stream exceeds limit of {MAX_STREAM_BLOCKS} function calls"
+                        )));
+                    }
+                    let (id, has_explicit_id) =
+                        resolve_call_id(parsed.item.call_id, parsed.output_index);
                     let name = parsed.item.name.unwrap_or_default();
-                    let _ = events
-                        .send(Event::ToolCallStarted {
-                            id: id.clone(),
-                            name: name.clone(),
-                        })
-                        .await;
+                    let arguments = parsed.item.arguments.unwrap_or_default();
+                    if arguments.len() > MAX_TOOL_INPUT_JSON_BYTES {
+                        return Err(OopsError::Protocol(format!(
+                            "streamed tool arguments exceeds limit of {MAX_TOOL_INPUT_JSON_BYTES} bytes"
+                        )));
+                    }
+                    // 仅当 added 已携带真实 call_id 与非空 name 时提前发 ToolCallStarted；否则延后到 done 回填真实 call_id。
+                    let started = has_explicit_id && !name.is_empty();
+                    if started {
+                        let _ = events
+                            .send(Event::ToolCallStarted {
+                                id: id.clone(),
+                                name: name.clone(),
+                            })
+                            .await;
+                    }
                     self.calls.insert(
                         parsed.output_index,
                         PartialFnCall {
                             id,
+                            has_explicit_id,
                             name,
-                            arguments: parsed.item.arguments.unwrap_or_default(),
-                            started: true,
+                            arguments,
+                            started,
                             args_done: false,
                             completed: false,
                         },
@@ -416,36 +459,54 @@ impl ResponsesAccumulator {
                 }
             }
             "response.function_call_arguments.delta" => {
-                let parsed: WireArgDelta = parse_json(trimmed, &kind)?;
+                let parsed: WireArgDelta = parse_sse_json(trimmed, &kind, api_key)?;
                 if let Some(call) = self.calls.get_mut(&parsed.output_index)
                     && !parsed.delta.is_empty()
                 {
-                    call.arguments.push_str(&parsed.delta);
-                    let _ = events
-                        .send(Event::ToolCallDelta {
-                            id: call.id.clone(),
-                            input_json_delta: parsed.delta,
-                        })
-                        .await;
+                    push_bounded_text(
+                        &mut call.arguments,
+                        &parsed.delta,
+                        MAX_TOOL_INPUT_JSON_BYTES,
+                        "tool arguments",
+                    )?;
+                    if call.started {
+                        let _ = events
+                            .send(Event::ToolCallDelta {
+                                id: call.id.clone(),
+                                input_json_delta: parsed.delta,
+                            })
+                            .await;
+                    }
                 }
             }
             "response.function_call_arguments.done" => {
-                let parsed: WireArgDone = parse_json(trimmed, &kind)?;
-                let call = self
-                    .calls
-                    .entry(parsed.output_index)
-                    .or_insert_with(|| PartialFnCall {
-                        id: resolve_call_id(parsed.call_id.clone(), parsed.output_index),
+                let parsed: WireArgDone = parse_sse_json(trimmed, &kind, api_key)?;
+                if !self.calls.contains_key(&parsed.output_index)
+                    && self.calls.len() >= MAX_STREAM_BLOCKS
+                {
+                    return Err(OopsError::Protocol(format!(
+                        "OpenAI responses stream exceeds limit of {MAX_STREAM_BLOCKS} function calls"
+                    )));
+                }
+                let call = self.calls.entry(parsed.output_index).or_insert_with(|| {
+                    let (id, has_explicit_id) =
+                        resolve_call_id(parsed.call_id.clone(), parsed.output_index);
+                    PartialFnCall {
+                        id,
+                        has_explicit_id,
                         name: parsed.name.clone().unwrap_or_default(),
                         arguments: String::new(),
                         started: false,
                         args_done: false,
                         completed: false,
-                    });
+                    }
+                });
                 if !call.started
+                    && !call.has_explicit_id
                     && let Some(cid) = parsed.call_id.and_then(|s| ToolCallId::parse(s).ok())
                 {
                     call.id = cid;
+                    call.has_explicit_id = true;
                 }
                 if call.name.is_empty()
                     && let Some(name) = parsed.name
@@ -454,32 +515,45 @@ impl ResponsesAccumulator {
                     call.name = name;
                 }
                 if !parsed.arguments.is_empty() {
+                    if parsed.arguments.len() > MAX_TOOL_INPUT_JSON_BYTES {
+                        return Err(OopsError::Protocol(format!(
+                            "streamed tool arguments exceeds limit of {MAX_TOOL_INPUT_JSON_BYTES} bytes"
+                        )));
+                    }
                     call.arguments = parsed.arguments;
                 }
                 call.args_done = true;
             }
             "response.output_item.done" => {
-                let parsed: WireItemEvent = parse_json(trimmed, &kind)?;
+                let parsed: WireItemEvent = parse_sse_json(trimmed, &kind, api_key)?;
                 if parsed.item.kind == "function_call" {
-                    let call =
-                        self.calls
-                            .entry(parsed.output_index)
-                            .or_insert_with(|| PartialFnCall {
-                                id: resolve_call_id(
-                                    parsed.item.call_id.clone(),
-                                    parsed.output_index,
-                                ),
-                                name: parsed.item.name.clone().unwrap_or_default(),
-                                arguments: String::new(),
-                                started: false,
-                                args_done: false,
-                                completed: false,
-                            });
+                    if !self.calls.contains_key(&parsed.output_index)
+                        && self.calls.len() >= MAX_STREAM_BLOCKS
+                    {
+                        return Err(OopsError::Protocol(format!(
+                            "OpenAI responses stream exceeds limit of {MAX_STREAM_BLOCKS} function calls"
+                        )));
+                    }
+                    let call = self.calls.entry(parsed.output_index).or_insert_with(|| {
+                        let (id, has_explicit_id) =
+                            resolve_call_id(parsed.item.call_id.clone(), parsed.output_index);
+                        PartialFnCall {
+                            id,
+                            has_explicit_id,
+                            name: parsed.item.name.clone().unwrap_or_default(),
+                            arguments: String::new(),
+                            started: false,
+                            args_done: false,
+                            completed: false,
+                        }
+                    });
                     if !call.started
+                        && !call.has_explicit_id
                         && let Some(cid) =
                             parsed.item.call_id.and_then(|s| ToolCallId::parse(s).ok())
                     {
                         call.id = cid;
+                        call.has_explicit_id = true;
                     }
                     if call.name.is_empty()
                         && let Some(name) = parsed.item.name
@@ -490,6 +564,11 @@ impl ResponsesAccumulator {
                     if let Some(args) = parsed.item.arguments
                         && !args.is_empty()
                     {
+                        if args.len() > MAX_TOOL_INPUT_JSON_BYTES {
+                            return Err(OopsError::Protocol(format!(
+                                "streamed tool arguments exceeds limit of {MAX_TOOL_INPUT_JSON_BYTES} bytes"
+                            )));
+                        }
                         call.arguments = args;
                     }
                     if call.name.trim().is_empty() {
@@ -521,7 +600,7 @@ impl ResponsesAccumulator {
             }
             "response.completed" | "response.incomplete" => {
                 self.completed_received = true;
-                let parsed: WireCompletedEvent = parse_json(trimmed, &kind)?;
+                let parsed: WireCompletedEvent = parse_sse_json(trimmed, &kind, api_key)?;
                 let is_incomplete_event = kind == "response.incomplete";
                 if let Some(resp) = parsed.response {
                     if let Some(usage) = resp.usage {
@@ -622,14 +701,11 @@ impl ResponsesAccumulator {
     }
 }
 
-fn resolve_call_id(raw: Option<String>, output_index: usize) -> ToolCallId {
-    raw.and_then(|s| ToolCallId::parse(s).ok())
-        .unwrap_or_else(|| ToolCallId::from_index(output_index))
-}
-
-fn parse_json<T: for<'de> Deserialize<'de>>(data: &str, kind: &str) -> Result<T, OopsError> {
-    serde_json::from_str(data)
-        .map_err(|err| OopsError::Protocol(format!("invalid `{kind}` payload: {err}")))
+fn resolve_call_id(raw: Option<String>, output_index: usize) -> (ToolCallId, bool) {
+    match raw.and_then(|s| ToolCallId::parse(s).ok()) {
+        Some(id) => (id, true),
+        None => (next_synthetic_tool_call_id(output_index), false),
+    }
 }
 
 fn value_to_code(val: Option<Value>) -> Option<String> {
@@ -1020,5 +1096,45 @@ mod tests {
             }
         }
         assert_eq!(completed_count, 1);
+    }
+
+    #[tokio::test]
+    async fn preserves_alternation_on_unsigned_thinking_and_backfills_late_call_id() {
+        let mut req = simple_req();
+        req.messages = vec![
+            Message::user_text("first question"),
+            Message::assistant(vec![ContentBlock::Thinking {
+                text: "internal reasoning only".into(),
+                signature: None,
+            }]),
+            Message::user_text("second question"),
+        ];
+        let wire = serde_json::to_value(build_wire_request("gpt-5", &req).unwrap()).unwrap();
+        let input = wire["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3, "assistant turn collapsed: {wire}");
+        assert_eq!(input[1]["role"], "assistant");
+
+        let sse = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"glob\"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_late_real\",\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.rs\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        let client = test_client(serve_single_http(sse_response(sse)).await);
+        let (tx, _rx) = mpsc::channel(16);
+        let resp = client
+            .stream_completion(&simple_req(), &tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.message.content,
+            vec![ContentBlock::ToolUse {
+                id: ToolCallId::parse("fc_late_real").unwrap(),
+                name: "glob".into(),
+                input_json: r#"{"pattern":"*.rs"}"#.into(),
+            }]
+        );
     }
 }

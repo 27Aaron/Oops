@@ -11,7 +11,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ResolvedProviderConfig;
 
-use crate::llm::http::{SseFrameHandler, SseTransport, TransportAuth, validate_tool_input_json};
+use crate::llm::http::{
+    MAX_ACCUMULATED_TEXT_BYTES, MAX_ERROR_BODY_BYTES, MAX_STREAM_BLOCKS, MAX_TOOL_INPUT_JSON_BYTES,
+    SseFrameHandler, SseTransport, TransportAuth, classify_error_code, parse_sse_json,
+    push_bounded_text, truncate_utf8, validate_tool_input_json,
+};
 use crate::llm::sse::SseFrame;
 use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, redact_secret};
 
@@ -246,9 +250,24 @@ fn build_wire_request<'a>(
                 }
             }
         }
-        if !content.is_empty() {
-            messages.push(WireMessage { role, content });
+        if content.is_empty() {
+            continue;
         }
+        if role == "user"
+            && messages
+                .last()
+                .is_some_and(|m: &WireMessage| m.role == "user")
+        {
+            // 中间仅含无签名 Thinking 的 assistant 被过滤时，补齐占位回复以维持严格交替。
+            messages.push(WireMessage {
+                role: "assistant",
+                content: vec![WireContentBlock::Text {
+                    text: "...".to_owned(),
+                    cache_control: None,
+                }],
+            });
+        }
+        messages.push(WireMessage { role, content });
     }
 
     // 仅给最近至多 2 条 user 消息末尾的可缓存块打点，与 system/tools 合计不超过 4 个断点。
@@ -472,7 +491,7 @@ impl StreamAccumulator {
                 Ok(())
             }
             "message_start" => {
-                let parsed: WireMessageStart = parse_sse_json(data, "message_start")?;
+                let parsed: WireMessageStart = parse_sse_json(data, "message_start", api_key)?;
                 if let Some(usage) = parsed.message.usage {
                     self.apply_usage(usage);
                     let _ = events.send(Event::UsageUpdated { usage: self.usage }).await;
@@ -480,9 +499,20 @@ impl StreamAccumulator {
                 Ok(())
             }
             "content_block_start" => {
-                let parsed: WireContentBlockStart = parse_sse_json(data, "content_block_start")?;
+                if self.active.len().saturating_add(self.finished.len()) >= MAX_STREAM_BLOCKS {
+                    return Err(OopsError::Protocol(format!(
+                        "Anthropic stream exceeds limit of {MAX_STREAM_BLOCKS} content blocks"
+                    )));
+                }
+                let parsed: WireContentBlockStart =
+                    parse_sse_json(data, "content_block_start", api_key)?;
                 match parsed.content_block {
                     WireStartBlock::Text { text } => {
+                        if text.len() > MAX_ACCUMULATED_TEXT_BYTES {
+                            return Err(OopsError::Protocol(format!(
+                                "streamed text exceeds limit of {MAX_ACCUMULATED_TEXT_BYTES} bytes"
+                            )));
+                        }
                         if !text.is_empty() {
                             let _ = events.send(Event::TextDelta { text: text.clone() }).await;
                         }
@@ -492,6 +522,11 @@ impl StreamAccumulator {
                         thinking,
                         signature,
                     } => {
+                        if thinking.len() > MAX_ACCUMULATED_TEXT_BYTES {
+                            return Err(OopsError::Protocol(format!(
+                                "streamed thinking exceeds limit of {MAX_ACCUMULATED_TEXT_BYTES} bytes"
+                            )));
+                        }
                         if !thinking.is_empty() {
                             let _ = events
                                 .send(Event::ThinkingDelta {
@@ -532,30 +567,37 @@ impl StreamAccumulator {
                 Ok(())
             }
             "content_block_delta" => {
-                let parsed: WireContentBlockDelta = parse_sse_json(data, "content_block_delta")?;
+                let parsed: WireContentBlockDelta =
+                    parse_sse_json(data, "content_block_delta", api_key)?;
                 match (self.active.get_mut(&parsed.index), parsed.delta) {
                     (Some(ActiveBlock::Text(buf)), WireDelta::TextDelta { text }) => {
-                        buf.push_str(&text);
+                        push_bounded_text(buf, &text, MAX_ACCUMULATED_TEXT_BYTES, "text")?;
                         let _ = events.send(Event::TextDelta { text }).await;
                     }
                     (
                         Some(ActiveBlock::Thinking { text: buf, .. }),
                         WireDelta::ThinkingDelta { thinking },
                     ) => {
-                        buf.push_str(&thinking);
+                        push_bounded_text(buf, &thinking, MAX_ACCUMULATED_TEXT_BYTES, "thinking")?;
                         let _ = events.send(Event::ThinkingDelta { text: thinking }).await;
                     }
                     (
                         Some(ActiveBlock::Thinking { signature, .. }),
                         WireDelta::SignatureDelta { signature: sig },
                     ) => {
-                        signature.get_or_insert_with(String::new).push_str(&sig);
+                        let dst = signature.get_or_insert_with(String::new);
+                        push_bounded_text(dst, &sig, MAX_ACCUMULATED_TEXT_BYTES, "signature")?;
                     }
                     (
                         Some(ActiveBlock::ToolUse { id, input_json, .. }),
                         WireDelta::InputJsonDelta { partial_json },
                     ) => {
-                        input_json.push_str(&partial_json);
+                        push_bounded_text(
+                            input_json,
+                            &partial_json,
+                            MAX_TOOL_INPUT_JSON_BYTES,
+                            "tool input JSON",
+                        )?;
                         let _ = events
                             .send(Event::ToolCallDelta {
                                 id: id.clone(),
@@ -568,7 +610,8 @@ impl StreamAccumulator {
                 Ok(())
             }
             "content_block_stop" => {
-                let parsed: WireContentBlockStop = parse_sse_json(data, "content_block_stop")?;
+                let parsed: WireContentBlockStop =
+                    parse_sse_json(data, "content_block_stop", api_key)?;
                 if let Some(block) = self.active.remove(&parsed.index) {
                     let finalized = finalize_block(block)?;
                     if let ContentBlock::ToolUse {
@@ -590,7 +633,7 @@ impl StreamAccumulator {
                 Ok(())
             }
             "message_delta" => {
-                let parsed: WireMessageDelta = parse_sse_json(data, "message_delta")?;
+                let parsed: WireMessageDelta = parse_sse_json(data, "message_delta", api_key)?;
                 if let Some(reason) = parsed.delta.stop_reason {
                     self.stop_reason = Some(parse_stop_reason(&reason));
                 }
@@ -601,13 +644,12 @@ impl StreamAccumulator {
                 Ok(())
             }
             "error" => {
-                let parsed: WireErrorEvent = parse_sse_json(data, "error")?;
-                let msg = redact_secret(&parsed.error.message, api_key);
-                match parsed.error.kind.as_str() {
-                    "authentication_error" | "permission_error" => Err(OopsError::Auth(msg)),
-                    "rate_limit_error" | "overloaded_error" => Err(OopsError::RateLimited(msg)),
-                    kind => Err(OopsError::Protocol(format!("{kind}: {msg}"))),
-                }
+                let parsed: WireErrorEvent = parse_sse_json(data, "error", api_key)?;
+                let msg = truncate_utf8(
+                    &redact_secret(&parsed.error.message, api_key),
+                    MAX_ERROR_BODY_BYTES,
+                );
+                Err(classify_error_code(None, Some(&parsed.error.kind), &msg))
             }
             _ => Ok(()),
         }
@@ -686,7 +728,8 @@ fn finalize_block(block: ActiveBlock) -> Result<ContentBlock, OopsError> {
                         "tool_use input JSON must be a JSON object".to_owned(),
                     ));
                 }
-                val.to_string()
+                let serialized = val.to_string();
+                validate_tool_input_json(&serialized)?
             } else {
                 "{}".to_owned()
             };
@@ -697,11 +740,6 @@ fn finalize_block(block: ActiveBlock) -> Result<ContentBlock, OopsError> {
             })
         }
     }
-}
-
-fn parse_sse_json<T: for<'de> Deserialize<'de>>(data: &str, kind: &str) -> Result<T, OopsError> {
-    serde_json::from_str(data)
-        .map_err(|err| OopsError::Protocol(format!("invalid `{kind}` SSE payload: {err}")))
 }
 
 fn parse_stop_reason(raw: &str) -> StopReason {
@@ -953,6 +991,29 @@ mod tests {
         assert_eq!(assistant_blocks[0]["signature"], "sig_ok");
         assert_eq!(assistant_blocks[1]["type"], "text");
         assert_eq!(assistant_blocks[1]["text"], "answer");
+
+        // 若无签名思考块夹在两轮 user 之间，过滤后仍必须补齐占位 assistant 以维持 user/assistant 交替。
+        let resumed_req = CompletionRequest {
+            system_prompt: "sys".into(),
+            messages: vec![
+                Message::user_text("u1"),
+                Message::assistant(vec![ContentBlock::Thinking {
+                    text: "from-openai".into(),
+                    signature: None,
+                }]),
+                Message::user_text("u2"),
+            ],
+            tools: Vec::new(),
+            max_tokens: 256,
+            thinking: None,
+        };
+        let resumed_json =
+            serde_json::to_value(build_wire_request("claude-test", &resumed_req).unwrap()).unwrap();
+        let resumed_msgs = resumed_json["messages"].as_array().unwrap();
+        assert_eq!(resumed_msgs.len(), 3);
+        assert_eq!(resumed_msgs[0]["role"], "user");
+        assert_eq!(resumed_msgs[1]["role"], "assistant");
+        assert_eq!(resumed_msgs[2]["role"], "user");
     }
 
     #[test]

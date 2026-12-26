@@ -12,8 +12,10 @@ use tokio_util::sync::CancellationToken;
 use crate::config::ResolvedProviderConfig;
 
 use crate::llm::http::{
-    MAX_ERROR_BODY_BYTES, SseFrameHandler, SseTransport, TransportAuth, classify_error_code,
-    deserialize_null_default, parse_json_error_body, truncate_utf8, validate_tool_input_json,
+    MAX_ACCUMULATED_TEXT_BYTES, MAX_ERROR_BODY_BYTES, MAX_STREAM_BLOCKS, MAX_TOOL_INPUT_JSON_BYTES,
+    SseFrameHandler, SseTransport, TransportAuth, classify_error_code, deserialize_null_default,
+    next_synthetic_tool_call_id, parse_json_error_body, parse_sse_json, push_bounded_text,
+    truncate_utf8, validate_tool_input_json,
 };
 use crate::llm::sse::SseFrame;
 use crate::llm::{
@@ -165,6 +167,7 @@ fn build_wire_request<'a>(
         match msg.role {
             Role::User => {
                 let mut text_parts = Vec::new();
+                let mut saw_tool_result = false;
                 for block in &msg.content {
                     match block {
                         ContentBlock::ToolResult {
@@ -172,6 +175,7 @@ fn build_wire_request<'a>(
                             content,
                             is_error,
                         } => {
+                            saw_tool_result = true;
                             messages.push(WireChatMessage {
                                 role: "tool",
                                 content: Some(format_tool_result_content(content, *is_error)),
@@ -187,9 +191,35 @@ fn build_wire_request<'a>(
                     }
                 }
                 if !text_parts.is_empty() {
+                    if messages.last().is_some_and(|m| m.role == "user") {
+                        messages.push(WireChatMessage {
+                            role: "assistant",
+                            content: Some("...".to_owned()),
+                            reasoning_content: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                    }
                     messages.push(WireChatMessage {
                         role: "user",
                         content: Some(text_parts.join("\n")),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                } else if !saw_tool_result {
+                    if messages.last().is_some_and(|m| m.role == "user") {
+                        messages.push(WireChatMessage {
+                            role: "assistant",
+                            content: Some("...".to_owned()),
+                            reasoning_content: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                    }
+                    messages.push(WireChatMessage {
+                        role: "user",
+                        content: Some("...".to_owned()),
                         reasoning_content: None,
                         tool_calls: None,
                         tool_call_id: None,
@@ -229,7 +259,7 @@ fn build_wire_request<'a>(
                         _ => {}
                     }
                 }
-                // 既无 content 又无 tool_calls 的 assistant 消息会触发 400。
+                // 既无 content 又无 tool_calls 的 assistant 消息直接跳过；若导致相邻 user 粘连则由下一条 user 前置补齐占位。
                 if text_parts.is_empty() && tool_calls.is_empty() {
                     continue;
                 }
@@ -378,7 +408,6 @@ struct PartialToolCall {
     name: String,
     arguments: String,
     started: bool,
-    pending_deltas: Vec<String>,
 }
 
 #[derive(Default)]
@@ -414,8 +443,7 @@ impl ChatAccumulator {
             self.done_received = true;
             return Ok(());
         }
-        let chunk: WireChatChunk = serde_json::from_str(trimmed)
-            .map_err(|err| OopsError::Protocol(format!("invalid OpenAI chat chunk: {err}")))?;
+        let chunk: WireChatChunk = parse_sse_json(trimmed, "chat.completion.chunk", api_key)?;
 
         if let Some(err) = chunk.error {
             return Err(classify_wire_chat_error(err, trimmed, api_key));
@@ -438,40 +466,58 @@ impl ChatAccumulator {
             if let Some(reasoning) = choice.delta.reasoning_content
                 && !reasoning.is_empty()
             {
-                self.thinking.push_str(&reasoning);
+                push_bounded_text(
+                    &mut self.thinking,
+                    &reasoning,
+                    MAX_ACCUMULATED_TEXT_BYTES,
+                    "thinking",
+                )?;
                 let _ = events.send(Event::ThinkingDelta { text: reasoning }).await;
             }
             if let Some(text) = choice.delta.content
                 && !text.is_empty()
             {
-                self.text.push_str(&text);
+                push_bounded_text(&mut self.text, &text, MAX_ACCUMULATED_TEXT_BYTES, "text")?;
                 let _ = events.send(Event::TextDelta { text }).await;
             }
             for tc in choice.delta.tool_calls {
+                if !self.tool_calls.contains_key(&tc.index)
+                    && self.tool_calls.len() >= MAX_STREAM_BLOCKS
+                {
+                    return Err(OopsError::Protocol(format!(
+                        "OpenAI chat stream exceeds limit of {MAX_STREAM_BLOCKS} tool calls"
+                    )));
+                }
                 let entry = self
                     .tool_calls
                     .entry(tc.index)
                     .or_insert_with(|| PartialToolCall {
-                        id: ToolCallId::from_index(tc.index),
+                        id: next_synthetic_tool_call_id(tc.index),
                         name: String::new(),
                         arguments: String::new(),
                         started: false,
-                        pending_deltas: Vec::new(),
                     });
-                if let Some(id) = tc.id.and_then(|s| ToolCallId::parse(s).ok()) {
+                if !entry.started
+                    && let Some(id) = tc.id.and_then(|s| ToolCallId::parse(s).ok())
+                {
                     entry.id = id;
                 }
                 if let Some(func) = tc.function {
                     if let Some(name) = func.name
                         && !name.is_empty()
                     {
-                        entry.name.push_str(&name);
+                        push_bounded_text(&mut entry.name, &name, 256, "tool name")?;
                     }
-                    // 推迟到参数到达或流结束再发 ToolCallStarted，避免分片 name 或晚到 id 失配。
+                    // 推迟到函数名完整且参数到达或流结束再发 ToolCallStarted，避免分片 name 或晚到 id 失配且不重复缓冲分片。
                     if let Some(args) = func.arguments
                         && !args.is_empty()
                     {
-                        entry.arguments.push_str(&args);
+                        push_bounded_text(
+                            &mut entry.arguments,
+                            &args,
+                            MAX_TOOL_INPUT_JSON_BYTES,
+                            "tool arguments",
+                        )?;
                         if !entry.started {
                             if !entry.name.is_empty() {
                                 entry.started = true;
@@ -481,22 +527,12 @@ impl ChatAccumulator {
                                         name: entry.name.clone(),
                                     })
                                     .await;
-                                for buffered in entry.pending_deltas.drain(..) {
-                                    let _ = events
-                                        .send(Event::ToolCallDelta {
-                                            id: entry.id.clone(),
-                                            input_json_delta: buffered,
-                                        })
-                                        .await;
-                                }
                                 let _ = events
                                     .send(Event::ToolCallDelta {
                                         id: entry.id.clone(),
-                                        input_json_delta: args,
+                                        input_json_delta: entry.arguments.clone(),
                                     })
                                     .await;
-                            } else {
-                                entry.pending_deltas.push(args);
                             }
                         } else {
                             let _ = events
@@ -551,11 +587,11 @@ impl ChatAccumulator {
                         name: tc.name.clone(),
                     })
                     .await;
-                for buffered in tc.pending_deltas {
+                if !tc.arguments.is_empty() {
                     let _ = events
                         .send(Event::ToolCallDelta {
                             id: tc.id.clone(),
-                            input_json_delta: buffered,
+                            input_json_delta: tc.arguments,
                         })
                         .await;
                 }

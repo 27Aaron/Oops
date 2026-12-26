@@ -5,6 +5,7 @@ use reqwest::header::HeaderMap;
 use serde_json::Value;
 
 pub(crate) const MAX_RETRY_DELAY_MS: u64 = 16_000;
+const MAX_PARSED_RETRY_AFTER_MS: u64 = 86_400_000;
 const UNIX_EPOCH_SECONDS_THRESHOLD: u64 = 1_000_000_000;
 const UNIX_EPOCH_MILLIS_THRESHOLD: u64 = 1_000_000_000_000;
 
@@ -149,7 +150,7 @@ fn parse_json_ms(value: &Value) -> Option<u64> {
     match value {
         Value::Number(n) => {
             if let Some(u) = n.as_u64() {
-                return Some(u.min(MAX_RETRY_DELAY_MS));
+                return Some(u.min(MAX_PARSED_RETRY_AFTER_MS));
             }
             let f = n.as_f64()?;
             parse_non_negative_f64_ms(f, 1.0)
@@ -163,10 +164,10 @@ fn parse_json_reset_field_at(value: &Value, now: SystemTime) -> Option<u64> {
     match value {
         Value::Number(n) => {
             if let Some(u) = n.as_u64() {
-                return Some(ms_from_numeric_reset(u, now).min(MAX_RETRY_DELAY_MS));
+                return Some(ms_from_numeric_reset(u, now));
             }
             let f = n.as_f64()?;
-            parse_non_negative_f64_ms(f, 1000.0)
+            ms_from_float_reset(f, now)
         }
         Value::String(s) => parse_reset_hint_ms_at(s, now),
         _ => None,
@@ -179,7 +180,7 @@ fn parse_retry_after_ms(raw: &str) -> Option<u64> {
         return None;
     }
     if let Ok(ms) = trimmed.parse::<u64>() {
-        return Some(ms.min(MAX_RETRY_DELAY_MS));
+        return Some(ms.min(MAX_PARSED_RETRY_AFTER_MS));
     }
     let ms_f = trimmed.parse::<f64>().ok()?;
     parse_non_negative_f64_ms(ms_f, 1.0)
@@ -191,7 +192,7 @@ fn parse_retry_after_value_at(raw: &str, now: SystemTime) -> Option<u64> {
         return None;
     }
     if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(secs.saturating_mul(1000).min(MAX_RETRY_DELAY_MS));
+        return Some(secs.saturating_mul(1000).min(MAX_PARSED_RETRY_AFTER_MS));
     }
     if let Ok(secs_f) = trimmed.parse::<f64>()
         && let Some(ms) = parse_non_negative_f64_ms(secs_f, 1000.0)
@@ -208,7 +209,7 @@ fn parse_reset_hint_ms_at(raw: &str, now: SystemTime) -> Option<u64> {
         return None;
     }
     if let Some(ms) = parse_compound_duration_ms(trimmed) {
-        return Some(ms.min(MAX_RETRY_DELAY_MS));
+        return Some(ms);
     }
     if let Some(target) = parse_rfc3339(trimmed) {
         return Some(duration_until_ms(target, now));
@@ -217,10 +218,10 @@ fn parse_reset_hint_ms_at(raw: &str, now: SystemTime) -> Option<u64> {
         return Some(duration_until_ms(target, now));
     }
     if let Ok(number) = trimmed.parse::<u64>() {
-        return Some(ms_from_numeric_reset(number, now).min(MAX_RETRY_DELAY_MS));
+        return Some(ms_from_numeric_reset(number, now));
     }
     let secs_f = trimmed.parse::<f64>().ok()?;
-    parse_non_negative_f64_ms(secs_f, 1000.0)
+    ms_from_float_reset(secs_f, now)
 }
 
 fn ms_from_numeric_reset(number: u64, now: SystemTime) -> u64 {
@@ -231,7 +232,26 @@ fn ms_from_numeric_reset(number: u64, now: SystemTime) -> u64 {
         let target = UNIX_EPOCH + Duration::from_secs(number);
         duration_until_ms(target, now)
     } else {
-        number.saturating_mul(1000)
+        number.saturating_mul(1000).min(MAX_PARSED_RETRY_AFTER_MS)
+    }
+}
+
+fn ms_from_float_reset(number: f64, now: SystemTime) -> Option<u64> {
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    if number >= UNIX_EPOCH_MILLIS_THRESHOLD as f64 {
+        let diff_ms = (number - now_secs * 1000.0).max(0.0);
+        parse_non_negative_f64_ms(diff_ms, 1.0)
+    } else if number >= UNIX_EPOCH_SECONDS_THRESHOLD as f64 {
+        let diff_secs = (number - now_secs).max(0.0);
+        parse_non_negative_f64_ms(diff_secs, 1000.0)
+    } else {
+        parse_non_negative_f64_ms(number, 1000.0)
     }
 }
 
@@ -240,7 +260,7 @@ fn duration_until_ms(target: SystemTime, now: SystemTime) -> u64 {
         .duration_since(now)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
-    ms.min(MAX_RETRY_DELAY_MS)
+    ms.min(MAX_PARSED_RETRY_AFTER_MS)
 }
 
 fn parse_non_negative_f64_ms(value: f64, scale_to_ms: f64) -> Option<u64> {
@@ -251,7 +271,7 @@ fn parse_non_negative_f64_ms(value: f64, scale_to_ms: f64) -> Option<u64> {
     if !scaled.is_finite() || scaled < 0.0 {
         return None;
     }
-    let capped = scaled.min(MAX_RETRY_DELAY_MS as f64);
+    let capped = scaled.min(MAX_PARSED_RETRY_AFTER_MS as f64);
     Some(capped as u64)
 }
 
@@ -297,7 +317,9 @@ fn parse_compound_duration_ms(raw: &str) -> Option<u64> {
         };
         let value: f64 = num_str.parse().ok()?;
         let part_ms = parse_non_negative_f64_ms(value, scale_ms)?;
-        total_ms = total_ms.saturating_add(part_ms).min(MAX_RETRY_DELAY_MS);
+        total_ms = total_ms
+            .saturating_add(part_ms)
+            .min(MAX_PARSED_RETRY_AFTER_MS);
         parsed_any = true;
     }
 
@@ -507,7 +529,7 @@ mod tests {
         headers.insert(RETRY_AFTER, HeaderValue::from_static("999"));
         assert_eq!(
             extract_retry_after_ms_at(StatusCode::TOO_MANY_REQUESTS, &headers, "", UNIX_EPOCH),
-            Some(MAX_RETRY_DELAY_MS)
+            Some(999_000)
         );
 
         // RFC 7231 示例时间对应 Unix 时间戳 784_111_777
@@ -611,7 +633,7 @@ mod tests {
     #[test]
     fn parses_compound_durations_rfc3339_offsets_and_429_json_body() {
         assert_eq!(parse_compound_duration_ms("1s250ms"), Some(1250));
-        assert_eq!(parse_compound_duration_ms("6m0s"), Some(MAX_RETRY_DELAY_MS));
+        assert_eq!(parse_compound_duration_ms("6m0s"), Some(360_000));
         assert_eq!(parse_compound_duration_ms("bad"), None);
 
         let now = to_system_time(2026, 1, 1, 0, 0, 50).unwrap();
@@ -627,6 +649,23 @@ mod tests {
         assert_eq!(
             extract_retry_after_ms_at(StatusCode::INTERNAL_SERVER_ERROR, &empty, body, now),
             None
+        );
+
+        let mut thirty_secs = HeaderMap::new();
+        thirty_secs.insert(RETRY_AFTER, HeaderValue::from_static("30"));
+        assert_eq!(
+            extract_retry_after_ms_at(StatusCode::TOO_MANY_REQUESTS, &thirty_secs, "", now),
+            Some(30_000)
+        );
+
+        let mut float_epoch = HeaderMap::new();
+        float_epoch.insert(
+            "anthropic-ratelimit-unified-reset",
+            HeaderValue::from_static("1767225655.5"),
+        );
+        assert_eq!(
+            extract_retry_after_ms_at(StatusCode::TOO_MANY_REQUESTS, &float_epoch, "", now),
+            Some(5_500)
         );
     }
 }
