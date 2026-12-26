@@ -12,6 +12,10 @@ use crate::workspace::WorkspaceRoot;
 
 const MAX_DIFF_BYTES: usize = 32 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const DIAGNOSTIC_PREVIEW_CHARS: usize = 96;
+const MIN_CLOSEST_PREFIX_CHARS: usize = 12;
+const MAX_MATCH_CANDIDATES: usize = 64;
+const MAX_REPORTED_AMBIGUOUS_LINES: usize = 5;
 
 pub(crate) struct EditTool;
 
@@ -221,11 +225,15 @@ impl Tool for EditTool {
 
                 let count = original.matches(&args.old_string).count();
                 if count == 0 {
-                    return Ok(ToolOutput::err(format!("old_string not found in `{rel}`")));
+                    let hint = describe_missing_old_string(&original, &args.old_string);
+                    return Ok(ToolOutput::err(format!(
+                        "old_string not found in `{rel}`{hint}"
+                    )));
                 }
                 if count > 1 && !args.replace_all {
+                    let lines_hint = describe_ambiguous_lines(&original, &args.old_string, count);
                     return Ok(ToolOutput::err(format!(
-                        "old_string matched {count} times in `{rel}`; provide more surrounding context or set replace_all=true"
+                        "old_string matched {count} times in `{rel}`{lines_hint}; provide more surrounding context or set replace_all=true"
                     )));
                 }
 
@@ -278,6 +286,192 @@ fn checked_replaced_len(
     let removed = replace_count.checked_mul(old_len)?;
     let added = replace_count.checked_mul(new_len)?;
     original_len.checked_sub(removed)?.checked_add(added)
+}
+
+fn single_line_preview(text: &str, max_chars: usize) -> String {
+    let mut preview = String::with_capacity(text.len().min(max_chars));
+    for (idx, ch) in text.chars().enumerate() {
+        if idx == max_chars {
+            preview.push_str("...");
+            return preview;
+        }
+        preview.push(if ch.is_control() { ' ' } else { ch });
+    }
+    preview
+}
+
+fn line_number_at_byte(content: &str, byte_index: usize) -> usize {
+    content[..byte_index]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
+}
+
+/// 精确定位 `old_string` 匹配失败时的最近行号与首个差异点，避免模型整文件盲目重读。
+fn describe_missing_old_string(content: &str, old_string: &str) -> String {
+    let file_lines: Vec<&str> = content.lines().collect();
+    if file_lines.is_empty() {
+        return "; target file is empty".to_owned();
+    }
+
+    let old_lines: Vec<&str> = old_string.lines().collect();
+    let Some(&first) = old_lines.first() else {
+        return String::new();
+    };
+
+    let mut exact_starts = Vec::new();
+    let mut trailing_ws_start = None;
+    let mut trimmed_ws_start = None;
+    let mut trimmed_contains_start = None;
+    let first_trimmed = first.trim();
+
+    for (idx, &line) in file_lines.iter().enumerate() {
+        if line == first {
+            if exact_starts.len() < MAX_MATCH_CANDIDATES {
+                exact_starts.push(idx);
+            }
+            continue;
+        }
+        if trailing_ws_start.is_none() && line.trim_end() == first.trim_end() {
+            trailing_ws_start = Some(idx);
+        }
+        if trimmed_ws_start.is_none() && !first_trimmed.is_empty() && line.trim() == first_trimmed {
+            trimmed_ws_start = Some(idx);
+        }
+        if old_lines.len() == 1
+            && trimmed_contains_start.is_none()
+            && !first_trimmed.is_empty()
+            && line.contains(first_trimmed)
+        {
+            trimmed_contains_start = Some(idx);
+        }
+    }
+
+    if !exact_starts.is_empty() {
+        // 遍历全部首行命中候选，汇报连续匹配行数最长的那一处作为首个分歧点。
+        let mut best: Option<(usize, usize, Option<String>)> = None;
+        for start in exact_starts {
+            let divergence = first_line_divergence(&file_lines, &old_lines, start);
+            let matched = divergence
+                .as_ref()
+                .map_or(old_lines.len(), |(offset, _)| *offset);
+            if best
+                .as_ref()
+                .is_none_or(|(best_matched, _, _)| matched > *best_matched)
+            {
+                best = Some((matched, start, divergence.map(|(_, clause)| clause)));
+            }
+        }
+        if let Some((_, start, divergence)) = best {
+            return match divergence {
+                Some(clause) => format!("; first line matches at line {}, but {clause}", start + 1),
+                None => format!(
+                    "; all {} line(s) match starting at line {}, but line endings differ (CRLF vs LF)",
+                    old_lines.len(),
+                    start + 1
+                ),
+            };
+        }
+    }
+
+    if let Some(idx) = trailing_ws_start {
+        return format!(
+            "; line {} matches first line except trailing whitespace",
+            idx + 1
+        );
+    }
+    if let Some(idx) = trimmed_ws_start {
+        return format!(
+            "; line {} matches first line except leading/trailing whitespace",
+            idx + 1
+        );
+    }
+    if let Some(idx) = trimmed_contains_start {
+        return format!(
+            "; line {} contains the trimmed text: \"{}\"",
+            idx + 1,
+            single_line_preview(file_lines[idx], DIAGNOSTIC_PREVIEW_CHARS),
+        );
+    }
+
+    match closest_line_by_prefix(&file_lines, first) {
+        Some((idx, line)) => format!(
+            "; closest line is line {}: \"{}\"",
+            idx + 1,
+            single_line_preview(line, DIAGNOSTIC_PREVIEW_CHARS),
+        ),
+        None => String::new(),
+    }
+}
+
+fn first_line_divergence(
+    file_lines: &[&str],
+    old_lines: &[&str],
+    start: usize,
+) -> Option<(usize, String)> {
+    for (offset, &expected) in old_lines.iter().enumerate().skip(1) {
+        match file_lines.get(start + offset) {
+            Some(&actual) if actual == expected => {}
+            Some(&actual) => {
+                return Some((
+                    offset,
+                    format!(
+                        "line {} differs: expected \"{}\", found \"{}\"",
+                        start + offset + 1,
+                        single_line_preview(expected, DIAGNOSTIC_PREVIEW_CHARS),
+                        single_line_preview(actual, DIAGNOSTIC_PREVIEW_CHARS),
+                    ),
+                ));
+            }
+            None => {
+                return Some((
+                    offset,
+                    format!(
+                        "old_string extends past end of file ({} line(s))",
+                        file_lines.len()
+                    ),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn closest_line_by_prefix<'a>(file_lines: &[&'a str], first: &str) -> Option<(usize, &'a str)> {
+    let target = first.trim();
+    let mut best: Option<(usize, &'a str, usize)> = None;
+    for (idx, &line) in file_lines.iter().enumerate() {
+        let shared = target
+            .chars()
+            .zip(line.trim().chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if shared < MIN_CLOSEST_PREFIX_CHARS {
+            continue;
+        }
+        if best.is_none_or(|(_, _, best_shared)| shared > best_shared) {
+            best = Some((idx, line, shared));
+        }
+    }
+    best.map(|(idx, line, _)| (idx, line))
+}
+
+fn describe_ambiguous_lines(content: &str, old_string: &str, total_count: usize) -> String {
+    let lines: Vec<String> = content
+        .match_indices(old_string)
+        .take(MAX_REPORTED_AMBIGUOUS_LINES)
+        .map(|(byte_idx, _)| line_number_at_byte(content, byte_idx).to_string())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let suffix = if total_count > MAX_REPORTED_AMBIGUOUS_LINES {
+        ", ..."
+    } else {
+        ""
+    };
+    format!(" (lines {}{suffix})", lines.join(", "))
 }
 
 #[cfg(test)]
@@ -342,6 +536,7 @@ mod tests {
             .unwrap();
         assert!(ambiguous.is_error);
         assert!(ambiguous.content.contains("matched 2 times"));
+        assert!(ambiguous.content.contains("(lines 1, 3)"));
 
         let all = EditTool
             .execute(
@@ -464,5 +659,123 @@ mod tests {
         assert!(out.is_error, "execute should reject >10MiB expansion");
         assert!(out.content.contains("exceeds maximum editable file size"));
         assert_eq!(fs::metadata(dir.join("seed.txt")).unwrap().len(), 5_000);
+    }
+
+    #[tokio::test]
+    async fn reports_first_diverging_line_when_multiline_old_string_mismatches() {
+        let (dir, ctx) = make_ctx("diag-diverge");
+        fs::write(
+            dir.join("main.rs"),
+            "fn demo() {\n    let a = 1;\n    let b = 2;\n}\nfn demo() {\n    let a = 1;\n    let b = 99;\n}\n",
+        )
+        .unwrap();
+
+        let input = serde_json::json!({
+            "path": "main.rs",
+            "old_string": "fn demo() {\n    let a = 1;\n    let b = 42;\n}",
+            "new_string": "fn demo() {}",
+        })
+        .to_string();
+        let out = EditTool.execute(&input, &ctx).await.unwrap();
+        assert!(out.is_error);
+        assert!(
+            out.content.contains("first line matches at line 1"),
+            "got: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("line 3 differs"),
+            "got: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("expected \"    let b = 42;\""),
+            "got: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("found \"    let b = 2;\""),
+            "got: {}",
+            out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_crlf_whitespace_and_closest_prefix_diagnostics() {
+        let (dir, ctx) = make_ctx("diag-hints");
+
+        fs::write(dir.join("crlf.txt"), "alpha\r\nbeta\r\n").unwrap();
+        let crlf_out = EditTool
+            .execute(
+                r#"{"path":"crlf.txt","old_string":"alpha\nbeta","new_string":"gamma"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(crlf_out.is_error);
+        assert!(
+            crlf_out
+                .content
+                .contains("line endings differ (CRLF vs LF)"),
+            "got: {}",
+            crlf_out.content
+        );
+
+        fs::write(dir.join("ws.txt"), "    fn compute_value() {}\n").unwrap();
+        let ws_out = EditTool
+            .execute(
+                r#"{"path":"ws.txt","old_string":"\tfn compute_value() {}","new_string":"    fn x() {}"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(ws_out.is_error);
+        assert!(
+            ws_out
+                .content
+                .contains("line 1 matches first line except leading/trailing whitespace"),
+            "got: {}",
+            ws_out.content
+        );
+
+        fs::write(
+            dir.join("prefix.txt"),
+            "fn calculate_total_price(items: usize) -> usize { items }\n",
+        )
+        .unwrap();
+        let prefix_out = EditTool
+            .execute(
+                r#"{"path":"prefix.txt","old_string":"fn calculate_total_price(count: u32)","new_string":"fn x()"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(prefix_out.is_error);
+        assert!(
+            prefix_out.content.contains("closest line is line 1:"),
+            "got: {}",
+            prefix_out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn caps_reported_ambiguous_match_lines() {
+        let (dir, ctx) = make_ctx("diag-ambig-cap");
+        fs::write(dir.join("many.txt"), "dup\ndup\ndup\ndup\ndup\ndup\ndup\n").unwrap();
+
+        let out = EditTool
+            .execute(
+                r#"{"path":"many.txt","old_string":"dup","new_string":"one"}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(
+            out.content
+                .contains("matched 7 times in `many.txt` (lines 1, 2, 3, 4, 5, ...)"),
+            "got: {}",
+            out.content
+        );
     }
 }
