@@ -11,7 +11,7 @@ use crate::workspace::WorkspaceRoot;
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// 单测专用临时目录守卫：混入 PID、时间戳与原子序号防止并发碰撞，析构（含断言 panic）时自动清理。
+/// 仅在测试中自动创建并清理的临时目录守卫。
 pub(crate) struct TestDir {
     path: PathBuf,
 }

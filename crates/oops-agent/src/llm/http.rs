@@ -44,7 +44,7 @@ pub(crate) trait SseFrameHandler: Send {
     ) -> impl Future<Output = Result<Self::Output, OopsError>> + Send;
 }
 
-/// 统一承载 LLM 流式请求的 HTTP 发送、重试退避、取消、错误脱敏与 SSE 帧泵。
+/// 统一处理 LLM 流式请求的 HTTP 发送、重试退避、取消、错误脱敏与 SSE 帧泵。
 pub(crate) struct SseTransport {
     http: reqwest::Client,
     endpoint: String,
@@ -147,7 +147,7 @@ impl SseTransport {
 
         let response = validate_sse_response(response, cancel, &self.api_key).await?;
 
-        // 流式帧发出后不再重试，避免重复输出增量文本。
+        // 发出流式帧后禁止重试，防止增量文本重复输出。
         self.consume_sse_stream(response, events, cancel, handler)
             .await
             .map_err(AttemptError::fatal)
@@ -245,7 +245,7 @@ pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     out
 }
 
-/// 响应体读取带取消监听、字节上限与密钥脱敏，避免异常大错误页阻塞或泄密。
+/// 在取消监听与字节上限下读取错误响应体，并脱敏其中的密钥。
 async fn read_error_body(
     response: reqwest::Response,
     cancel: &CancellationToken,
@@ -253,7 +253,7 @@ async fn read_error_body(
     max_bytes: usize,
 ) -> Result<String, OopsError> {
     let mut stream = response.bytes_stream();
-    // 预留少量余量，防止跨截断边界的多字节 UTF-8 或密钥片段被撕裂。
+    // 预留余量，防止截断边界撕裂多字节 UTF-8 或密钥片段。
     let raw_limit = max_bytes.saturating_add(api_key.expose().len().clamp(4, 256));
     let mut buf = Vec::with_capacity(max_bytes.min(1024));
 
@@ -301,6 +301,7 @@ fn endpoint_with_v1(base_url: &str, suffix: &str) -> String {
         None => trimmed,
     };
 
+    // 仅检查末尾两段，避免给 /api/v3、/v1beta/openai 等端点重复拼接 /v1。
     let has_version_prefix = path_part
         .split('/')
         .filter(|seg| !seg.is_empty())
@@ -374,12 +375,12 @@ fn parse_retry_after_at(headers: &reqwest::header::HeaderMap, now: SystemTime) -
 }
 
 fn parse_http_date(raw: &str) -> Option<SystemTime> {
-    // 兼容 RFC 7231 IMF-fixdate / RFC 850 / ANSI C asctime 三种 HTTP-date 格式。
+    // 兼容 RFC 7231（IMF-fixdate）、RFC 850 与 ANSI C asctime 三种 HTTP-date 格式。
     let trimmed = raw.trim();
     if let Some((_, rest)) = trimmed.split_once(',') {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         match parts.as_slice() {
-            // IMF-fixdate: "06 Nov 1994 08:49:37 GMT"
+            // IMF-fixdate 格式，例如 "06 Nov 1994 08:49:37 GMT"
             [day_s, mon_s, year_s, hms, "GMT"] => {
                 let day: u32 = day_s.parse().ok()?;
                 let month = parse_month(mon_s)?;
@@ -387,7 +388,7 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
                 let (h, m, s) = parse_hms(hms)?;
                 return to_system_time(year, month, day, h, m, s);
             }
-            // RFC 850: "06-Nov-94 08:49:37 GMT"
+            // RFC 850 格式，例如 "06-Nov-94 08:49:37 GMT"
             [date_s, hms, "GMT"] => {
                 let mut segs = date_s.split('-');
                 let day: u32 = segs.next()?.parse().ok()?;
@@ -404,7 +405,7 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
         }
     }
 
-    // asctime: "Sun Nov  6 08:49:37 1994"
+    // asctime 格式，例如 "Sun Nov  6 08:49:37 1994"
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     if let [_dow, mon_s, day_s, hms, year_s] = parts.as_slice() {
         let month = parse_month(mon_s)?;
@@ -439,6 +440,7 @@ fn parse_hms(raw: &str) -> Option<(u32, u32, u32)> {
     let h: u32 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
     let s: u32 = parts.next()?.parse().ok()?;
+    // 允许 60 秒并钳位到 59，以兼容 HTTP-date 的闰秒表示。
     if parts.next().is_some() || h > 23 || m > 59 || s > 60 {
         return None;
     }
@@ -485,6 +487,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
+/// Howard Hinnant 公历转 Unix 天数算法：把 1、2 月视为上一年末尾以简化闰日计算。
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
@@ -610,7 +613,7 @@ pub(crate) fn parse_json_error_body(body: &str, api_key: &SecretString) -> Optio
     }
 }
 
-/// 校验工具入参必须是合法 JSON Object，避免截断或 `null` 污染会话历史。
+/// 校验工具入参为合法 JSON Object，防止截断内容或 `null` 污染会话历史。
 pub(crate) fn validate_tool_input_json(raw: &str) -> Result<String, OopsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -655,6 +658,7 @@ fn compute_backoff_ms(retry_base_ms: u64, attempt: usize, jitter_seed: u64) -> u
     let base = retry_base_ms
         .saturating_mul(1u64 << shift)
         .min(MAX_RETRY_DELAY_MS);
+    // 按 ±base/7（约 ±14%）加入抖动，避免多客户端同时重试。
     let spread = (base / 7).max(1);
     let span = spread.saturating_mul(2).saturating_add(1);
     let offset = jitter_seed % span;
@@ -663,6 +667,7 @@ fn compute_backoff_ms(retry_base_ms: u64, attempt: usize, jitter_seed: u64) -> u
         .clamp(1, MAX_RETRY_DELAY_MS)
 }
 
+/// 用时间戳与重试次数做轻量哈希扰动，避免为退避抖动引入随机库依赖。
 fn jitter_seed(attempt: usize) -> u64 {
     let time_mix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -836,7 +841,7 @@ mod tests {
             let seen = Arc::clone(&seen_clone);
             async move {
                 seen.lock().await.push(req);
-                // 刻意不加结尾空行，验证 EOF 触发 SseParser::finish()
+                // 省略结尾空行，验证 EOF 会触发 SseParser::finish()
                 sse_response("event: delta\ndata: part1\n\nevent: done\ndata: tail")
             }
         })
@@ -1037,7 +1042,7 @@ mod tests {
 
     #[tokio::test]
     async fn transport_cancels_during_backoff_send_and_stream_read() {
-        // 1. 退避期间取消
+        // 退避期取消
         let retry_url = spawn_mock_server(move |_, _| async move {
             "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\nconnection: close\r\n\r\nslow"
                 .to_owned()
@@ -1064,7 +1069,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, OopsError::Cancelled));
 
-        // 2. 发送阶段（响应头未到达）取消
+        // 发送阶段取消（响应头未到达）
         let send_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let send_addr = send_listener.local_addr().unwrap();
         let (hold_send_tx, hold_send_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1099,7 +1104,7 @@ mod tests {
         assert!(matches!(send_err, OopsError::Cancelled));
         let _ = hold_send_tx.send(());
 
-        // 3. 流读取阶段取消
+        // 流读取阶段取消
         let stream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stream_addr = stream_listener.local_addr().unwrap();
         let (hold_stream_tx, hold_stream_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1190,7 +1195,6 @@ mod tests {
         assert!(matches!(html_err, OopsError::Protocol(_)));
         assert!(html_err.to_string().contains("text/html"));
 
-        // 进入 SSE 流后的错误绝不触发重试。
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = Arc::clone(&calls);
         let url = spawn_mock_server(move |_, _| {
@@ -1287,7 +1291,7 @@ mod tests {
             Some(MAX_RETRY_DELAY_MS)
         );
 
-        // RFC 7231 example: Sun, 06 Nov 1994 08:49:37 GMT == unix 784_111_777
+        // RFC 7231 示例时间对应 Unix 时间戳 784_111_777
         let target = UNIX_EPOCH + Duration::from_secs(784_111_777);
         let now = target - Duration::from_secs(4);
         let mut headers = HeaderMap::new();
@@ -1297,13 +1301,11 @@ mod tests {
         );
         assert_eq!(parse_retry_after_at(&headers, now), Some(4000));
 
-        // Past date clamps to 0.
         assert_eq!(
             parse_retry_after_at(&headers, target + Duration::from_secs(10)),
             Some(0)
         );
 
-        // RFC 850 and asctime formats.
         let mut rfc850 = HeaderMap::new();
         rfc850.insert(
             RETRY_AFTER,

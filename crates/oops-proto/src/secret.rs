@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const REDACTED: &str = "[REDACTED]";
 
-/// 敏感字符串：`Debug` 与 `Serialize` 均输出 `[REDACTED]`。
+/// 敏感字符串：`Debug` 与 `Serialize` 均输出 `[REDACTED]`，反序列化拒绝该占位符。
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
 

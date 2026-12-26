@@ -129,6 +129,7 @@ struct WireOutFunctionCall {
     arguments: String,
 }
 
+/// `o1`、`o3`、`o4` 与 `gpt-5` 系列要求使用 `max_completion_tokens`；`rsplit('/')` 用于剥离网关前缀。
 fn uses_max_completion_tokens(model: &str) -> bool {
     let base = model
         .rsplit('/')
@@ -226,7 +227,7 @@ fn build_wire_request<'a>(
                         _ => {}
                     }
                 }
-                // 避免产出既无 content 又无 tool_calls 的空 assistant 消息触发 400。
+                // 既无 content 又无 tool_calls 的 assistant 消息会触发 400。
                 if text_parts.is_empty() && tool_calls.is_empty() {
                     continue;
                 }
@@ -463,7 +464,7 @@ impl ChatAccumulator {
                     {
                         entry.name.push_str(&name);
                     }
-                    // 延迟到参数开始到达或流结束再发 ToolCallStarted，避免分片 name 或晚到 id 失配。
+                    // 推迟到参数到达或流结束再发 ToolCallStarted，避免分片 name 或晚到 id 失配。
                     if let Some(args) = func.arguments
                         && !args.is_empty()
                     {
@@ -799,7 +800,7 @@ mod tests {
         assert_eq!(json_4o["max_tokens"], 512);
         assert!(json_4o.get("max_completion_tokens").is_none());
 
-        // system + user + assistant(tool_call + reasoning_content) + tool(error prefix)
+        // 预期顺序：system、user、assistant（工具调用与思考）、tool（错误前缀）。
         let msgs = json_4o["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[2]["role"], "assistant");

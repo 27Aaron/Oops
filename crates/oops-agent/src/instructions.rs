@@ -7,7 +7,7 @@ use crate::workspace::WorkspaceRoot;
 
 const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 
-/// 读取工作区根目录的 `AGENTS.md`（受限读取 32KB 并区分不存在与 I/O、编码、越界错误）。
+/// 读取工作区根目录的 `AGENTS.md`（上限 32KB），区分文件不存在与读取、编码、越界错误。
 pub fn try_load_workspace_instructions(
     workspace: &WorkspaceRoot,
 ) -> Result<Option<String>, OopsError> {
@@ -56,7 +56,7 @@ pub fn try_load_workspace_instructions(
     }
 }
 
-/// 仅因受限读取在末尾劈开多字节 UTF-8 时回退到合法边界；其余非法字节一律报错。
+/// 仅在触发字节上限且末尾字符被截断时回退到合法 UTF-8 边界，其余非法字节一律报错。
 fn decode_bounded_utf8(buf: &[u8], hit_limit: bool) -> Result<&str, OopsError> {
     match std::str::from_utf8(buf) {
         Ok(text) => Ok(text),
@@ -70,7 +70,7 @@ fn decode_bounded_utf8(buf: &[u8], hit_limit: bool) -> Result<&str, OopsError> {
     }
 }
 
-/// 读取工作区根目录的 `AGENTS.md`（超过 32KB 时截断，出错时回退为 `None`）。
+/// 读取工作区根目录的 `AGENTS.md`（上限 32KB）；缺失或出错时返回 `None`。
 pub fn load_workspace_instructions(workspace: &WorkspaceRoot) -> Option<String> {
     try_load_workspace_instructions(workspace).ok().flatten()
 }
@@ -127,7 +127,7 @@ mod tests {
     fn truncates_multibyte_utf8_above_32kb_with_actual_cut_bytes() {
         let (dir, ws) = temp_ws("trunc_utf8");
 
-        // 12000 * 3 = 36000 bytes; 32768 is not a multiple of 3, so cut must be 32766.
+        // 12000 个 3 字节字符共 36000 字节；32768 不能被 3 整除，截断位置应为 32766。
         let content = "中".repeat(12_000);
         fs::write(dir.join("AGENTS.md"), &content).unwrap();
         let loaded = try_load_workspace_instructions(&ws).unwrap().unwrap();
@@ -137,7 +137,7 @@ mod tests {
             .unwrap();
         assert_eq!(prefix.len(), 32_766);
 
-        // 1 ASCII byte + repeated 3-byte chars causes take(32769) to split a UTF-8 char at the end.
+        // 前置 1 字节 ASCII 使 take(32769) 在末尾切开多字节 UTF-8 字符。
         let split_end = format!("a{}", "中".repeat(12_000));
         fs::write(dir.join("AGENTS.md"), &split_end).unwrap();
         let loaded_split = try_load_workspace_instructions(&ws).unwrap().unwrap();

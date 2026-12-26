@@ -99,7 +99,7 @@ impl SessionStore {
             OopsError::Protocol(format!("session `{session_id}` is missing header record"))
         })?;
 
-        // 若文件末尾存在崩溃截断的残行，截断回退到最后一条合法记录末尾，避免后续追加粘连。
+        // 截断末尾的崩溃残行，避免后续追加与残行粘连。
         if parsed.truncated_tail {
             let repair_file = OpenOptions::new().write(true).open(&path).map_err(|err| {
                 OopsError::Io(format!(
@@ -151,7 +151,7 @@ pub(crate) struct CompactionResult {
     pub kept_messages: usize,
 }
 
-/// 统一管理活跃分支消息、真实 `EntryId` 对齐、树状 JSONL 落盘与压缩提交。
+/// 维护活跃分支消息、`EntryId` 对齐、树状 JSONL 落盘与压缩提交。
 #[derive(Default)]
 pub struct SessionTimeline {
     journal: Option<SessionJournal>,
@@ -215,7 +215,7 @@ impl SessionTimeline {
         select_compaction_split(&self.messages, keep_recent_tokens)
     }
 
-    /// 暂存首步 user 消息到内存（尚未落盘），防止首轮中途取消留下悬空 user 记录。
+    /// 暂存首步 user 消息到内存，待收到首步回复后与 assistant 成对落盘。
     pub(crate) fn stage_user(&mut self, message: Message) {
         self.messages.push(message);
         self.entry_ids.push(None);
@@ -226,7 +226,7 @@ impl SessionTimeline {
         self.entry_ids.pop();
     }
 
-    /// 成对落盘已暂存的首步 user 与其 assistant 回复，确保 flush 后再返回。
+    /// 成对落盘暂存的首步 user 与 assistant 回复（`flush` 并 `sync_data` 后返回）。
     pub(crate) fn commit_staged_user_and_assistant(
         &mut self,
         assistant: Message,
@@ -257,7 +257,7 @@ impl SessionTimeline {
                 Ok(())
             }
             Err(err) => {
-                // 保持内存历史以 Assistant 结尾，避免后续 Prompt 触发连续 User。
+                // 维持内存历史以 Assistant 结尾，避免后续 Prompt 形成连续 User。
                 if self.messages.last().is_some_and(|m| m.role == Role::User) {
                     self.push(
                         synthetic_assistant_message("[turn aborted due to persistence error]"),
@@ -279,7 +279,7 @@ impl SessionTimeline {
                 Ok(())
             }
             Err(err) => {
-                // 落盘失败时在内存补齐 ToolResult 与合成 Assistant，防止残留悬空 ToolUse。
+                // 落盘失败时补齐 ToolResult 与合成 Assistant，防止内存残留悬空 ToolUse。
                 self.push(result_msg, None);
                 self.push(
                     synthetic_assistant_message("[turn aborted due to persistence error]"),
@@ -307,7 +307,7 @@ impl SessionTimeline {
         }
     }
 
-    /// 追加单条消息并 `flush` 落盘（仅供内部单测直接构造多轮历史，生产路径必须走成对落盘与角色闭合接口）。
+    /// 仅供单测直接追加消息并落盘；生产路径必须走成对落盘与角色闭合接口。
     #[cfg(test)]
     pub(crate) fn append_message(
         &mut self,
@@ -318,7 +318,7 @@ impl SessionTimeline {
         Ok(entry_id)
     }
 
-    /// 先落盘 `Compaction` 节点并 `flush`，再重建对齐的活跃历史。
+    /// 先落盘 `Compaction` 节点（`flush` 并 `sync_data`），再重建对齐的活跃历史。
     pub(crate) fn commit_compaction(
         &mut self,
         split: usize,
@@ -360,7 +360,7 @@ impl SessionTimeline {
         Ok((j.session_id.clone(), j.head.clone(), nodes))
     }
 
-    /// 切换活动分支头指针到 `target`，重算活跃消息与 token 估算，后续追加将从该节点分叉。
+    /// 将活动分支头切换到 `target`，后续追加从该节点分叉。
     pub(crate) fn checkout(&mut self, target: &EntryId) -> Result<usize, OopsError> {
         let Some(j) = self.journal.as_mut() else {
             return Err(OopsError::Config("session persistence is disabled".into()));
@@ -469,7 +469,6 @@ impl SessionJournal {
             .collect())
     }
 
-    /// 切换活动分支头指针到 `target`，后续追加将从该节点分叉。
     fn checkout(
         &mut self,
         target: &EntryId,
@@ -479,7 +478,7 @@ impl SessionJournal {
             return Err(OopsError::Config(format!("unknown entry id `{target}`")));
         }
         let pairs = replay_entries_with_ids(&entries, Some(target));
-        // 禁止停在未闭合的 Assistant(ToolUse) 节点，避免留下悬空工具调用。
+        // 禁止停在未闭合的 Assistant(ToolUse) 上，防止产生悬空工具调用。
         if pairs
             .last()
             .is_some_and(|(msg, _)| has_unclosed_tool_use(msg))
@@ -539,6 +538,7 @@ fn parse_journal_file(
     let mut line_no: usize = 0;
     let mut offset: u64 = 0;
     let mut valid_end_offset: u64 = 0;
+    // 暂存疑似崩溃截断的末行错误；若后续仍有合法记录，则视为文件中间损坏。
     let mut pending_corrupt: Option<(usize, String)> = None;
 
     loop {
@@ -653,6 +653,7 @@ fn replay_entries_with_ids(
     let by_id: HashMap<&EntryId, &SessionEntry> = entries.iter().map(|e| (&e.id, e)).collect();
 
     let mut branch: Vec<&SessionEntry> = Vec::new();
+    // 记录已访问节点，防止损坏日志中的 parent_id 成环导致死循环。
     let mut visited: HashSet<&EntryId> = HashSet::new();
     while let Some(entry) = by_id.get(&cursor).copied() {
         if !visited.insert(&entry.id) {
@@ -938,7 +939,6 @@ mod tests {
         let path = timeline.path().unwrap().to_path_buf();
         drop(timeline);
 
-        // 追加半截残行（模拟崩溃中断，不含换行符）。
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(br#"{"record":"entry","id":"e-2","broken"#)
             .unwrap();
@@ -948,7 +948,6 @@ mod tests {
         assert_eq!(reopened.messages(), &[Message::user_text("ok 1")]);
         assert_eq!(reopened.head(), Some(&e1));
 
-        // 截断修复后继续追加应写入干净的新行并可再次重开。
         let e2 = reopened
             .append_message(Message::assistant(vec![ContentBlock::Text {
                 text: "ok 2".into(),
@@ -961,7 +960,6 @@ mod tests {
         let reopened2 = store.open(&ws, &id).unwrap();
         assert_eq!(reopened2.messages().len(), 2);
 
-        // 文件中间损坏仍必须报错。
         let mut raw = fs::read_to_string(&path).unwrap();
         raw.push_str("{broken mid line\n");
         raw.push_str(
@@ -1005,7 +1003,6 @@ mod tests {
         let path = timeline.path().unwrap().to_path_buf();
         drop(timeline);
 
-        // 手动写入跳跃序号 e-10。
         let gap_entry = JournalRecord::Entry(SessionEntry {
             id: EntryId::from_seq(10),
             parent_id: None,

@@ -48,7 +48,6 @@ pub(crate) enum SlashCommand {
     Error(String),
 }
 
-/// 统一解析 REPL 与 TUI 的交互式 `/` 命令，确保参数个数校验与 usage 提示一致。
 pub(crate) fn parse_slash_command(trimmed: &str, allow_clear: bool) -> Option<SlashCommand> {
     let mut parts = trimmed.split_whitespace();
     match parts.next()? {

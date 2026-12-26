@@ -10,7 +10,7 @@ fn validate_non_empty(raw: &str, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 仅允许安全文件名字符，防止 `SessionId` 在持久化路径中产生穿越或控制字符注入。
+/// 仅允许安全文件名字符，防止 `SessionId` 在持久化路径中产生目录穿越或注入控制字符。
 fn validate_session_id(raw: &str, kind: &str) -> Result<(), String> {
     if raw.is_empty() {
         return Err(format!("{kind} must not be empty"));

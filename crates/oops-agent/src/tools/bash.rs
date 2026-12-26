@@ -138,10 +138,10 @@ async fn run_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // 清理父进程敏感凭据变量，防止通过子进程输出泄露到事件或会话日志。
+    // 清理父进程敏感环境变量，防止泄露到命令输出或会话日志。
     scrub_sensitive_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
 
-    // 独立进程组，便于超时或取消时一次清理整个子进程树。
+    // 放入独立进程组，以便超时或取消时终止整棵子进程树。
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -267,7 +267,7 @@ fn is_sensitive_env_key(name: &str) -> bool {
         || upper.ends_with("_AUTH_KEY")
 }
 
-/// 有界头尾流式缓冲，流式消费任意大输出时内存占用恒定为 O(max_bytes)。
+/// 有界头尾缓冲，内存占用恒为 O(`max_bytes`)。
 #[derive(Default)]
 struct BoundedHeadTail {
     head_cap: usize,
@@ -416,6 +416,7 @@ fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
         let mut chunk = [0u8; DRAIN_CHUNK_BYTES];
         loop {
             tokio::select! {
+                // 管道持续输出时优先响应停止信号。
                 biased;
                 _ = stop.cancelled() => break,
                 res = reader.read(&mut chunk) => match res {
@@ -473,6 +474,7 @@ async fn collect_output_bounded(
 
     while stdout_task.is_some() || stderr_task.is_some() {
         tokio::select! {
+            // 排空期间优先响应外部取消。
             biased;
             _ = cancel.cancelled() => {
                 if let Some(pid) = child_pid {
@@ -491,7 +493,7 @@ async fn collect_output_bounded(
                 stderr_res = Some(buf);
             }
             _ = &mut deadline => {
-                // 宽限期满仍未 EOF（如后台子进程继承管道）：清理进程组，通知并终止 drain 任务。
+                // 宽限期满仍未 EOF（例如后台子进程继承管道）：清理进程组并终止排空任务。
                 if let Some(pid) = child_pid {
                     kill_process_group_by_pid(pid).await;
                 }
@@ -533,6 +535,7 @@ fn combine_streams(stdout: BoundedHeadTail, stderr: BoundedHeadTail, max_bytes: 
                 return truncate_head_tail(&combined, max_bytes);
             }
 
+            // 若某一路未截断且不足一半预算，把剩余额度让给另一路。
             let half = max_bytes / 2;
             let (out_budget, err_budget) =
                 if stdout.omitted_bytes == 0 && stdout.stored_bytes() < half {
@@ -560,6 +563,7 @@ async fn kill_process_group_by_pid(pid: u32) {
     #[cfg(unix)]
     {
         let pgid = format!("-{pid}");
+        // 依次尝试多种参数与路径，兼容不同环境的 kill 实现。
         let attempts: &[(&str, &[&str])] = &[
             ("kill", &["-KILL", "--", &pgid]),
             ("kill", &["-9", &pgid]),
@@ -785,7 +789,7 @@ mod tests {
     #[test]
     fn bounded_head_tail_caps_memory_and_preserves_utf8() {
         let mut buf = BoundedHeadTail::new(MAX_OUTPUT_BYTES);
-        let chunk = "中".repeat(4096); // 12 KiB per chunk
+        let chunk = "中".repeat(4096);
         for _ in 0..100 {
             buf.push(chunk.as_bytes());
             assert!(buf.stored_bytes() <= MAX_OUTPUT_BYTES);

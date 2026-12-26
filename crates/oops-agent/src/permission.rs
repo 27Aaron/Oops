@@ -44,7 +44,7 @@ impl PermissionPolicy {
         self.mode = mode;
     }
 
-    /// 记录当前会话内放行的工具；仅允许对非 `Restricted`（如 `FileEdit`）工具授予会话级放行。
+    /// 仅对 `FileEdit` 工具生效；禁止对 `Restricted` 工具授予会话级放行。
     pub(crate) fn allow_for_session(&mut self, tool_name: &str) {
         if self.tools.capability(tool_name) != ToolCapability::FileEdit {
             return;
@@ -77,7 +77,7 @@ impl PermissionPolicy {
             };
         };
 
-        // 无论是否自动放行，都必须先由工具执行工作区越界预检；仅需审批时才生成预览。
+        // 即便自动放行也须先做工作区越界预检；仅在需要审批时构建预览。
         match tool.inspect(&request.input_json, &self.workspace, !auto_allowed) {
             ToolInspection::WorkspaceEscape(reason) => PermissionOutcome::Deny(reason),
             ToolInspection::Safe => {
@@ -102,7 +102,7 @@ impl PermissionPolicy {
         }
     }
 
-    /// 异步评估权限，将阻塞文件读取与 diff 计算放到 blocking 线程池执行。
+    /// 在 blocking 线程池中评估权限，避免阻塞异步工作线程。
     pub(crate) async fn evaluate_async(&self, request: &PermissionRequest) -> PermissionOutcome {
         if self.tools.is_read_only(&request.tool_name) {
             return PermissionOutcome::Allow;
@@ -270,14 +270,12 @@ mod tests {
             PermissionOutcome::NeedApproval(_)
         ));
 
-        // Restricted 自定义工具同样禁止会话级免批。
         policy.allow_for_session("deploy_script");
         assert!(matches!(
             policy.evaluate(&req("deploy_script", "{}")),
             PermissionOutcome::NeedApproval(_)
         ));
 
-        // FileEdit 自定义工具支持会话级免批与 AutoEdit。
         policy.allow_for_session("format_file");
         assert_eq!(
             policy.evaluate(&req("format_file", "{}")),
@@ -306,11 +304,9 @@ mod tests {
             PermissionOutcome::Allow
         );
 
-        // 放宽至 AutoEdit 时保留既有会话放行。
         policy.set_mode(PermissionMode::AutoEdit);
         assert!(policy.session_allowed.contains("write"));
 
-        // 降回更严格的 Default 模式时清空 session_allowed。
         policy.set_mode(PermissionMode::Default);
         assert!(policy.session_allowed.is_empty());
         assert!(matches!(
@@ -318,7 +314,6 @@ mod tests {
             PermissionOutcome::NeedApproval(_)
         ));
 
-        // 从 Yolo 切回 AutoEdit（更严格）同样清空 session_allowed。
         policy.allow_for_session("write");
         policy.set_mode(PermissionMode::Yolo);
         policy.set_mode(PermissionMode::AutoEdit);
@@ -400,7 +395,7 @@ mod tests {
                 if summary.contains("new_string equals old_string")
         ));
 
-        // 未知字段与 execute 一致被 deny_unknown_fields 拒绝，降级为 Generic 预览而非假 diff。
+        // 未知字段会被 deny_unknown_fields 拒绝，降级为 Generic 预览。
         let unknown_field = policy.evaluate(&req(
             "edit",
             r#"{"path":"dup.txt","old_string":"bar","new_string":"qux","unexpected":true}"#,

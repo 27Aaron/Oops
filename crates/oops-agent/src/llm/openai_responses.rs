@@ -1001,7 +1001,7 @@ mod tests {
             ]
         );
 
-        // 同时出现 arguments.done 与 output_item.done 时不得重复发射 ToolCallCompleted。
+        // 同时出现 arguments.done 与 output_item.done 时不能重复发射 ToolCallCompleted。
         let sse_both = concat!(
             "event: response.output_item.added\n",
             "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_3\",\"name\":\"glob\"}}\n\n",

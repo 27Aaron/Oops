@@ -30,11 +30,11 @@ pub(crate) const MAX_GENERIC_PREVIEW_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolCapability {
-    /// 只读工具：工作区内自动放行，可参与只读并发批次。
+    /// 只读工具：直接放行并可并发执行，路径越界由工具自身在 `execute` 中校验。
     ReadOnly,
     /// 工作区文件写/改工具：`auto-edit` 模式自动放行，支持 `AllowSession`。
     FileEdit,
-    /// 高危/受限工具（如 shell 及未显式声明能力的自定义工具）：仅 `yolo` 自动放行，禁止 `AllowSession`。
+    /// 高危或受限工具（含未显式声明能力的自定义工具）：仅 `yolo` 自动放行，禁止 `AllowSession`。
     Restricted,
 }
 
@@ -87,7 +87,7 @@ pub trait Tool: Send + Sync {
         self.capability() == ToolCapability::ReadOnly
     }
 
-    /// 执行前由工具使用自身权威参数结构校验工作区边界，并在需要审批时生成预览。
+    /// 执行前由工具按自身参数结构校验工作区边界，并在需要审批时构造预览。
     fn inspect(
         &self,
         input_json: &str,
@@ -181,6 +181,7 @@ pub(crate) enum BoundedRead {
 }
 
 pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> BoundedRead {
+    // 先用 symlink_metadata 校验为普通文件，避免打开 FIFO 时阻塞或跟随符号链接。
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return BoundedRead::NotFound,
@@ -246,7 +247,7 @@ pub(crate) fn parse_args<T: for<'de> serde::Deserialize<'de>>(
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// 通过同父目录唯一临时文件 + 保留权限 + sync_all + 原子 rename 写入，避免原地截断损坏与跟随目标 symlink。
+/// 在同父目录创建唯一临时文件，保留权限、`sync_all` 后原子 `rename`，避免截断损坏与跟随目标 symlink。
 pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     let existing_perms = match fs::symlink_metadata(target) {
         Ok(meta) if meta.is_dir() => {

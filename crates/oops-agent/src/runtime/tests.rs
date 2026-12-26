@@ -727,7 +727,7 @@ async fn closed_cmd_rx_does_not_busy_loop_in_stream_or_tools() {
 
     let (_dir, ws) = temp_ws("cmd_closed_no_spin");
 
-    // 1. LLM 流式读取期间关闭 cmd_rx：若出现紧循环，polls 会飙升至数万次。
+    // 若存在紧循环，polls 会远超预期。
     let stream_polls = Arc::new(AtomicUsize::new(0));
     let provider = Arc::new(UncancelableSlowProvider {
         delay_ms: 60,
@@ -782,7 +782,6 @@ async fn closed_cmd_rx_does_not_busy_loop_in_stream_or_tools() {
         stream_polls.load(Ordering::SeqCst)
     );
 
-    // 2. 并行只读工具批执行期间关闭 cmd_rx。
     let batch_polls = Arc::new(AtomicUsize::new(0));
     let provider2 = Arc::new(ScriptedProvider::new(vec![(
         0,
@@ -840,7 +839,6 @@ async fn closed_cmd_rx_does_not_busy_loop_in_stream_or_tools() {
         batch_polls.load(Ordering::SeqCst)
     );
 
-    // 3. 单工具执行期间关闭 cmd_rx。
     let single_polls = Arc::new(AtomicUsize::new(0));
     let provider3 = Arc::new(ScriptedProvider::new(vec![(
         0,
@@ -932,7 +930,6 @@ async fn reopen_and_fork_preserve_entry_ids_for_compaction_kept_tail() {
     let session_id = timeline.session_id().unwrap().clone();
     drop(timeline);
 
-    // 1. 重开会话后直接压缩，验证 kept_from_entry_id 未丢失，再次重开仍保留尾部。
     let reopened_timeline = store.open(&ws, &session_id).unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![
         (0, text_resp("summary after reopen")),
@@ -979,7 +976,6 @@ async fn reopen_and_fork_preserve_entry_ids_for_compaction_kept_tail() {
         after_reopen_compact.messages()
     );
 
-    // 2. 分叉到 e4 后压缩，验证分叉后的压缩同样保留 kept tail。
     handle
         .commands
         .send(Command::Fork {
@@ -1116,7 +1112,6 @@ async fn multi_turn_continuation_preserves_alternation_after_max_turns_cancel_an
     let timeline = store.create(&ws, "test-model").unwrap();
     let session_id = timeline.session_id().unwrap().clone();
 
-    // 1. max_turns 触发后继续下一轮 Prompt。
     let provider = Arc::new(ResultScriptedProvider::new(vec![
         (0, Ok(tool_resp(vec![("c1", "slow_echo", "{}")]))),
         (0, Ok(text_resp("recovered after max_turns"))),
@@ -1170,14 +1165,10 @@ async fn multi_turn_continuation_preserves_alternation_after_max_turns_cancel_an
     let reopened = store.open(&ws, &session_id).unwrap();
     assert_strict_alternation_and_paired_tools(reopened.messages());
 
-    // 2. step > 0 LLM 报错 + 工具期取消后继续下一轮 Prompt。
     let provider2 = Arc::new(ResultScriptedProvider::new(vec![
-        // Turn 1: step 0 工具成功 -> step 1 LLM 报错。
         (0, Ok(tool_resp(vec![("c2", "slow_echo", "{}")]))),
         (0, Err(OopsError::Network("upstream failed".into()))),
-        // Turn 2: 工具执行期间取消。
         (0, Ok(tool_resp(vec![("c3", "slow_echo", "{}")]))),
-        // Turn 3: 续聊恢复。
         (0, Ok(text_resp("all good"))),
     ]));
     let mut handle2 = spawn_session(
@@ -1253,7 +1244,6 @@ async fn multi_turn_continuation_preserves_alternation_after_max_turns_cancel_an
 async fn auto_compact_failure_emits_warning_and_fatal_error_clears_follow_ups() {
     let (_dir, ws) = temp_ws("h8_warning_and_followups");
 
-    // 1. 触发自动压缩但摘要请求失败：必须发 Warning 而非 Error，并继续正常完成 turn。
     let provider = Arc::new(ResultScriptedProvider::new(vec![
         (0, Err(OopsError::Network("summary timeout".into()))),
         (0, Ok(text_resp("turn succeeded anyway"))),
@@ -1316,7 +1306,6 @@ async fn auto_compact_failure_emits_warning_and_fatal_error_clears_follow_ups() 
     assert!(saw_completed);
     handle.commands.send(Command::Shutdown).await.unwrap();
 
-    // 2. 致命 Error 退出路径必须清空排队中的 follow_ups。
     let provider2 = Arc::new(ResultScriptedProvider::new(vec![(
         60,
         Err(OopsError::Network("fatal llm failure".into())),
@@ -1374,7 +1363,6 @@ async fn auto_compact_failure_emits_warning_and_fatal_error_clears_follow_ups() 
 async fn closing_event_rx_aborts_approval_wait_and_tool_loop_immediately() {
     let (dir, ws) = temp_ws("h9_event_rx_closed");
 
-    // 1. 保留 commands 存活但关闭 events：ApprovalRequired 失败后必须立即退出 Actor，不卡在审批也不执行写入。
     let provider = Arc::new(ScriptedProvider::new(vec![
         (
             30,
@@ -1416,7 +1404,7 @@ async fn closing_event_rx_aborts_approval_wait_and_tool_loop_immediately() {
         events.recv().await,
         Some(Event::TurnStarted { .. })
     ));
-    // 丢弃事件接收端但保留 commands，Actor 应在短时间内退出并关闭 cmd_rx。
+    // 丢弃 events 但保留 commands，验证 Actor 会主动退出并关闭 cmd_rx。
     drop(events);
     tokio::time::timeout(Duration::from_secs(2), commands.closed())
         .await
@@ -1424,7 +1412,6 @@ async fn closing_event_rx_aborts_approval_wait_and_tool_loop_immediately() {
     assert!(!dir.join("never.txt").exists());
     assert_eq!(provider.seen_requests.lock().unwrap().len(), 1);
 
-    // 2. 多步工具循环中途丢弃 event_rx：必须立即中止循环，不再发起下一步 LLM 调用。
     let provider2 = Arc::new(ScriptedProvider::new(vec![
         (0, tool_resp(vec![("c1", "slow_echo", r#"{"step":1}"#)])),
         (0, text_resp("step 2 must not be called")),
@@ -1467,7 +1454,6 @@ async fn closing_event_rx_aborts_approval_wait_and_tool_loop_immediately() {
 async fn active_turn_warns_on_blocked_cmds_concatenates_steers_and_clears_on_cancel() {
     let (_dir, ws) = temp_ws("m8_active_turn_cmds");
 
-    // 1. 活动 turn 中发送 Compact/Tree/Fork/错配 ApproveTool 发 Warning，多条 Steer 追加拼接。
     let provider = Arc::new(ScriptedProvider::new(vec![
         (
             0,
@@ -1557,7 +1543,6 @@ async fn active_turn_warns_on_blocked_cmds_concatenates_steers_and_clears_on_can
     }
     handle.commands.send(Command::Shutdown).await.unwrap();
 
-    // 2. tool_calls.is_empty() 且 cancelled == true 时清空 follow_ups 并丢弃 pending_steer。
     let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let provider2 = Arc::new(UncancelableSlowProvider {
         delay_ms: 60,
@@ -1649,7 +1634,6 @@ impl Tool for LargeOutputTool {
 async fn auto_compaction_triggers_mid_tool_loop_and_manual_compact_is_cancelable() {
     let (_dir, ws) = temp_ws("m9_mid_loop_and_cancel");
 
-    // 1. 初始历史低于阈值，但第 1 步工具返回大输出后超过阈值，在第 2 步 LLM 调用前触发自动压缩。
     let provider = Arc::new(ScriptedProvider::new(vec![
         (0, tool_resp(vec![("c1", "big_out", "{}")])),
         (0, text_resp("mid-loop summary")),
@@ -1705,7 +1689,6 @@ async fn auto_compaction_triggers_mid_tool_loop_and_manual_compact_is_cancelable
     {
         let reqs = provider.seen_requests.lock().unwrap();
         assert_eq!(reqs.len(), 3);
-        // 第 3 次请求（step 1 的正式 LLM 请求）应以压缩摘要开头并保留工具配对。
         assert!(matches!(
             &reqs[2][0].content[0],
             ContentBlock::Text { text } if text.contains("mid-loop summary")
@@ -1714,7 +1697,6 @@ async fn auto_compaction_triggers_mid_tool_loop_and_manual_compact_is_cancelable
     }
     handle.commands.send(Command::Shutdown).await.unwrap();
 
-    // 2. 手动 Command::Compact 期间可响应 Command::Cancel 与 Command::Shutdown。
     let provider2 = Arc::new(ScriptedProvider::new(vec![
         (5_000, text_resp("slow summary")),
         (5_000, text_resp("slow summary 2")),
@@ -1752,7 +1734,6 @@ async fn auto_compaction_triggers_mid_tool_loop_and_manual_compact_is_cancelable
         Event::Warning { message } if message.contains("cancelled")
     ));
 
-    // 再次发起 Compact 期间发 Shutdown，Actor 应立即退出。
     handle2.commands.send(Command::Compact).await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     handle2.commands.send(Command::Shutdown).await.unwrap();
@@ -1790,7 +1771,6 @@ async fn session_handle_shutdown_waits_for_actor_task_completion() {
 
     let (_dir, ws) = temp_ws("l11_shutdown");
 
-    // 1. 空闲态关机应正常退出。
     let idle_handle = spawn_session(
         Arc::new(ScriptedProvider::new(Vec::new())),
         SessionConfig {
@@ -1810,7 +1790,6 @@ async fn session_handle_shutdown_waits_for_actor_task_completion() {
         .await
         .expect("idle shutdown should complete promptly");
 
-    // 2. 运行中关机应等待 Actor 完成取消清理后再返回。
     let cleaned = Arc::new(AtomicBool::new(false));
     let mut active_handle = spawn_session(
         Arc::new(CleanupSignalProvider {
@@ -1853,7 +1832,6 @@ async fn session_handle_shutdown_waits_for_actor_task_completion() {
 async fn drain_completes_active_turn_queued_follow_ups_and_compaction_before_exit() {
     let (_dir, ws) = temp_ws("drain_graceful");
 
-    // 1. 活跃回合 + FollowUp + Drain：不取消当前工作，跑完两轮后自然关闭事件流退出。
     let provider = Arc::new(ScriptedProvider::new(vec![
         (50, text_resp("first")),
         (20, text_resp("second")),
@@ -1897,7 +1875,6 @@ async fn drain_completes_active_turn_queued_follow_ups_and_compaction_before_exi
     );
     handle.wait_quiescent(Duration::from_secs(2)).await;
 
-    // 2. 手动 Compact 执行期间收到 Drain：等待摘要写盘并发出 Compacted 后再优雅退出。
     let provider2 = Arc::new(ScriptedProvider::new(vec![(50, text_resp("drained sum"))]));
     let mut handle2 = spawn_session(
         provider2,

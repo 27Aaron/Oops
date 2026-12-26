@@ -62,6 +62,7 @@ impl Tool for ReadTool {
                     Ok(p) => p,
                     Err(err) => return Ok(ToolOutput::err(err.to_string())),
                 };
+                // 先校验为普通文件，避免打开 FIFO 时阻塞。
                 let meta = match fs::symlink_metadata(&resolved) {
                     Ok(m) => m,
                     Err(err) => {

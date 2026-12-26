@@ -34,7 +34,7 @@ pub(crate) fn estimate_message_tokens(msg: &Message) -> u64 {
     ((weighted_bytes / 4) as u64).max(1) + 8
 }
 
-/// ASCII 按 1x 字节、非 ASCII（如 CJK）按 2x 字节加权，避免低估中文 token 占用。
+/// 字节加权估算：ASCII 按 1 倍、非 ASCII 按 2 倍计入，减少中文场景下的低估。
 fn weighted_byte_len(text: &str) -> usize {
     let non_ascii = text.bytes().filter(|b| !b.is_ascii()).count();
     text.len().saturating_add(non_ascii)
@@ -44,7 +44,7 @@ pub(crate) fn estimate_messages_tokens(messages: &[Message]) -> u64 {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
-/// 上下文达到窗口 80% 时返回 `true`。
+/// 消息数不少于 4 条且上下文达到窗口 80% 时返回 `true`。
 pub(crate) fn should_auto_compact(
     messages: &[Message],
     last_input_tokens: u64,
@@ -58,7 +58,7 @@ pub(crate) fn should_auto_compact(
     estimated >= threshold
 }
 
-/// 保留末尾约 `keep_recent_tokens` 原文，切分点仅落在非 `ToolResult` 的 `User` 边界。
+/// 保留末尾约 `keep_recent_tokens` 原文；切分点只落在不含 `ToolResult` 的 `User` 边界。
 pub(crate) fn select_compaction_split(
     messages: &[Message],
     keep_recent_tokens: u64,
@@ -100,7 +100,7 @@ pub(crate) fn build_compacted_history(summary: &str, kept_tail: Vec<Message>) ->
         "[compacted conversation summary]\n{}",
         summary.trim()
     )));
-    // 保持 user/assistant 严格交替；kept_tail 为空时同样补齐合成 Assistant，避免下次 Prompt 连续 User。
+    // 保持 user/assistant 交替；`kept_tail` 为空时也需补齐合成 Assistant。
     if kept_tail.is_empty() || kept_tail.first().is_some_and(|m| m.role == Role::User) {
         out.push(Message::assistant(vec![ContentBlock::Text {
             text: "Understood. Continuing from the compacted summary.".into(),
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn non_ascii_token_estimation_weights_cjk_higher_than_ascii_byte_div_4() {
         let ascii_msg = Message::user_text("a".repeat(300));
-        let cjk_msg = Message::user_text("中".repeat(100)); // 300 UTF-8 bytes
+        let cjk_msg = Message::user_text("中".repeat(100)); // 300 字节 UTF-8
         let ascii_tokens = estimate_message_tokens(&ascii_msg);
         let cjk_tokens = estimate_message_tokens(&cjk_msg);
         assert_eq!(ascii_tokens, 75 + 8);

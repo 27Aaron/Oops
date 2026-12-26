@@ -334,7 +334,7 @@ fn grep_file(
 
 fn build_walker(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
-    // 禁止跟随符号链接，并在非 Git 目录中同样生效 .gitignore。
+    // 禁止跟随符号链接，并在非 Git 目录中同样应用 .gitignore。
     builder
         .follow_links(false)
         .hidden(false)

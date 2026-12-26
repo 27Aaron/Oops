@@ -26,7 +26,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
-# Enforce pure-Rust rustls networking; prevent native OpenSSL/TLS from entering the tree.
+# 强制使用纯 Rust 的 rustls，禁止引入原生 OpenSSL/TLS。
 deny = [
     { name = "native-tls" },
     { name = "openssl" },

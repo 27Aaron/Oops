@@ -229,7 +229,7 @@ fn char_display_width(c: char) -> usize {
     Line::from(&*c.encode_utf8(&mut buf)).width()
 }
 
-/// 按终端显示宽度执行词级折行，保证滚动行数与实际渲染行数严格一致且无 `u16` 溢出。
+/// 按终端显示宽度词级折行，使滚动行数与实际渲染行数一致。
 fn wrap_lines_to_width(lines: Vec<Line<'_>>, max_width: usize) -> Vec<Line<'static>> {
     if max_width == 0 {
         return Vec::new();
@@ -338,7 +338,7 @@ struct InputLayout {
     cursor_col: usize,
 }
 
-/// 按终端显示宽度折行输入文本并定位光标，确保 CJK 宽字符与末尾换行精确对齐。
+/// 按终端显示宽度折行输入文本并定位光标，兼容 CJK 宽字符与末尾换行。
 fn layout_input(input: &str, cursor: usize, inner_width: usize) -> InputLayout {
     let max_width = inner_width.max(1);
     let clamped_cursor = cursor.min(input.len());
@@ -595,7 +595,7 @@ fn compact_one_line(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// 剥离 ANSI 转义序列（CSI/OSC/DCS/单字节 ESC）与 `\r` 等控制字符，防止破坏 TUI 布局。
+/// 剥离 ANSI 转义序列（CSI/OSC/DCS/单字节 ESC）与 `\r` 等控制字符。
 pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -626,7 +626,7 @@ pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
                 }
                 Some(next) if (' '..='~').contains(&next) => {
                     chars.next();
-                    // 字符集选择序列如 ESC ( B 额外跟一个终结字节
+                    // 字符集选择序列（如 ESC ( B）后额外跟一个终结字节。
                     if matches!(next, '(' | ')' | '*' | '+')
                         && chars.peek().is_some_and(|ch| (' '..='~').contains(ch))
                     {
@@ -636,7 +636,7 @@ pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
                 _ => {}
             },
             '\u{009b}' => {
-                // 8-bit CSI
+                // 8 位 CSI
                 for next in chars.by_ref() {
                     if ('@'..='~').contains(&next) {
                         break;
@@ -683,13 +683,12 @@ mod tests {
         assert_eq!(trailing.cursor_row, 1);
         assert_eq!(trailing.cursor_col, 0);
 
-        // 宽 5 容得下两个中文（宽 4），第三个中文折行到第 1 行
+        // 宽度 5 仅容下 2 个宽字符（宽 4），第 3 个折到下一行。
         let wrapped = layout_input("中文测试", "中文测试".len(), 5);
         assert_eq!(wrapped.lines, vec!["中文", "测试"]);
         assert_eq!(wrapped.cursor_row, 1);
         assert_eq!(wrapped.cursor_col, 4);
 
-        // 光标位于折行后的第 3 个中文字符处应落在第 1 行第 0 列
         let on_wrapped_char = layout_input("中文测试", "中文".len(), 5);
         assert_eq!(on_wrapped_char.cursor_row, 1);
         assert_eq!(on_wrapped_char.cursor_col, 0);
@@ -724,7 +723,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         assert_eq!(app.scroll_from_bottom, 0);
 
-        // 超过 65,535 行（70,000 行）不应触发 u16 溢出 panic，且底部内容保持可见
+        // 超过 u16::MAX 行时不得溢出 panic，且底部内容仍可见。
         let mut huge = "a\n".repeat(70_000);
         huge.push_str("BOTTOM_MARKER");
         app.transcript.push(TranscriptItem::Assistant {

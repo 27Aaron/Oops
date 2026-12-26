@@ -40,7 +40,7 @@ pub struct ResolvedProviderConfig {
 }
 
 impl ResolvedProviderConfig {
-    /// 仅从显式 `ConfigOverrides` 解析并校验配置（不读取磁盘配置文件或宿主环境变量）。
+    /// 从显式 `ConfigOverrides` 解析并校验配置，不读取配置文件或环境变量。
     pub fn from_overrides(overrides: &ConfigOverrides) -> Result<Self, OopsError> {
         load_provider_config_from(None, None, overrides, |_| None)
     }
@@ -212,7 +212,7 @@ impl PartialAppConfig {
     }
 }
 
-/// 按 `CLI > Env > 项目 .oops/config.toml > 全局 ~/.config/oops/config.toml` 解析生效配置。
+/// 按 `CLI > 环境变量 > 项目 .oops/config.toml > 全局 ~/.config/oops/config.toml` 解析配置。
 pub fn load_provider_config(
     cwd: &Path,
     overrides: &ConfigOverrides,
@@ -279,7 +279,7 @@ where
         },
     };
 
-    // 显式切换到异构 provider 时，不继承原 profile 的端点与密钥配置。
+    // 切换为异构 provider 时，丢弃原 profile 的端点与凭据配置。
     let profile_for_provider = profile.filter(|p| p.provider == provider);
 
     let provider_base_url_env = match provider {
@@ -493,7 +493,7 @@ fn apply_file_if_exists(
     Ok(())
 }
 
-/// 仅输出错误原因与行列号，绝不回显原始 TOML 文本以防泄露明文 `api_key`。
+/// 仅输出错误原因与行列号，不回显 TOML 原文以防泄露明文 `api_key`。
 fn format_toml_error(path: &Path, raw: &str, err: &toml::de::Error) -> String {
     let msg = err.message();
     if let Some(span) = err.span() {
@@ -511,7 +511,7 @@ fn format_toml_error(path: &Path, raw: &str, err: &toml::de::Error) -> String {
     }
 }
 
-/// 阻止项目级 `.oops/config.toml` 劫持请求目标或窃取宿主环境变量密钥。
+/// 禁止项目级 `.oops/config.toml` 设置端点与凭据字段，防止劫持请求或窃取宿主环境变量。
 fn reject_sensitive_project_fields(
     path: &Path,
     partial: &PartialAppConfig,

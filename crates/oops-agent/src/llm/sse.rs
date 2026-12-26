@@ -10,7 +10,7 @@ pub(crate) struct SseFrame {
     pub data: String,
 }
 
-/// 按字节缓存行，避免跨 TCP 分片截断 UTF-8 字符并约束单行/单帧内存上限。
+/// 按字节缓冲行，防止跨 TCP 分片截断 UTF-8 字符并限制单行与单帧内存上限。
 #[derive(Debug)]
 pub(crate) struct SseParser {
     line_buf: Vec<u8>,

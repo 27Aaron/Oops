@@ -42,7 +42,7 @@ impl SessionConfig {
         Self::from_provider_config_with_instructions(config, workspace, instructions.as_deref())
     }
 
-    /// 使用调用方已加载的 `AGENTS.md` 文本构造配置，避免启动阶段重复读盘。
+    /// 使用已加载的 `AGENTS.md` 文本构造配置，避免重复读盘。
     pub fn from_provider_config_with_instructions(
         config: &ResolvedProviderConfig,
         workspace: WorkspaceRoot,
@@ -78,7 +78,6 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    /// 由通道对构造句柄（用于测试与外部桩实现）。
     pub fn from_channels(commands: mpsc::Sender<Command>, events: mpsc::Receiver<Event>) -> Self {
         Self {
             commands,
@@ -87,7 +86,7 @@ impl SessionHandle {
         }
     }
 
-    /// 发送关机指令并等待 Session Actor 任务优雅退出（发送期间并发排空事件防止通道满死锁）。
+    /// 发送 `Command::Shutdown` 并等待 Actor 退出；期间排空事件避免双向背压死锁。
     pub async fn shutdown(self) {
         let Self {
             commands,
@@ -103,13 +102,13 @@ impl SessionHandle {
         }
     }
 
-    /// 在超时预算内排空事件、发送 `Command::Shutdown` 并等待 Actor 退出。
+    /// 在超时预算内发送 `Command::Shutdown` 并等待 Actor 退出，期间排空事件。
     pub async fn shutdown_with_timeout(self, timeout: Duration) {
         self.shutdown_with_pending(std::iter::empty(), timeout)
             .await;
     }
 
-    /// 在超时预算内先冲刷待发命令队列再确保发送 `Command::Shutdown`，期间并发排空事件避免双向背压死锁。
+    /// 在超时预算内冲刷 `pending` 与 `Command::Shutdown` 并等待 Actor 退出，期间排空事件。
     pub async fn shutdown_with_pending(
         self,
         pending: impl IntoIterator<Item = Command>,
@@ -124,6 +123,7 @@ impl SessionHandle {
         if !queue.iter().any(|cmd| matches!(cmd, Command::Shutdown)) {
             queue.push_back(Command::Shutdown);
         }
+        // 冲刷待发命令与等待 Actor 退出共用同一截止时间，总耗时不超过 `timeout`。
         let deadline = tokio::time::Instant::now() + timeout;
         let _ = tokio::time::timeout_at(
             deadline,
@@ -137,7 +137,7 @@ impl SessionHandle {
         }
     }
 
-    /// 在事件通道自然关闭后，在超时预算内等待 Session Actor 任务收尾退出。
+    /// 在超时预算内等待 Actor 任务自行收尾退出。
     pub async fn wait_quiescent(self, timeout: Duration) {
         if let Some(task) = self.task {
             let _ = tokio::time::timeout(timeout, task).await;
@@ -171,7 +171,7 @@ async fn drain_and_send_commands(
     }
 }
 
-/// 启动独占会话状态的 Tokio Actor。
+/// 启动会话 Actor，返回通信与关机句柄。
 pub fn spawn_session(provider: Arc<dyn LlmProvider>, config: SessionConfig) -> SessionHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -376,7 +376,6 @@ impl SessionActor {
             if self.event_tx.is_closed() {
                 return true;
             }
-            // 多步工具循环中每步前检查是否达到自动压缩阈值。
             if step > 0
                 && let Some(stop_actor) = self
                     .maybe_auto_compact(turn_id, turn_usage, true, &mut pending_steer)
@@ -453,7 +452,7 @@ impl SessionActor {
             turn_usage.accumulate(resp.usage);
             self.timeline.record_input_tokens(resp.usage.input_tokens);
 
-            // 先将 user + assistant 成对落盘并 flush，避免首轮中途取消留下悬空 user 记录。
+            // 收到首步回复后成对落盘 user 与 assistant，避免中途取消留下悬空 user 记录。
             let persist_res = if !initial_user_persisted {
                 let res = self
                     .timeline
@@ -541,7 +540,7 @@ impl SessionActor {
                 return self.shutdown;
             }
 
-            // 拼入同一条 user 消息，保持角色严格交替。
+            // 并入同一条 user 消息，维持角色交替。
             if let Some(steer_text) = pending_steer.take() {
                 result_blocks.push(ContentBlock::Text { text: steer_text });
             }
@@ -562,7 +561,7 @@ impl SessionActor {
         self.shutdown
     }
 
-    /// 达到轮次上限时补齐错误 `ToolResult` 与合成 `Assistant` 并落盘，确保恢复会话时协议配对合法。
+    /// 达到轮次上限时补齐错误 `ToolResult` 与合成 `Assistant`，保证恢复会话时工具配对合法。
     async fn finish_max_turns(
         &mut self,
         turn_id: &TurnId,
@@ -889,7 +888,6 @@ impl SessionActor {
         Some(result_blocks)
     }
 
-    /// 统一驱动所有可取消异步操作（流式推理、并发/串行工具执行、上下文压缩）并泵取运行中命令。
     async fn poll_cancellable<F, T>(
         &mut self,
         fut: F,

@@ -29,6 +29,7 @@ const MAX_EVENT_BATCH: usize = 256;
 const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 
 static PANIC_HOOK_INSTALLED: Once = Once::new();
+// panic hook 全局只装一次，靠该标记限制仅在 TUI 激活态 panic 时恢复终端。
 static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn restore_terminal_state() {
@@ -390,7 +391,7 @@ mod tests {
         assert!(rendered.contains("File: src/lib.rs"));
 
         let now = app.current_approval().unwrap().received_at;
-        // 防误触：弹窗刚弹出 250ms 内忽略授权键，Enter 和小写 a 均不授权
+        // 防误触窗口内忽略授权键，Enter 与小写 a 均不授权。
         assert!(
             app.handle_key_at(key(KeyCode::Enter), now + Duration::from_secs(1))
                 .is_empty()
@@ -444,7 +445,6 @@ mod tests {
             + app::APPROVAL_KEY_GUARD
             + Duration::from_millis(10);
 
-        // Repeat 事件不应触发审批决策
         let repeat_y = KeyEvent {
             code: KeyCode::Char('y'),
             modifiers: KeyModifiers::NONE,
@@ -454,7 +454,6 @@ mod tests {
         assert!(app.handle_key_at(repeat_y, after_guard).is_empty());
         assert_eq!(app.pending_approvals.len(), 2);
 
-        // Press 'y' 放行队首 c1
         assert_eq!(
             app.handle_key_at(key(KeyCode::Char('y')), after_guard),
             vec![UiAction::Send(Command::ApproveTool {
@@ -468,7 +467,7 @@ mod tests {
             ToolCallId::parse("c2").unwrap()
         );
 
-        // 拒绝即使在防误触窗口内也立即生效
+        // 拒绝操作不受防误触窗口限制。
         let immediate = app.current_approval().unwrap().received_at;
         assert_eq!(
             app.handle_key_at(key(KeyCode::Esc), immediate),

@@ -3,11 +3,11 @@ use std::path::{Component, Path, PathBuf};
 
 use oops_proto::OopsError;
 
-/// 工作区边界守卫：所有文件与命令路径必须落在此规范化根目录内。
+/// 工作区边界守卫：所有目标路径必须落在该规范化根目录内。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRoot {
     root: PathBuf,
-    /// 记录原始逻辑根路径（如根目录经 symlink 访问时的前缀），用于接受对应的合法绝对路径。
+    /// 根目录经 symlink 访问时保存原始逻辑前缀，以兼容对应的合法绝对路径。
     original_root: Option<PathBuf>,
 }
 
@@ -46,7 +46,7 @@ impl WorkspaceRoot {
         &self.root
     }
 
-    /// 解析已存在的目标路径，规范化后校验其位于工作区内（拒绝 symlink 逃逸）。
+    /// 解析已存在路径并校验其规范化结果位于工作区内。
     pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf, OopsError> {
         let candidate = self.join_candidate(raw)?;
         let canonical = fs::canonicalize(&candidate)
@@ -55,7 +55,7 @@ impl WorkspaceRoot {
         Ok(canonical)
     }
 
-    /// 解析写入目标路径：允许末段文件或父目录尚未创建，但所有已存在祖先不可经 symlink 逃出工作区。
+    /// 解析写入路径：允许末段文件或父目录尚未存在，但已存在祖先不得经 symlink 逃出工作区。
     pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf, OopsError> {
         let candidate = self.join_candidate(raw)?;
         let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
@@ -65,7 +65,7 @@ impl WorkspaceRoot {
             match fs::canonicalize(current) {
                 Ok(canonical) => break canonical,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    // 悬空符号链接会使 canonicalize 返回 NotFound，需用 lstat 阻断写逃逸。
+                    // canonicalize 对悬空符号链接返回 NotFound，须再用 lstat 阻断写逃逸。
                     match fs::symlink_metadata(current) {
                         Ok(meta) if meta.file_type().is_symlink() => {
                             return Err(OopsError::PermissionDenied(format!(
@@ -151,7 +151,7 @@ impl WorkspaceRoot {
         } else {
             lexical_normalize(&self.root.join(path))?
         };
-        // 先做词法边界拦截，避免后续探测工作区外的路径存在性。
+        // 先做词法边界校验，避免探测工作区外路径是否存在。
         self.ensure_inside(&normalized, raw)?;
         Ok(normalized)
     }

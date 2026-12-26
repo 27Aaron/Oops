@@ -197,7 +197,7 @@ fn build_wire_request<'a>(
                     }
                 }
                 ContentBlock::Thinking { text, signature } => {
-                    // Anthropic 要求历史 thinking 块必须附带非空 signature，跨 Provider 无签名块不能原样回传。
+                    // Anthropic 要求历史 thinking 块带非空 signature，不能原样回传无签名块。
                     if let Some(sig) = signature.as_deref()
                         && !sig.is_empty()
                     {
@@ -251,7 +251,7 @@ fn build_wire_request<'a>(
         }
     }
 
-    // 在最近至多 2 条 user 消息的末尾可缓存块上打点，配合 system/tools 保证总断点数 <= 4。
+    // 仅给最近至多 2 条 user 消息末尾的可缓存块打点，与 system/tools 合计不超过 4 个断点。
     let mut message_breakpoints = 0usize;
     for msg in messages.iter_mut().rev() {
         if msg.role != "user" {
@@ -626,7 +626,7 @@ impl StreamAccumulator {
         if let Some(v) = wire.cache_creation_input_tokens {
             self.raw_cache_creation_input_tokens = v;
         }
-        // 将 input_tokens 归一化为总输入 token（未命中 + 命中读取 + 缓存写入），与 OpenAI 口径一致。
+        // 将 input_tokens 归一化为总输入（未命中 + 缓存读取 + 缓存写入），与 OpenAI 口径一致。
         self.usage = TokenUsage {
             input_tokens: self
                 .raw_input_tokens
@@ -910,7 +910,7 @@ mod tests {
             system_prompt: "sys".into(),
             messages: vec![
                 Message::user_text("hi"),
-                // 仅含无签名思考与空文本的 assistant 消息会被整体过滤，不发空 content。
+                // 仅含无签名思考和空文本的 assistant 消息会被整体跳过。
                 Message::assistant(vec![
                     ContentBlock::Thinking {
                         text: "unsigned".into(),
@@ -988,15 +988,12 @@ mod tests {
         let wire = build_wire_request("claude-sonnet", &req).unwrap();
         let json = serde_json::to_value(&wire).unwrap();
 
-        // system 为块数组且带 ephemeral cache_control
         assert_eq!(json["system"][0]["type"], "text");
         assert_eq!(json["system"][0]["cache_control"]["type"], "ephemeral");
 
-        // 仅最后一个 tool 带 cache_control
         assert!(json["tools"][0].get("cache_control").is_none());
         assert_eq!(json["tools"][1]["cache_control"]["type"], "ephemeral");
 
-        // 仅最近 2 条 user 消息带 cache_control，且总数 <= 4
         assert!(
             json["messages"][0]["content"][0]
                 .get("cache_control")

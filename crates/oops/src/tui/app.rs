@@ -9,7 +9,7 @@ use oops_proto::{
 
 use crate::interactive::{SlashCommand, format_tree_node, parse_slash_command};
 
-/// 弹窗弹出后的短防误触窗口，避免 busy 态打字瞬间误授权。
+/// 审批弹窗弹出后的防误触窗口，避免运行中输入按键误授权。
 pub const APPROVAL_KEY_GUARD: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -798,7 +798,6 @@ mod tests {
         assert!(!app.busy);
         assert!(!app.compacting);
 
-        // 活跃 turn 内自动压缩不应把 busy 置回 false
         app.apply_event(Event::TurnStarted {
             turn_id: TurnId::from_seq(1),
         });

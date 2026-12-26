@@ -62,7 +62,7 @@ pub struct ToolSpec {
     pub input_schema_json: String,
 }
 
-/// 回合终止原因：统一序列化为字符串，未知值兜底保留为 `Unknown`。
+/// 回合终止原因，按字符串序列化；未知值保留为 `Unknown`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
     EndTurn,

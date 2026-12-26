@@ -179,6 +179,7 @@ where
                 match maybe_event {
                     Some(event) => {
                         enqueue_notification(&mut out_queue, &event).map_err(|e| e.to_string())?;
+                        // stdin 关闭后无法再收到审批回复，直接拒绝以免排空中的回合挂起。
                         if let Event::ApprovalRequired { tool_use_id, .. } = &event
                             && stdin_closed
                         {
@@ -333,7 +334,7 @@ async fn drain_on_shutdown(
     .await;
 }
 
-/// 按单行字节上限读取一行（含 `\n` 前内容），超限时丢弃至下一个换行符避免无界内存增长。
+/// 读取一行（不含 `\n`）；超过 `max_bytes` 时丢弃至换行符并返回 `TooLong`。
 pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -438,7 +439,7 @@ struct RpcParseError {
     id: RpcId,
     code: i32,
     message: String,
-    /// `-32700` 与 `-32600` 按 JSON-RPC 2.0 必须返回错误响应（即便 `id` 缺失也以 `null` 回复）。
+    /// JSON-RPC 2.0 要求 `-32700` 与 `-32600` 在缺失 `id` 时也以 `id: null` 回复错误。
     force_response: bool,
 }
 
@@ -745,19 +746,15 @@ mod tests {
             .await
         });
 
-        // 1) 非法 UTF-8 行
         stdin_writer.write_all(b"\xff\xfe\n").await.unwrap();
-        // 2) 超限行（> 1 MiB）
         let huge = vec![b'a'; MAX_STDIN_LINE_BYTES + 16];
         stdin_writer.write_all(&huge).await.unwrap();
         stdin_writer.write_all(b"\n").await.unwrap();
-        // 3) 省略 id 的 Notification（不应产生任何响应）
         stdin_writer
             .write_all(br#"{"jsonrpc":"2.0","method":"cancel"}"#)
             .await
             .unwrap();
         stdin_writer.write_all(b"\n").await.unwrap();
-        // 4) 显式 id: null（必须返回 id: null 响应）
         stdin_writer
             .write_all(br#"{"jsonrpc":"2.0","id":null,"method":"shutdown"}"#)
             .await
@@ -830,7 +827,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            // 模拟排空收尾前仍有尾事件，随后 Actor 自然关闭事件流退出。
+            // 模拟排空收尾前到达的尾事件，随后 Actor 自然关闭事件流。
             event_tx
                 .send(Event::TextDelta {
                     text: "tail".into(),
