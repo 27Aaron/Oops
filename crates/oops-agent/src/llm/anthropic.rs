@@ -506,7 +506,9 @@ impl StreamAccumulator {
                         );
                     }
                     WireStartBlock::ToolUse { id, name, input } => {
-                        let call_id = ToolCallId::new(id);
+                        let call_id = ToolCallId::parse(id).map_err(|err| {
+                            OopsError::Protocol(format!("invalid tool_use id in stream: {err}"))
+                        })?;
                         let _ = events
                             .send(Event::ToolCallStarted {
                                 id: call_id.clone(),
@@ -819,7 +821,7 @@ mod tests {
                     text: "Hello world".into(),
                 },
                 ContentBlock::ToolUse {
-                    id: ToolCallId::new("toolu_1"),
+                    id: ToolCallId::parse("toolu_1").unwrap(),
                     name: "read".into(),
                     input_json: r#"{"path":"a.rs"}"#.into(),
                 },
@@ -834,10 +836,28 @@ mod tests {
             text: "Hello ".into()
         }));
         assert!(events.contains(&Event::ToolCallCompleted {
-            id: ToolCallId::new("toolu_1"),
+            id: ToolCallId::parse("toolu_1").unwrap(),
             name: "read".into(),
             input_json: r#"{"path":"a.rs"}"#.into(),
         }));
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_or_whitespace_tool_use_id_in_stream() {
+        let sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"   \",\"name\":\"read\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let url = serve_single_http(sse_response(sse)).await;
+        let client = AnthropicClient::from_config(&test_config(url, "sk-test", 0)).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let err = client
+            .stream_completion(&sample_request(), &tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OopsError::Protocol(_)));
     }
 
     #[tokio::test]

@@ -446,16 +446,14 @@ impl ChatAccumulator {
                     .tool_calls
                     .entry(tc.index)
                     .or_insert_with(|| PartialToolCall {
-                        id: ToolCallId::new(format!("call_{}", tc.index)),
+                        id: ToolCallId::from_index(tc.index),
                         name: String::new(),
                         arguments: String::new(),
                         started: false,
                         pending_deltas: Vec::new(),
                     });
-                if let Some(id) = tc.id
-                    && !id.is_empty()
-                {
-                    entry.id = ToolCallId::new(id);
+                if let Some(id) = tc.id.and_then(|s| ToolCallId::parse(s).ok()) {
+                    entry.id = id;
                 }
                 if let Some(func) = tc.function {
                     if let Some(name) = func.name
@@ -765,7 +763,7 @@ mod tests {
                         signature: None,
                     },
                     ContentBlock::ToolUse {
-                        id: ToolCallId::new("call_1"),
+                        id: ToolCallId::from_index(1),
                         name: "read".into(),
                         input_json: r#"{"path":"a.rs"}"#.into(),
                     },
@@ -773,7 +771,7 @@ mod tests {
                 Message {
                     role: Role::User,
                     content: vec![ContentBlock::ToolResult {
-                        tool_use_id: ToolCallId::new("call_1"),
+                        tool_use_id: ToolCallId::from_index(1),
                         content: "permission denied".into(),
                         is_error: true,
                     }],
@@ -827,7 +825,7 @@ mod tests {
         assert_eq!(
             out.message.content,
             vec![ContentBlock::ToolUse {
-                id: ToolCallId::new("call_real"),
+                id: ToolCallId::parse("call_real").unwrap(),
                 name: "read".into(),
                 input_json: r#"{"path":"a.rs"}"#.into(),
             }]
@@ -841,15 +839,15 @@ mod tests {
             events,
             vec![
                 Event::ToolCallStarted {
-                    id: ToolCallId::new("call_real"),
+                    id: ToolCallId::parse("call_real").unwrap(),
                     name: "read".into(),
                 },
                 Event::ToolCallDelta {
-                    id: ToolCallId::new("call_real"),
+                    id: ToolCallId::parse("call_real").unwrap(),
                     input_json_delta: r#"{"path":"a.rs"}"#.into(),
                 },
                 Event::ToolCallCompleted {
-                    id: ToolCallId::new("call_real"),
+                    id: ToolCallId::parse("call_real").unwrap(),
                     name: "read".into(),
                     input_json: r#"{"path":"a.rs"}"#.into(),
                 },

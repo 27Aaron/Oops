@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn event_wire_contract_remains_compatible() {
         let approval = Event::ApprovalRequired {
-            tool_use_id: ToolCallId::new("call_1"),
+            tool_use_id: ToolCallId::from_index(1),
             tool_name: "bash".into(),
             preview: ApprovalPreview::Command {
                 command: "ls".into(),
@@ -119,7 +119,7 @@ mod tests {
         );
 
         let completed = Event::TurnCompleted {
-            turn_id: TurnId::new("turn-1"),
+            turn_id: TurnId::from_seq(1),
             stop_reason: StopReason::Unknown("provider_custom".into()),
             usage: TokenUsage {
                 input_tokens: 10,

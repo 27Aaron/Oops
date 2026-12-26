@@ -46,7 +46,10 @@ pub(crate) fn parse_slash_command(trimmed: &str, allow_clear: bool) -> Option<Sl
             }
         }
         "/fork" => match (parts.next(), parts.next()) {
-            (Some(target), None) => Some(SlashCommand::Fork(EntryId::new(target))),
+            (Some(target), None) => match EntryId::parse(target) {
+                Ok(id) => Some(SlashCommand::Fork(id)),
+                Err(err) => Some(SlashCommand::Error(err)),
+            },
             _ => Some(SlashCommand::Error("usage: /fork <entry_id>".into())),
         },
         "/mode" => match (parts.next(), parts.next()) {
@@ -109,7 +112,7 @@ mod tests {
         );
         assert_eq!(
             parse_slash_command("/fork e42", false),
-            Some(SlashCommand::Fork(EntryId::new("e42")))
+            Some(SlashCommand::Fork(EntryId::parse("e42").unwrap()))
         );
         assert_eq!(
             parse_slash_command("/mode yolo", false),
@@ -133,7 +136,7 @@ mod tests {
     #[test]
     fn formats_tree_node_with_head_marker_and_parent() {
         let root = BranchNode {
-            id: EntryId::new("e-1"),
+            id: EntryId::from_seq(1),
             parent_id: None,
             role: None,
             preview: "first".into(),
@@ -141,8 +144,8 @@ mod tests {
             is_compaction: false,
         };
         let child = BranchNode {
-            id: EntryId::new("e-2"),
-            parent_id: Some(EntryId::new("e-1")),
+            id: EntryId::from_seq(2),
+            parent_id: Some(EntryId::from_seq(1)),
             role: None,
             preview: "second".into(),
             is_head: true,

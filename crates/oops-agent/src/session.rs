@@ -52,7 +52,7 @@ impl SessionStore {
         let now_ms = unix_millis();
         let pid = std::process::id();
         let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let session_id = SessionId::new(format!("sess-{now_ms}-{pid}-{seq}"));
+        let session_id = SessionId::from_parts(now_ms, pid, seq);
         let path = dir.join(format!("{}.jsonl", session_id.as_str()));
 
         let file = OpenOptions::new()
@@ -90,7 +90,6 @@ impl SessionStore {
         workspace: &WorkspaceRoot,
         session_id: &SessionId,
     ) -> Result<SessionTimeline, OopsError> {
-        validate_session_id(session_id)?;
         let path = self
             .workspace_dir(workspace)
             .join(format!("{}.jsonl", session_id.as_str()));
@@ -99,7 +98,6 @@ impl SessionStore {
         let header = parsed.header.ok_or_else(|| {
             OopsError::Protocol(format!("session `{session_id}` is missing header record"))
         })?;
-        validate_session_id(&header.session_id)?;
 
         // 若文件末尾存在崩溃截断的残行，截断回退到最后一条合法记录末尾，避免后续追加粘连。
         if parsed.truncated_tail {
@@ -426,7 +424,7 @@ impl SessionJournal {
     }
 
     fn append_kind(&mut self, kind: EntryKind) -> Result<EntryId, OopsError> {
-        let entry_id = EntryId::new(format!("e-{}", self.next_entry_seq));
+        let entry_id = EntryId::from_seq(self.next_entry_seq);
         let entry = SessionEntry {
             id: entry_id.clone(),
             parent_id: self.head.clone(),
@@ -580,7 +578,6 @@ fn parse_journal_file(
                                 h.schema_version
                             )));
                         }
-                        validate_session_id(&h.session_id)?;
                         header = Some(h);
                     }
                     JournalRecord::Entry(entry) => entries.push(entry),
@@ -737,18 +734,6 @@ fn first_line_preview(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn validate_session_id(id: &SessionId) -> Result<(), OopsError> {
-    let raw = id.as_str();
-    if raw.is_empty()
-        || !raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(OopsError::Config(format!("invalid session id `{raw}`")));
-    }
-    Ok(())
-}
-
 fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -810,7 +795,7 @@ mod tests {
         assert_eq!(reopened.messages().len(), 2);
         assert_eq!(reopened.messages()[0], Message::user_text("hi"));
         assert_eq!(reopened.entry_ids, vec![Some(e1.clone()), Some(e2)]);
-        assert_eq!(e1, EntryId::new("e-1"));
+        assert_eq!(e1, EntryId::from_seq(1));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -819,7 +804,7 @@ mod tests {
     fn replays_only_active_branch_via_parent_links() {
         let entries = vec![
             SessionEntry {
-                id: EntryId::new("e-1"),
+                id: EntryId::from_seq(1),
                 parent_id: None,
                 timestamp_ms: 1,
                 kind: EntryKind::Message {
@@ -827,16 +812,16 @@ mod tests {
                 },
             },
             SessionEntry {
-                id: EntryId::new("e-2"),
-                parent_id: Some(EntryId::new("e-1")),
+                id: EntryId::from_seq(2),
+                parent_id: Some(EntryId::from_seq(1)),
                 timestamp_ms: 2,
                 kind: EntryKind::Message {
                     message: Message::user_text("abandoned branch"),
                 },
             },
             SessionEntry {
-                id: EntryId::new("e-3"),
-                parent_id: Some(EntryId::new("e-1")),
+                id: EntryId::from_seq(3),
+                parent_id: Some(EntryId::from_seq(1)),
                 timestamp_ms: 3,
                 kind: EntryKind::Message {
                     message: Message::user_text("active branch"),
@@ -844,7 +829,7 @@ mod tests {
             },
         ];
 
-        let history: Vec<Message> = replay_entries_with_ids(&entries, Some(&EntryId::new("e-3")))
+        let history: Vec<Message> = replay_entries_with_ids(&entries, Some(&EntryId::from_seq(3)))
             .into_iter()
             .map(|(m, _)| m)
             .collect();
@@ -973,7 +958,7 @@ mod tests {
             }]))
             .unwrap()
             .unwrap();
-        assert_eq!(e2, EntryId::new("e-2"));
+        assert_eq!(e2, EntryId::from_seq(2));
         drop(reopened);
 
         let reopened2 = store.open(&ws, &id).unwrap();
@@ -996,16 +981,16 @@ mod tests {
     fn cycle_detection_stops_without_duplicating_messages() {
         let entries = vec![
             SessionEntry {
-                id: EntryId::new("e-1"),
-                parent_id: Some(EntryId::new("e-2")),
+                id: EntryId::from_seq(1),
+                parent_id: Some(EntryId::from_seq(2)),
                 timestamp_ms: 1,
                 kind: EntryKind::Message {
                     message: Message::user_text("a"),
                 },
             },
             SessionEntry {
-                id: EntryId::new("e-2"),
-                parent_id: Some(EntryId::new("e-1")),
+                id: EntryId::from_seq(2),
+                parent_id: Some(EntryId::from_seq(1)),
                 timestamp_ms: 2,
                 kind: EntryKind::Message {
                     message: Message::assistant(vec![ContentBlock::Text { text: "b".into() }]),
@@ -1013,7 +998,7 @@ mod tests {
             },
         ];
 
-        let msgs = replay_entries_with_ids(&entries, Some(&EntryId::new("e-2")));
+        let msgs = replay_entries_with_ids(&entries, Some(&EntryId::from_seq(2)));
         assert_eq!(msgs.len(), 2);
     }
 
@@ -1027,7 +1012,7 @@ mod tests {
 
         // 手动写入跳跃序号 e-10。
         let gap_entry = JournalRecord::Entry(SessionEntry {
-            id: EntryId::new("e-10"),
+            id: EntryId::from_seq(10),
             parent_id: None,
             timestamp_ms: 1,
             kind: EntryKind::Message {
@@ -1045,7 +1030,7 @@ mod tests {
             }]))
             .unwrap()
             .unwrap();
-        assert_eq!(next, EntryId::new("e-11"));
+        assert_eq!(next, EntryId::from_seq(11));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1142,7 +1127,7 @@ mod tests {
         let _e1 = timeline.append_message(Message::user_text("run")).unwrap();
         let e2 = timeline
             .append_message(Message::assistant(vec![ContentBlock::ToolUse {
-                id: oops_proto::ToolCallId::new("c1"),
+                id: oops_proto::ToolCallId::parse("c1").unwrap(),
                 name: "read".into(),
                 input_json: "{}".into(),
             }]))
@@ -1152,7 +1137,7 @@ mod tests {
             .append_message(Message {
                 role: Role::User,
                 content: vec![ContentBlock::ToolResult {
-                    tool_use_id: oops_proto::ToolCallId::new("c1"),
+                    tool_use_id: oops_proto::ToolCallId::parse("c1").unwrap(),
                     content: "ok".into(),
                     is_error: false,
                 }],
@@ -1172,7 +1157,7 @@ mod tests {
 
         assert!(timeline.checkout(&e4).is_ok());
         assert_eq!(timeline.head(), Some(&e4));
-        assert_eq!(e3, EntryId::new("e-3"));
+        assert_eq!(e3, EntryId::from_seq(3));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1183,7 +1168,7 @@ mod tests {
         assert!(!timeline.has_journal());
         assert!(matches!(timeline.list_tree(), Err(OopsError::Config(_))));
         assert!(matches!(
-            timeline.checkout(&EntryId::new("e-1")),
+            timeline.checkout(&EntryId::from_seq(1)),
             Err(OopsError::Config(_))
         ));
 

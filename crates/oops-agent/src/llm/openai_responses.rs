@@ -398,12 +398,7 @@ impl ResponsesAccumulator {
             "response.output_item.added" => {
                 let parsed: WireItemEvent = parse_json(trimmed, &kind)?;
                 if parsed.item.kind == "function_call" {
-                    let id = ToolCallId::new(
-                        parsed
-                            .item
-                            .call_id
-                            .unwrap_or_else(|| format!("call_{}", parsed.output_index)),
-                    );
+                    let id = resolve_call_id(parsed.item.call_id, parsed.output_index);
                     let name = parsed.item.name.unwrap_or_default();
                     let _ = events
                         .send(Event::ToolCallStarted {
@@ -444,13 +439,7 @@ impl ResponsesAccumulator {
                     .calls
                     .entry(parsed.output_index)
                     .or_insert_with(|| PartialFnCall {
-                        id: ToolCallId::new(
-                            parsed
-                                .call_id
-                                .clone()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| format!("call_{}", parsed.output_index)),
-                        ),
+                        id: resolve_call_id(parsed.call_id.clone(), parsed.output_index),
                         name: parsed.name.clone().unwrap_or_default(),
                         arguments: String::new(),
                         started: false,
@@ -458,10 +447,9 @@ impl ResponsesAccumulator {
                         completed: false,
                     });
                 if !call.started
-                    && let Some(cid) = parsed.call_id
-                    && !cid.is_empty()
+                    && let Some(cid) = parsed.call_id.and_then(|s| ToolCallId::parse(s).ok())
                 {
-                    call.id = ToolCallId::new(cid);
+                    call.id = cid;
                 }
                 if call.name.is_empty()
                     && let Some(name) = parsed.name
@@ -481,13 +469,9 @@ impl ResponsesAccumulator {
                         self.calls
                             .entry(parsed.output_index)
                             .or_insert_with(|| PartialFnCall {
-                                id: ToolCallId::new(
-                                    parsed
-                                        .item
-                                        .call_id
-                                        .clone()
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| format!("call_{}", parsed.output_index)),
+                                id: resolve_call_id(
+                                    parsed.item.call_id.clone(),
+                                    parsed.output_index,
                                 ),
                                 name: parsed.item.name.clone().unwrap_or_default(),
                                 arguments: String::new(),
@@ -496,10 +480,10 @@ impl ResponsesAccumulator {
                                 completed: false,
                             });
                     if !call.started
-                        && let Some(cid) = parsed.item.call_id
-                        && !cid.is_empty()
+                        && let Some(cid) =
+                            parsed.item.call_id.and_then(|s| ToolCallId::parse(s).ok())
                     {
-                        call.id = ToolCallId::new(cid);
+                        call.id = cid;
                     }
                     if call.name.is_empty()
                         && let Some(name) = parsed.item.name
@@ -642,6 +626,11 @@ impl ResponsesAccumulator {
     }
 }
 
+fn resolve_call_id(raw: Option<String>, output_index: usize) -> ToolCallId {
+    raw.and_then(|s| ToolCallId::parse(s).ok())
+        .unwrap_or_else(|| ToolCallId::from_index(output_index))
+}
+
 fn parse_json<T: for<'de> Deserialize<'de>>(data: &str, kind: &str) -> Result<T, OopsError> {
     serde_json::from_str(data)
         .map_err(|err| OopsError::Protocol(format!("invalid `{kind}` payload: {err}")))
@@ -721,7 +710,7 @@ mod tests {
                     text: "Checking".into()
                 },
                 ContentBlock::ToolUse {
-                    id: ToolCallId::new("fc_1"),
+                    id: ToolCallId::parse("fc_1").unwrap(),
                     name: "glob".into(),
                     input_json: r#"{"pattern":"*.rs"}"#.into(),
                 }
@@ -880,7 +869,7 @@ mod tests {
                 Message {
                     role: Role::User,
                     content: vec![ContentBlock::ToolResult {
-                        tool_use_id: ToolCallId::new("fc_1"),
+                        tool_use_id: ToolCallId::parse("fc_1").unwrap(),
                         content: "command failed".into(),
                         is_error: true,
                     }],
@@ -941,7 +930,7 @@ mod tests {
         assert_eq!(
             out.message.content,
             vec![ContentBlock::ToolUse {
-                id: ToolCallId::new("fc_direct"),
+                id: ToolCallId::parse("fc_direct").unwrap(),
                 name: "read".into(),
                 input_json: r#"{"path":"lib.rs"}"#.into(),
             }]
@@ -954,11 +943,11 @@ mod tests {
             events,
             vec![
                 Event::ToolCallStarted {
-                    id: ToolCallId::new("fc_direct"),
+                    id: ToolCallId::parse("fc_direct").unwrap(),
                     name: "read".into(),
                 },
                 Event::ToolCallCompleted {
-                    id: ToolCallId::new("fc_direct"),
+                    id: ToolCallId::parse("fc_direct").unwrap(),
                     name: "read".into(),
                     input_json: r#"{"path":"lib.rs"}"#.into(),
                 },
@@ -986,7 +975,7 @@ mod tests {
         assert_eq!(
             out1.message.content,
             vec![ContentBlock::ToolUse {
-                id: ToolCallId::new("fc_2"),
+                id: ToolCallId::parse("fc_2").unwrap(),
                 name: "glob".into(),
                 input_json: r#"{"pattern":"*.toml"}"#.into(),
             }]
@@ -999,11 +988,11 @@ mod tests {
             events1,
             vec![
                 Event::ToolCallStarted {
-                    id: ToolCallId::new("fc_2"),
+                    id: ToolCallId::parse("fc_2").unwrap(),
                     name: "glob".into(),
                 },
                 Event::ToolCallCompleted {
-                    id: ToolCallId::new("fc_2"),
+                    id: ToolCallId::parse("fc_2").unwrap(),
                     name: "glob".into(),
                     input_json: r#"{"pattern":"*.toml"}"#.into(),
                 },

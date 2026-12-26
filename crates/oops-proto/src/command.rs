@@ -87,7 +87,7 @@ mod tests {
                 text: "next".into(),
             },
             Command::ApproveTool {
-                tool_use_id: ToolCallId::new("call_1"),
+                tool_use_id: ToolCallId::from_index(1),
                 decision: ApprovalDecision::AllowOnce,
             },
             Command::SetPermissionMode {
@@ -96,7 +96,7 @@ mod tests {
             Command::Compact,
             Command::Tree,
             Command::Fork {
-                entry_id: EntryId::new("e1"),
+                entry_id: EntryId::parse("e1").unwrap(),
             },
             Command::Cancel,
             Command::Shutdown,

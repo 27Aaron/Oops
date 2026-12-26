@@ -856,7 +856,7 @@ mod tests {
             assert_eq!(cmd, Command::Prompt { text: "hi".into() });
             event_tx
                 .send(Event::TurnStarted {
-                    turn_id: TurnId::new("t1"),
+                    turn_id: TurnId::from_seq(1),
                 })
                 .await
                 .unwrap();
@@ -875,7 +875,7 @@ mod tests {
                 .unwrap();
             event_tx
                 .send(Event::TurnCompleted {
-                    turn_id: TurnId::new("t1"),
+                    turn_id: TurnId::from_seq(1),
                     stop_reason: StopReason::EndTurn,
                     usage: TokenUsage::default(),
                 })

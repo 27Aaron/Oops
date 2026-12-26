@@ -228,14 +228,14 @@ mod tests {
         let msgs = vec![
             Message::user_text("turn 1"),
             Message::assistant(vec![ContentBlock::ToolUse {
-                id: ToolCallId::new("c1"),
+                id: ToolCallId::parse("c1").unwrap(),
                 name: "read".into(),
                 input_json: "{}".into(),
             }]),
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::ToolResult {
-                    tool_use_id: ToolCallId::new("c1"),
+                    tool_use_id: ToolCallId::parse("c1").unwrap(),
                     content: "x".repeat(200),
                     is_error: false,
                 }],
@@ -288,7 +288,7 @@ mod tests {
                 vec![
                     Message::user_text(huge_text.clone()),
                     Message::assistant(vec![ContentBlock::ToolUse {
-                        id: ToolCallId::new("c1"),
+                        id: ToolCallId::parse("c1").unwrap(),
                         name: "write".into(),
                         input_json: huge_json.clone(),
                     }]),

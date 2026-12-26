@@ -701,7 +701,7 @@ mod tests {
         app.input = "你好\n世界\n第三行\n第四行\n第五行".into();
         app.cursor = app.input.len();
         app.apply_event(Event::ApprovalRequired {
-            tool_use_id: ToolCallId::new("c1"),
+            tool_use_id: ToolCallId::parse("c1").unwrap(),
             tool_name: "bash".into(),
             preview: ApprovalPreview::Command {
                 command: "\x1b[31mls\x1b[0m".into(),
@@ -751,7 +751,7 @@ mod tests {
     fn rendered_transcript_contains_no_raw_ansi_escape() {
         let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
         app.apply_event(Event::ToolExecutionCompleted {
-            id: ToolCallId::new("c1"),
+            id: ToolCallId::parse("c1").unwrap(),
             name: "bash".into(),
             output: "\x1b[32mgreen ok\x1b[0m\roverwrite".into(),
             is_error: false,

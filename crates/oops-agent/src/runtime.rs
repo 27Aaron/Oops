@@ -331,7 +331,7 @@ impl SessionActor {
             };
 
             self.turn_seq += 1;
-            let turn_id = TurnId::new(format!("turn-{}", self.turn_seq));
+            let turn_id = TurnId::from_seq(self.turn_seq);
             if !self
                 .send_event(Event::TurnStarted {
                     turn_id: turn_id.clone(),
@@ -533,7 +533,7 @@ impl SessionActor {
                 if !self
                     .send_event(Event::TurnCompleted {
                         turn_id: turn_id.clone(),
-                        stop_reason: StopReason::Unknown("max_turns".into()),
+                        stop_reason: StopReason::MaxTurns,
                         usage: turn_usage,
                     })
                     .await
@@ -1415,7 +1415,7 @@ mod tests {
                 calls
                     .into_iter()
                     .map(|(id, name, input)| ContentBlock::ToolUse {
-                        id: ToolCallId::new(id),
+                        id: ToolCallId::parse(id).unwrap(),
                         name: name.into(),
                         input_json: input.into(),
                     })
@@ -1677,7 +1677,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(stop, Some(StopReason::Unknown("max_turns".into())));
+        assert_eq!(stop, Some(StopReason::MaxTurns));
         handle.commands.send(Command::Shutdown).await.unwrap();
 
         let provider2 = Arc::new(ScriptedProvider::new(vec![(
@@ -1772,7 +1772,7 @@ mod tests {
                     approval_prompts += 1;
                     assert_eq!(tool_name, "write");
                     assert!(matches!(preview, ApprovalPreview::Diff { .. }));
-                    let decision = if tool_use_id == ToolCallId::new("c1") {
+                    let decision = if tool_use_id == ToolCallId::parse("c1").unwrap() {
                         ApprovalDecision::Deny {
                             reason: Some("not a.txt".into()),
                         }
@@ -2826,14 +2826,14 @@ mod tests {
         handle
             .commands
             .send(Command::Fork {
-                entry_id: EntryId::new("e-1"),
+                entry_id: EntryId::from_seq(1),
             })
             .await
             .unwrap();
         handle
             .commands
             .send(Command::ApproveTool {
-                tool_use_id: ToolCallId::new("mismatch"),
+                tool_use_id: ToolCallId::parse("mismatch").unwrap(),
                 decision: ApprovalDecision::AllowOnce,
             })
             .await

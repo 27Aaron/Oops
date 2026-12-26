@@ -157,7 +157,7 @@ mod tests {
 
     fn req(tool: &str, input: &str) -> PermissionRequest {
         PermissionRequest {
-            tool_use_id: ToolCallId::new("c1"),
+            tool_use_id: ToolCallId::parse("c1").unwrap(),
             tool_name: tool.into(),
             input_json: input.into(),
         }

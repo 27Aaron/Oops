@@ -63,7 +63,7 @@ mod tests {
     fn journal_records_and_branch_node_roundtrip_json() {
         let header = JournalRecord::Header(SessionHeader {
             schema_version: SESSION_SCHEMA_VERSION,
-            session_id: SessionId::new("sess-100-1"),
+            session_id: SessionId::parse("sess-100-1").unwrap(),
             cwd: "/workspace".into(),
             model: "claude-sonnet-4".into(),
             created_at_ms: 1_700_000_000_000,
@@ -76,7 +76,7 @@ mod tests {
         );
 
         let msg_entry = JournalRecord::Entry(SessionEntry {
-            id: EntryId::new("e1"),
+            id: EntryId::parse("e1").unwrap(),
             parent_id: None,
             timestamp_ms: 1_700_000_000_100,
             kind: EntryKind::Message {
@@ -92,12 +92,12 @@ mod tests {
         );
 
         let compact_entry = JournalRecord::Entry(SessionEntry {
-            id: EntryId::new("e2"),
-            parent_id: Some(EntryId::new("e1")),
+            id: EntryId::parse("e2").unwrap(),
+            parent_id: Some(EntryId::parse("e1").unwrap()),
             timestamp_ms: 1_700_000_000_200,
             kind: EntryKind::Compaction {
                 summary: "short summary".into(),
-                kept_from_entry_id: Some(EntryId::new("e1")),
+                kept_from_entry_id: Some(EntryId::parse("e1").unwrap()),
             },
         });
         let compact_json = serde_json::to_string(&compact_entry).unwrap();
@@ -107,8 +107,8 @@ mod tests {
         );
 
         let node = BranchNode {
-            id: EntryId::new("e2"),
-            parent_id: Some(EntryId::new("e1")),
+            id: EntryId::parse("e2").unwrap(),
+            parent_id: Some(EntryId::parse("e1").unwrap()),
             role: Some(Role::Assistant),
             preview: "summary".into(),
             is_head: true,

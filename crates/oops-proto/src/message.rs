@@ -68,6 +68,7 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
+    MaxTurns,
     StopSequence,
     Cancelled,
     Unknown(String),
@@ -79,6 +80,7 @@ impl StopReason {
             Self::EndTurn => "end_turn",
             Self::ToolUse => "tool_use",
             Self::MaxTokens => "max_tokens",
+            Self::MaxTurns => "max_turns",
             Self::StopSequence => "stop_sequence",
             Self::Cancelled => "cancelled",
             Self::Unknown(raw) => raw.as_str(),
@@ -99,6 +101,7 @@ impl<'de> Deserialize<'de> for StopReason {
             "end_turn" => Self::EndTurn,
             "tool_use" => Self::ToolUse,
             "max_tokens" => Self::MaxTokens,
+            "max_turns" => Self::MaxTurns,
             "stop_sequence" => Self::StopSequence,
             "cancelled" => Self::Cancelled,
             _ => Self::Unknown(raw),
@@ -141,7 +144,7 @@ mod tests {
                 signature: Some("sig".into()),
             },
             ContentBlock::ToolUse {
-                id: ToolCallId::new("call_1"),
+                id: ToolCallId::from_index(1),
                 name: "read".into(),
                 input_json: r#"{"path":"README.md"}"#.into(),
             },
@@ -162,6 +165,7 @@ mod tests {
             (StopReason::EndTurn, "\"end_turn\""),
             (StopReason::ToolUse, "\"tool_use\""),
             (StopReason::MaxTokens, "\"max_tokens\""),
+            (StopReason::MaxTurns, "\"max_turns\""),
             (StopReason::StopSequence, "\"stop_sequence\""),
             (StopReason::Cancelled, "\"cancelled\""),
             (
@@ -249,7 +253,7 @@ mod tests {
         assert_eq!(
             tool_result,
             ContentBlock::ToolResult {
-                tool_use_id: ToolCallId::new("c1"),
+                tool_use_id: ToolCallId::parse("c1").unwrap(),
                 content: "ok".into(),
                 is_error: false,
             }

@@ -365,7 +365,7 @@ mod tests {
             text: "Patching file".into(),
         });
         app.apply_event(Event::ApprovalRequired {
-            tool_use_id: ToolCallId::new("c1"),
+            tool_use_id: ToolCallId::parse("c1").unwrap(),
             tool_name: "edit".into(),
             preview: ApprovalPreview::Diff {
                 path: "src/lib.rs".into(),
@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![UiAction::Send(Command::ApproveTool {
-                tool_use_id: ToolCallId::new("c1"),
+                tool_use_id: ToolCallId::parse("c1").unwrap(),
                 decision: ApprovalDecision::AllowSession,
             })]
         );
@@ -430,7 +430,7 @@ mod tests {
         let mut app = App::new("m".into(), "/repo".into(), PermissionMode::Default, &[]);
         for id in ["c1", "c2"] {
             app.apply_event(Event::ApprovalRequired {
-                tool_use_id: ToolCallId::new(id),
+                tool_use_id: ToolCallId::parse(id).unwrap(),
                 tool_name: "bash".into(),
                 preview: ApprovalPreview::Command {
                     command: format!("echo {id}"),
@@ -458,14 +458,14 @@ mod tests {
         assert_eq!(
             app.handle_key_at(key(KeyCode::Char('y')), after_guard),
             vec![UiAction::Send(Command::ApproveTool {
-                tool_use_id: ToolCallId::new("c1"),
+                tool_use_id: ToolCallId::parse("c1").unwrap(),
                 decision: ApprovalDecision::AllowOnce,
             })]
         );
         assert_eq!(app.pending_approvals.len(), 1);
         assert_eq!(
             app.current_approval().unwrap().tool_use_id,
-            ToolCallId::new("c2")
+            ToolCallId::parse("c2").unwrap()
         );
 
         // 拒绝即使在防误触窗口内也立即生效
@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(
             app.handle_key_at(key(KeyCode::Esc), immediate),
             vec![UiAction::Send(Command::ApproveTool {
-                tool_use_id: ToolCallId::new("c2"),
+                tool_use_id: ToolCallId::parse("c2").unwrap(),
                 decision: ApprovalDecision::Deny { reason: None },
             })]
         );

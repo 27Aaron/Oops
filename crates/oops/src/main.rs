@@ -63,7 +63,7 @@ struct ProviderArgs {
 
     /// 按会话 ID 恢复已有会话
     #[arg(long, global = true, conflicts_with = "no_session")]
-    resume: Option<String>,
+    resume: Option<SessionId>,
 
     /// 禁用 JSONL 会话落盘
     #[arg(long, global = true, conflicts_with = "resume")]
@@ -149,7 +149,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
         let store = SessionStore::default_root().map_err(|err| err.to_string())?;
         session_cfg.timeline = if let Some(resume_id) = cli.provider.resume {
             store
-                .open(&workspace, &SessionId::new(resume_id))
+                .open(&workspace, &resume_id)
                 .map_err(|err| err.to_string())?
         } else {
             store
@@ -267,6 +267,10 @@ where
                         stop_reason: StopReason::Cancelled,
                         ..
                     } => exit_code = ExitCode::from(130),
+                    Event::TurnCompleted {
+                        stop_reason: StopReason::MaxTurns,
+                        ..
+                    } => exit_code = ExitCode::FAILURE,
                     _ => {}
                 }
                 if terminal {
@@ -756,15 +760,20 @@ impl OutputRenderer {
                 self.flush_line_break(out)?;
                 if *stop_reason == StopReason::Cancelled {
                     writeln!(err, "[cancelled]")?;
-                } else if usage.input_tokens > 0 || usage.output_tokens > 0 {
-                    writeln!(
-                        err,
-                        "[usage] in={} out={} cache_read={} cache_write={}",
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.cache_read_input_tokens,
-                        usage.cache_creation_input_tokens
-                    )?;
+                } else {
+                    if *stop_reason == StopReason::MaxTurns {
+                        writeln!(err, "[stopped: max_turns limit reached]")?;
+                    }
+                    if usage.input_tokens > 0 || usage.output_tokens > 0 {
+                        writeln!(
+                            err,
+                            "[usage] in={} out={} cache_read={} cache_write={}",
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.cache_read_input_tokens,
+                            usage.cache_creation_input_tokens
+                        )?;
+                    }
                 }
                 Ok(true)
             }
@@ -854,7 +863,12 @@ mod tests {
             cli.provider.effective_permission_mode(),
             PermissionMode::AutoEdit
         );
-        assert_eq!(cli.provider.resume.as_deref(), Some("sess-1"));
+        assert_eq!(
+            cli.provider.resume.as_ref().map(SessionId::as_str),
+            Some("sess-1")
+        );
+        assert!(Cli::try_parse_from(["oops", "--resume", "../escape", "repl"]).is_err());
+        assert!(Cli::try_parse_from(["oops", "--resume", "", "repl"]).is_err());
 
         let yolo = Cli::try_parse_from(["oops", "--yolo", "repl"]).unwrap();
         assert_eq!(
@@ -900,10 +914,10 @@ mod tests {
 
     #[test]
     fn renders_plain_text_tools_warnings_and_ndjson_modes() {
-        let turn_id = TurnId::new("turn-1");
+        let turn_id = TurnId::from_seq(1);
         let events = [
             Event::SessionOpened {
-                session_id: SessionId::new("sess-1"),
+                session_id: SessionId::parse("sess-1").unwrap(),
             },
             Event::TurnStarted {
                 turn_id: turn_id.clone(),
@@ -912,12 +926,12 @@ mod tests {
                 message: "auto compaction skipped".into(),
             },
             Event::ToolCallCompleted {
-                id: ToolCallId::new("c1"),
+                id: ToolCallId::parse("c1").unwrap(),
                 name: "read".into(),
                 input_json: r#"{"path":"a.rs"}"#.into(),
             },
             Event::ToolExecutionCompleted {
-                id: ToolCallId::new("c1"),
+                id: ToolCallId::parse("c1").unwrap(),
                 name: "read".into(),
                 output: "1| fn main() {}".into(),
                 is_error: false,
@@ -1214,7 +1228,7 @@ mod tests {
             let _ = ev_tx3.send(Event::TextDelta { text: "ok".into() }).await;
             let _ = ev_tx3
                 .send(Event::TurnCompleted {
-                    turn_id: TurnId::new("t1"),
+                    turn_id: TurnId::from_seq(1),
                     stop_reason: StopReason::EndTurn,
                     usage: TokenUsage::default(),
                 })
@@ -1240,6 +1254,42 @@ mod tests {
                 .unwrap()
                 .contains("[warning] soft warn")
         );
+
+        // 4) MaxTurns 终止返回 FAILURE 并输出触顶提示
+        let (cmd_tx4, mut cmd_rx4) = mpsc::channel(8);
+        let (ev_tx4, ev_rx4) = mpsc::channel(8);
+        let handle4 = SessionHandle::from_channels(cmd_tx4, ev_rx4);
+        tokio::spawn(async move {
+            let _ = cmd_rx4.recv().await;
+            let _ = ev_tx4
+                .send(Event::TurnCompleted {
+                    turn_id: TurnId::from_seq(1),
+                    stop_reason: StopReason::MaxTurns,
+                    usage: TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 2,
+                        ..Default::default()
+                    },
+                })
+                .await;
+        });
+        let (_c4, rx4) = mpsc::channel(4);
+        let mut out4 = Vec::new();
+        let mut err4 = Vec::new();
+        let code4 = run_once_on_handle(
+            handle4,
+            "loop".into(),
+            false,
+            rx4,
+            |r, ev| r.render(ev, &mut out4, &mut err4),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(code4, ExitCode::FAILURE);
+        let err4_text = String::from_utf8(err4).unwrap();
+        assert!(err4_text.contains("[stopped: max_turns limit reached]"));
+        assert!(err4_text.contains("in=5 out=2"));
     }
 
     #[tokio::test]

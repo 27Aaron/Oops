@@ -274,6 +274,11 @@ impl App {
                         text: "cancelled".into(),
                         is_error: false,
                     });
+                } else if stop_reason == StopReason::MaxTurns {
+                    self.transcript.push(TranscriptItem::Notice {
+                        text: "stopped: max_turns limit reached".into(),
+                        is_error: true,
+                    });
                 }
             }
             Event::Compacted { kept_messages, .. } => {
@@ -712,7 +717,7 @@ mod tests {
     fn double_ctrl_c_and_quit_command_work_while_busy() {
         let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
         app.apply_event(Event::TurnStarted {
-            turn_id: TurnId::new("t1"),
+            turn_id: TurnId::from_seq(1),
         });
         assert!(app.busy);
 
@@ -728,7 +733,7 @@ mod tests {
 
         let mut app2 = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
         app2.apply_event(Event::TurnStarted {
-            turn_id: TurnId::new("t2"),
+            turn_id: TurnId::from_seq(2),
         });
         assert_eq!(
             type_and_enter(&mut app2, "/quit"),
@@ -744,10 +749,10 @@ mod tests {
     fn warning_event_keeps_busy_and_pending_approvals() {
         let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
         app.apply_event(Event::TurnStarted {
-            turn_id: TurnId::new("t1"),
+            turn_id: TurnId::from_seq(1),
         });
         app.apply_event(Event::ApprovalRequired {
-            tool_use_id: ToolCallId::new("c1"),
+            tool_use_id: ToolCallId::parse("c1").unwrap(),
             tool_name: "bash".into(),
             preview: ApprovalPreview::Generic {
                 summary: "cmd".into(),
@@ -795,7 +800,7 @@ mod tests {
 
         // 活跃 turn 内自动压缩不应把 busy 置回 false
         app.apply_event(Event::TurnStarted {
-            turn_id: TurnId::new("t1"),
+            turn_id: TurnId::from_seq(1),
         });
         app.apply_event(Event::Compacted {
             entry_id: None,
@@ -816,7 +821,7 @@ mod tests {
                         text: "Checking file".into(),
                     },
                     ContentBlock::ToolUse {
-                        id: ToolCallId::new("call-1"),
+                        id: ToolCallId::parse("call-1").unwrap(),
                         name: "read".into(),
                         input_json: r#"{"path":"src/lib.rs"}"#.into(),
                     },
@@ -825,7 +830,7 @@ mod tests {
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::ToolResult {
-                    tool_use_id: ToolCallId::new("call-1"),
+                    tool_use_id: ToolCallId::parse("call-1").unwrap(),
                     content: "1| pub fn hi() {}".into(),
                     is_error: false,
                 }],
@@ -836,19 +841,29 @@ mod tests {
         assert!(app.transcript.iter().any(|item| matches!(
             item,
             TranscriptItem::Tool { id, name, output: Some(out), is_error: false, .. }
-            if *id == ToolCallId::new("call-1") && name == "read" && out.contains("pub fn hi")
+            if *id == ToolCallId::parse("call-1").unwrap() && name == "read" && out.contains("pub fn hi")
         )));
 
         app.scroll_from_bottom = 12;
         app.apply_event(Event::BranchSwitched {
-            head: EntryId::new("e5"),
+            head: EntryId::from_seq(5),
             message_count: 2,
         });
         assert_eq!(app.scroll_from_bottom, 0);
         assert_eq!(app.transcript.len(), 1);
         assert!(matches!(
             &app.transcript[0],
-            TranscriptItem::Notice { text, is_error: false } if text.contains("e5")
+            TranscriptItem::Notice { text, is_error: false } if text.contains("e-5")
+        ));
+
+        app.apply_event(Event::TurnCompleted {
+            turn_id: TurnId::from_seq(1),
+            stop_reason: StopReason::MaxTurns,
+            usage: TokenUsage::default(),
+        });
+        assert!(matches!(
+            app.transcript.last(),
+            Some(TranscriptItem::Notice { text, is_error: true }) if text.contains("max_turns")
         ));
     }
 }
