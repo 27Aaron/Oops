@@ -390,13 +390,26 @@ mod tests {
 
         let handle = spawn_session(provider, make_session_config(ws, PermissionMode::Yolo));
         let (_tx, mut rx) = mpsc::channel(4);
+        let pid_file_for_cb = pid_file.clone();
         let res = run_once_on_handle(
             handle,
             "start bg".into(),
             false,
             &mut rx,
-            |_r, ev| {
+            move |_r, ev| {
                 if matches!(ev, Event::TextDelta { .. }) {
+                    // 等后台子进程确实写完 pid 文件后再注入 BrokenPipe，确保测试验证的是“已存活孙进程被回收”而非启动竞态。
+                    for _ in 0..50 {
+                        if pid_file_for_cb.exists()
+                            && std::fs::read_to_string(&pid_file_for_cb)
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u32>().ok())
+                                .is_some()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
                     Err(io::Error::from(io::ErrorKind::BrokenPipe))
                 } else {
                     Ok(false)
@@ -407,12 +420,6 @@ mod tests {
         .await;
         assert!(res.is_err());
 
-        for _ in 0..30 {
-            if pid_file.exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
         let pid: u32 = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
