@@ -33,9 +33,11 @@ impl WorkspaceRoot {
                 .map(|cwd| cwd.join(raw_input))
                 .unwrap_or_else(|_| raw_input.to_path_buf())
         };
-        let original_root = lexical_normalize(&raw_abs)
-            .ok()
-            .filter(|p| p.is_absolute() && p != &canonical);
+        let original_root = lexical_normalize(&raw_abs).ok().filter(|p| {
+            p.is_absolute()
+                && p != &canonical
+                && fs::canonicalize(p).ok().as_ref() == Some(&canonical)
+        });
         Ok(Self {
             root: canonical,
             original_root,
@@ -144,9 +146,7 @@ impl WorkspaceRoot {
                     self.root.join(rel)
                 }
             } else {
-                return Err(OopsError::PermissionDenied(format!(
-                    "path `{raw}` escapes workspace root"
-                )));
+                resolve_via_parent_symlinks(&self.root, &norm, raw)?
             }
         } else {
             lexical_normalize(&self.root.join(path))?
@@ -165,6 +165,47 @@ impl WorkspaceRoot {
             )))
         }
     }
+}
+
+fn resolve_via_parent_symlinks(root: &Path, norm: &Path, raw: &str) -> Result<PathBuf, OopsError> {
+    // 兼容父目录自身为符号链接（如 macOS `/tmp -> /private/tmp`）的合法工作区绝对路径，且不暴露工作区外路径存在性。
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = norm;
+
+    loop {
+        match fs::symlink_metadata(current) {
+            Ok(meta) => {
+                if let Ok(canon) = fs::canonicalize(current) {
+                    if canon.starts_with(root) {
+                        let mut out = canon;
+                        for seg in missing_tail.into_iter().rev() {
+                            out.push(seg);
+                        }
+                        return Ok(out);
+                    }
+                    break;
+                }
+                if !meta.file_type().is_symlink() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
+
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+
+    Err(OopsError::PermissionDenied(format!(
+        "path `{raw}` escapes workspace root"
+    )))
 }
 
 fn lexical_normalize(path: &Path) -> Result<PathBuf, OopsError> {
@@ -321,5 +362,39 @@ mod tests {
             guard.resolve_existing(link_root.join("../outside/secret.txt").to_str().unwrap()),
             Err(OopsError::PermissionDenied(_))
         ));
+    }
+
+    #[test]
+    fn rejects_forged_original_root_via_symlink_parent_dotdot() {
+        let (base, ws) = temp_workspace("forged-orig");
+        let outside = base.join("outside");
+        let decoy = outside.join("repo");
+        fs::create_dir_all(&decoy).unwrap();
+        fs::write(decoy.join("secret.txt"), "decoy-secret").unwrap();
+        fs::write(ws.join("ok.txt"), "ok").unwrap();
+
+        // sub/to_deep -> base/nested/deep，使 sub/to_deep/../../repo 物理指向 base/repo (ws)，
+        // 但词法折叠后会指向 outside/repo (decoy)。
+        let deep = base.join("nested/deep");
+        let sub = outside.join("sub");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        symlink(&deep, sub.join("to_deep")).unwrap();
+
+        let forged_root_arg = sub.join("to_deep").join("..").join("..").join("repo");
+        assert_eq!(
+            fs::canonicalize(&forged_root_arg).unwrap(),
+            fs::canonicalize(&ws).unwrap()
+        );
+        assert_eq!(lexical_normalize(&forged_root_arg).unwrap(), decoy);
+
+        let guard = WorkspaceRoot::new(&forged_root_arg).unwrap();
+        assert!(
+            matches!(
+                guard.resolve_existing(decoy.join("secret.txt").to_str().unwrap()),
+                Err(OopsError::PermissionDenied(_))
+            ),
+            "must not accept decoy path via unverified lexical original_root"
+        );
     }
 }
