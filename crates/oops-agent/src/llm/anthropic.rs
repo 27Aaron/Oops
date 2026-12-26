@@ -732,6 +732,7 @@ mod tests {
             context_window: 200_000,
             thinking: None,
             api_key: SecretString::new(api_key),
+            credential_env_vars: Vec::new(),
             max_turns: 50,
             max_retries,
         }

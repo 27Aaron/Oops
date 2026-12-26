@@ -68,6 +68,16 @@ pub(crate) fn redact_secret(text: &str, secret: &SecretString) -> String {
     text.replace(raw, REDACTED)
 }
 
+pub(crate) fn openai_reasoning_effort(thinking: ThinkingConfig) -> &'static str {
+    if thinking.budget_tokens <= 4096 {
+        "low"
+    } else if thinking.budget_tokens <= 16_384 {
+        "medium"
+    } else {
+        "high"
+    }
+}
+
 pub(crate) fn format_tool_result_content(content: &str, is_error: bool) -> String {
     if !is_error {
         return content.to_owned();

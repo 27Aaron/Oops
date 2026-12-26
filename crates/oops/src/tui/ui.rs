@@ -37,8 +37,28 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_footer(frame, chunks[3], app);
 
     let queue_len = app.pending_approvals.len();
+    let no_color = app.no_color;
     if let Some(approval) = app.pending_approvals.front_mut() {
-        render_approval_modal(frame, approval, queue_len);
+        render_approval_modal(frame, approval, queue_len, no_color);
+    }
+}
+
+fn fg_style(no_color: bool, color: Color) -> Style {
+    if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(color)
+    }
+}
+
+fn badge_style(no_color: bool) -> Style {
+    if no_color {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
     }
 }
 
@@ -49,24 +69,18 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         PermissionMode::Yolo => Color::Red,
     };
     let mut spans = vec![
-        Span::styled(
-            " oops ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(" oops ", badge_style(app.no_color)),
         Span::raw(format!(" {} ", sanitize_terminal_text(&app.model))),
         Span::styled(
             format!("[{}]", app.permission_mode),
-            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+            fg_style(app.no_color, mode_color).add_modifier(Modifier::BOLD),
         ),
     ];
 
     if let Some(id) = app.session_id.as_ref() {
         spans.push(Span::styled(
             format!("  {id}"),
-            Style::default().fg(Color::DarkGray),
+            fg_style(app.no_color, Color::DarkGray),
         ));
     }
 
@@ -76,7 +90,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
                 "  in:{} out:{} cache:{}",
                 app.usage.input_tokens, app.usage.output_tokens, app.usage.cache_read_input_tokens
             ),
-            Style::default().fg(Color::DarkGray),
+            fg_style(app.no_color, Color::DarkGray),
         ));
     }
 
@@ -84,7 +98,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         let icon = SPINNER[app.spinner_tick % SPINNER.len()];
         spans.push(Span::styled(
             format!("  {icon} running"),
-            Style::default().fg(Color::Yellow),
+            fg_style(app.no_color, Color::Yellow),
         ));
     }
 
@@ -104,11 +118,11 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 "Workspace: {}",
                 sanitize_terminal_text(&app.workspace_display)
             ),
-            Style::default().fg(Color::DarkGray),
+            fg_style(app.no_color, Color::DarkGray),
         ));
         lines.push(Line::styled(
             "Type a prompt and press Enter to begin.",
-            Style::default().fg(Color::DarkGray),
+            fg_style(app.no_color, Color::DarkGray),
         ));
     }
 
@@ -121,9 +135,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     lines.push(Line::from(vec![
                         Span::styled(
                             prefix,
-                            Style::default()
-                                .fg(Color::Cyan)
-                                .add_modifier(Modifier::BOLD),
+                            fg_style(app.no_color, Color::Cyan).add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(line.to_owned()),
                     ]));
@@ -136,9 +148,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     for line in clean_thinking.lines() {
                         lines.push(Line::styled(
                             format!("  {line}"),
-                            Style::default()
-                                .fg(Color::DarkGray)
-                                .add_modifier(Modifier::ITALIC),
+                            fg_style(app.no_color, Color::DarkGray).add_modifier(Modifier::ITALIC),
                         ));
                     }
                 }
@@ -165,12 +175,12 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("[tool:{badge}] "),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        fg_style(app.no_color, color).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(clean_name, Style::default().add_modifier(Modifier::BOLD)),
                     Span::styled(
                         format!(" {}", compact_one_line(&clean_input, 80)),
-                        Style::default().fg(Color::DarkGray),
+                        fg_style(app.no_color, Color::DarkGray),
                     ),
                 ]));
                 if let Some(out) = output {
@@ -178,24 +188,29 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     for preview_line in clean_out.lines().take(6) {
                         lines.push(Line::styled(
                             format!("  {preview_line}"),
-                            Style::default().fg(if *is_error {
-                                Color::Red
-                            } else {
-                                Color::DarkGray
-                            }),
+                            fg_style(
+                                app.no_color,
+                                if *is_error {
+                                    Color::Red
+                                } else {
+                                    Color::DarkGray
+                                },
+                            ),
                         ));
                     }
                     if clean_out.lines().nth(6).is_some() {
-                        lines.push(Line::styled("  ...", Style::default().fg(Color::DarkGray)));
+                        lines.push(Line::styled(
+                            "  ...",
+                            fg_style(app.no_color, Color::DarkGray),
+                        ));
                     }
                 }
             }
             TranscriptItem::Notice { text, is_error } => {
-                let style = if *is_error {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default().fg(Color::Yellow)
-                };
+                let style = fg_style(
+                    app.no_color,
+                    if *is_error { Color::Red } else { Color::Yellow },
+                );
                 let clean = sanitize_terminal_text(text);
                 for line in clean.lines() {
                     lines.push(Line::styled(format!("[{line}]"), style));
@@ -420,11 +435,10 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, layout: &InputLayout) 
     } else {
         " Input "
     };
-    let border_style = if app.busy {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default().fg(Color::Cyan)
-    };
+    let border_style = fg_style(
+        app.no_color,
+        if app.busy { Color::Yellow } else { Color::Cyan },
+    );
 
     let visible_height = area.height.saturating_sub(2) as usize;
     let scroll_y = if visible_height == 0 {
@@ -473,12 +487,17 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         " [Enter] Send   [Shift+Tab] Mode   [Ctrl+T] Thinking   [PgUp/PgDn] Scroll   [Ctrl-C] Quit "
     };
     frame.render_widget(
-        Paragraph::new(Line::styled(hint, Style::default().fg(Color::DarkGray))),
+        Paragraph::new(Line::styled(hint, fg_style(app.no_color, Color::DarkGray))),
         area,
     );
 }
 
-fn render_approval_modal(frame: &mut Frame, approval: &mut PendingApproval, queue_len: usize) {
+fn render_approval_modal(
+    frame: &mut Frame,
+    approval: &mut PendingApproval,
+    queue_len: usize,
+    no_color: bool,
+) {
     let popup = centered_rect(82, 72, frame.area());
     if popup.width < 3 || popup.height < 3 {
         return;
@@ -490,19 +509,17 @@ fn render_approval_modal(frame: &mut Frame, approval: &mut PendingApproval, queu
         ApprovalPreview::Diff { path, unified_diff } => {
             lines.push(Line::styled(
                 format!("File: {}", sanitize_terminal_text(path)),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                fg_style(no_color, Color::Cyan).add_modifier(Modifier::BOLD),
             ));
             lines.push(Line::raw(""));
             let clean_diff = sanitize_terminal_text(unified_diff);
             for diff_line in clean_diff.lines() {
                 let style = if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
-                    Style::default().fg(Color::Green)
+                    fg_style(no_color, Color::Green)
                 } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
-                    Style::default().fg(Color::Red)
+                    fg_style(no_color, Color::Red)
                 } else if diff_line.starts_with("@@") {
-                    Style::default().fg(Color::Cyan)
+                    fg_style(no_color, Color::Cyan)
                 } else {
                     Style::default()
                 };
@@ -513,14 +530,12 @@ fn render_approval_modal(frame: &mut Frame, approval: &mut PendingApproval, queu
             if let Some(dir) = workdir {
                 lines.push(Line::styled(
                     format!("Workdir: {}", sanitize_terminal_text(dir)),
-                    Style::default().fg(Color::DarkGray),
+                    fg_style(no_color, Color::DarkGray),
                 ));
             }
             lines.push(Line::styled(
                 format!("$ {}", sanitize_terminal_text(command)),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                fg_style(no_color, Color::Yellow).add_modifier(Modifier::BOLD),
             ));
         }
         ApprovalPreview::Generic { summary } => {
@@ -555,7 +570,7 @@ fn render_approval_modal(frame: &mut Frame, approval: &mut PendingApproval, queu
     let modal = Paragraph::new(visible_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow))
+            .border_style(fg_style(no_color, Color::Yellow))
             .title(format!(
                 " Approval required: {}{queue_suffix} — [y] once | [Shift+A] session | [n/Esc] deny ",
                 sanitize_terminal_text(&approval.tool_name)
@@ -769,5 +784,63 @@ mod tests {
         assert!(rendered.contains("green okoverwrite"));
         assert!(!rendered.contains('\x1b'));
         assert!(!rendered.contains('\r'));
+    }
+
+    #[test]
+    fn no_color_follows_spec_and_renders_monochrome_cells() {
+        use std::ffi::OsStr;
+
+        use crate::tui::app::no_color_from_env_val;
+
+        assert!(!no_color_from_env_val(None));
+        assert!(!no_color_from_env_val(Some(OsStr::new(""))));
+        assert!(no_color_from_env_val(Some(OsStr::new("1"))));
+        assert!(no_color_from_env_val(Some(OsStr::new("false"))));
+
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Yolo, &[]);
+        app.no_color = true;
+        app.busy = true;
+        app.show_thinking = true;
+        app.usage.input_tokens = 12;
+        app.transcript.push(TranscriptItem::User("hello".into()));
+        app.transcript.push(TranscriptItem::Assistant {
+            text: "answer".into(),
+            thinking: "thought".into(),
+        });
+        app.transcript.push(TranscriptItem::Tool {
+            id: ToolCallId::parse("c1").unwrap(),
+            name: "edit".into(),
+            input_json: r#"{"path":"a.rs"}"#.into(),
+            output: Some("failed".into()),
+            is_error: true,
+        });
+        app.transcript.push(TranscriptItem::Notice {
+            text: "warn".into(),
+            is_error: false,
+        });
+        app.apply_event(Event::ApprovalRequired {
+            tool_use_id: ToolCallId::parse("c2").unwrap(),
+            tool_name: "edit".into(),
+            preview: ApprovalPreview::Diff {
+                path: "a.rs".into(),
+                unified_diff: "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new".into(),
+            },
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        for cell in terminal.backend().buffer().content() {
+            assert_eq!(
+                cell.fg,
+                Color::Reset,
+                "unexpected fg color on cell {cell:?}"
+            );
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "unexpected bg color on cell {cell:?}"
+            );
+        }
     }
 }

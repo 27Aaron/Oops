@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -16,10 +16,12 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
 
 #[derive(Debug, Default, Clone)]
 pub struct ConfigOverrides {
+    pub config_path: Option<PathBuf>,
     pub profile: Option<String>,
     pub provider: Option<ProviderKind>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub api_key_env: Option<String>,
     pub api_key: Option<SecretString>,
     pub max_tokens: Option<u32>,
     pub thinking_budget: Option<u32>,
@@ -35,6 +37,7 @@ pub struct ResolvedProviderConfig {
     pub(crate) context_window: u64,
     pub(crate) thinking: Option<ThinkingConfig>,
     pub(crate) api_key: SecretString,
+    pub(crate) credential_env_vars: Vec<String>,
     pub(crate) max_turns: usize,
     pub(crate) max_retries: usize,
 }
@@ -80,6 +83,10 @@ impl ResolvedProviderConfig {
 
     pub fn api_key(&self) -> &SecretString {
         &self.api_key
+    }
+
+    pub fn credential_env_vars(&self) -> &[String] {
+        &self.credential_env_vars
     }
 
     pub fn max_turns(&self) -> usize {
@@ -212,15 +219,58 @@ impl PartialAppConfig {
     }
 }
 
-/// 按 `CLI > 环境变量 > 项目 .oops/config.toml > 全局 ~/.config/oops/config.toml` 解析配置。
+/// 按 `CLI > 环境变量 > 项目 .oops/config.toml > 全局配置文件` 解析配置。
 pub fn load_provider_config(
     cwd: &Path,
     overrides: &ConfigOverrides,
 ) -> Result<ResolvedProviderConfig, OopsError> {
-    let env = |key: &str| std::env::var(key).ok();
-    let global_path = global_config_path(&env);
+    load_provider_config_with_env(cwd, overrides, |key| std::env::var(key).ok())
+}
+
+fn load_provider_config_with_env<F>(
+    cwd: &Path,
+    overrides: &ConfigOverrides,
+    env: F,
+) -> Result<ResolvedProviderConfig, OopsError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let global_slot = resolve_global_config_slot(overrides, &env)?;
     let project_path = cwd.join(".oops").join("config.toml");
-    load_provider_config_from(global_path.as_deref(), Some(&project_path), overrides, env)
+    load_provider_config_from_slots(
+        global_slot
+            .as_ref()
+            .map(|(path, req)| (path.as_path(), *req)),
+        Some(&project_path),
+        overrides,
+        env,
+    )
+}
+
+fn resolve_global_config_slot(
+    overrides: &ConfigOverrides,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<(PathBuf, bool)>, OopsError> {
+    if let Some(ref raw_path) = overrides.config_path {
+        let path = validate_explicit_config_path(raw_path)?;
+        return Ok(Some((path, true)));
+    }
+    if let Some(env_path) = env("OOPS_CONFIG").as_deref().and_then(trim_non_empty) {
+        return Ok(Some((PathBuf::from(env_path), true)));
+    }
+    Ok(global_config_path(env).map(|path| (path, false)))
+}
+
+fn validate_explicit_config_path(raw_path: &Path) -> Result<PathBuf, OopsError> {
+    if raw_path.as_os_str().is_empty() {
+        return Err(OopsError::Config("config path must not be empty".into()));
+    }
+    if let Some(s) = raw_path.to_str() {
+        let trimmed = trim_non_empty(s)
+            .ok_or_else(|| OopsError::Config("config path must not be empty".into()))?;
+        return Ok(PathBuf::from(trimmed));
+    }
+    Ok(raw_path.to_path_buf())
 }
 
 fn global_config_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -249,16 +299,54 @@ fn load_provider_config_from<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let explicit_override = match overrides.config_path.as_deref() {
+        Some(raw) => Some(validate_explicit_config_path(raw)?),
+        None => None,
+    };
+    let slot = match explicit_override.as_deref() {
+        Some(path) => Some((path, true)),
+        None => global_path.map(|path| (path, false)),
+    };
+    load_provider_config_from_slots(slot, project_path, overrides, env)
+}
+
+fn load_provider_config_from_slots<F>(
+    global_slot: Option<(&Path, bool)>,
+    project_path: Option<&Path>,
+    overrides: &ConfigOverrides,
+    env: F,
+) -> Result<ResolvedProviderConfig, OopsError>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut partial_merged = PartialAppConfig::default();
 
-    if let Some(path) = global_path {
-        apply_file_if_exists(path, ConfigSource::Global, &mut partial_merged)?;
+    if let Some((path, must_exist)) = global_slot {
+        apply_file(path, ConfigSource::Global, must_exist, &mut partial_merged)?;
     }
     if let Some(path) = project_path {
-        apply_file_if_exists(path, ConfigSource::Project, &mut partial_merged)?;
+        apply_file(path, ConfigSource::Project, false, &mut partial_merged)?;
     }
 
     let merged = partial_merged.finalize()?;
+
+    let override_api_key_env = match overrides.api_key_env.as_deref() {
+        Some(raw) => Some(
+            trim_non_empty(raw)
+                .ok_or_else(|| OopsError::Config("api_key_env must not be empty".into()))?,
+        ),
+        None => None,
+    };
+
+    let mut credential_vars = BTreeSet::new();
+    if let Some(ref var_name) = override_api_key_env {
+        credential_vars.insert(var_name.clone());
+    }
+    for prof in merged.profiles.values() {
+        if let Some(ref var_name) = prof.api_key_env {
+            credential_vars.insert(var_name.clone());
+        }
+    }
 
     let env_non_empty = |key: &str| env(key).as_deref().and_then(trim_non_empty);
 
@@ -351,7 +439,13 @@ where
         }
     }
 
-    let api_key = resolve_api_key(overrides, profile_for_provider, provider, &env_non_empty)?;
+    let api_key = resolve_api_key(
+        overrides,
+        override_api_key_env.as_deref(),
+        profile_for_provider,
+        provider,
+        &env_non_empty,
+    )?;
 
     Ok(ResolvedProviderConfig {
         profile_name,
@@ -362,6 +456,7 @@ where
         context_window,
         thinking,
         api_key,
+        credential_env_vars: credential_vars.into_iter().collect(),
         max_turns: merged.max_turns,
         max_retries: merged.max_retries,
     })
@@ -399,12 +494,21 @@ fn select_profile(
 
 fn resolve_api_key(
     overrides: &ConfigOverrides,
+    override_api_key_env: Option<&str>,
     profile: Option<&MergedProfile>,
     provider: ProviderKind,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<SecretString, OopsError> {
     if let Some(key) = overrides.api_key.as_ref().and_then(trim_secret_non_empty) {
         return Ok(key);
+    }
+    if let Some(var_name) = override_api_key_env {
+        let val = env(var_name).ok_or_else(|| {
+            OopsError::Config(format!(
+                "environment variable `{var_name}` specified by --api-key-env is not set or empty"
+            ))
+        })?;
+        return Ok(SecretString::new(val));
     }
     if let Some(val) = env("OOPS_API_KEY") {
         return Ok(SecretString::new(val));
@@ -433,7 +537,7 @@ fn resolve_api_key(
         _ => default_env_key.to_owned(),
     };
     Err(OopsError::Config(format!(
-        "missing API key for provider `{provider}`: set --api-key, OOPS_API_KEY, {env_hint}, or profile api_key"
+        "missing API key for provider `{provider}`: set OOPS_API_KEY, {env_hint}, --api-key-env, or profile api_key"
     )))
 }
 
@@ -466,14 +570,15 @@ fn validate_base_url(raw: &str) -> Result<String, OopsError> {
     Ok(trimmed.to_owned())
 }
 
-fn apply_file_if_exists(
+fn apply_file(
     path: &Path,
     source: ConfigSource,
+    must_exist: bool,
     target: &mut PartialAppConfig,
 ) -> Result<(), OopsError> {
     let raw = match fs::read_to_string(path) {
         Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !must_exist => return Ok(()),
         Err(err) => {
             return Err(OopsError::Config(format!(
                 "failed to read {}: {err}",
@@ -1122,6 +1227,172 @@ model = "claude-b"
         assert_eq!(
             global_config_path(&map_env(&[("XDG_CONFIG_HOME", "   ")])),
             fallback
+        );
+    }
+
+    #[test]
+    fn resolves_explicit_config_path_and_oops_config_env_failing_loud_when_missing() {
+        let dir = temp_dir("explicit_config");
+        let env_cfg = dir.join("env-config.toml");
+        let cli_cfg = dir.join("cli-config.toml");
+
+        fs::write(
+            &env_cfg,
+            r#"
+default_profile = "envp"
+[profiles.envp]
+model = "claude-from-env-cfg"
+api_key_env = "ENV_CFG_KEY"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &cli_cfg,
+            r#"
+default_profile = "clip"
+[profiles.clip]
+model = "claude-from-cli-cfg"
+api_key_env = "CLI_CFG_KEY"
+"#,
+        )
+        .unwrap();
+
+        let from_env_cfg = load_provider_config_with_env(
+            &dir,
+            &ConfigOverrides::default(),
+            map_env(&[
+                ("OOPS_CONFIG", env_cfg.to_str().unwrap()),
+                ("ENV_CFG_KEY", "sk-from-env-cfg"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(from_env_cfg.model, "claude-from-env-cfg");
+        assert_eq!(from_env_cfg.api_key.expose(), "sk-from-env-cfg");
+        assert_eq!(from_env_cfg.credential_env_vars(), &["ENV_CFG_KEY"]);
+
+        let from_cli_cfg = load_provider_config_with_env(
+            &dir,
+            &ConfigOverrides {
+                config_path: Some(cli_cfg),
+                ..Default::default()
+            },
+            map_env(&[
+                ("OOPS_CONFIG", env_cfg.to_str().unwrap()),
+                ("CLI_CFG_KEY", "sk-from-cli-cfg"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(from_cli_cfg.model, "claude-from-cli-cfg");
+        assert_eq!(from_cli_cfg.api_key.expose(), "sk-from-cli-cfg");
+        assert_eq!(from_cli_cfg.credential_env_vars(), &["CLI_CFG_KEY"]);
+
+        let missing_env_cfg = load_provider_config_with_env(
+            &dir,
+            &ConfigOverrides {
+                model: Some("claude".into()),
+                ..Default::default()
+            },
+            map_env(&[
+                ("OOPS_CONFIG", dir.join("missing.toml").to_str().unwrap()),
+                ("OOPS_API_KEY", "sk-test"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(matches!(missing_env_cfg, OopsError::Config(ref m) if m.contains("missing.toml")));
+
+        let missing_cli_cfg = load_provider_config_with_env(
+            &dir,
+            &ConfigOverrides {
+                config_path: Some(dir.join("absent.toml")),
+                model: Some("claude".into()),
+                ..Default::default()
+            },
+            map_env(&[("OOPS_API_KEY", "sk-test")]),
+        )
+        .unwrap_err();
+        assert!(matches!(missing_cli_cfg, OopsError::Config(ref m) if m.contains("absent.toml")));
+
+        let empty_cli_cfg = load_provider_config_with_env(
+            &dir,
+            &ConfigOverrides {
+                config_path: Some(PathBuf::from("   ")),
+                model: Some("claude".into()),
+                ..Default::default()
+            },
+            map_env(&[("OOPS_API_KEY", "sk-test")]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(empty_cli_cfg, OopsError::Config(ref m) if m.contains("config path must not be empty"))
+        );
+    }
+
+    #[test]
+    fn api_key_env_override_resolves_or_fails_loud_and_collects_credential_vars() {
+        let dir = temp_dir("api_key_env_override");
+        let global = dir.join("global.toml");
+        fs::write(
+            &global,
+            r#"
+default_profile = "alpha"
+[profiles.alpha]
+model = "claude-a"
+api_key_env = "ALPHA_KEY"
+[profiles.beta]
+model = "claude-b"
+api_key_env = "BETA_KEY"
+"#,
+        )
+        .unwrap();
+
+        let resolved = load_provider_config_from(
+            Some(&global),
+            None,
+            &ConfigOverrides {
+                api_key_env: Some("CLI_CUSTOM_KEY".into()),
+                ..Default::default()
+            },
+            map_env(&[
+                ("CLI_CUSTOM_KEY", "sk-cli-env"),
+                ("OOPS_API_KEY", "sk-oops"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(resolved.api_key.expose(), "sk-cli-env");
+        assert_eq!(
+            resolved.credential_env_vars(),
+            &["ALPHA_KEY", "BETA_KEY", "CLI_CUSTOM_KEY"]
+        );
+
+        // 显式指定 `--api-key-env` 但环境变量缺失时必须报错，禁止静默回退到 OOPS_API_KEY。
+        let unset_err = load_provider_config_from(
+            Some(&global),
+            None,
+            &ConfigOverrides {
+                api_key_env: Some("MISSING_CUSTOM_KEY".into()),
+                ..Default::default()
+            },
+            map_env(&[("OOPS_API_KEY", "sk-oops")]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(unset_err, OopsError::Config(ref m) if m.contains("MISSING_CUSTOM_KEY") && m.contains("--api-key-env"))
+        );
+
+        let empty_name_err = load_provider_config_from(
+            None,
+            None,
+            &ConfigOverrides {
+                model: Some("claude".into()),
+                api_key_env: Some("   ".into()),
+                ..Default::default()
+            },
+            map_env(&[("OOPS_API_KEY", "sk-oops")]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(empty_name_err, OopsError::Config(ref m) if m.contains("api_key_env must not be empty"))
         );
     }
 }

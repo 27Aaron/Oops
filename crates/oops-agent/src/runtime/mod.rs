@@ -17,7 +17,7 @@ use crate::instructions::load_workspace_instructions;
 use crate::llm::{CompletionRequest, DEFAULT_SYSTEM_PROMPT, LlmProvider};
 use crate::permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
 use crate::session::SessionTimeline;
-use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools};
+use crate::tools::{ToolContext, ToolOutput, ToolRegistry, default_tools_with_scrubbed_env};
 use crate::workspace::WorkspaceRoot;
 
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
@@ -64,7 +64,7 @@ impl SessionConfig {
             context_window: config.context_window,
             keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
             thinking: config.thinking,
-            tools: default_tools(),
+            tools: default_tools_with_scrubbed_env(config.credential_env_vars.clone()),
             permission_mode: PermissionMode::Default,
             timeline: SessionTimeline::default(),
         }

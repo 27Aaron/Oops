@@ -18,7 +18,7 @@ use crate::llm::http::{
 use crate::llm::sse::SseFrame;
 use crate::llm::{
     BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, format_tool_result_content,
-    redact_secret,
+    openai_reasoning_effort, redact_secret,
 };
 
 pub(crate) struct OpenAiChatClient {
@@ -76,6 +76,8 @@ struct WireChatRequest<'a> {
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     stream: bool,
     stream_options: WireStreamOptions,
     messages: Vec<WireChatMessage>,
@@ -285,6 +287,7 @@ fn build_wire_request<'a>(
         model,
         max_tokens,
         max_completion_tokens,
+        reasoning_effort: request.thinking.map(openai_reasoning_effort),
         stream: true,
         stream_options: WireStreamOptions {
             include_usage: true,
@@ -615,7 +618,7 @@ fn classify_wire_chat_error(
 
 #[cfg(test)]
 mod tests {
-    use oops_proto::ProviderKind;
+    use oops_proto::{ProviderKind, ThinkingConfig};
 
     use crate::llm::http::test_support::{serve_single_http, sse_response};
 
@@ -655,6 +658,7 @@ mod tests {
             context_window: 200_000,
             thinking: None,
             api_key: SecretString::new("sk-test"),
+            credential_env_vars: Vec::new(),
             max_turns: 50,
             max_retries: 0,
         };
@@ -799,6 +803,17 @@ mod tests {
         let json_4o = serde_json::to_value(&wire_4o).unwrap();
         assert_eq!(json_4o["max_tokens"], 512);
         assert!(json_4o.get("max_completion_tokens").is_none());
+        assert!(json_4o.get("reasoning_effort").is_none());
+
+        for (budget_tokens, expected_effort) in
+            [(4096, "low"), (16_384, "medium"), (16_385, "high")]
+        {
+            let mut req_with_thinking = req.clone();
+            req_with_thinking.thinking = Some(ThinkingConfig { budget_tokens });
+            let wire = build_wire_request("o3-mini", &req_with_thinking).unwrap();
+            let json = serde_json::to_value(&wire).unwrap();
+            assert_eq!(json["reasoning_effort"], expected_effort);
+        }
 
         // 预期顺序：system、user、assistant（工具调用与思考）、tool（错误前缀）。
         let msgs = json_4o["messages"].as_array().unwrap();

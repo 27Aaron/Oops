@@ -9,7 +9,7 @@
 - `oops repl` — line-oriented interactive session supporting `/mode`, `/compact`, `/tree`, `/fork <entry_id>`, and `/exit`.
 - `oops serve` — headless `stdio` JSON-RPC 2.0 server streaming `Event` notifications for external drivers.
 
-Common flags (`--profile`, `--provider`, `--base-url`, `--model`, `--api-key`, `--max-tokens`, `--thinking-budget`, `--permission-mode`, `--yolo`, `--resume <session_id>`, `--no-session`) apply across all subcommands.
+Common flags (`--config <path>`, `--profile`, `--provider`, `--base-url`, `--model`, `--api-key-env <var>`, `--max-tokens`, `--thinking-budget`, `--permission-mode`, `--yolo`, `--resume <session_id>`, `--no-session`) apply across all subcommands. Setting `NO_COLOR` (non-empty) disables ANSI colors in the TUI.
 
 ## Configuration
 
@@ -19,7 +19,7 @@ Configuration resolves in priority order:
 CLI flags > Environment variables > .oops/config.toml > ~/.config/oops/config.toml
 ```
 
-Global profile example (`~/.config/oops/config.toml` or `$XDG_CONFIG_HOME/oops/config.toml`):
+Global profile example (`~/.config/oops/config.toml`, `$XDG_CONFIG_HOME/oops/config.toml`, or explicit `--config` / `$OOPS_CONFIG`):
 
 ```toml
 default_profile = "sonnet"

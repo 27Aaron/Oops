@@ -18,7 +18,7 @@ use crate::llm::http::{
 use crate::llm::sse::SseFrame;
 use crate::llm::{
     BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, format_tool_result_content,
-    redact_secret,
+    openai_reasoning_effort, redact_secret,
 };
 
 pub(crate) struct OpenAiResponsesClient {
@@ -204,13 +204,7 @@ fn build_wire_request<'a>(
     };
 
     let reasoning = request.thinking.map(|cfg| WireReasoning {
-        effort: if cfg.budget_tokens <= 4096 {
-            "low"
-        } else if cfg.budget_tokens <= 16_384 {
-            "medium"
-        } else {
-            "high"
-        },
+        effort: openai_reasoning_effort(cfg),
     });
 
     Ok(WireResponsesRequest {
@@ -730,6 +724,7 @@ mod tests {
             context_window: 200_000,
             thinking: None,
             api_key: SecretString::new("sk-test"),
+            credential_env_vars: Vec::new(),
             max_turns: 50,
             max_retries: 0,
         };

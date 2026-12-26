@@ -22,7 +22,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use tokio::time::MissedTickBehavior;
 
-use crate::tui::app::{App, UiAction};
+use crate::tui::app::{App, UiAction, no_color_enabled};
 
 const MAX_PENDING_COMMANDS: usize = 64;
 const MAX_EVENT_BATCH: usize = 256;
@@ -127,6 +127,7 @@ pub async fn run_tui(
         config.permission_mode,
         config.timeline.messages(),
     );
+    app.no_color = no_color_enabled();
     let handle = spawn_session(provider, config);
     let mut guard = TerminalGuard::enter().map_err(|err| format!("failed to init TUI: {err}"))?;
     let term_events = EventStream::new();

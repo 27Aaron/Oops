@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -58,12 +59,21 @@ pub struct App {
     pub compacting: bool,
     pub cancel_requested: bool,
     pub show_thinking: bool,
+    pub no_color: bool,
     pub spinner_tick: usize,
     pub transcript: Vec<TranscriptItem>,
     pub scroll_from_bottom: u16,
     pub input: String,
     pub cursor: usize,
     pub pending_approvals: VecDeque<PendingApproval>,
+}
+
+pub fn no_color_from_env_val(val: Option<&OsStr>) -> bool {
+    val.is_some_and(|v| !v.is_empty())
+}
+
+pub fn no_color_enabled() -> bool {
+    no_color_from_env_val(std::env::var_os("NO_COLOR").as_deref())
 }
 
 impl App {
@@ -84,6 +94,7 @@ impl App {
             compacting: false,
             cancel_requested: false,
             show_thinking: false,
+            no_color: false,
             spinner_tick: 0,
             transcript: Vec::new(),
             scroll_from_bottom: 0,

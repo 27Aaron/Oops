@@ -8,6 +8,7 @@ mod test_support;
 mod tui;
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -15,11 +16,7 @@ use oops_agent::{
     ConfigOverrides, SessionConfig, SessionStore, WorkspaceRoot, build_provider,
     load_provider_config, try_load_workspace_instructions,
 };
-use oops_proto::{PermissionMode, ProviderKind, SecretString, SessionId};
-
-fn parse_secret_string(raw: &str) -> Result<SecretString, std::convert::Infallible> {
-    Ok(SecretString::new(raw))
-}
+use oops_proto::{PermissionMode, ProviderKind, SessionId};
 
 #[derive(Debug, Parser)]
 #[command(name = "oops", version, about = "Minimal Rust coding agent")]
@@ -33,42 +30,102 @@ struct Cli {
 
 #[derive(Debug, Args)]
 struct ProviderArgs {
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Explicit global config TOML path (overrides OOPS_CONFIG and XDG_CONFIG_HOME)"
+    )]
+    config: Option<PathBuf>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        help = "Profile name from config.toml (overrides OOPS_PROFILE)"
+    )]
     profile: Option<String>,
 
-    /// 模型协议：anthropic | openai-responses | openai-chat
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PROVIDER",
+        help = "Model wire protocol: anthropic | openai-responses | openai-chat"
+    )]
     provider: Option<ProviderKind>,
 
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "URL",
+        help = "Provider API base URL (overrides OOPS_BASE_URL and provider env vars)"
+    )]
     base_url: Option<String>,
 
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "MODEL",
+        help = "Model identifier (overrides OOPS_MODEL and profile model)"
+    )]
     model: Option<String>,
 
-    #[arg(long, global = true, value_parser = parse_secret_string)]
-    api_key: Option<SecretString>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "VAR",
+        help = "Environment variable holding the API key"
+    )]
+    api_key_env: Option<String>,
 
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "TOKENS",
+        help = "Maximum output tokens per completion"
+    )]
     max_tokens: Option<u32>,
 
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "TOKENS",
+        help = "Reasoning token budget (mapped to effort on OpenAI protocols)"
+    )]
     thinking_budget: Option<u32>,
 
-    /// 按会话 ID 恢复已有会话
-    #[arg(long, global = true, conflicts_with = "no_session")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "SESSION_ID",
+        conflicts_with = "no_session",
+        help = "Resume an existing persisted session by ID"
+    )]
     resume: Option<SessionId>,
 
-    /// 禁用 JSONL 会话落盘
-    #[arg(long, global = true, conflicts_with = "resume")]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "resume",
+        help = "Disable JSONL session persistence"
+    )]
     no_session: bool,
 
-    /// 权限模式：default | auto-edit | yolo
-    #[arg(long, global = true, default_value = "default")]
-    permission_mode: PermissionMode,
+    #[arg(
+        long,
+        global = true,
+        value_name = "MODE",
+        conflicts_with = "yolo",
+        help = "Permission mode: default | auto-edit | yolo"
+    )]
+    permission_mode: Option<PermissionMode>,
 
-    /// 等价于 --permission-mode yolo
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "permission_mode",
+        help = "Shortcut for --permission-mode yolo"
+    )]
     yolo: bool,
 }
 
@@ -77,23 +134,23 @@ impl ProviderArgs {
         if self.yolo {
             PermissionMode::Yolo
         } else {
-            self.permission_mode
+            self.permission_mode.unwrap_or(PermissionMode::Default)
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// 单次无头执行并流式输出结果
+    #[command(about = "Execute a single headless prompt and stream output")]
     Run {
+        #[arg(help = "User prompt to execute")]
         prompt: String,
-        /// 按 NDJSON 输出全部事件流
-        #[arg(long)]
+        #[arg(long, help = "Emit the full Event stream as NDJSON")]
         json: bool,
     },
-    /// 纯文本多轮交互 REPL
+    #[command(about = "Start a line-oriented interactive REPL")]
     Repl,
-    /// 启动 stdio JSON-RPC 2.0 无头服务
+    #[command(about = "Start a headless stdio JSON-RPC 2.0 server")]
     Serve,
 }
 
@@ -113,11 +170,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().map_err(|err| format!("failed to get cwd: {err}"))?;
     let permission_mode = cli.provider.effective_permission_mode();
     let overrides = ConfigOverrides {
+        config_path: cli.provider.config,
         profile: cli.provider.profile,
         provider: cli.provider.provider,
         base_url: cli.provider.base_url,
         model: cli.provider.model,
-        api_key: cli.provider.api_key,
+        api_key_env: cli.provider.api_key_env,
+        api_key: None,
         max_tokens: cli.provider.max_tokens,
         thinking_budget: cli.provider.thinking_budget,
     };
@@ -164,6 +223,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
     use oops_agent::spawn_session;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -171,9 +231,13 @@ mod tests {
     use crate::test_support::{TestDir, make_session_config, spawn_mock_provider, sse_text_body};
 
     #[test]
-    fn parses_permission_mode_and_yolo_flags() {
+    fn parses_permission_mode_yolo_and_config_flags() {
         let cli = Cli::try_parse_from([
             "oops",
+            "--config",
+            "/tmp/custom.toml",
+            "--api-key-env",
+            "CUSTOM_API_KEY",
             "--permission-mode",
             "auto-edit",
             "--resume",
@@ -187,6 +251,11 @@ mod tests {
             cli.provider.effective_permission_mode(),
             PermissionMode::AutoEdit
         );
+        assert_eq!(
+            cli.provider.config.as_deref(),
+            Some(std::path::Path::new("/tmp/custom.toml"))
+        );
+        assert_eq!(cli.provider.api_key_env.as_deref(), Some("CUSTOM_API_KEY"));
         assert_eq!(
             cli.provider.resume.as_ref().map(SessionId::as_str),
             Some("sess-1")
@@ -202,21 +271,41 @@ mod tests {
 
         let default_tui = Cli::try_parse_from(["oops"]).unwrap();
         assert!(default_tui.command.is_none());
+        assert_eq!(
+            default_tui.provider.effective_permission_mode(),
+            PermissionMode::Default
+        );
     }
 
     #[test]
-    fn rejects_conflicting_no_session_and_resume_and_redacts_api_key_debug() {
-        let conflict =
-            Cli::try_parse_from(["oops", "--no-session", "--resume", "sess-1", "run", "hi"]);
-        assert!(conflict.is_err());
+    fn rejects_conflicting_flags_removed_api_key_flag_and_keeps_help_english_only() {
+        assert!(
+            Cli::try_parse_from(["oops", "--no-session", "--resume", "sess-1", "run", "hi"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["oops", "--yolo", "--permission-mode", "default", "repl"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["oops", "--yolo", "--permission-mode", "yolo", "repl"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["oops", "--api-key", "sk-secret", "repl"]).is_err());
 
-        let cli = Cli::try_parse_from(["oops", "--api-key", "sk-super-secret", "repl"]).unwrap();
-        let dbg = format!("{cli:?}");
-        assert!(!dbg.contains("sk-super-secret"));
-        assert!(dbg.contains("[REDACTED]"));
-        assert_eq!(
-            cli.provider.api_key.as_ref().map(SecretString::expose),
-            Some("sk-super-secret")
+        let mut cmd = Cli::command();
+        let mut help_texts = vec![cmd.render_long_help().to_string()];
+        for sub in cmd.get_subcommands_mut() {
+            help_texts.push(sub.render_long_help().to_string());
+        }
+        let combined = help_texts.join("\n");
+        assert!(combined.contains("--api-key-env"));
+        assert!(combined.contains("--config"));
+        assert!(!combined.contains("--api-key "));
+        assert!(
+            !combined
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "CLI --help must be pure English, got:\n{combined}"
         );
     }
 

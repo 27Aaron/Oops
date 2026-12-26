@@ -160,11 +160,15 @@ impl ToolRegistry {
 }
 
 pub fn default_tools() -> ToolRegistry {
+    default_tools_with_scrubbed_env(Vec::new())
+}
+
+pub(crate) fn default_tools_with_scrubbed_env(extra_scrub_vars: Vec<String>) -> ToolRegistry {
     ToolRegistry::new(vec![
         Arc::new(ReadTool),
         Arc::new(WriteTool),
         Arc::new(EditTool),
-        Arc::new(BashTool),
+        Arc::new(BashTool::with_extra_scrub_vars(extra_scrub_vars)),
         Arc::new(GlobTool),
         Arc::new(GrepTool),
     ])

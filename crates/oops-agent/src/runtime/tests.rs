@@ -9,7 +9,7 @@ use crate::config::DEFAULT_CONTEXT_WINDOW;
 use crate::llm::{BoxFuture, CompletionResponse};
 use crate::session::SessionStore;
 use crate::test_support::TestDir;
-use crate::tools::Tool;
+use crate::tools::{Tool, default_tools};
 
 struct ScriptedProvider {
     responses: Mutex<VecDeque<(u64, CompletionResponse)>>,

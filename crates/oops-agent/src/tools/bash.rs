@@ -24,7 +24,16 @@ const DRAIN_GRACE_AFTER_KILL: Duration = Duration::from_millis(200);
 const DRAIN_ABORT_GRACE: Duration = Duration::from_millis(50);
 const KILL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) struct BashTool;
+#[derive(Default)]
+pub(crate) struct BashTool {
+    extra_scrub_vars: Vec<String>,
+}
+
+impl BashTool {
+    pub(crate) fn with_extra_scrub_vars(extra_scrub_vars: Vec<String>) -> Self {
+        Self { extra_scrub_vars }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,7 +127,7 @@ impl Tool for BashTool {
                     .clamp(1, MAX_TIMEOUT_SECS),
             );
 
-            run_command(&args.command, &cwd, timeout, ctx).await
+            run_command(&args.command, &cwd, timeout, &self.extra_scrub_vars, ctx).await
         })
     }
 }
@@ -127,6 +136,7 @@ async fn run_command(
     command: &str,
     cwd: &std::path::Path,
     timeout: Duration,
+    extra_scrub_vars: &[String],
     ctx: &ToolContext,
 ) -> Result<ToolOutput, OopsError> {
     let mut cmd = Command::new("bash");
@@ -138,8 +148,12 @@ async fn run_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // 清理父进程敏感环境变量，防止泄露到命令输出或会话日志。
-    scrub_sensitive_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+    // 清理父进程敏感环境变量（含用户自定义 api_key_env），防止泄露到命令输出或会话日志。
+    scrub_sensitive_env(
+        &mut cmd,
+        std::env::vars_os().map(|(k, _)| k),
+        extra_scrub_vars,
+    );
 
     // 放入独立进程组，以便超时或取消时终止整棵子进程树。
     #[cfg(unix)]
@@ -238,9 +252,18 @@ async fn run_command(
     }
 }
 
-fn scrub_sensitive_env(cmd: &mut Command, keys: impl IntoIterator<Item = OsString>) {
+fn scrub_sensitive_env(
+    cmd: &mut Command,
+    keys: impl IntoIterator<Item = OsString>,
+    extra_scrub_vars: &[String],
+) {
     for key in keys {
-        if key.to_str().is_some_and(is_sensitive_env_key) {
+        if key.to_str().is_some_and(|name| {
+            is_sensitive_env_key(name)
+                || extra_scrub_vars
+                    .iter()
+                    .any(|extra| extra.eq_ignore_ascii_case(name))
+        }) {
             cmd.env_remove(&key);
         }
     }
@@ -643,7 +666,7 @@ mod tests {
     async fn captures_stdout_stderr_and_exit_code() {
         let (_dir, ctx) = make_ctx("io");
 
-        let ok = BashTool
+        let ok = BashTool::default()
             .execute(r#"{"command":"echo out && echo err >&2"}"#, &ctx)
             .await
             .unwrap();
@@ -651,7 +674,7 @@ mod tests {
         assert!(ok.content.contains("out"));
         assert!(ok.content.contains("err"));
 
-        let fail = BashTool
+        let fail = BashTool::default()
             .execute(r#"{"command":"echo bad >&2; exit 7"}"#, &ctx)
             .await
             .unwrap();
@@ -676,7 +699,7 @@ mod tests {
         let cmd = format!("sleep 30 & echo $! > {} && wait", pid_file.display());
         let input = serde_json::json!({ "command": cmd, "timeout_secs": 1 }).to_string();
 
-        let out = BashTool.execute(&input, &ctx).await.unwrap();
+        let out = BashTool::default().execute(&input, &ctx).await.unwrap();
         assert!(out.is_error);
         assert!(out.content.contains("timed out"));
 
@@ -703,7 +726,7 @@ mod tests {
             trigger.cancel();
         });
 
-        let err = BashTool
+        let err = BashTool::default()
             .execute(r#"{"command":"sleep 30"}"#, &ctx)
             .await
             .unwrap_err();
@@ -739,18 +762,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scrub_sensitive_env_removes_credentials_from_child() {
+    async fn scrub_sensitive_env_removes_credentials_and_custom_api_key_env_from_child() {
         let mut cmd = Command::new("bash");
         cmd.arg("-c").arg(
-            r#"printf "%s|%s|%s|%s|%s|%s" "$OOPS_API_KEY" "$AWS_SECRET_ACCESS_KEY" "$GITHUB_TOKEN" "$DB_PASSWORD" "$MY_CREDENTIALS" "$OOPS_SAFE_VAR""#,
+            r#"printf "%s|%s|%s|%s|%s|%s|%s" "$OOPS_API_KEY" "$AWS_SECRET_ACCESS_KEY" "$GITHUB_TOKEN" "$DB_PASSWORD" "$MY_CREDENTIALS" "$MAGPIE_KEY" "$OOPS_SAFE_VAR""#,
         );
         cmd.env("OOPS_API_KEY", "sk-secret")
             .env("AWS_SECRET_ACCESS_KEY", "aws-secret")
             .env("GITHUB_TOKEN", "ghp-secret")
             .env("DB_PASSWORD", "pw-secret")
             .env("MY_CREDENTIALS", "cred-secret")
+            .env("MAGPIE_KEY", "custom-profile-secret")
             .env("OOPS_SAFE_VAR", "visible");
 
+        let extra = vec!["magpie_key".to_owned()];
         scrub_sensitive_env(
             &mut cmd,
             [
@@ -759,21 +784,23 @@ mod tests {
                 "GITHUB_TOKEN",
                 "DB_PASSWORD",
                 "MY_CREDENTIALS",
+                "MAGPIE_KEY",
                 "OOPS_SAFE_VAR",
             ]
             .into_iter()
             .map(OsString::from),
+            &extra,
         );
 
         let output = cmd.output().await.unwrap();
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "|||||visible");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "||||||visible");
     }
 
     #[tokio::test]
     async fn bash_tool_does_not_leak_parent_sensitive_env() {
         let (_dir, ctx) = make_ctx("env-scrub");
-        let out = BashTool
+        let out = BashTool::default()
             .execute(r#"{"command":"env | cut -d= -f1"}"#, &ctx)
             .await
             .unwrap();
@@ -806,7 +833,7 @@ mod tests {
     #[tokio::test]
     async fn streams_large_command_output_without_unbounded_buffering() {
         let (_dir, ctx) = make_ctx("stream-bound");
-        let out = BashTool
+        let out = BashTool::default()
             .execute(
                 r#"{"command":"head -c 524288 /dev/zero | tr '\\0' 'a'"}"#,
                 &ctx,
@@ -826,7 +853,7 @@ mod tests {
         let input = serde_json::json!({ "command": cmd, "timeout_secs": 10 }).to_string();
 
         let started = tokio::time::Instant::now();
-        let out = BashTool.execute(&input, &ctx).await.unwrap();
+        let out = BashTool::default().execute(&input, &ctx).await.unwrap();
         let elapsed = started.elapsed();
 
         assert!(!out.is_error, "unexpected error: {}", out.content);
@@ -860,7 +887,7 @@ mod tests {
         });
 
         let started = tokio::time::Instant::now();
-        let err = BashTool
+        let err = BashTool::default()
             .execute(r#"{"command":"sleep 30 &","timeout_secs":10}"#, &ctx)
             .await
             .unwrap_err();
