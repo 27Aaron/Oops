@@ -27,6 +27,7 @@ pub(crate) const MAX_STREAM_BLOCKS: usize = 256;
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 const TCP_KEEPALIVE_SECS: u64 = 30;
 const READ_TIMEOUT_SECS: u64 = 120;
+const USER_AGENT: &str = concat!("Oops/", env!("CARGO_PKG_VERSION"));
 
 static SYNTHETIC_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -300,6 +301,7 @@ impl AttemptError {
 fn build_http_client() -> Result<reqwest::Client, OopsError> {
     // 显式禁止自动重定向，防止 3xx 响应在跨主机跳转时透传自定义认证头（如 x-api-key）。
     reqwest::Client::builder()
+        .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .tcp_keepalive(Duration::from_secs(TCP_KEEPALIVE_SECS))
         .read_timeout(Duration::from_secs(READ_TIMEOUT_SECS))

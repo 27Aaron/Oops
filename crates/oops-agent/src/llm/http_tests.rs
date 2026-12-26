@@ -107,8 +107,21 @@ async fn transport_sends_auth_headers_and_flushes_final_frame_on_eof() {
         .await
         .unwrap();
 
+    let expected_ua = format!("Oops/{}", env!("CARGO_PKG_VERSION"));
+    let has_exact_ua = |raw_req: &str| {
+        raw_req.lines().any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.eq_ignore_ascii_case("user-agent") && v.trim() == expected_ua
+            })
+        })
+    };
     let reqs = seen_reqs.lock().await;
     assert!(reqs[0].starts_with("POST /v1/chat/completions HTTP/1.1"));
+    assert!(
+        has_exact_ua(&reqs[0]),
+        "expected exact User-Agent `{expected_ua}` in:\n{}",
+        reqs[0]
+    );
     assert!(
         reqs[0]
             .to_ascii_lowercase()
@@ -121,6 +134,11 @@ async fn transport_sends_auth_headers_and_flushes_final_frame_on_eof() {
     );
 
     assert!(reqs[1].starts_with("POST /v1/messages HTTP/1.1"));
+    assert!(
+        has_exact_ua(&reqs[1]),
+        "expected exact User-Agent `{expected_ua}` in:\n{}",
+        reqs[1]
+    );
     assert!(
         reqs[1]
             .to_ascii_lowercase()
