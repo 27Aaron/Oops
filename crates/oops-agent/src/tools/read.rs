@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
 
 use oops_proto::{OopsError, ToolSpec};
 use schemars::JsonSchema;
@@ -20,18 +21,18 @@ pub(crate) struct ReadTool;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
-    #[schemars(description = "Relative or workspace-contained path to read.")]
+    #[schemars(description = "Relative or workspace-contained file or directory path to read.")]
     path: String,
     #[serde(default)]
     #[schemars(
         range(min = 1),
-        description = "1-based starting line number (default 1)."
+        description = "1-based starting line or entry number (default 1)."
     )]
     offset: Option<usize>,
     #[serde(default)]
     #[schemars(
         range(min = 1, max = 2000),
-        description = "Maximum number of lines to return (default 2000)."
+        description = "Maximum number of lines or directory entries to return (default 2000)."
     )]
     limit: Option<usize>,
 }
@@ -40,7 +41,7 @@ impl Tool for ReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: "Read a UTF-8 text file inside the workspace with 1-based line numbers."
+            description: "Read a UTF-8 text file with 1-based line numbers, or list single-level entries of a directory inside the workspace."
                 .into(),
             input_schema_json: tool_input_schema_json::<ReadArgs>(),
         }
@@ -81,9 +82,12 @@ impl Tool for ReadTool {
                     }
                 };
                 if meta.is_dir() {
-                    return Ok(ToolOutput::err(format!(
-                        "`{path}` is a directory, not a file"
-                    )));
+                    return Ok(read_directory_entries(
+                        &resolved,
+                        offset,
+                        limit,
+                        MAX_OUTPUT_BYTES,
+                    ));
                 }
                 if !meta.file_type().is_file() {
                     return Ok(ToolOutput::err(format!("`{path}` is not a regular file")));
@@ -209,6 +213,78 @@ fn read_lines_streaming<R: Read>(
     ToolOutput::ok(out)
 }
 
+/// 读取单层目录条目（子目录后缀 `/`，符号链接后缀 `@` 且绝不解引用），按字典序稳定分页输出。
+fn read_directory_entries(
+    dir: &Path,
+    offset: usize,
+    limit: usize,
+    max_output_bytes: usize,
+) -> ToolOutput {
+    let iter = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => return ToolOutput::err(format!("failed to read directory: {err}")),
+    };
+
+    let mut entries = Vec::new();
+    for item in iter {
+        let entry = match item {
+            Ok(e) => e,
+            Err(err) => return ToolOutput::err(format!("failed to read directory entry: {err}")),
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let suffix = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => "/",
+            Ok(ft) if ft.is_symlink() => "@",
+            _ => "",
+        };
+        entries.push(format!("{name}{suffix}"));
+    }
+    entries.sort();
+
+    let total = entries.len();
+    if total == 0 {
+        return ToolOutput::ok("(empty directory)");
+    }
+    if offset > total {
+        return ToolOutput::ok(format!("(offset {offset} exceeds total entries {total})"));
+    }
+
+    let mut out = String::new();
+    let mut shown = 0usize;
+    let mut truncated_by_bytes = false;
+    for (idx, name) in entries.iter().enumerate().skip(offset - 1) {
+        if shown >= limit {
+            break;
+        }
+        let line_no = idx + 1;
+        let row = format!("{line_no}| {name}\n");
+        if !out.is_empty() && out.len() + row.len() > max_output_bytes {
+            truncated_by_bytes = true;
+            break;
+        }
+        if out.is_empty() && row.len() > max_output_bytes {
+            let cut = row.floor_char_boundary(max_output_bytes);
+            out.push_str(&row[..cut]);
+            out.push('\n');
+            shown += 1;
+            truncated_by_bytes = true;
+            break;
+        }
+        out.push_str(&row);
+        shown += 1;
+    }
+
+    let end_entry = offset - 1 + shown;
+    if truncated_by_bytes || end_entry < total {
+        out.push_str(&format!(
+            "[truncated: showing entries {offset}..={end_entry} of {total}]"
+        ));
+    } else if out.ends_with('\n') {
+        out.pop();
+    }
+    ToolOutput::ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +373,58 @@ mod tests {
             .unwrap();
         assert!(out.is_error);
         assert!(out.content.contains("not a regular file"));
+    }
+
+    #[tokio::test]
+    async fn lists_directory_entries_sorted_with_pagination_and_unfollowed_symlinks() {
+        let (dir, ctx) = make_ctx("dir-list");
+        fs::create_dir(dir.join("empty_sub")).unwrap();
+        fs::create_dir(dir.join("src")).unwrap();
+        fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = TestDir::new("dir-list-outside");
+            std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("ext_link")).unwrap();
+        }
+
+        let empty_out = ReadTool
+            .execute(r#"{"path":"empty_sub"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!empty_out.is_error);
+        assert_eq!(empty_out.content, "(empty directory)");
+
+        let full_out = ReadTool.execute(r#"{"path":"."}"#, &ctx).await.unwrap();
+        assert!(!full_out.is_error);
+        #[cfg(unix)]
+        assert_eq!(
+            full_out.content,
+            "1| .gitignore\n2| Cargo.toml\n3| empty_sub/\n4| ext_link@\n5| src/"
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            full_out.content,
+            "1| .gitignore\n2| Cargo.toml\n3| empty_sub/\n4| src/"
+        );
+
+        let paged = ReadTool
+            .execute(r#"{"path":".","offset":2,"limit":2}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!paged.is_error);
+        assert!(
+            paged
+                .content
+                .starts_with("2| Cargo.toml\n3| empty_sub/\n[truncated: showing entries 2..=3 of ")
+        );
+
+        let past_end = ReadTool
+            .execute(r#"{"path":".","offset":99}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!past_end.is_error);
+        assert!(past_end.content.contains("offset 99 exceeds total entries"));
     }
 }

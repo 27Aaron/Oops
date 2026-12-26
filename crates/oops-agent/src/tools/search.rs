@@ -23,6 +23,7 @@ const MAX_GREP_BYTES: usize = 32 * 1024;
 const MAX_GREP_SPILL_MATCHES: usize = 5_000;
 const MAX_GREP_SPILL_BYTES: usize = 1024 * 1024;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GREP_CONTEXT_LINES: usize = 5;
 const BINARY_PROBE_BYTES: usize = 4096;
 
 pub(crate) struct GlobTool;
@@ -50,8 +51,25 @@ struct GrepArgs {
     #[schemars(description = "Optional glob filter for file names/paths (e.g. '*.rs').")]
     glob: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Case-insensitive search when true.")]
+    #[schemars(description = "Case-insensitive search when true (default false).")]
     case_insensitive: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Return only matching file paths instead of matching lines when true (default false)."
+    )]
+    files_only: bool,
+    #[serde(default)]
+    #[schemars(
+        range(max = 5),
+        description = "Context lines to include before and after each match (0..=5, default 0; ignored when files_only is true)."
+    )]
+    context_lines: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct GrepOptions {
+    files_only: bool,
+    context_lines: usize,
 }
 
 impl Tool for GlobTool {
@@ -178,6 +196,14 @@ impl Tool for GrepTool {
                 None => None,
             };
 
+            let opts = GrepOptions {
+                files_only: args.files_only,
+                context_lines: if args.files_only {
+                    0
+                } else {
+                    args.context_lines.unwrap_or(0).min(MAX_GREP_CONTEXT_LINES)
+                },
+            };
             let workspace = ctx.workspace.clone();
             let cancel = ctx.cancel.clone();
 
@@ -203,7 +229,7 @@ impl Tool for GrepTool {
                         .as_ref()
                         .is_none_or(|f| matches_glob_filter(&target, workspace.path(), f));
                     if allowed {
-                        grep_file(&target, &workspace, &regex, &mut acc);
+                        grep_file(&target, &workspace, &regex, opts, &mut acc);
                     }
                 } else if meta.is_dir() {
                     for entry in build_walker(&target).build().flatten() {
@@ -221,7 +247,7 @@ impl Tool for GrepTool {
                         {
                             continue;
                         }
-                        if grep_file(path, &workspace, &regex, &mut acc) {
+                        if grep_file(path, &workspace, &regex, opts, &mut acc) {
                             break;
                         }
                     }
@@ -243,8 +269,9 @@ impl Tool for GrepTool {
                         acc.spill_capped,
                     )
                     .map(|report| format!("\n{}", report.format_note("grep output")));
+                    let unit = if opts.files_only { "files" } else { "matches" };
                     let footer = format!(
-                        "[truncated at {} matches / {MAX_GREP_BYTES} bytes]{}",
+                        "[truncated at {} {unit} / {MAX_GREP_BYTES} bytes]{}",
                         acc.preview_matches,
                         spill_note.as_deref().unwrap_or("")
                     );
@@ -312,17 +339,17 @@ struct GrepAccumulator {
 }
 
 impl GrepAccumulator {
-    fn push_row(&mut self, row: &str) -> bool {
-        self.total_matches += 1;
+    fn push_entry(&mut self, row: &str, matches_in_row: usize) -> bool {
+        self.total_matches = self.total_matches.saturating_add(matches_in_row);
         self.total_bytes = self.total_bytes.saturating_add(row.len());
 
         if !self.truncated {
-            let preview_full = self.preview_matches >= MAX_GREP_MATCHES
+            let preview_full = (matches_in_row > 0 && self.preview_matches >= MAX_GREP_MATCHES)
                 || (self.preview.is_empty() && row.len() > MAX_GREP_BYTES)
                 || (!self.preview.is_empty() && self.preview.len() + row.len() > MAX_GREP_BYTES);
             if !preview_full {
                 self.preview.push_str(row);
-                self.preview_matches += 1;
+                self.preview_matches = self.preview_matches.saturating_add(matches_in_row);
                 return false;
             }
 
@@ -334,7 +361,7 @@ impl GrepAccumulator {
                 if !self.preview.ends_with('\n') {
                     self.preview.push('\n');
                 }
-                self.preview_matches += 1;
+                self.preview_matches = self.preview_matches.saturating_add(matches_in_row.max(1));
             }
             self.truncated = true;
         }
@@ -354,6 +381,7 @@ fn grep_file(
     file: &Path,
     workspace: &WorkspaceRoot,
     regex: &regex::Regex,
+    opts: GrepOptions,
     acc: &mut GrepAccumulator,
 ) -> bool {
     let Ok(meta) = fs::symlink_metadata(file) else {
@@ -383,13 +411,61 @@ fn grep_file(
     };
 
     let rel = workspace.display_relative(file);
-    for (idx, line) in text.lines().enumerate() {
+    if opts.files_only {
+        if text.lines().any(|line| regex.is_match(line)) {
+            let row = format!("{rel}\n");
+            return acc.push_entry(&row, 1);
+        }
+        return false;
+    }
+
+    if opts.context_lines == 0 {
+        for (idx, line) in text.lines().enumerate() {
+            if !regex.is_match(line) {
+                continue;
+            }
+            let row = format!("{rel}:{}: {line}\n", idx + 1);
+            if acc.push_entry(&row, 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    let mut is_match = vec![false; lines.len()];
+    for (idx, &line) in lines.iter().enumerate() {
         if !regex.is_match(line) {
             continue;
         }
-        let row = format!("{rel}:{}: {line}\n", idx + 1);
-        if acc.push_row(&row) {
-            return true;
+        is_match[idx] = true;
+        let start = idx.saturating_sub(opts.context_lines);
+        let end = (idx + opts.context_lines).min(lines.len() - 1);
+        if let Some(last) = hunks.last_mut()
+            && start <= last.1 + 1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            hunks.push((start, end));
+        }
+    }
+
+    for (start, end) in hunks {
+        let mut need_sep = acc.total_bytes > 0;
+        for idx in start..=end {
+            let sep = if need_sep {
+                need_sep = false;
+                "--\n"
+            } else {
+                ""
+            };
+            let matched = is_match[idx];
+            let mark = if matched { ':' } else { '-' };
+            let row = format!("{sep}{rel}{mark}{}{mark} {}\n", idx + 1, lines[idx]);
+            if acc.push_entry(&row, usize::from(matched)) {
+                return true;
+            }
         }
     }
     false
@@ -607,5 +683,38 @@ mod tests {
             capped_out.content
         );
         assert!(capped_out.content.contains("[grep output: first"));
+    }
+
+    #[tokio::test]
+    async fn grep_supports_files_only_and_merged_context_hunks() {
+        let (dir, ctx) = make_ctx("grep-ctx");
+        fs::write(
+            dir.join("src/c.rs"),
+            "line1\nhit_one\nline3\nhit_two\nline5\nline6\nline7\nhit_three\nline9\n",
+        )
+        .unwrap();
+
+        let files_only = GrepTool
+            .execute(
+                r#"{"pattern":"beta|hit_","case_insensitive":true,"files_only":true}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!files_only.is_error);
+        assert_eq!(files_only.content, "src/a.rs\nsrc/b.txt\nsrc/c.rs");
+
+        let ctx_out = GrepTool
+            .execute(
+                r#"{"pattern":"hit_","path":"src/c.rs","context_lines":1}"#,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!ctx_out.is_error);
+        assert_eq!(
+            ctx_out.content,
+            "src/c.rs-1- line1\nsrc/c.rs:2: hit_one\nsrc/c.rs-3- line3\nsrc/c.rs:4: hit_two\nsrc/c.rs-5- line5\n--\nsrc/c.rs-7- line7\nsrc/c.rs:8: hit_three\nsrc/c.rs-9- line9"
+        );
     }
 }

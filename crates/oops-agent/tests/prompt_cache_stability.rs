@@ -234,7 +234,7 @@ async fn prompt_prefix_and_tool_order_stay_fixed_across_turns_and_permission_mod
         tool_resp("call_1", "read", r#"{"path":"note.txt"}"#),
         tool_resp(
             "call_2",
-            "update_todos",
+            "todo",
             r#"{"todos":[{"id":"1","content":"Inspect note.txt","status":"completed"}]}"#,
         ),
         text_resp("read done"),
@@ -281,7 +281,7 @@ async fn prompt_prefix_and_tool_order_stay_fixed_across_turns_and_permission_mod
     }
     assert!(
         saw_todos_updated,
-        "update_todos should emit Event::TodosUpdated without approval in default mode"
+        "todo should emit Event::TodosUpdated without approval in default mode"
     );
 
     for (mode, prompt) in [
@@ -316,9 +316,9 @@ async fn prompt_prefix_and_tool_order_stay_fixed_across_turns_and_permission_mod
         "bash",
         "glob",
         "grep",
-        "read_background_process",
-        "stop_background_process",
-        "update_todos",
+        "bash_output",
+        "bash_kill",
+        "todo",
     ];
     let baseline_fp = stable_prefix_fingerprint(&captured[0].system_prompt, &captured[0].tools);
 

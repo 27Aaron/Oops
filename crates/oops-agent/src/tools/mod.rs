@@ -22,12 +22,12 @@ use tokio_util::sync::CancellationToken;
 use crate::llm::BoxFuture;
 use crate::workspace::WorkspaceRoot;
 
-use background::{BackgroundProcessManager, ReadBackgroundProcessTool, StopBackgroundProcessTool};
+use background::{BackgroundProcessManager, BashKillTool, BashOutputTool};
 use bash::BashTool;
 use edit::EditTool;
 use read::ReadTool;
 use search::{GlobTool, GrepTool};
-use todo::UpdateTodosTool;
+use todo::TodoTool;
 use write::WriteTool;
 
 pub(crate) const MAX_PREVIEW_FILE_BYTES: u64 = 256 * 1024;
@@ -246,9 +246,9 @@ pub(crate) fn default_tools_with_scrubbed_env(extra_scrub_vars: Vec<String>) -> 
         )),
         Arc::new(GlobTool),
         Arc::new(GrepTool),
-        Arc::new(ReadBackgroundProcessTool::new(background.clone())),
-        Arc::new(StopBackgroundProcessTool::new(background)),
-        Arc::new(UpdateTodosTool::default()),
+        Arc::new(BashOutputTool::new(background.clone())),
+        Arc::new(BashKillTool::new(background)),
+        Arc::new(TodoTool::default()),
     ])
 }
 
@@ -364,6 +364,25 @@ fn normalize_tool_schema(value: &mut serde_json::Value) {
     {
         for prop in props.values_mut() {
             normalize_property_schema(prop);
+        }
+    }
+
+    if let Some(defs) = root
+        .get_mut("$defs")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for def in defs.values_mut() {
+            if let Some(def_obj) = def.as_object_mut() {
+                def_obj.remove("title");
+                if let Some(props) = def_obj
+                    .get_mut("properties")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    for prop in props.values_mut() {
+                        normalize_property_schema(prop);
+                    }
+                }
+            }
         }
     }
 }
@@ -490,11 +509,9 @@ mod tests {
             ("glob", r#"{"pattern":"*.rs","unexpected":1}"#),
             ("grep", r#"{"pattern":"foo","unexpected":1}"#),
             ("bash", r#"{"command":"echo hi","unexpected":1}"#),
-            ("read_background_process", r#"{"unexpected":1}"#),
-            (
-                "stop_background_process",
-                r#"{"process_id":"bg-1","unexpected":1}"#,
-            ),
+            ("bash_output", r#"{"unexpected":1}"#),
+            ("bash_kill", r#"{"job_id":"job-1","unexpected":1}"#),
+            ("todo", r#"{"todos":[],"unexpected":1}"#),
         ];
 
         let registry = default_tools();
@@ -532,26 +549,22 @@ mod tests {
         assert_eq!(registry.capability("write"), ToolCapability::FileEdit);
         assert_eq!(registry.capability("edit"), ToolCapability::FileEdit);
         assert_eq!(registry.capability("bash"), ToolCapability::Restricted);
-        assert_eq!(
-            registry.capability("read_background_process"),
-            ToolCapability::ReadOnly
-        );
-        assert_eq!(
-            registry.capability("stop_background_process"),
-            ToolCapability::Restricted
-        );
+        assert_eq!(registry.capability("bash_output"), ToolCapability::ReadOnly);
+        assert_eq!(registry.capability("bash_kill"), ToolCapability::Restricted);
+        assert_eq!(registry.capability("todo"), ToolCapability::ReadOnly);
         assert_eq!(registry.capability("unknown"), ToolCapability::Restricted);
 
         assert!(registry.is_read_only("read"));
         assert!(registry.is_read_only("glob"));
         assert!(registry.is_read_only("grep"));
-        assert!(registry.is_read_only("read_background_process"));
-        assert!(registry.is_read_only("update_todos"));
-        assert!(!registry.is_concurrent_safe("update_todos"));
+        assert!(registry.is_read_only("bash_output"));
+        assert!(!registry.is_concurrent_safe("bash_output"));
+        assert!(registry.is_read_only("todo"));
+        assert!(!registry.is_concurrent_safe("todo"));
         assert!(!registry.is_read_only("write"));
         assert!(!registry.is_read_only("edit"));
         assert!(!registry.is_read_only("bash"));
-        assert!(!registry.is_read_only("stop_background_process"));
+        assert!(!registry.is_read_only("bash_kill"));
     }
 
     #[test]
@@ -605,28 +618,35 @@ mod tests {
         assert_eq!(write["required"], serde_json::json!(["path", "content"]));
 
         let edit = by_name("edit");
-        assert_eq!(
-            edit["required"],
-            serde_json::json!(["path", "old_string", "new_string"])
-        );
+        assert_eq!(edit["required"], serde_json::json!(["path"]));
         assert_eq!(edit["properties"]["replace_all"]["type"], "boolean");
+        assert_eq!(edit["properties"]["edits"]["type"], "array");
 
         let bash = by_name("bash");
         assert_eq!(bash["required"], serde_json::json!(["command"]));
+        assert_eq!(bash["properties"]["cwd"]["type"], "string");
         assert_eq!(bash["properties"]["timeout_secs"]["minimum"], 1);
         assert_eq!(bash["properties"]["timeout_secs"]["maximum"], 600);
 
         let glob = by_name("glob");
         assert_eq!(glob["required"], serde_json::json!(["pattern"]));
 
-        let update_todos = by_name("update_todos");
-        assert_eq!(update_todos["required"], serde_json::json!(["todos"]));
-        assert_eq!(update_todos["properties"]["merge"]["type"], "boolean");
-        assert_eq!(update_todos["properties"]["todos"]["type"], "array");
+        let bash_output = by_name("bash_output");
+        assert_eq!(bash_output["properties"]["job_id"]["type"], "string");
+
+        let bash_kill = by_name("bash_kill");
+        assert_eq!(bash_kill["required"], serde_json::json!(["job_id"]));
+
+        let todo = by_name("todo");
+        assert_eq!(todo["required"], serde_json::json!(["todos"]));
+        assert_eq!(todo["properties"]["merge"]["type"], "boolean");
+        assert_eq!(todo["properties"]["todos"]["type"], "array");
 
         let grep = by_name("grep");
         assert_eq!(grep["required"], serde_json::json!(["pattern"]));
         assert_eq!(grep["properties"]["case_insensitive"]["type"], "boolean");
+        assert_eq!(grep["properties"]["files_only"]["type"], "boolean");
+        assert_eq!(grep["properties"]["context_lines"]["maximum"], 5);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::workspace::WorkspaceRoot;
 
 const MAX_DIFF_BYTES: usize = 32 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_EDIT_OPERATIONS: usize = 64;
 const DIAGNOSTIC_PREVIEW_CHARS: usize = 96;
 const MIN_CLOSEST_PREFIX_CHARS: usize = 12;
 const MAX_MATCH_CANDIDATES: usize = 64;
@@ -19,11 +20,9 @@ const MAX_REPORTED_AMBIGUOUS_LINES: usize = 5;
 
 pub(crate) struct EditTool;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct EditArgs {
-    #[schemars(description = "Relative or workspace-contained path to edit.")]
-    path: String,
+struct EditItem {
     #[schemars(description = "Exact text to replace.")]
     old_string: String,
     #[schemars(description = "Replacement text.")]
@@ -33,11 +32,74 @@ struct EditArgs {
     replace_all: bool,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EditArgs {
+    #[schemars(description = "Relative or workspace-contained path to edit.")]
+    path: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Exact text to replace for a single edit (mutually exclusive with edits)."
+    )]
+    old_string: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Replacement text for a single edit (mutually exclusive with edits)."
+    )]
+    new_string: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Replace every occurrence for a single edit when true (default false)."
+    )]
+    replace_all: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Ordered list of replacements to apply atomically to the same file (1..=64 items; mutually exclusive with top-level old_string/new_string)."
+    )]
+    edits: Option<Vec<EditItem>>,
+}
+
+impl EditArgs {
+    fn into_operations(self) -> Result<(String, Vec<EditItem>), String> {
+        match self.edits {
+            Some(items) => {
+                if self.old_string.is_some() || self.new_string.is_some() || self.replace_all {
+                    return Err(
+                        "cannot combine `edits` with top-level `old_string`, `new_string`, or `replace_all`"
+                            .to_owned(),
+                    );
+                }
+                if items.is_empty() {
+                    return Err("`edits` must not be empty".to_owned());
+                }
+                if items.len() > MAX_EDIT_OPERATIONS {
+                    return Err(format!(
+                        "`edits` exceeds maximum of {MAX_EDIT_OPERATIONS} operations (got {})",
+                        items.len()
+                    ));
+                }
+                Ok((self.path, items))
+            }
+            None => match (self.old_string, self.new_string) {
+                (Some(old_string), Some(new_string)) => Ok((
+                    self.path,
+                    vec![EditItem {
+                        old_string,
+                        new_string,
+                        replace_all: self.replace_all,
+                    }],
+                )),
+                _ => Err("provide either (`old_string` and `new_string`) or `edits`".to_owned()),
+            },
+        }
+    }
+}
+
 impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit".into(),
-            description: "Replace an exact string inside a workspace file and return a unified diff. Fails if old_string is missing or ambiguous unless replace_all is true."
+            description: "Replace exact string(s) inside a workspace file atomically and return a unified diff. Pass either (old_string, new_string) for one replacement or edits for multiple ordered replacements on the same file. Fails without modifying the file if any old_string is missing or ambiguous unless replace_all is true."
                 .into(),
             input_schema_json: tool_input_schema_json::<EditArgs>(),
         }
@@ -62,6 +124,7 @@ impl Tool for EditTool {
                 ToolInspection::Safe
             };
         };
+        // 先校验工作区边界，确保任何非法编辑参数也无法绕过越界硬拦截。
         let resolved = match workspace.resolve_existing(&args.path) {
             Ok(path) => path,
             Err(OopsError::PermissionDenied(reason)) => {
@@ -81,6 +144,14 @@ impl Tool for EditTool {
             return ToolInspection::Safe;
         }
         let rel = workspace.display_relative(&resolved);
+        let ops = match args.into_operations() {
+            Ok((_, ops)) => ops,
+            Err(reason) => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&format!("edit {rel}: {reason} (edit will fail)")),
+                });
+            }
+        };
         let original = match read_regular_file_bounded(&resolved, MAX_PREVIEW_FILE_BYTES) {
             BoundedRead::Text(text) => text,
             BoundedRead::IsDir | BoundedRead::NotRegularFile => {
@@ -109,60 +180,13 @@ impl Tool for EditTool {
             }
         };
 
-        if args.old_string.is_empty() {
-            return ToolInspection::Preview(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "edit {rel}: old_string is empty (edit will fail)"
-                )),
-            });
-        }
-        if args.old_string == args.new_string {
-            return ToolInspection::Preview(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "edit {rel}: new_string equals old_string (edit will fail)"
-                )),
-            });
-        }
-        let match_count = original.matches(&args.old_string).count();
-        if match_count == 0 {
-            return ToolInspection::Preview(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "edit {rel}: old_string not found (edit will fail)"
-                )),
-            });
-        }
-        if !args.replace_all && match_count > 1 {
-            return ToolInspection::Preview(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "edit {rel}: conflict - old_string matched {match_count} times with replace_all=false (edit will fail)"
-                )),
-            });
-        }
-        let replace_count = if args.replace_all { match_count } else { 1 };
-        let Some(expanded_len) = checked_replaced_len(
-            original.len(),
-            args.old_string.len(),
-            args.new_string.len(),
-            replace_count,
-        ) else {
-            return ToolInspection::Preview(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "edit {rel}: replacement overflows preview limit"
-                )),
-            });
-        };
-        if expanded_len as u64 > MAX_PREVIEW_FILE_BYTES {
-            return ToolInspection::Preview(ApprovalPreview::Generic {
-                summary: truncate_generic(&format!(
-                    "edit {rel}: replacement result ({expanded_len} bytes) exceeds preview limit ({MAX_PREVIEW_FILE_BYTES} bytes)"
-                )),
-            });
-        }
-
-        let updated = if args.replace_all {
-            original.replace(&args.old_string, &args.new_string)
-        } else {
-            original.replacen(&args.old_string, &args.new_string, 1)
+        let updated = match apply_preview_operations(&original, &ops, &rel) {
+            Ok(text) => text,
+            Err(summary) => {
+                return ToolInspection::Preview(ApprovalPreview::Generic {
+                    summary: truncate_generic(&summary),
+                });
+            }
         };
         ToolInspection::Preview(ApprovalPreview::Diff {
             path: rel.clone(),
@@ -180,16 +204,28 @@ impl Tool for EditTool {
                 Ok(a) => a,
                 Err(out) => return Ok(out),
             };
-            if args.old_string.is_empty() {
-                return Ok(ToolOutput::err("old_string must not be empty"));
-            }
-            if args.old_string == args.new_string {
-                return Ok(ToolOutput::err("new_string must differ from old_string"));
+            let (path, ops) = match args.into_operations() {
+                Ok(parsed) => parsed,
+                Err(msg) => return Ok(ToolOutput::err(msg)),
+            };
+            let multi = ops.len() > 1;
+            for (idx, op) in ops.iter().enumerate() {
+                let prefix = step_prefix(multi, idx);
+                if op.old_string.is_empty() {
+                    return Ok(ToolOutput::err(format!(
+                        "{prefix}old_string must not be empty"
+                    )));
+                }
+                if op.old_string == op.new_string {
+                    return Ok(ToolOutput::err(format!(
+                        "{prefix}new_string must differ from old_string"
+                    )));
+                }
             }
 
             let workspace = ctx.workspace.clone();
             tokio::task::spawn_blocking(move || {
-                let target = match workspace.resolve_existing(&args.path) {
+                let target = match workspace.resolve_existing(&path) {
                     Ok(p) => p,
                     Err(err) => return Ok(ToolOutput::err(err.to_string())),
                 };
@@ -223,41 +259,9 @@ impl Tool for EditTool {
                     }
                 };
 
-                let count = original.matches(&args.old_string).count();
-                if count == 0 {
-                    let hint = describe_missing_old_string(&original, &args.old_string);
-                    return Ok(ToolOutput::err(format!(
-                        "old_string not found in `{rel}`{hint}"
-                    )));
-                }
-                if count > 1 && !args.replace_all {
-                    let lines_hint = describe_ambiguous_lines(&original, &args.old_string, count);
-                    return Ok(ToolOutput::err(format!(
-                        "old_string matched {count} times in `{rel}`{lines_hint}; provide more surrounding context or set replace_all=true"
-                    )));
-                }
-
-                let replace_count = if args.replace_all { count } else { 1 };
-                let Some(expanded_len) = checked_replaced_len(
-                    original.len(),
-                    args.old_string.len(),
-                    args.new_string.len(),
-                    replace_count,
-                ) else {
-                    return Ok(ToolOutput::err(format!(
-                        "`{rel}` edit result exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
-                    )));
-                };
-                if expanded_len as u64 > MAX_EDIT_FILE_BYTES {
-                    return Ok(ToolOutput::err(format!(
-                        "`{rel}` edit result ({expanded_len} bytes) exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
-                    )));
-                }
-
-                let updated = if args.replace_all {
-                    original.replace(&args.old_string, &args.new_string)
-                } else {
-                    original.replacen(&args.old_string, &args.new_string, 1)
+                let updated = match apply_execute_operations(&original, &ops, &rel) {
+                    Ok(text) => text,
+                    Err(msg) => return Ok(ToolOutput::err(msg)),
                 };
 
                 if let Err(err) = atomic_write_file(&target, updated.as_bytes()) {
@@ -275,6 +279,114 @@ impl Tool for EditTool {
             .map_err(|err| OopsError::Internal(format!("edit task failed: {err}")))?
         })
     }
+}
+
+fn step_prefix(multi: bool, idx: usize) -> String {
+    if multi {
+        format!("edit #{}: ", idx + 1)
+    } else {
+        String::new()
+    }
+}
+
+fn apply_preview_operations(original: &str, ops: &[EditItem], rel: &str) -> Result<String, String> {
+    let multi = ops.len() > 1;
+    let mut current = original.to_owned();
+    for (idx, op) in ops.iter().enumerate() {
+        let prefix = step_prefix(multi, idx);
+        if op.old_string.is_empty() {
+            return Err(format!(
+                "edit {rel}: {prefix}old_string is empty (edit will fail)"
+            ));
+        }
+        if op.old_string == op.new_string {
+            return Err(format!(
+                "edit {rel}: {prefix}new_string equals old_string (edit will fail)"
+            ));
+        }
+        let match_count = current.matches(&op.old_string).count();
+        if match_count == 0 {
+            return Err(format!(
+                "edit {rel}: {prefix}old_string not found (edit will fail)"
+            ));
+        }
+        if !op.replace_all && match_count > 1 {
+            return Err(format!(
+                "edit {rel}: {prefix}conflict - old_string matched {match_count} times with replace_all=false (edit will fail)"
+            ));
+        }
+        let replace_count = if op.replace_all { match_count } else { 1 };
+        let Some(expanded_len) = checked_replaced_len(
+            current.len(),
+            op.old_string.len(),
+            op.new_string.len(),
+            replace_count,
+        ) else {
+            return Err(format!(
+                "edit {rel}: {prefix}replacement overflows preview limit"
+            ));
+        };
+        if expanded_len as u64 > MAX_PREVIEW_FILE_BYTES {
+            return Err(format!(
+                "edit {rel}: {prefix}replacement result ({expanded_len} bytes) exceeds preview limit ({MAX_PREVIEW_FILE_BYTES} bytes)"
+            ));
+        }
+        current = if op.replace_all {
+            current.replace(&op.old_string, &op.new_string)
+        } else {
+            current.replacen(&op.old_string, &op.new_string, 1)
+        };
+    }
+    if current == original {
+        return Err(format!(
+            "edit {rel}: edits produced no net change (edit will fail)"
+        ));
+    }
+    Ok(current)
+}
+
+fn apply_execute_operations(original: &str, ops: &[EditItem], rel: &str) -> Result<String, String> {
+    let multi = ops.len() > 1;
+    let mut current = original.to_owned();
+    for (idx, op) in ops.iter().enumerate() {
+        let prefix = step_prefix(multi, idx);
+        let count = current.matches(&op.old_string).count();
+        if count == 0 {
+            let hint = describe_missing_old_string(&current, &op.old_string);
+            return Err(format!("{prefix}old_string not found in `{rel}`{hint}"));
+        }
+        if count > 1 && !op.replace_all {
+            let lines_hint = describe_ambiguous_lines(&current, &op.old_string, count);
+            return Err(format!(
+                "{prefix}old_string matched {count} times in `{rel}`{lines_hint}; provide more surrounding context or set replace_all=true"
+            ));
+        }
+        let replace_count = if op.replace_all { count } else { 1 };
+        let Some(expanded_len) = checked_replaced_len(
+            current.len(),
+            op.old_string.len(),
+            op.new_string.len(),
+            replace_count,
+        ) else {
+            return Err(format!(
+                "`{rel}` {prefix}edit result exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
+            ));
+        };
+        if expanded_len as u64 > MAX_EDIT_FILE_BYTES {
+            return Err(format!(
+                "`{rel}` {prefix}edit result ({expanded_len} bytes) exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
+            ));
+        }
+        current = if op.replace_all {
+            current.replace(&op.old_string, &op.new_string)
+        } else {
+            current.replacen(&op.old_string, &op.new_string, 1)
+        };
+    }
+    if current == original {
+        return Err(format!("edits produced no net change in `{rel}`"));
+    }
+    Ok(current)
 }
 
 fn checked_replaced_len(
@@ -475,307 +587,5 @@ fn describe_ambiguous_lines(content: &str, old_string: &str, total_count: usize)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-    use crate::test_support::TestDir;
-
-    fn make_ctx(tag: &str) -> (TestDir, ToolContext) {
-        let dir = TestDir::new(tag);
-        let ctx = dir.tool_context();
-        (dir, ctx)
-    }
-
-    #[tokio::test]
-    async fn replaces_exact_unique_match_and_returns_diff() {
-        let (dir, ctx) = make_ctx("unique");
-        fs::write(
-            dir.join("lib.rs"),
-            "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
-        )
-        .unwrap();
-
-        let out = EditTool
-            .execute(
-                r#"{"path":"lib.rs","old_string":"a - b","new_string":"a + b"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!out.is_error);
-        assert!(out.content.contains("-    a - b"));
-        assert!(out.content.contains("+    a + b"));
-        assert!(
-            fs::read_to_string(dir.join("lib.rs"))
-                .unwrap()
-                .contains("a + b")
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_missing_or_ambiguous_unless_replace_all() {
-        let (dir, ctx) = make_ctx("ambiguous");
-        fs::write(dir.join("a.txt"), "foo\nbar\nfoo\n").unwrap();
-
-        let missing = EditTool
-            .execute(
-                r#"{"path":"a.txt","old_string":"baz","new_string":"qux"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(missing.is_error);
-
-        let ambiguous = EditTool
-            .execute(
-                r#"{"path":"a.txt","old_string":"foo","new_string":"baz"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(ambiguous.is_error);
-        assert!(ambiguous.content.contains("matched 2 times"));
-        assert!(ambiguous.content.contains("(lines 1, 3)"));
-
-        let all = EditTool
-            .execute(
-                r#"{"path":"a.txt","old_string":"foo","new_string":"baz","replace_all":true}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!all.is_error);
-        assert_eq!(
-            fs::read_to_string(dir.join("a.txt")).unwrap(),
-            "baz\nbar\nbaz\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn truncates_large_utf8_diff_safely() {
-        let (dir, ctx) = make_ctx("huge-diff");
-        let original = "旧行".repeat(12_000);
-        let replacement = "新行".repeat(12_000);
-        fs::write(dir.join("big.txt"), &original).unwrap();
-
-        let input = serde_json::json!({
-            "path": "big.txt",
-            "old_string": original,
-            "new_string": replacement,
-        })
-        .to_string();
-        let out = EditTool.execute(&input, &ctx).await.unwrap();
-        assert!(!out.is_error);
-        assert!(out.content.contains("truncated: diff exceeded"));
-        assert!(out.content.len() <= MAX_DIFF_BYTES + 128);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn rejects_fifo_without_blocking() {
-        let (dir, ctx) = make_ctx("fifo");
-        let fifo = dir.join("pipe.fifo");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(status.success());
-
-        let out = EditTool
-            .execute(
-                r#"{"path":"pipe.fifo","old_string":"a","new_string":"b"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(out.is_error);
-        assert!(out.content.contains("not a regular file"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn atomic_edit_preserves_permissions_and_cleans_temp_files() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (dir, ctx) = make_ctx("perms");
-        let script = dir.join("run.sh");
-        fs::write(&script, "#!/bin/sh\necho old\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let out = EditTool
-            .execute(
-                r#"{"path":"run.sh","old_string":"old","new_string":"new"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!out.is_error);
-        assert_eq!(
-            fs::read_to_string(&script).unwrap(),
-            "#!/bin/sh\necho new\n"
-        );
-        let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
-
-        let leftovers: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".oops-tmp-"))
-            .collect();
-        assert!(leftovers.is_empty());
-    }
-
-    #[tokio::test]
-    async fn rejects_replace_all_memory_amplification_in_inspect_and_execute() {
-        let (dir, ctx) = make_ctx("amplify");
-        fs::write(dir.join("seed.txt"), "a".repeat(5_000)).unwrap();
-
-        let inspect_input = serde_json::json!({
-            "path": "seed.txt",
-            "old_string": "a",
-            "new_string": "x".repeat(200),
-            "replace_all": true,
-        })
-        .to_string();
-        let inspection = EditTool.inspect(&inspect_input, &ctx.workspace, true);
-        assert!(
-            matches!(
-                inspection,
-                ToolInspection::Preview(ApprovalPreview::Generic { ref summary })
-                    if summary.contains("preview limit")
-            ),
-            "inspect should refuse >256KiB replace_all expansion, got: {inspection:?}"
-        );
-
-        let exec_input = serde_json::json!({
-            "path": "seed.txt",
-            "old_string": "a",
-            "new_string": "x".repeat(3_000),
-            "replace_all": true,
-        })
-        .to_string();
-        let out = EditTool.execute(&exec_input, &ctx).await.unwrap();
-        assert!(out.is_error, "execute should reject >10MiB expansion");
-        assert!(out.content.contains("exceeds maximum editable file size"));
-        assert_eq!(fs::metadata(dir.join("seed.txt")).unwrap().len(), 5_000);
-    }
-
-    #[tokio::test]
-    async fn reports_first_diverging_line_when_multiline_old_string_mismatches() {
-        let (dir, ctx) = make_ctx("diag-diverge");
-        fs::write(
-            dir.join("main.rs"),
-            "fn demo() {\n    let a = 1;\n    let b = 2;\n}\nfn demo() {\n    let a = 1;\n    let b = 99;\n}\n",
-        )
-        .unwrap();
-
-        let input = serde_json::json!({
-            "path": "main.rs",
-            "old_string": "fn demo() {\n    let a = 1;\n    let b = 42;\n}",
-            "new_string": "fn demo() {}",
-        })
-        .to_string();
-        let out = EditTool.execute(&input, &ctx).await.unwrap();
-        assert!(out.is_error);
-        assert!(
-            out.content.contains("first line matches at line 1"),
-            "got: {}",
-            out.content
-        );
-        assert!(
-            out.content.contains("line 3 differs"),
-            "got: {}",
-            out.content
-        );
-        assert!(
-            out.content.contains("expected \"    let b = 42;\""),
-            "got: {}",
-            out.content
-        );
-        assert!(
-            out.content.contains("found \"    let b = 2;\""),
-            "got: {}",
-            out.content
-        );
-    }
-
-    #[tokio::test]
-    async fn reports_crlf_whitespace_and_closest_prefix_diagnostics() {
-        let (dir, ctx) = make_ctx("diag-hints");
-
-        fs::write(dir.join("crlf.txt"), "alpha\r\nbeta\r\n").unwrap();
-        let crlf_out = EditTool
-            .execute(
-                r#"{"path":"crlf.txt","old_string":"alpha\nbeta","new_string":"gamma"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(crlf_out.is_error);
-        assert!(
-            crlf_out
-                .content
-                .contains("line endings differ (CRLF vs LF)"),
-            "got: {}",
-            crlf_out.content
-        );
-
-        fs::write(dir.join("ws.txt"), "    fn compute_value() {}\n").unwrap();
-        let ws_out = EditTool
-            .execute(
-                r#"{"path":"ws.txt","old_string":"\tfn compute_value() {}","new_string":"    fn x() {}"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(ws_out.is_error);
-        assert!(
-            ws_out
-                .content
-                .contains("line 1 matches first line except leading/trailing whitespace"),
-            "got: {}",
-            ws_out.content
-        );
-
-        fs::write(
-            dir.join("prefix.txt"),
-            "fn calculate_total_price(items: usize) -> usize { items }\n",
-        )
-        .unwrap();
-        let prefix_out = EditTool
-            .execute(
-                r#"{"path":"prefix.txt","old_string":"fn calculate_total_price(count: u32)","new_string":"fn x()"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(prefix_out.is_error);
-        assert!(
-            prefix_out.content.contains("closest line is line 1:"),
-            "got: {}",
-            prefix_out.content
-        );
-    }
-
-    #[tokio::test]
-    async fn caps_reported_ambiguous_match_lines() {
-        let (dir, ctx) = make_ctx("diag-ambig-cap");
-        fs::write(dir.join("many.txt"), "dup\ndup\ndup\ndup\ndup\ndup\ndup\n").unwrap();
-
-        let out = EditTool
-            .execute(
-                r#"{"path":"many.txt","old_string":"dup","new_string":"one"}"#,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(out.is_error);
-        assert!(
-            out.content
-                .contains("matched 7 times in `many.txt` (lines 1, 2, 3, 4, 5, ...)"),
-            "got: {}",
-            out.content
-        );
-    }
-}
+#[path = "edit_tests.rs"]
+mod tests;

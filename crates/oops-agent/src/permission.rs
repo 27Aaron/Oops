@@ -345,7 +345,7 @@ mod tests {
                 PermissionOutcome::Deny(_)
             ));
             assert!(matches!(
-                policy.evaluate(&req("bash", r#"{"command":"ls","workdir":".."}"#)),
+                policy.evaluate(&req("bash", r#"{"command":"ls","cwd":".."}"#)),
                 PermissionOutcome::Deny(_)
             ));
         }

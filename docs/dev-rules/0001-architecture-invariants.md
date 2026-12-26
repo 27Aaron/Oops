@@ -23,7 +23,7 @@ oops (二进制入口与四种薄前端)
 | | [`crates/oops-proto/src/config.rs`](../../crates/oops-proto/src/config.rs) / [`secret.rs`](../../crates/oops-proto/src/secret.rs) / [`error.rs`](../../crates/oops-proto/src/error.rs) | `ProviderKind`、`ThinkingConfig`、`SecretString`（`[REDACTED]`）、`OopsError` / `ErrorCode` | |
 | `oops-agent` | [`crates/oops-agent/src/runtime/`](../../crates/oops-agent/src/runtime/mod.rs) | 独占会话状态的 `SessionActor`（`mod.rs`、`turn.rs`）、`SessionConfig` 与无死锁 `SessionHandle` | `clap` CLI 参数、`ratatui` / `crossterm` 终端渲染、JSON-RPC 2.0 封包或前端视图状态 |
 | | [`crates/oops-agent/src/llm/`](../../crates/oops-agent/src/llm/mod.rs) | `LlmProvider`、`SseTransport` / `SseFrameHandler`（`http.rs`、`retry_after.rs`、`sse.rs`）与三个私有模型协议适配器（`anthropic.rs`、`openai_responses.rs`、`openai_chat.rs`） | |
-| | [`crates/oops-agent/src/tools/`](../../crates/oops-agent/src/tools/mod.rs) | `Tool` / `ToolRegistry`、8 个内置工具（含后台进程管理与输出落盘）与 `atomic_write_file` | |
+| | [`crates/oops-agent/src/tools/`](../../crates/oops-agent/src/tools/mod.rs) | `Tool` / `ToolRegistry`、9 个内置工具（含后台作业管理与输出落盘）与 `atomic_write_file` | |
 | | [`crates/oops-agent/src/workspace.rs`](../../crates/oops-agent/src/workspace.rs) / [`permission.rs`](../../crates/oops-agent/src/permission.rs) | `WorkspaceRoot` 路径守卫、`PermissionPolicy` 决策链 | |
 | | [`crates/oops-agent/src/session.rs`](../../crates/oops-agent/src/session.rs) / [`compact.rs`](../../crates/oops-agent/src/compact.rs) | `SessionStore`、`SessionTimeline` 树状 JSONL 回放与修复、上下文估算与安全切分压缩 | |
 | | [`crates/oops-agent/src/config.rs`](../../crates/oops-agent/src/config.rs) / [`instructions.rs`](../../crates/oops-agent/src/instructions.rs) | 分层配置合并校验（`ResolvedProviderConfig`）、`AGENTS.md` 有界加载 | |
@@ -51,7 +51,7 @@ oops (二进制入口与四种薄前端)
 单个回合内最多迭代 `max_turns` 个推理步（默认 `50`）：
 
 - **首步成对提交防悬空**：回合首个推理步流式响应成功返回 `Assistant` 回复后，才将首条暂存的 `User` 消息与该 `Assistant` 回复连续提交（持久化模式下刷盘落盘）；若首步推理在完成前被 `Cancel`，直接丢弃内存中的暂存 `User` 消息，不在会话树中留下孤立提问。
-- **只读无状态批次并发，其余严格串行**：仅当模型单步返回 `> 1` 个工具调用，且**全部**满足 `ToolCapability::ReadOnly`、`Tool::is_concurrent_safe() == true` 并被 `PermissionPolicy` 直接放行时，使用 `join_all` 并发执行；只要包含消费会话状态的只读工具（如 `read_background_process`）、`FileEdit` / `Restricted` 工具或需审批项，整批按返回顺序串行执行，并在每个工具执行前设置 `Cancel` 与 `Steer` 检查点（被跳过的工具自动补齐带原因的 `ToolResult`）。会话退出时经 `ToolRegistry::shutdown_all` 依次触发各工具清理钩子，由后台进程管理器并行回收全部活跃子进程组。
+- **只读无状态批次并发，其余严格串行**：仅当模型单步返回 `> 1` 个工具调用，且**全部**满足 `ToolCapability::ReadOnly`、`Tool::is_concurrent_safe() == true` 并被 `PermissionPolicy` 直接放行时，使用 `join_all` 并发执行；只要包含消费会话状态的只读工具（如 `bash_output`）、`FileEdit` / `Restricted` 工具或需审批项，整批按返回顺序串行执行，并在每个工具执行前设置 `Cancel` 与 `Steer` 检查点（被跳过的工具自动补齐带原因的 `ToolResult`）。会话退出时经 `ToolRegistry::shutdown_all` 依次触发各工具清理钩子，由后台进程管理器并行回收全部活跃子进程组。
 - **超步数闭合**：当连续工具调用到达 `max_turns` 仍未收敛时，引擎为该步未执行的工具补齐 `is_error: true` 的 `ToolResult` 与合成 `Assistant` 收尾消息，并以 `StopReason::MaxTurns` 发出 `TurnCompleted`。
 
 ### `SseTransport` 流式传输与重试规则

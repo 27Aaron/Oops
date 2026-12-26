@@ -18,9 +18,9 @@
 
 | 工具能力分级 | `default` 模式 | `auto-edit` 模式 | `yolo` 模式 | 支持会话免批（`AllowSession`） |
 | --- | --- | --- | --- | --- |
-| `ReadOnly`（`read` / `glob` / `grep` / `read_background_process` / `update_todos`） | 自动放行 | 自动放行 | 自动放行 | 无需审批 |
+| `ReadOnly`（`read` / `glob` / `grep` / `bash_output` / `todo`） | 自动放行 | 自动放行 | 自动放行 | 无需审批 |
 | `FileEdit`（`write` / `edit`） | 每次审批（可按 `A` 授予会话免批） | 自动放行 | 自动放行 | **是** |
-| `Restricted`（`bash` / `stop_background_process` 及未知工具） | 每次审批 | 每次审批 | 自动放行 | **否**（发送 `allow_session` 也仅放行当次） |
+| `Restricted`（`bash` / `bash_kill` 及未知工具） | 每次审批 | 每次审批 | 自动放行 | **否**（发送 `allow_session` 也仅放行当次） |
 | 逃逸工作区的路径参数 | **硬拒绝** | **硬拒绝** | **硬拒绝** | **否** |
 
 > **降级自动撤权**：当会话权限模式向更严格档位切换（例如从 `yolo` 切回 `auto-edit`，或从任意模式切回 `default`）时，引擎自动清空已记录的会话免批工具集合。
@@ -59,4 +59,4 @@
    - 后缀或包含匹配：`*_API_KEY`、`*_API_KEY_*`、`*_APIKEY`、`*SECRET*`、`*_TOKEN`、`*_TOKEN_*`、`*_PASSWORD`、`*_PASSWORD_*`、`*_PASSWD`、`*CREDENTIAL*`、`*PRIVATE_KEY*`、`*_AUTH_KEY`
 2. **配置追踪匹配**：`--api-key-env` 与合并配置中所有 Profile 声明过的 `api_key_env` 变量名（即便变量名不含 `KEY` 或 `TOKEN`，也会一并从子进程环境中移除）。
 
-当命令触发用户取消（`Esc` / `Ctrl+C`）、超时转后台受限回退、显式调用 `stop_background_process` 或会话退出时，`oops` 向独立进程组发送 `SIGKILL` 并在有界宽限期内读尽子进程标准输出/错误管道以达成关机静默，防止后台孙进程残留占用文件锁或句柄。
+当命令触发用户取消（`Esc` / `Ctrl+C`）、超时转后台受限回退、显式调用 `bash_kill` 或会话退出时，`oops` 向独立进程组发送 `SIGKILL` 并在有界宽限期内读尽子进程标准输出/错误管道以达成关机静默，防止后台孙进程残留占用文件锁或句柄。

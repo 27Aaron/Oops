@@ -57,7 +57,7 @@ struct TodoUpdateItem {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct UpdateTodosArgs {
+struct TodoArgs {
     #[serde(default = "default_merge")]
     #[schemars(
         description = "When true (default), merge updates by id into the existing checklist so status flips only require {id, status}. When false, replace the entire checklist (pass an empty array to clear)."
@@ -71,17 +71,17 @@ struct UpdateTodosArgs {
 
 /// 会话级实时任务清单工具：状态随当前 `ToolRegistry` 实例隔离，无全局共享单例。
 #[derive(Default)]
-pub(crate) struct UpdateTodosTool {
+pub(crate) struct TodoTool {
     items: Mutex<Vec<TodoItem>>,
 }
 
-impl Tool for UpdateTodosTool {
+impl Tool for TodoTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "update_todos".into(),
+            name: "todo".into(),
             description: "Create or update the live execution checklist shown to the user. Defaults to merge=true so flipping status only needs {id, status}; pass merge=false with an empty list to clear. Prefer keeping at most one item in_progress at a time."
                 .into(),
-            input_schema_json: tool_input_schema_json::<UpdateTodosArgs>(),
+            input_schema_json: tool_input_schema_json::<TodoArgs>(),
         }
     }
 
@@ -99,7 +99,7 @@ impl Tool for UpdateTodosTool {
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
         Box::pin(async move {
-            let args: UpdateTodosArgs = match parse_args(input_json) {
+            let args: TodoArgs = match parse_args(input_json) {
                 Ok(a) => a,
                 Err(out) => return Ok(out),
             };
@@ -239,7 +239,7 @@ mod tests {
     async fn supports_merge_replace_clear_and_emits_todos_updated_event() {
         let dir = TestDir::new("todo-lifecycle");
         let ctx = dir.tool_context();
-        let tool = UpdateTodosTool::default();
+        let tool = TodoTool::default();
 
         let created = tool
             .execute(
@@ -308,7 +308,7 @@ mod tests {
     async fn rejects_invalid_inputs_transactionally_without_corrupting_state() {
         let dir = TestDir::new("todo-invalid");
         let ctx = dir.tool_context();
-        let tool = UpdateTodosTool::default();
+        let tool = TodoTool::default();
 
         let seed = tool
             .execute(r#"{"todos":[{"id":"1","content":"Keep me"}]}"#, &ctx)

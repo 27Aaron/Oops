@@ -53,16 +53,16 @@ struct BashArgs {
     command: String,
     #[serde(default)]
     #[schemars(description = "Optional working directory inside the workspace.")]
-    workdir: Option<String>,
+    cwd: Option<String>,
     #[serde(default)]
     #[schemars(
         range(min = 1, max = 600),
-        description = "Foreground wait timeout in seconds (default 120; ignored when background is true). If still running when it elapses, the command moves to the background and returns a process_id with partial output."
+        description = "Foreground wait timeout in seconds (default 120; ignored when background is true). If still running when it elapses, the command moves to the background and returns a job_id with partial output."
     )]
     timeout_secs: Option<u64>,
     #[serde(default)]
     #[schemars(
-        description = "Run command in the background and return a process_id immediately (default false)."
+        description = "Run command in the background and return a job_id immediately (default false)."
     )]
     background: bool,
 }
@@ -71,7 +71,7 @@ impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description: "Execute a shell command inside the workspace with output limits. Set background=true to start long-lived processes immediately; if a foreground command is still running after timeout_secs, it is moved to the background with a process_id and partial output instead of being killed (unless the background limit is reached)."
+            description: "Execute a shell command inside the workspace with output limits. Set background=true to start long-lived jobs immediately; if a foreground command is still running after timeout_secs, it is moved to the background with a job_id and partial output instead of being killed (unless the background job limit is reached)."
                 .into(),
             input_schema_json: tool_input_schema_json::<BashArgs>(),
         }
@@ -89,9 +89,9 @@ impl Tool for BashTool {
     ) -> ToolInspection {
         match serde_json::from_str::<BashArgs>(input_json) {
             Ok(args) => {
-                if let Some(ref workdir) = args.workdir
+                if let Some(ref cwd) = args.cwd
                     && let Err(OopsError::PermissionDenied(reason)) =
-                        workspace.resolve_existing(workdir)
+                        workspace.resolve_existing(cwd)
                 {
                     return ToolInspection::WorkspaceEscape(reason);
                 }
@@ -105,7 +105,7 @@ impl Tool for BashTool {
                 };
                 ToolInspection::Preview(ApprovalPreview::Command {
                     command,
-                    workdir: args.workdir,
+                    workdir: args.cwd,
                 })
             }
             Err(_) => {
@@ -134,20 +134,18 @@ impl Tool for BashTool {
                 return Ok(ToolOutput::err("command must not be empty"));
             }
 
-            let cwd = match args.workdir {
+            let cwd = match args.cwd {
                 Some(dir) => {
                     let ws = ctx.workspace.clone();
                     let resolved = tokio::task::spawn_blocking(move || {
                         ws.resolve_existing(&dir).map(|p| (p.is_dir(), p, dir))
                     })
                     .await
-                    .map_err(|err| OopsError::Internal(format!("workdir task panicked: {err}")))?;
+                    .map_err(|err| OopsError::Internal(format!("cwd task panicked: {err}")))?;
                     match resolved {
                         Ok((true, p, _)) => p,
                         Ok((false, _, dir)) => {
-                            return Ok(ToolOutput::err(format!(
-                                "workdir `{dir}` is not a directory"
-                            )));
+                            return Ok(ToolOutput::err(format!("cwd `{dir}` is not a directory")));
                         }
                         Err(err) => return Ok(ToolOutput::err(err.to_string())),
                     }
@@ -164,7 +162,7 @@ impl Tool for BashTool {
                     Ok((id, pid)) => {
                         let pid_info = pid.map_or(String::new(), |p| format!(" (pid {p})"));
                         Ok(ToolOutput::ok(format!(
-                            "started background process {id}{pid_info}\nUse read_background_process to inspect output and stop_background_process to terminate it."
+                            "started background job {id}{pid_info}\nUse bash_output to inspect output and bash_kill to terminate it."
                         )))
                     }
                     Err(msg) => Ok(ToolOutput::err(msg)),
@@ -298,7 +296,7 @@ async fn run_command(
                 AdoptOutcome::Adopted { id, pid } => {
                     let pid_info = pid.map_or(String::new(), |p| format!(" (pid {p})"));
                     let header = format!(
-                        "command still running after {}s; moved to background as {id}{pid_info}\nUse read_background_process to inspect later output and stop_background_process to terminate it.",
+                        "command still running after {}s; moved to background as {id}{pid_info}\nUse bash_output to inspect later output and bash_kill to terminate it.",
                         timeout.as_secs()
                     );
                     let msg = if body.is_empty() {

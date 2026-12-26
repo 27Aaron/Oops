@@ -59,14 +59,14 @@ async fn timeout_moves_running_command_to_background_and_stop_kills_process_grou
         "expected auto-background success: {}",
         out.content
     );
-    assert!(out.content.contains("moved to background as bg-1"));
+    assert!(out.content.contains("moved to background as job-1"));
     assert!(out.content.contains("before-timeout"));
 
     // 放行命令输出后续内容，验证管道无缝交接不丢输出。
     fs::write(&gate_file, "ok").unwrap();
     let mut saw_later = false;
     for _ in 0..40 {
-        let read = manager.read("bg-1").await.unwrap();
+        let read = manager.read("job-1").await.unwrap();
         if read.contains("after-handoff") {
             saw_later = true;
             break;
@@ -75,11 +75,11 @@ async fn timeout_moves_running_command_to_background_and_stop_kills_process_grou
     }
     assert!(
         saw_later,
-        "adopted background process should stream subsequent stdout"
+        "adopted background job should stream subsequent stdout"
     );
 
-    let stop_out = manager.stop("bg-1", &ctx.cancel).await.unwrap().unwrap();
-    assert!(stop_out.contains("stopped background process bg-1"));
+    let stop_out = manager.stop("job-1", &ctx.cancel).await.unwrap().unwrap();
+    assert!(stop_out.contains("killed background job job-1"));
 
     if let Ok(pid_str) = fs::read_to_string(&pid_file)
         && let Ok(pid) = pid_str.trim().parse::<u32>()
@@ -120,7 +120,7 @@ async fn timeout_kills_process_group_when_background_limit_reached() {
     let out = bash.execute(&input, &ctx).await.unwrap();
     assert!(out.is_error);
     assert!(out.content.contains("timed out"));
-    assert!(out.content.contains("background process limit reached"));
+    assert!(out.content.contains("background job limit reached"));
 
     if let Ok(pid_str) = fs::read_to_string(&pid_file)
         && let Ok(pid) = pid_str.trim().parse::<u32>()

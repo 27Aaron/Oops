@@ -167,7 +167,7 @@ impl BackgroundProcessManager {
         let mut guard = self.table.lock().await;
         if count_active_processes(&guard).await >= MAX_ACTIVE_BACKGROUND_PROCESSES {
             return Err(format!(
-                "background process limit reached ({MAX_ACTIVE_BACKGROUND_PROCESSES} active); stop an existing process first"
+                "background job limit reached ({MAX_ACTIVE_BACKGROUND_PROCESSES} active); kill an existing job first"
             ));
         }
 
@@ -220,7 +220,7 @@ impl BackgroundProcessManager {
             return AdoptOutcome::LimitReached {
                 child,
                 reason: format!(
-                    "background process limit reached ({MAX_ACTIVE_BACKGROUND_PROCESSES} active); stop an existing process first"
+                    "background job limit reached ({MAX_ACTIVE_BACKGROUND_PROCESSES} active); kill an existing job first"
                 ),
             };
         }
@@ -238,7 +238,7 @@ impl BackgroundProcessManager {
     pub(crate) async fn list(&self) -> String {
         let guard = self.table.lock().await;
         if guard.processes.is_empty() {
-            return "No background processes.".to_owned();
+            return "No background jobs.".to_owned();
         }
         let mut lines = Vec::with_capacity(guard.processes.len());
         for (id, proc) in &guard.processes {
@@ -256,7 +256,7 @@ impl BackgroundProcessManager {
                 .processes
                 .get(id)
                 .map(|p| Arc::clone(&p.shared))
-                .ok_or_else(|| format!("unknown background process `{id}`"))?
+                .ok_or_else(|| format!("unknown background job `{id}`"))?
         };
 
         let mut out = shared.lock().await;
@@ -275,7 +275,7 @@ impl BackgroundProcessManager {
         let (pid, stop_token, handle, shared) = {
             let mut guard = self.table.lock().await;
             let Some(proc) = guard.processes.get_mut(id) else {
-                return Ok(Err(format!("unknown background process `{id}`")));
+                return Ok(Err(format!("unknown background job `{id}`")));
             };
             (
                 proc.pid,
@@ -316,9 +316,9 @@ impl BackgroundProcessManager {
         let stdout = out.stdout.take_text(true);
         let stderr = out.stderr.take_text(true);
         let header = if was_running {
-            format!("stopped background process {id} [{state}]")
+            format!("killed background job {id} [{state}]")
         } else {
-            format!("background process {id} already finished [{state}]")
+            format!("background job {id} already finished [{state}]")
         };
         Ok(Ok(append_remaining_output(header, &stdout, &stderr)))
     }
@@ -368,7 +368,7 @@ async fn insert_managed_process(
     stderr: Option<tokio::process::ChildStderr>,
 ) -> (String, Vec<u32>) {
     table.next_seq += 1;
-    let id = format!("bg-{}", table.next_seq);
+    let id = format!("job-{}", table.next_seq);
     let stop = CancellationToken::new();
     let shared = Arc::new(Mutex::new(SharedOutput {
         state: ProcessState::Running,
@@ -542,11 +542,11 @@ fn append_remaining_output(mut header: String, stdout: &str, stderr: &str) -> St
     header
 }
 
-pub(crate) struct ReadBackgroundProcessTool {
+pub(crate) struct BashOutputTool {
     manager: BackgroundProcessManager,
 }
 
-impl ReadBackgroundProcessTool {
+impl BashOutputTool {
     pub(crate) fn new(manager: BackgroundProcessManager) -> Self {
         Self { manager }
     }
@@ -554,21 +554,21 @@ impl ReadBackgroundProcessTool {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ReadBackgroundProcessArgs {
+struct BashOutputArgs {
     #[serde(default)]
     #[schemars(
-        description = "Background process id returned by bash. Omit to list all retained processes."
+        description = "Background job id returned by bash (e.g. 'job-1'). Omit to list all retained jobs."
     )]
-    process_id: Option<String>,
+    job_id: Option<String>,
 }
 
-impl Tool for ReadBackgroundProcessTool {
+impl Tool for BashOutputTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "read_background_process".into(),
-            description: "List background processes retained by bash or read new stdout/stderr output for a specific process_id."
+            name: "bash_output".into(),
+            description: "List background jobs retained by bash or read new stdout/stderr output for a specific job_id."
                 .into(),
-            input_schema_json: tool_input_schema_json::<ReadBackgroundProcessArgs>(),
+            input_schema_json: tool_input_schema_json::<BashOutputArgs>(),
         }
     }
 
@@ -586,12 +586,12 @@ impl Tool for ReadBackgroundProcessTool {
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
         Box::pin(async move {
-            let args: ReadBackgroundProcessArgs = match parse_args(input_json) {
+            let args: BashOutputArgs = match parse_args(input_json) {
                 Ok(a) => a,
                 Err(out) => return Ok(out),
             };
             let Some(id) = args
-                .process_id
+                .job_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -606,11 +606,11 @@ impl Tool for ReadBackgroundProcessTool {
     }
 }
 
-pub(crate) struct StopBackgroundProcessTool {
+pub(crate) struct BashKillTool {
     manager: BackgroundProcessManager,
 }
 
-impl StopBackgroundProcessTool {
+impl BashKillTool {
     pub(crate) fn new(manager: BackgroundProcessManager) -> Self {
         Self { manager }
     }
@@ -618,19 +618,19 @@ impl StopBackgroundProcessTool {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct StopBackgroundProcessArgs {
-    #[schemars(description = "Background process id returned by bash.")]
-    process_id: String,
+struct BashKillArgs {
+    #[schemars(description = "Background job id returned by bash (e.g. 'job-1').")]
+    job_id: String,
 }
 
-impl Tool for StopBackgroundProcessTool {
+impl Tool for BashKillTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "stop_background_process".into(),
+            name: "bash_kill".into(),
             description:
-                "Stop a background process group retained by bash and return any remaining output."
+                "Kill a background job process group retained by bash and return any remaining output."
                     .into(),
-            input_schema_json: tool_input_schema_json::<StopBackgroundProcessArgs>(),
+            input_schema_json: tool_input_schema_json::<BashKillArgs>(),
         }
     }
 
@@ -647,9 +647,9 @@ impl Tool for StopBackgroundProcessTool {
         if !build_preview {
             return ToolInspection::Safe;
         }
-        match serde_json::from_str::<StopBackgroundProcessArgs>(input_json) {
+        match serde_json::from_str::<BashKillArgs>(input_json) {
             Ok(args) => ToolInspection::Preview(ApprovalPreview::Generic {
-                summary: format!("stop background process {}", args.process_id.trim()),
+                summary: format!("kill background job {}", args.job_id.trim()),
             }),
             Err(_) => ToolInspection::Preview(ApprovalPreview::Generic {
                 summary: truncate_generic(input_json),
@@ -663,13 +663,13 @@ impl Tool for StopBackgroundProcessTool {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
         Box::pin(async move {
-            let args: StopBackgroundProcessArgs = match parse_args(input_json) {
+            let args: BashKillArgs = match parse_args(input_json) {
                 Ok(a) => a,
                 Err(out) => return Ok(out),
             };
-            let id = args.process_id.trim();
+            let id = args.job_id.trim();
             if id.is_empty() {
-                return Ok(ToolOutput::err("process_id must not be empty"));
+                return Ok(ToolOutput::err("job_id must not be empty"));
             }
             match self.manager.stop(id, &ctx.cancel).await? {
                 Ok(text) => Ok(ToolOutput::ok(text)),
@@ -680,262 +680,5 @@ impl Tool for StopBackgroundProcessTool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-    use crate::test_support::TestDir;
-    use crate::tools::bash::BashTool;
-
-    #[tokio::test]
-    async fn background_process_lifecycle_read_stop_and_idempotent_repeat() {
-        let dir = TestDir::new("bg-lifecycle");
-        let ctx = dir.tool_context();
-        let manager = BackgroundProcessManager::default();
-        let bash = BashTool::with_background(Vec::new(), manager.clone());
-        let read_tool = ReadBackgroundProcessTool::new(manager.clone());
-        let stop_tool = StopBackgroundProcessTool::new(manager.clone());
-
-        let pid_file = dir.join("srv.pid");
-        let cmd = format!(
-            "echo boot-ready; sleep 30 & echo $! > {}; wait",
-            pid_file.display()
-        );
-        let started = bash
-            .execute(
-                &serde_json::json!({ "command": cmd, "background": true }).to_string(),
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!started.is_error, "unexpected error: {}", started.content);
-        assert!(started.content.contains("bg-1"));
-
-        let list = read_tool.execute("{}", &ctx).await.unwrap();
-        assert!(!list.is_error);
-        assert!(list.content.contains("bg-1 [running]"));
-
-        // 等待子进程输出就绪，避免脆弱固定长 sleep。
-        let mut saw_boot = false;
-        for _ in 0..40 {
-            let poll = read_tool
-                .execute(r#"{"process_id":"bg-1"}"#, &ctx)
-                .await
-                .unwrap();
-            if poll.content.contains("boot-ready") {
-                saw_boot = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(saw_boot, "expected incremental stdout from bg-1");
-
-        // 第二次读取应返回无新增输出（增量窗口已消费）。
-        let empty = read_tool
-            .execute(r#"{"process_id":"bg-1"}"#, &ctx)
-            .await
-            .unwrap();
-        assert!(empty.content.contains("(no new output)"));
-
-        let stopped = stop_tool
-            .execute(r#"{"process_id":"bg-1"}"#, &ctx)
-            .await
-            .unwrap();
-        assert!(!stopped.is_error);
-        assert!(stopped.content.contains("stopped background process bg-1"));
-
-        // 重复 stop 必须幂等。
-        let repeat = stop_tool
-            .execute(r#"{"process_id":"bg-1"}"#, &ctx)
-            .await
-            .unwrap();
-        assert!(!repeat.is_error);
-        assert!(repeat.content.contains("already finished"));
-
-        if let Ok(pid_str) = fs::read_to_string(&pid_file)
-            && let Ok(pid) = pid_str.trim().parse::<u32>()
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let alive = Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false);
-            assert!(!alive, "grandchild pid {pid} should be killed on stop");
-        }
-    }
-
-    #[tokio::test]
-    async fn shutdown_all_kills_running_background_processes_idempotently() {
-        let dir = TestDir::new("bg-shutdown");
-        let ctx = dir.tool_context();
-        let manager = BackgroundProcessManager::default();
-        let bash = BashTool::with_background(Vec::new(), manager.clone());
-
-        let pid_file = dir.join("bg.pid");
-        let cmd = format!("echo $$ > {}; sleep 30", pid_file.display());
-        let started = bash
-            .execute(
-                &serde_json::json!({ "command": cmd, "background": true }).to_string(),
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!started.is_error);
-
-        for _ in 0..40 {
-            if pid_file.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let pid: u32 = fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-
-        manager.shutdown_all().await;
-        manager.shutdown_all().await;
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let alive = Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        assert!(
-            !alive,
-            "background pid {pid} must be terminated on shutdown"
-        );
-    }
-
-    #[tokio::test]
-    async fn unknown_process_id_returns_tool_error() {
-        let dir = TestDir::new("bg-missing");
-        let ctx = dir.tool_context();
-        let manager = BackgroundProcessManager::default();
-        let read_tool = ReadBackgroundProcessTool::new(manager.clone());
-        let stop_tool = StopBackgroundProcessTool::new(manager);
-
-        let r = read_tool
-            .execute(r#"{"process_id":"bg-999"}"#, &ctx)
-            .await
-            .unwrap();
-        assert!(r.is_error);
-        assert!(r.content.contains("unknown background process"));
-
-        let s = stop_tool
-            .execute(r#"{"process_id":"bg-999"}"#, &ctx)
-            .await
-            .unwrap();
-        assert!(s.is_error);
-        assert!(s.content.contains("unknown background process"));
-    }
-
-    #[tokio::test]
-    async fn stop_and_shutdown_reap_detached_grandchild_daemon_after_leader_exits() {
-        let dir = TestDir::new("bg-detached-daemon");
-        let ctx = dir.tool_context();
-        let manager = BackgroundProcessManager::default();
-        let bash = BashTool::with_background(Vec::new(), manager.clone());
-        let read_tool = ReadBackgroundProcessTool::new(manager.clone());
-        let stop_tool = StopBackgroundProcessTool::new(manager.clone());
-
-        let pid1_file = dir.join("daemon1.pid");
-        let pid2_file = dir.join("daemon2.pid");
-        for (idx, pid_file) in [(1, &pid1_file), (2, &pid2_file)] {
-            let cmd = format!(
-                "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > {}",
-                pid_file.display()
-            );
-            let out = bash
-                .execute(
-                    &serde_json::json!({ "command": cmd, "background": true }).to_string(),
-                    &ctx,
-                )
-                .await
-                .unwrap();
-            assert!(!out.is_error, "bg-{idx} failed: {}", out.content);
-        }
-
-        // 等待顶层 bash 进程退出到 [exited (0)]，此时两个孙守护进程仍在各自进程组中存活。
-        let mut leaders_exited = false;
-        for _ in 0..50 {
-            let list = read_tool.execute("{}", &ctx).await.unwrap().content;
-            if list.contains("bg-1 [exited (0)]")
-                && list.contains("bg-2 [exited (0)]")
-                && pid1_file.exists()
-                && pid2_file.exists()
-            {
-                leaders_exited = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(leaders_exited, "expected top-level bash leaders to exit");
-
-        let pid1: u32 = fs::read_to_string(&pid1_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let pid2: u32 = fs::read_to_string(&pid2_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-
-        let _ = stop_tool
-            .execute(r#"{"process_id":"bg-1"}"#, &ctx)
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let alive1 = Command::new("kill")
-            .args(["-0", &pid1.to_string()])
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        assert!(
-            !alive1,
-            "detached grandchild daemon {pid1} leaked after stop_background_process"
-        );
-
-        manager.shutdown_all().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let alive2 = Command::new("kill")
-            .args(["-0", &pid2.to_string()])
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        assert!(
-            !alive2,
-            "detached grandchild daemon {pid2} leaked after shutdown_all"
-        );
-    }
-
-    #[test]
-    fn unread_ring_preserves_multibyte_utf8_across_chunk_splits_and_overflow() {
-        let mut ring = UnreadRing::default();
-        let sample = "你好世界".as_bytes(); // 12 字节（每字 3 字节）
-        ring.push(&sample[..5]); // "你" + "好" 的前 2 字节
-        let part1 = ring.take_text(false);
-        ring.push(&sample[5..]); // "好" 的第 3 字节 + "世界"
-        let part2 = ring.take_text(true);
-        assert_eq!(format!("{part1}{part2}"), "你好世界");
-
-        let mut overflow_ring = UnreadRing::default();
-        // 写入 65536 + 1 字节，使环形缓冲淘汰点恰好落在 3 字节中文字符中间。
-        let payload = format!("a{}", "中".repeat(21_846));
-        overflow_ring.push(payload.as_bytes());
-        let drained = overflow_ring.take_text(true);
-        assert!(
-            !drained.contains('\u{FFFD}'),
-            "ring overflow produced replacement char: {drained}"
-        );
-    }
-}
+#[path = "background_tests.rs"]
+mod tests;
