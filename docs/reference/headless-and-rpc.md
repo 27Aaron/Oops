@@ -1,6 +1,6 @@
-# 无头执行、JSON-RPC 2.0 与消息契约
+# 无头执行与 JSON-RPC 2.0 服务
 
-`oops` 提供两种无头前端：`oops run` 面向单回合脚本与管道处理，`oops serve` 面向需要多回合交互、动态审批或回合内转向的外部宿主进程（如编辑器扩展、桌面宿主与自动化编排器）。所有前端底层共用同一套 `Command`、`Event` 与会话 JSONL 数据契约。
+`oops` 提供两种无头前端：`oops run` 面向单回合脚本与管道处理，`oops serve` 面向需要多回合交互、动态审批或回合内转向的外部宿主进程（如编辑器扩展、桌面宿主与自动化编排器）。底层收发的 `Command`、`Event` 与会话 JSONL 字段定义见 [消息与会话持久化契约](wire-contracts.md)。
 
 ## `oops run` 单回合无头前端
 
@@ -53,7 +53,7 @@ oops [全局参数] serve
 
 ### 请求调用格式
 
-支持**统一封装方法 `command`** 与 **11 个同名简写方法**两种等价形式。
+支持**统一封装方法 `command`** 与 **11 个同名简写方法**（完整方法名见 [`Command` 契约全表](wire-contracts.md#command-契约全表)）两种等价形式：
 
 1. **统一封装（`method: "command"`）**：`params` 直接传入带 `"type"` 标签的 `Command` 对象：
    ```json
@@ -85,7 +85,7 @@ oops [全局参数] serve
 
 ### 事件通知推送格式
 
-所有引擎 `Event` 均以无 `id` 的 JSON-RPC Notification 形式从 `stdout` 推送，`method` 固定为 `"event"`：
+所有引擎 `Event`（完整列表见 [`Event` 契约全表](wire-contracts.md#event-契约全表)）均以无 `id` 的 JSON-RPC Notification 形式从 `stdout` 推送，`method` 固定为 `"event"`：
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"type":"session_opened","session_id":"sess-1735200000000-42-1"}}
@@ -107,55 +107,3 @@ oops [全局参数] serve
 
 - **管道自然结束（`stdin` EOF）**：`oops serve` 自动向引擎发送 `drain` 命令进入排空状态。此时引擎拒绝后续新输入（对残余输入发出 `warning`），**待当前活跃回合及已排队的 `follow_up` 全部跑完并冲刷完 `stdout` 事件**后以退出码 `0` 结束；排空期间若产生新的 `approval_required`（因 `stdin` 已关闭无法接收审批答复），服务端自动以 `reason: "stdin closed"` 拒绝该工具调用，防止进程挂死。
 - **立即关机**：客户端主动发送 `{"jsonrpc":"2.0","id":99,"method":"shutdown"}` 或向服务进程发送 `SIGINT`（`Ctrl+C`），服务端立即取消在途推理步与工具子进程，在有界超时（`5s` 事件消费 + `2s` 写通道冲刷）内完成关机静默后以退出码 `0` 退出（若 `SessionActor` 异常崩溃则退出码为 `1`）。
-
-## `Command` 契约全表
-
-所有 `Command` 序列化采用 `#[serde(tag = "type", rename_all = "snake_case")]`（反序列化启用严格字段校验）：
-
-| `type` / 简写方法名 | 参数字段 | 运行期行为 | 示例 `Command` JSON |
-| --- | --- | --- | --- |
-| `prompt` | `text: string` | 空闲态立即启动新回合（空白文本返回 `config` 错误）；忙碌态追加至跟进队列（空白或排空期发出 `warning` 忽略） | `{"type":"prompt","text":"修复编译告警"}` |
-| `steer` | `text: string` | 空闲态等同 `prompt`；活跃回合中在当前推理步后或下一工具检查点抢占介入（手动压缩期间转入跟进队列） | `{"type":"steer","text":"改用迭代实现，不引入递归"}` |
-| `follow_up` | `text: string` | 空闲态等同 `prompt`；忙碌态追加至跟进队列按 FIFO 顺序启动新回合 | `{"type":"follow_up","text":"完成后补齐文档测试"}` |
-| `approve_tool` | `tool_use_id: string`, `decision: ApprovalDecision` | 匹配当前等待审批的 `tool_use_id`（`allow_once`、`allow_session`、带可选 `reason` 的 `deny`）；活跃回合内 ID 不匹配时发出 `warning`，空闲态忽略 | `{"type":"approve_tool","tool_use_id":"call_1","decision":{"type":"deny","reason":"禁止修改锁文件"}}` |
-| `set_permission_mode` | `mode: "default" \| "auto-edit" \| "yolo"` | 空闲态与忙碌态均立即更新权限策略；若当前正等待审批且新模式允许放行，立即解除阻塞继续执行 | `{"type":"set_permission_mode","mode":"auto-edit"}` |
-| `compact` | 无 | 仅空闲态执行手动上下文压缩；忙碌态发出 `warning` 并忽略 | `{"type":"compact"}` |
-| `tree` | 无 | 仅空闲态返回 `session_tree` 事件；忙碌态发出 `warning` 并忽略 | `{"type":"tree"}` |
-| `fork` | `entry_id: string` | 仅空闲态将分支头切换至指定闭合节点并发出 `branch_switched`；忙碌态发出 `warning` 并忽略 | `{"type":"fork","entry_id":"e-2"}` |
-| `cancel` | 无 | 取消当前活跃回合（以 `cancelled` 完成）或手动压缩（发出 `cancelled` 错误），并清空跟进队列；空闲态无操作 | `{"type":"cancel"}` |
-| `drain` | 无 | 进入排空状态：空闲态且跟进队列为空时直接退出，否则待活跃回合与跟进队列全部完成后退出 | `{"type":"drain"}` |
-| `shutdown` | 无 | 立即取消在途任务并终止 `SessionActor` | `{"type":"shutdown"}` |
-
-## `Event` 契约全表
-
-所有 `Event` 序列化采用 `#[serde(tag = "type", rename_all = "snake_case")]`：
-
-| `type` | 关键字段 | 触发时机 |
-| --- | --- | --- |
-| `session_opened` | `session_id` | 启用 JSONL 持久化时，`SessionActor` 启动后发出的首条事件 |
-| `turn_started` | `turn_id` | 新回合开始执行（含排队的 `follow_up` 启动时） |
-| `text_delta` | `text` | 流式收到模型正文增量片段 |
-| `thinking_delta` | `text` | 流式收到模型推理（Thinking / Reasoning）增量片段 |
-| `tool_call_started` | `id`, `name` | 模型开始流式输出某个工具调用块 |
-| `tool_call_delta` | `id`, `input_json_delta` | 流式收到工具参数 JSON 片段 |
-| `tool_call_completed` | `id`, `name`, `input_json` | 单个工具调用块参数接收完毕 |
-| `approval_required` | `tool_use_id`, `tool_name`, `preview` | 工具需人工审批；`preview.kind` 为 `diff`（`path`, `unified_diff`）、`command`（`command`, 可选 `workdir`）或 `generic`（`summary`） |
-| `tool_execution_completed` | `id`, `name`, `output`, `is_error` | 工具执行完毕（含被拒绝、因转向/取消跳过或返回业务错误，此时 `is_error: true`） |
-| `usage_updated` | `usage` | 单推理步流式响应收到 Token 用量统计（`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`） |
-| `retry_scheduled` | `attempt`, `max_attempts`, `delay_ms`, `reason` | 建立 SSE 流前的瞬态错误触发退避重试等待前发出 |
-| `turn_completed` | `turn_id`, `stop_reason`, `usage` | 回合消息完成持久化（持久化模式下 `flush` + `sync_data`）后发出，`usage` 为整回合累计值；`stop_reason` 为 `"end_turn"`、`"tool_use"`、`"max_tokens"`、`"max_turns"`、`"stop_sequence"`、`"cancelled"` 或上游自定义字符串 |
-| `compacted` | 可选 `entry_id`, `summary`, `kept_messages` | 自动或手动压缩完成后发出（`--no-session` 内存模式或手动 `/compact` 因历史尚短无需切分时省略 `entry_id`，后者 `summary` 为 `"nothing to compact yet"`） |
-| `session_tree` | `session_id`, 可选 `head`, `nodes` | 响应 `tree` 命令，返回全部 `BranchNode` 列表 |
-| `branch_switched` | `head`, `message_count` | 响应 `fork` 命令，成功切换活跃分支头后发出 |
-| `warning` | `message` | 非致命告警（如自动压缩失败 `"auto compaction failed: ..."`、忙碌态忽略空闲命令、空白输入或排空期忽略新输入） |
-| `error` | `code`, `message`, `retryable` | 终止当前回合或空闲命令的错误（同时清空跟进队列）；`code` 枚举见 [故障排查手册](../guides/troubleshooting.md#标准错误码对照表) |
-
-## 会话 JSONL 持久化格式
-
-会话日志文件（`schema_version = 1`）首行为 `header`，后续每行为追加写入的不可变 `entry` 节点（消息或压缩摘要）：
-
-```json
-{"record":"header","schema_version":1,"session_id":"sess-1735200000000-42-1","cwd":"/workspace/demo","model":"claude-sonnet-4-5","created_at_ms":1735200000000}
-{"record":"entry","id":"e-1","timestamp_ms":1735200000100,"kind":{"type":"message","message":{"role":"user","content":[{"type":"text","text":"读取 Cargo.toml"}]}}}
-{"record":"entry","id":"e-5","parent_id":"e-4","timestamp_ms":1735200005000,"kind":{"type":"compaction","summary":"已完成依赖检查与单元测试验证。","kept_from_entry_id":"e-3"}}
-```

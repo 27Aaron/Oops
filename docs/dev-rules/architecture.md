@@ -93,7 +93,7 @@ oops (二进制入口与四种薄前端)
    - [`crates/oops/src/repl.rs`](../../crates/oops/src/repl.rs) 与 [`crates/oops/src/interactive.rs`](../../crates/oops/src/interactive.rs)
    - [`crates/oops/src/tui/app.rs`](../../crates/oops/src/tui/app.rs) 与 [`crates/oops/src/tui/ui.rs`](../../crates/oops/src/tui/ui.rs)
    - [`crates/oops/src/serve.rs`](../../crates/oops/src/serve.rs)
-   - [无头执行、JSON-RPC 2.0 与消息契约](../reference/headless-and-rpc.md) 中的 `Command` / `Event` 全表。
+   - [消息与会话持久化契约](../reference/wire-contracts.md) 中的 `Command` / `Event` 全表。
 
 ## 本地开发与 CI 验证门禁
 

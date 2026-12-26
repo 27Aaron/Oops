@@ -22,7 +22,8 @@
 
 - [内置工具参考](reference/tools.md)：8 个内置工具的逐项参数 Schema、返回格式、截断/落盘规则与后台进程协作流。
 - [权限模型与安全边界](reference/security-and-permissions.md)：`default` / `auto-edit` / `yolo` 五步权限决策链、工作区路径守卫、输出落盘与本地文件权限、凭据脱敏与 `bash` 环境变量清洗。
-- [无头执行、JSON-RPC 2.0 与消息契约](reference/headless-and-rpc.md)：`oops run` 输出流与退出码、`oops serve` JSON-RPC 2.0 传输规范、`Command` / `Event` 全字段表与会话 JSONL 持久化格式。
+- [无头执行与 JSON-RPC 2.0 服务](reference/headless-and-rpc.md)：`oops run` 输出流与退出码、`oops serve` JSON-RPC 2.0 传输、流控背压、错误码与 EOF 排空时序。
+- [消息与会话持久化契约](reference/wire-contracts.md)：`oops-proto` 暴露的 `Command`（11 种）、`Event`（17 种）全字段表与会话 JSONL `JournalRecord` 持久化格式。
 
 ## 架构规范与工程决策（`dev-rules/` & `adr/`）
 
