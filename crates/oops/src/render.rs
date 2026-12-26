@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use oops_proto::{Event, StopReason};
+use oops_proto::{Event, StopReason, TodoStatus};
 
 use crate::interactive::{compact_one_line, format_tree_node, sanitize_terminal_text};
 
@@ -161,6 +161,29 @@ impl OutputRenderer {
                 )?;
                 Ok(false)
             }
+            Event::TodosUpdated { items } => {
+                self.flush_line_break(out)?;
+                if items.is_empty() {
+                    writeln!(err, "[todos] (empty)")?;
+                } else {
+                    let completed = items
+                        .iter()
+                        .filter(|item| item.status == TodoStatus::Completed)
+                        .count();
+                    let active = items
+                        .iter()
+                        .find(|item| item.status == TodoStatus::InProgress)
+                        .map(|item| {
+                            format!(
+                                " | active: {}",
+                                compact_one_line(&item.content, TOOL_PREVIEW_CHARS)
+                            )
+                        })
+                        .unwrap_or_default();
+                    writeln!(err, "[todos] {completed}/{} done{active}", items.len())?;
+                }
+                Ok(false)
+            }
             Event::Warning { message } => {
                 self.flush_line_break(out)?;
                 writeln!(err, "[warning] {}", sanitize_terminal_text(message))?;
@@ -274,5 +297,31 @@ mod tests {
         assert!(!clean_err.contains('\r'));
         assert!(!clean_err.contains('\u{202E}'));
         assert!(clean_err.contains("spoofSAFE"));
+
+        let mut todo_out = Vec::new();
+        let mut todo_err = Vec::new();
+        plain
+            .render(
+                &Event::TodosUpdated {
+                    items: vec![
+                        oops_proto::TodoItem {
+                            id: "1".into(),
+                            content: "Done item".into(),
+                            status: TodoStatus::Completed,
+                        },
+                        oops_proto::TodoItem {
+                            id: "2".into(),
+                            content: "Active\x1b[31m item".into(),
+                            status: TodoStatus::InProgress,
+                        },
+                    ],
+                },
+                &mut todo_out,
+                &mut todo_err,
+            )
+            .unwrap();
+        let todo_text = String::from_utf8(todo_err).unwrap();
+        assert!(todo_text.contains("[todos] 1/2 done | active: Active item"));
+        assert!(!todo_text.contains('\x1b'));
     }
 }

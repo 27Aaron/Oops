@@ -7,6 +7,7 @@ pub mod message;
 pub mod permission;
 pub mod secret;
 pub mod session;
+pub mod todo;
 
 pub use command::{ApprovalDecision, Command};
 pub use config::{ProviderKind, ThinkingConfig};
@@ -19,3 +20,4 @@ pub use secret::SecretString;
 pub use session::{
     BranchNode, EntryKind, JournalRecord, SESSION_SCHEMA_VERSION, SessionEntry, SessionHeader,
 };
+pub use todo::{TodoItem, TodoStatus};

@@ -1,6 +1,6 @@
 # 消息与会话持久化契约
 
-本文定义 [`oops-proto`](../../crates/oops-proto/src/lib.rs) 暴露的三类稳定序列化契约：前端发往引擎的 `Command`（11 种）、引擎推向前端的 `Event`（17 种），以及磁盘追加式会话日志 `JournalRecord`（`schema_version = 1`）。所有前端（TUI、REPL、`oops run`、`oops serve`）均共用同一套定义；JSON-RPC 2.0 信封封装规则见 [无头执行与 JSON-RPC 2.0 服务](0004-headless-and-rpc.md)。
+本文定义 [`oops-proto`](../../crates/oops-proto/src/lib.rs) 暴露的三类稳定序列化契约：前端发往引擎的 `Command`（11 种）、引擎推向前端的 `Event`（18 种），以及磁盘追加式会话日志 `JournalRecord`（`schema_version = 1`）。所有前端（TUI、REPL、`oops run`、`oops serve`）均共用同一套定义；JSON-RPC 2.0 信封封装规则见 [无头执行与 JSON-RPC 2.0 服务](0004-headless-and-rpc.md)。
 
 ## `Command` 契约全表
 
@@ -41,6 +41,7 @@
 | `compacted` | 可选 `entry_id`, `summary`, `kept_messages` | 自动或手动压缩完成后发出（`--no-session` 内存模式或手动 `/compact` 因历史尚短无需切分时省略 `entry_id`，后者 `summary` 为 `"nothing to compact yet"`） |
 | `session_tree` | `session_id`, 可选 `head`, `nodes` | 响应 `tree` 命令，返回全部 `BranchNode` 列表 |
 | `branch_switched` | `head`, `message_count` | 响应 `fork` 命令，成功切换活跃分支头后发出 |
+| `todos_updated` | `items` | `update_todos` 工具更新任务清单或 `/fork` 切换分支重置非空清单时发出；每项含 `id`、`content` 与 `status` |
 | `warning` | `message` | 非致命告警（如自动压缩失败 `"auto compaction failed: ..."`、忙碌态忽略空闲命令、空白输入或排空期忽略新输入） |
 | `error` | `code`, `message`, `retryable` | 终止当前回合或空闲命令的错误（同时清空跟进队列）；`code` 枚举见 [故障排查手册](../guides/0004-troubleshooting.md#标准错误码对照表) |
 

@@ -1,6 +1,6 @@
 # 内置工具参考
 
-`oops` 默认在 `ToolRegistry` 中按固定顺序注册 **8 个内置工具**。会话生命周期内绝不动态增删、改名或重排工具定义，保证上游 Prompt / KV Cache 前缀稳定（见 [ADR 0003](../adr/0003-static-prompt-and-tool-surface.md)）。所有工具入参结构体均启用 `deny_unknown_fields` 并由 `schemars` 自动派生 JSON Schema；所有文件路径与工作目录参数均经 `WorkspaceRoot` 校验工作区边界（权限判定与安全机制见 [权限模型与安全边界](0003-security-and-permissions.md)）。
+`oops` 默认在 `ToolRegistry` 中按固定顺序注册 **9 个内置工具**。会话生命周期内绝不动态增删、改名或重排工具定义，保证上游 Prompt / KV Cache 前缀稳定（见 [ADR 0003](../adr/0003-static-prompt-and-tool-surface.md)）。所有工具入参结构体均启用 `deny_unknown_fields` 并由 `schemars` 自动派生 JSON Schema；所有文件路径与工作目录参数均经 `WorkspaceRoot` 校验工作区边界（权限判定与安全机制见 [权限模型与安全边界](0003-security-and-permissions.md)）。
 
 ## 工具总览与调度属性
 
@@ -14,6 +14,7 @@
 | `grep` | `ReadOnly` | 是 | 使用正则表达式检索工作区 UTF-8 文本内容 |
 | `read_background_process` | `ReadOnly` | 否（推进游标） | 列出当前会话保留的后台进程，或增量读取指定进程的未读输出 |
 | `stop_background_process` | `Restricted` | 否 | 强杀指定后台进程组并读尽残留未读输出 |
+| `update_todos` | `ReadOnly` | 否（变更清单） | 创建或更新当前会话的实时任务清单并广播给前端展示 |
 
 ## 逐工具参数与返回契约
 
@@ -120,6 +121,18 @@
 | `process_id` | `string` | 是 | 无 | 待停止的非空后台进程 ID |
 
 - **输出格式**：返回停止后状态与管道中尚未读取的尾部 `stdout` / `[stderr]` 内容；对已退出的进程重复调用保持幂等（返回 `already finished` 状态与剩余未读缓冲，同时确保同进程组残留后台孙进程被一并清理）。
+
+### `update_todos`
+
+创建或更新当前会话的实时执行清单，并通过 `Event::TodosUpdated` 推送给 TUI、REPL、`oops run` 与 `oops serve` 前端。
+
+| 参数 | 类型 | 必填 | 默认值 | 说明与约束 |
+| --- | --- | --- | --- | --- |
+| `merge` | `bool` | 否 | `true` | 为 `true` 时按 `id` 合并更新既有清单（翻转状态只需提供 `id` 与 `status`）；为 `false` 时全量替换清单（传空数组可清空） |
+| `todos` | `array<object>` | 是 | 无 | 有序任务条目数组，每项含 `id`（1..=64 字节非空无控制符）、可选 `content`（1..=512 字节非空无控制符，新增条目或 `merge: false` 时必填）与可选 `status`（`pending` / `in_progress` / `completed` / `cancelled`，新增默认 `pending`） |
+
+- **输出格式**：返回带状态标记（`[ ]`、`[>]`、`[x]`、`[-]`）与完成度统计的清单快照；清单为空时返回 `Todos: (empty)`。
+- **硬性边界**：单次调用禁止重复 `id`，合并或替换后的清单总数上限为 `32` 条；任何校验失败均事务性拒绝且不破坏原有清单状态。归类为 `ReadOnly`（免人工审批），但因维护会话清单状态将 `is_concurrent_safe()` 设为 `false` 串行执行；执行 `/fork` 切换会话分支时自动清空旧分支清单。
 
 ## 常见多工具协作流
 

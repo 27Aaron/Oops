@@ -80,7 +80,9 @@ async fn run_repl_slash_op(
                 };
                 let is_non_terminal = matches!(
                     event,
-                    Event::Warning { .. } | Event::RetryScheduled { .. }
+                    Event::Warning { .. }
+                        | Event::RetryScheduled { .. }
+                        | Event::TodosUpdated { .. }
                 );
                 {
                     let mut stdout = io::stdout().lock();

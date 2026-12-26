@@ -4,6 +4,7 @@ mod edit;
 mod read;
 mod search;
 mod spill;
+mod todo;
 mod write;
 
 use std::collections::HashSet;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
+use oops_proto::{ApprovalPreview, Event, OopsError, ToolSpec};
 use similar::TextDiff;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +27,7 @@ use bash::BashTool;
 use edit::EditTool;
 use read::ReadTool;
 use search::{GlobTool, GrepTool};
+use todo::UpdateTodosTool;
 use write::WriteTool;
 
 pub(crate) const MAX_PREVIEW_FILE_BYTES: u64 = 256 * 1024;
@@ -63,6 +65,7 @@ pub struct ToolContext {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    pub(crate) events: Vec<Event>,
 }
 
 impl ToolOutput {
@@ -70,6 +73,7 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: false,
+            events: Vec::new(),
         }
     }
 
@@ -77,7 +81,13 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: true,
+            events: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_event(mut self, event: Event) -> Self {
+        self.events.push(event);
+        self
     }
 }
 
@@ -117,6 +127,11 @@ pub trait Tool: Send + Sync {
         input_json: &'a str,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolOutput, OopsError>>;
+
+    /// 切换会话分支时的状态重置钩子（例如清空分支相关清单）；默认无操作。
+    fn on_branch_switched(&self) -> BoxFuture<'_, Vec<Event>> {
+        Box::pin(async { Vec::new() })
+    }
 
     /// 会话关闭时的清理钩子（例如回收后台子进程组）；无状态工具默认无操作。
     fn shutdown(&self) -> BoxFuture<'_, ()> {
@@ -165,6 +180,14 @@ impl ToolRegistry {
             }
         }
         Self { entries }
+    }
+
+    pub(crate) async fn on_branch_switched(&self) -> Vec<Event> {
+        let mut events = Vec::new();
+        for entry in &self.entries {
+            events.extend(entry.tool.on_branch_switched().await);
+        }
+        events
     }
 
     pub(crate) async fn shutdown_all(&self) {
@@ -225,6 +248,7 @@ pub(crate) fn default_tools_with_scrubbed_env(extra_scrub_vars: Vec<String>) -> 
         Arc::new(GrepTool),
         Arc::new(ReadBackgroundProcessTool::new(background.clone())),
         Arc::new(StopBackgroundProcessTool::new(background)),
+        Arc::new(UpdateTodosTool::default()),
     ])
 }
 
@@ -522,6 +546,8 @@ mod tests {
         assert!(registry.is_read_only("glob"));
         assert!(registry.is_read_only("grep"));
         assert!(registry.is_read_only("read_background_process"));
+        assert!(registry.is_read_only("update_todos"));
+        assert!(!registry.is_concurrent_safe("update_todos"));
         assert!(!registry.is_read_only("write"));
         assert!(!registry.is_read_only("edit"));
         assert!(!registry.is_read_only("bash"));
@@ -532,7 +558,7 @@ mod tests {
     fn derived_tool_schemas_are_strict_normalized_and_bounded() {
         let registry = default_tools();
         let specs = registry.specs();
-        assert_eq!(specs.len(), 8);
+        assert_eq!(specs.len(), 9);
 
         let by_name = |name: &str| -> serde_json::Value {
             let spec = specs
@@ -592,6 +618,11 @@ mod tests {
 
         let glob = by_name("glob");
         assert_eq!(glob["required"], serde_json::json!(["pattern"]));
+
+        let update_todos = by_name("update_todos");
+        assert_eq!(update_todos["required"], serde_json::json!(["todos"]));
+        assert_eq!(update_todos["properties"]["merge"]["type"], "boolean");
+        assert_eq!(update_todos["properties"]["todos"]["type"], "array");
 
         let grep = by_name("grep");
         assert_eq!(grep["required"], serde_json::json!(["pattern"]));

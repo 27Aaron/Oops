@@ -5,6 +5,7 @@ use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
 use crate::message::{StopReason, TokenUsage};
 use crate::permission::ApprovalPreview;
 use crate::session::BranchNode;
+use crate::todo::TodoItem;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -74,6 +75,9 @@ pub enum Event {
     BranchSwitched {
         head: EntryId,
         message_count: usize,
+    },
+    TodosUpdated {
+        items: Vec<TodoItem>,
     },
     Warning {
         message: String,
@@ -159,5 +163,19 @@ mod tests {
             serde_json::from_str::<Event>(&warning_json).unwrap(),
             warning
         );
+
+        let todos = Event::TodosUpdated {
+            items: vec![TodoItem {
+                id: "1".into(),
+                content: "Verify build".into(),
+                status: crate::TodoStatus::Completed,
+            }],
+        };
+        let todos_json = serde_json::to_string(&todos).unwrap();
+        assert_eq!(
+            todos_json,
+            r#"{"type":"todos_updated","items":[{"id":"1","content":"Verify build","status":"completed"}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&todos_json).unwrap(), todos);
     }
 }

@@ -507,6 +507,7 @@ fn all_canonical_event_tags() -> Result<BTreeSet<String>, String> {
             head: EntryId::from_seq(1),
             message_count: 2,
         },
+        Event::TodosUpdated { items: Vec::new() },
         Event::Warning {
             message: "w".into(),
         },
@@ -534,6 +535,7 @@ fn all_canonical_event_tags() -> Result<BTreeSet<String>, String> {
             | Event::Compacted { .. }
             | Event::SessionTree { .. }
             | Event::BranchSwitched { .. }
+            | Event::TodosUpdated { .. }
             | Event::Warning { .. }
             | Event::Error { .. } => serde_json::to_value(ev)
                 .map_err(|e| e.to_string())?

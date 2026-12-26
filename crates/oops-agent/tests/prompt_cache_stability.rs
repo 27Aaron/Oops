@@ -232,6 +232,11 @@ async fn prompt_prefix_and_tool_order_stay_fixed_across_turns_and_permission_mod
 
     let provider = Arc::new(RecordingProvider::new(vec![
         tool_resp("call_1", "read", r#"{"path":"note.txt"}"#),
+        tool_resp(
+            "call_2",
+            "update_todos",
+            r#"{"todos":[{"id":"1","content":"Inspect note.txt","status":"completed"}]}"#,
+        ),
         text_resp("read done"),
         text_resp("auto-edit reply"),
         text_resp("yolo reply"),
@@ -260,7 +265,24 @@ async fn prompt_prefix_and_tool_order_stay_fixed_across_turns_and_permission_mod
         })
         .await
         .unwrap();
-    wait_for_turn_completed(&mut handle.events).await;
+    let mut saw_todos_updated = false;
+    while let Some(event) = handle.events.recv().await {
+        match event {
+            Event::TodosUpdated { items } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, "1");
+                assert_eq!(items[0].content, "Inspect note.txt");
+                saw_todos_updated = true;
+            }
+            Event::TurnCompleted { .. } => break,
+            Event::Error { message, .. } => panic!("unexpected runtime error: {message}"),
+            _ => {}
+        }
+    }
+    assert!(
+        saw_todos_updated,
+        "update_todos should emit Event::TodosUpdated without approval in default mode"
+    );
 
     for (mode, prompt) in [
         (PermissionMode::AutoEdit, "second turn"),
@@ -285,7 +307,7 @@ async fn prompt_prefix_and_tool_order_stay_fixed_across_turns_and_permission_mod
     handle.shutdown().await;
 
     let captured = provider.captured();
-    assert_eq!(captured.len(), 5, "expected 5 model requests");
+    assert_eq!(captured.len(), 6, "expected 6 model requests");
 
     let expected_order = [
         "read",
@@ -296,6 +318,7 @@ async fn prompt_prefix_and_tool_order_stay_fixed_across_turns_and_permission_mod
         "grep",
         "read_background_process",
         "stop_background_process",
+        "update_todos",
     ];
     let baseline_fp = stable_prefix_fingerprint(&captured[0].system_prompt, &captured[0].tools);
 

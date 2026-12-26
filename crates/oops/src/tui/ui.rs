@@ -1,4 +1,4 @@
-use oops_proto::{ApprovalPreview, PermissionMode};
+use oops_proto::{ApprovalPreview, PermissionMode, TodoStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,6 +11,8 @@ use crate::tui::markdown::render_markdown_lines;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_VISIBLE_INPUT_LINES: usize = 4;
+const MAX_VISIBLE_TODO_ITEMS: usize = 6;
+const MIN_HEIGHT_FOR_TODO_PANEL: u16 = 10;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -23,26 +25,49 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let visible_input_lines = input_layout.lines.len().clamp(1, MAX_VISIBLE_INPUT_LINES) as u16;
     let input_box_height = visible_input_lines.saturating_add(2);
 
+    let todo_panel_height =
+        compute_todo_panel_height(area.height, input_box_height, app.todos.len());
+    let mut constraints = vec![Constraint::Length(1), Constraint::Min(0)];
+    if todo_panel_height > 0 {
+        constraints.push(Constraint::Length(todo_panel_height));
+    }
+    constraints.push(Constraint::Length(input_box_height));
+    constraints.push(Constraint::Length(1));
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(input_box_height),
-            Constraint::Length(1),
-        ])
+        .constraints(constraints)
         .split(area);
 
     render_status_bar(frame, chunks[0], app);
     render_transcript(frame, chunks[1], app);
-    render_input(frame, chunks[2], app, &input_layout);
-    render_footer(frame, chunks[3], app);
+    if todo_panel_height > 0 {
+        render_todo_panel(frame, chunks[2], app);
+        render_input(frame, chunks[3], app, &input_layout);
+        render_footer(frame, chunks[4], app);
+    } else {
+        render_input(frame, chunks[2], app, &input_layout);
+        render_footer(frame, chunks[3], app);
+    }
 
     let queue_len = app.pending_approvals.len();
     let no_color = app.no_color;
     if let Some(approval) = app.pending_approvals.front_mut() {
         render_approval_modal(frame, approval, queue_len, no_color);
     }
+}
+
+fn compute_todo_panel_height(total_height: u16, input_box_height: u16, todo_count: usize) -> u16 {
+    if todo_count == 0 || total_height < MIN_HEIGHT_FOR_TODO_PANEL {
+        return 0;
+    }
+    let reserved = 2u16.saturating_add(input_box_height).saturating_add(3);
+    let available = total_height.saturating_sub(reserved);
+    if available < 3 {
+        return 0;
+    }
+    let desired = (todo_count.min(MAX_VISIBLE_TODO_ITEMS) as u16).saturating_add(2);
+    desired.min(available)
 }
 
 fn fg_style(no_color: bool, color: Color) -> Style {
@@ -96,6 +121,18 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
 
+    if !app.todos.is_empty() {
+        let completed = app
+            .todos
+            .iter()
+            .filter(|t| t.status == TodoStatus::Completed)
+            .count();
+        spans.push(Span::styled(
+            format!("  todos:{completed}/{}", app.todos.len()),
+            fg_style(app.no_color, Color::Green),
+        ));
+    }
+
     if app.busy {
         let icon = SPINNER[app.spinner_tick % SPINNER.len()];
         spans.push(Span::styled(
@@ -105,6 +142,62 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_todo_panel(frame: &mut Frame, area: Rect, app: &App) {
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let inner_width = area.width.saturating_sub(2) as usize;
+    if inner_height == 0 || inner_width == 0 {
+        return;
+    }
+
+    let completed = app
+        .todos
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    let title = format!(" Todos ({completed}/{}) ", app.todos.len());
+    let overflow = app.todos.len() > inner_height;
+    let show_count = if overflow {
+        inner_height.saturating_sub(1)
+    } else {
+        app.todos.len().min(inner_height)
+    };
+
+    let mut lines = Vec::with_capacity(inner_height);
+    let content_budget = inner_width.saturating_sub(5);
+    for item in app.todos.iter().take(show_count) {
+        let (icon_style, text_style) = match item.status {
+            TodoStatus::Completed => (
+                fg_style(app.no_color, Color::Green),
+                fg_style(app.no_color, Color::DarkGray),
+            ),
+            TodoStatus::InProgress => (
+                fg_style(app.no_color, Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            TodoStatus::Pending => (Style::default(), Style::default()),
+            TodoStatus::Cancelled => (
+                fg_style(app.no_color, Color::DarkGray),
+                fg_style(app.no_color, Color::DarkGray),
+            ),
+        };
+        let label = compact_one_line(&item.content, content_budget);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} ", item.status.icon()), icon_style),
+            Span::styled(label, text_style),
+        ]));
+    }
+    if overflow {
+        let remaining = app.todos.len().saturating_sub(show_count);
+        lines.push(Line::styled(
+            format!("... (+{remaining} more)"),
+            fg_style(app.no_color, Color::DarkGray),
+        ));
+    }
+
+    let widget = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(widget, area);
 }
 
 fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App) {

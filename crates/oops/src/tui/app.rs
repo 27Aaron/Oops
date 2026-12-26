@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oops_proto::{
     ApprovalDecision, ApprovalPreview, Command, ContentBlock, Event, Message, PermissionMode, Role,
-    SessionId, StopReason, TokenUsage, ToolCallId,
+    SessionId, StopReason, TodoItem, TokenUsage, ToolCallId,
 };
 
 use ratatui::text::Line;
@@ -78,6 +78,7 @@ pub struct App {
     pub no_color: bool,
     pub spinner_tick: usize,
     pub transcript: Vec<TranscriptItem>,
+    pub todos: Vec<TodoItem>,
     pub scroll_from_bottom: u16,
     pub input: String,
     pub cursor: usize,
@@ -116,6 +117,7 @@ impl App {
             no_color: false,
             spinner_tick: 0,
             transcript: Vec::new(),
+            todos: Vec::new(),
             scroll_from_bottom: 0,
             input: String::new(),
             cursor: 0,
@@ -388,6 +390,7 @@ impl App {
                 message_count,
             } => {
                 self.clear_transcript();
+                self.todos.clear();
                 self.scroll_from_bottom = 0;
                 self.transcript.push(TranscriptItem::Notice {
                     text: format!(
@@ -395,6 +398,9 @@ impl App {
                     ),
                     is_error: false,
                 });
+            }
+            Event::TodosUpdated { items } => {
+                self.todos = items;
             }
             Event::Warning { message } => {
                 self.assistant_open = false;

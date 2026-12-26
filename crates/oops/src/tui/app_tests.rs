@@ -279,3 +279,76 @@ fn multiline_draft_moves_cursor_across_lines_before_recalling_history() {
     assert_eq!(app.input, "alpha\nbeta");
     assert!(app.cursor <= "alpha".len());
 }
+
+#[test]
+fn todos_panel_renders_progress_respects_no_color_and_clears_on_branch_switch() {
+    use oops_proto::{EntryId, TodoItem, TodoStatus};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    use crate::tui::ui::render;
+
+    let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+    app.apply_event(Event::TodosUpdated {
+        items: vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Inspect code".into(),
+                status: TodoStatus::Completed,
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Ship feature".into(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                id: "3".into(),
+                content: "Run CI".into(),
+                status: TodoStatus::Pending,
+            },
+        ],
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    terminal.draw(|f| render(f, &mut app)).unwrap();
+    let rendered: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(rendered.contains("todos:1/3"));
+    assert!(rendered.contains("Todos (1/3)"));
+    assert!(rendered.contains("[x] Inspect code"));
+    assert!(rendered.contains("[>] Ship feature"));
+    assert!(rendered.contains("[ ] Run CI"));
+
+    // NO_COLOR 模式下不得输出任何前景色/背景色。
+    app.no_color = true;
+    terminal.draw(|f| render(f, &mut app)).unwrap();
+    for cell in terminal.backend().buffer().content() {
+        assert_eq!(cell.fg, Color::Reset);
+        assert_eq!(cell.bg, Color::Reset);
+    }
+
+    // 极小终端下折叠清单面板但仍保留状态栏徽标。
+    let mut tiny = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    tiny.draw(|f| render(f, &mut app)).unwrap();
+    let tiny_rendered: String = tiny
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(tiny_rendered.contains("todos:1/3"));
+
+    // 切换分支时清空清单。
+    app.apply_event(Event::BranchSwitched {
+        head: EntryId::from_seq(1),
+        message_count: 1,
+    });
+    assert!(app.todos.is_empty());
+}

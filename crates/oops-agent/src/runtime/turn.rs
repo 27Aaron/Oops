@@ -118,6 +118,11 @@ impl SessionActor {
             {
                 self.abort_on_closed_events(None, cancelled);
             }
+            for event in out.events {
+                if !self.event_closed && !self.send_event(event).await {
+                    self.abort_on_closed_events(None, cancelled);
+                }
+            }
         }
         result_blocks
     }
@@ -270,6 +275,11 @@ impl SessionActor {
                     .await
             {
                 self.abort_on_closed_events(None, cancelled);
+            }
+            for event in tool_output.events {
+                if !self.event_closed && !self.send_event(event).await {
+                    self.abort_on_closed_events(None, cancelled);
+                }
             }
         }
         result_blocks

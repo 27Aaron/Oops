@@ -336,11 +336,20 @@ impl SessionActor {
                     Some(Command::Fork { entry_id }) => {
                         let ok = match self.timeline.checkout(&entry_id) {
                             Ok(message_count) => {
-                                self.send_event(Event::BranchSwitched {
-                                    head: entry_id,
-                                    message_count,
-                                })
-                                .await
+                                let mut all_sent = true;
+                                for event in self.config.tools.on_branch_switched().await {
+                                    if !self.send_event(event).await {
+                                        all_sent = false;
+                                        break;
+                                    }
+                                }
+                                all_sent
+                                    && self
+                                        .send_event(Event::BranchSwitched {
+                                            head: entry_id,
+                                            message_count,
+                                        })
+                                        .await
                             }
                             Err(err) => self.emit_error(&err).await,
                         };
