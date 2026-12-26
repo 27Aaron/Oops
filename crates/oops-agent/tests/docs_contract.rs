@@ -1,5 +1,6 @@
 mod docs_contract_support;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,17 +15,17 @@ const DOC_FILES: &[&str] = &[
     "README.md",
     "docs/README.md",
     "docs/glossary.md",
-    "docs/guides/quickstart.md",
-    "docs/guides/configuration.md",
-    "docs/guides/usage.md",
-    "docs/guides/troubleshooting.md",
-    "docs/reference/cli-and-env.md",
-    "docs/reference/tools.md",
-    "docs/reference/security-and-permissions.md",
-    "docs/reference/headless-and-rpc.md",
-    "docs/reference/wire-contracts.md",
-    "docs/dev-rules/architecture-invariants.md",
-    "docs/dev-rules/extending-and-ci.md",
+    "docs/guides/0001-quickstart.md",
+    "docs/guides/0002-configuration.md",
+    "docs/guides/0003-usage.md",
+    "docs/guides/0004-troubleshooting.md",
+    "docs/reference/0001-cli-and-env.md",
+    "docs/reference/0002-tools.md",
+    "docs/reference/0003-security-and-permissions.md",
+    "docs/reference/0004-headless-and-rpc.md",
+    "docs/reference/0005-wire-contracts.md",
+    "docs/dev-rules/0001-architecture-invariants.md",
+    "docs/dev-rules/0002-extending-and-ci.md",
     "docs/adr/0001-single-owner-session-actor.md",
     "docs/adr/0002-append-only-tree-session-journal.md",
     "docs/adr/0003-static-prompt-and-tool-surface.md",
@@ -100,14 +101,15 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         }
     }
 
-    let wire_doc = fs::read_to_string(root.join("docs/reference/wire-contracts.md")).unwrap();
+    let wire_doc = fs::read_to_string(root.join("docs/reference/0005-wire-contracts.md")).unwrap();
     if let Err(reason) = validate_wire_contracts_reference(&wire_doc) {
-        panic!("docs/reference/wire-contracts.md out of sync with oops-proto: {reason}");
+        panic!("docs/reference/0005-wire-contracts.md out of sync with oops-proto: {reason}");
     }
 
     let mut md_files = Vec::new();
     collect_md_files(&root.join("docs"), &root.join("docs/local"), &mut md_files)
         .unwrap_or_else(|err| panic!("failed walking docs/: {err}"));
+    let mut subdir_seqs: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     for path in &md_files {
         let rel = path
             .strip_prefix(&root)
@@ -118,12 +120,26 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
             DOC_FILES.contains(&rel.as_str()),
             "`{rel}` exists on disk under docs/ but is missing from DOC_FILES"
         );
+        if rel.matches('/').count() >= 2 {
+            let seq = validate_numbered_doc_filename(&rel).unwrap_or_else(|err| panic!("{err}"));
+            if let Some((dir_key, _)) = rel.rsplit_once('/') {
+                subdir_seqs.entry(dir_key.to_owned()).or_default().push(seq);
+            }
+        }
         if rel.starts_with("docs/adr/") {
             let body = fs::read_to_string(path).unwrap();
             if let Err(reason) = validate_adr_document(&rel, &body) {
                 panic!("{reason}");
             }
         }
+    }
+    for (dir_key, mut seqs) in subdir_seqs {
+        seqs.sort_unstable();
+        let expected: Vec<u32> = (1..=seqs.len() as u32).collect();
+        assert_eq!(
+            seqs, expected,
+            "`{dir_key}` must use contiguous 0001..=NNNN numbering, got {seqs:?}"
+        );
     }
 
     let tool_specs = oops_agent::default_tools().specs();
@@ -134,14 +150,14 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         "docs/README.md must mention `{expected_tool_count_phrase}`"
     );
     let security_doc =
-        fs::read_to_string(root.join("docs/reference/security-and-permissions.md")).unwrap();
+        fs::read_to_string(root.join("docs/reference/0003-security-and-permissions.md")).unwrap();
     assert!(
         security_doc.contains(&expected_tool_count_phrase),
-        "docs/reference/security-and-permissions.md must mention `{expected_tool_count_phrase}`"
+        "docs/reference/0003-security-and-permissions.md must mention `{expected_tool_count_phrase}`"
     );
-    let tools_doc = fs::read_to_string(root.join("docs/reference/tools.md")).unwrap();
+    let tools_doc = fs::read_to_string(root.join("docs/reference/0002-tools.md")).unwrap();
     if let Err(reason) = validate_tools_reference(&tools_doc, &tool_specs) {
-        panic!("docs/reference/tools.md out of sync with ToolRegistry: {reason}");
+        panic!("docs/reference/0002-tools.md out of sync with ToolRegistry: {reason}");
     }
 
     let agents_path = root.join("AGENTS.md");

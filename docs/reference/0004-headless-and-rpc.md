@@ -1,6 +1,6 @@
 # 无头执行与 JSON-RPC 2.0 服务
 
-`oops` 提供两种无头前端：`oops run` 面向单回合脚本与管道处理，`oops serve` 面向需要多回合交互、动态审批或回合内转向的外部宿主进程（如编辑器扩展、桌面宿主与自动化编排器）。底层收发的 `Command`、`Event` 与会话 JSONL 字段定义见 [消息与会话持久化契约](wire-contracts.md)。
+`oops` 提供两种无头前端：`oops run` 面向单回合脚本与管道处理，`oops serve` 面向需要多回合交互、动态审批或回合内转向的外部宿主进程（如编辑器扩展、桌面宿主与自动化编排器）。底层收发的 `Command`、`Event` 与会话 JSONL 字段定义见 [消息与会话持久化契约](0005-wire-contracts.md)。
 
 ## `oops run` 单回合无头前端
 
@@ -53,7 +53,7 @@ oops [全局参数] serve
 
 ### 请求调用格式
 
-支持**统一封装方法 `command`** 与 **11 个同名简写方法**（完整方法名见 [`Command` 契约全表](wire-contracts.md#command-契约全表)）两种等价形式：
+支持**统一封装方法 `command`** 与 **11 个同名简写方法**（完整方法名见 [`Command` 契约全表](0005-wire-contracts.md#command-契约全表)）两种等价形式：
 
 1. **统一封装（`method: "command"`）**：`params` 直接传入带 `"type"` 标签的 `Command` 对象：
    ```json
@@ -85,7 +85,7 @@ oops [全局参数] serve
 
 ### 事件通知推送格式
 
-所有引擎 `Event`（完整列表见 [`Event` 契约全表](wire-contracts.md#event-契约全表)）均以无 `id` 的 JSON-RPC Notification 形式从 `stdout` 推送，`method` 固定为 `"event"`：
+所有引擎 `Event`（完整列表见 [`Event` 契约全表](0005-wire-contracts.md#event-契约全表)）均以无 `id` 的 JSON-RPC Notification 形式从 `stdout` 推送，`method` 固定为 `"event"`：
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"type":"session_opened","session_id":"sess-1735200000000-42-1"}}

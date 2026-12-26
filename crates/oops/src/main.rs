@@ -309,7 +309,7 @@ mod tests {
         );
 
         let cli_doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/reference/cli-and-env.md");
+            .join("../../docs/reference/0001-cli-and-env.md");
         let cli_doc = std::fs::read_to_string(&cli_doc_path).unwrap();
 
         let expected_global_flags: std::collections::BTreeSet<String> = cmd

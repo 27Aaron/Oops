@@ -124,7 +124,7 @@ max_tokens = 8192
 context_window = 200000
 ```
 
-项目级 `.oops/config.toml` **严禁设置 `base_url`、`api_key` 或 `api_key_env`**，一旦出现即终止启动（决策背景见 [ADR 0004](../adr/0004-untrusted-project-config-isolation.md)）。有关 `.oops/outputs/` 工具输出落盘目录的隔离规则，见 [输出落盘与本地文件权限](../reference/security-and-permissions.md#输出落盘与本地文件权限)。
+项目级 `.oops/config.toml` **严禁设置 `base_url`、`api_key` 或 `api_key_env`**，一旦出现即终止启动（决策背景见 [ADR 0004](../adr/0004-untrusted-project-config-isolation.md)）。有关 `.oops/outputs/` 工具输出落盘目录的隔离规则，见 [输出落盘与本地文件权限](../reference/0003-security-and-permissions.md#输出落盘与本地文件权限)。
 
 ### 工作区 `AGENTS.md` 自动加载
 
@@ -137,4 +137,4 @@ context_window = 200000
 
 ## CLI 参数与环境变量
 
-完整的命令行子命令、全局参数（`--config`、`--profile`、`--provider`、`--api-key-env`、`--permission-mode`、`--resume` 等）及环境变量字典见 [CLI 参数与环境变量参考](../reference/cli-and-env.md)。
+完整的命令行子命令、全局参数（`--config`、`--profile`、`--provider`、`--api-key-env`、`--permission-mode`、`--resume` 等）及环境变量字典见 [CLI 参数与环境变量参考](../reference/0001-cli-and-env.md)。

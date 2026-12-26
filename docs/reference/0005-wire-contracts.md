@@ -1,6 +1,6 @@
 # 消息与会话持久化契约
 
-本文定义 [`oops-proto`](../../crates/oops-proto/src/lib.rs) 暴露的三类稳定序列化契约：前端发往引擎的 `Command`（11 种）、引擎推向前端的 `Event`（17 种），以及磁盘追加式会话日志 `JournalRecord`（`schema_version = 1`）。所有前端（TUI、REPL、`oops run`、`oops serve`）均共用同一套定义；JSON-RPC 2.0 信封封装规则见 [无头执行与 JSON-RPC 2.0 服务](headless-and-rpc.md)。
+本文定义 [`oops-proto`](../../crates/oops-proto/src/lib.rs) 暴露的三类稳定序列化契约：前端发往引擎的 `Command`（11 种）、引擎推向前端的 `Event`（17 种），以及磁盘追加式会话日志 `JournalRecord`（`schema_version = 1`）。所有前端（TUI、REPL、`oops run`、`oops serve`）均共用同一套定义；JSON-RPC 2.0 信封封装规则见 [无头执行与 JSON-RPC 2.0 服务](0004-headless-and-rpc.md)。
 
 ## `Command` 契约全表
 
@@ -42,7 +42,7 @@
 | `session_tree` | `session_id`, 可选 `head`, `nodes` | 响应 `tree` 命令，返回全部 `BranchNode` 列表 |
 | `branch_switched` | `head`, `message_count` | 响应 `fork` 命令，成功切换活跃分支头后发出 |
 | `warning` | `message` | 非致命告警（如自动压缩失败 `"auto compaction failed: ..."`、忙碌态忽略空闲命令、空白输入或排空期忽略新输入） |
-| `error` | `code`, `message`, `retryable` | 终止当前回合或空闲命令的错误（同时清空跟进队列）；`code` 枚举见 [故障排查手册](../guides/troubleshooting.md#标准错误码对照表) |
+| `error` | `code`, `message`, `retryable` | 终止当前回合或空闲命令的错误（同时清空跟进队列）；`code` 枚举见 [故障排查手册](../guides/0004-troubleshooting.md#标准错误码对照表) |
 
 ## 会话 JSONL 持久化格式
 

@@ -2,7 +2,7 @@
 
 > **读取时机**：修改跨 Crate 依赖边界、`SessionActor` 状态机、工具并发调度、会话树持久化或 `SseTransport` 流式传输逻辑之前。
 
-本文梳理 `oops` 的三层 Crate 职责边界、六条不可约简架构不变量以及运行时调度与流式重试机制。领域术语定义见 [`docs/glossary.md`](../glossary.md)，扩展步骤与 CI 门禁见 [功能扩展与验证门禁](extending-and-ci.md)，日常编码红线以 [`AGENTS.md`](../../AGENTS.md) 为准。
+本文梳理 `oops` 的三层 Crate 职责边界、六条不可约简架构不变量以及运行时调度与流式重试机制。领域术语定义见 [`docs/glossary.md`](../glossary.md)，扩展步骤与 CI 门禁见 [功能扩展与验证门禁](0002-extending-and-ci.md)，日常编码红线以 [`AGENTS.md`](../../AGENTS.md) 为准。
 
 ## Workspace 分层与模块地图
 

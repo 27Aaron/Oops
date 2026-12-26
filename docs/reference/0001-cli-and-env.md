@@ -1,6 +1,6 @@
 # CLI 参数与环境变量参考
 
-本文汇总 `oops` 二进制的全部前端子命令、全局命令行参数及宿主环境变量。配置合并优先级与 `config.toml` 写法见 [配置与模型接入](../guides/configuration.md)。
+本文汇总 `oops` 二进制的全部前端子命令、全局命令行参数及宿主环境变量。配置合并优先级与 `config.toml` 写法见 [配置与模型接入](../guides/0002-configuration.md)。
 
 ## 前端入口与子命令
 

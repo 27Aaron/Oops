@@ -59,7 +59,7 @@ context_window = 200000
 api_key_env = "ANTHROPIC_API_KEY"
 ```
 
-保存并导出 `ANTHROPIC_API_KEY` 后，在任意代码仓库目录下直接运行 `oops` 即可加载该 Profile。多 Profile 与兼容网关接入规则见 [配置与模型接入](configuration.md)。
+保存并导出 `ANTHROPIC_API_KEY` 后，在任意代码仓库目录下直接运行 `oops` 即可加载该 Profile。多 Profile 与兼容网关接入规则见 [配置与模型接入](0002-configuration.md)。
 
 ## 验证四种前端
 
@@ -113,4 +113,4 @@ printf '{"jsonrpc":"2.0","id":1,"method":"prompt","params":{"text":"只回复 OK
   | oops --no-session serve
 ```
 
-`stdout` 先输出 `{"jsonrpc":"2.0","id":1,"result":{"accepted":true}}`，随后按序输出 `turn_started`、`text_delta`、`turn_completed` 等事件通知帧，并在 `stdin` 结束后进入排空状态退出。完整传输规范见 [无头执行与 JSON-RPC 2.0 服务](../reference/headless-and-rpc.md)，底层消息字段见 [消息与会话持久化契约](../reference/wire-contracts.md)。
+`stdout` 先输出 `{"jsonrpc":"2.0","id":1,"result":{"accepted":true}}`，随后按序输出 `turn_started`、`text_delta`、`turn_completed` 等事件通知帧，并在 `stdin` 结束后进入排空状态退出。完整传输规范见 [无头执行与 JSON-RPC 2.0 服务](../reference/0004-headless-and-rpc.md)，底层消息字段见 [消息与会话持久化契约](../reference/0005-wire-contracts.md)。

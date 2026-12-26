@@ -23,7 +23,7 @@
 
 ### `missing model: set --model, OOPS_MODEL, or configure a profile`
 - **原因**：未找到任何全局/项目 `config.toml` Profile，同时命令行未传 `--model`、环境变量未设 `OOPS_MODEL`。
-- **修复**：临时运行传入 `oops --model <模型名>`，或按 [快速上手](quickstart.md#方式二创建全局配置文件) 创建 `~/.config/oops/config.toml`。
+- **修复**：临时运行传入 `oops --model <模型名>`，或按 [快速上手](0001-quickstart.md#方式二创建全局配置文件) 创建 `~/.config/oops/config.toml`。
 
 ### `missing API key for provider '<provider>'` 或 `--api-key-env is not set or empty`
 - **原因**：生效模型协议对应的环境变量为空，或通过 `--provider` 切换了与 Profile 不同的模型协议（跨模型协议切换时会自动忽略原 Profile 的 `api_key_env` 与 `api_key`）。
@@ -45,7 +45,7 @@
 
 ### `invalid TOML in <path>:<line>:<col>: unknown field ...`
 - **原因**：配置文件启用了 `deny_unknown_fields`（出于安全脱敏，报错不回显原始配置行）。
-- **修复**：打开报错指示的文件行列号，核对键名是否在 [配置字段表](configuration.md#configtoml-结构参考) 中（注意区分顶层 `max_turns` 与 `[profiles.<name>]` 内的 `max_tokens`）。
+- **修复**：打开报错指示的文件行列号，核对键名是否在 [配置字段表](0002-configuration.md#configtoml-结构参考) 中（注意区分顶层 `max_turns` 与 `[profiles.<name>]` 内的 `max_tokens`）。
 
 ### `warning: failed to load AGENTS.md: ...`
 - **原因**：工作区根目录下的 `AGENTS.md` 包含非法 UTF-8 字节、无读取权限，或是指向工作区外部的符号链接（启动阶段仅向 `stderr` 输出该警告并跳过加载，不阻断会话启动，也不产生 `Event::Error`）。

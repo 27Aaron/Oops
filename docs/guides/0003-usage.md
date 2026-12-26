@@ -85,7 +85,7 @@ TUI 与 REPL 共享斜杠命令解析器（命令均不接受多余参数）：
 
 ### 存储布局与会话恢复
 
-默认情况下（未传 `--no-session`），会话以追加式 JSONL 文件保存在工作区外部（单行结构见 [会话 JSONL 持久化格式](../reference/wire-contracts.md#会话-jsonl-持久化格式)，设计取舍见 [ADR 0002](../adr/0002-append-only-tree-session-journal.md)）：
+默认情况下（未传 `--no-session`），会话以追加式 JSONL 文件保存在工作区外部（单行结构见 [会话 JSONL 持久化格式](../reference/0005-wire-contracts.md#会话-jsonl-持久化格式)，设计取舍见 [ADR 0002](../adr/0002-append-only-tree-session-journal.md)）：
 
 ```text
 $XDG_DATA_HOME/oops/sessions/<16位工作区路径哈希>/<session_id>.jsonl

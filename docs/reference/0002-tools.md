@@ -1,6 +1,6 @@
 # 内置工具参考
 
-`oops` 默认在 `ToolRegistry` 中按固定顺序注册 **8 个内置工具**。会话生命周期内绝不动态增删、改名或重排工具定义，保证上游 Prompt / KV Cache 前缀稳定（见 [ADR 0003](../adr/0003-static-prompt-and-tool-surface.md)）。所有工具入参结构体均启用 `deny_unknown_fields` 并由 `schemars` 自动派生 JSON Schema；所有文件路径与工作目录参数均经 `WorkspaceRoot` 校验工作区边界（权限判定与安全机制见 [权限模型与安全边界](security-and-permissions.md)）。
+`oops` 默认在 `ToolRegistry` 中按固定顺序注册 **8 个内置工具**。会话生命周期内绝不动态增删、改名或重排工具定义，保证上游 Prompt / KV Cache 前缀稳定（见 [ADR 0003](../adr/0003-static-prompt-and-tool-surface.md)）。所有工具入参结构体均启用 `deny_unknown_fields` 并由 `schemars` 自动派生 JSON Schema；所有文件路径与工作目录参数均经 `WorkspaceRoot` 校验工作区边界（权限判定与安全机制见 [权限模型与安全边界](0003-security-and-permissions.md)）。
 
 ## 工具总览与调度属性
 
@@ -70,7 +70,7 @@
 - **输出格式**：
   - 同步执行：合并返回有界 `stdout` 与 `stderr`（总内联预算 `32 KiB`）；非零退出码、超时或被信号终止时标记 `is_error: true` 并附带退出状态说明。
   - 后台执行：立即返回进程标识（例如 `started background process bg-1 (pid 12345)`）。
-- **硬性边界**：`stdin` 固定绑定 `/dev/null`，自动清洗敏感环境变量（规则见 [权限模型与安全边界](security-and-permissions.md#bash-环境变量清洗与进程组回收)）。Unix 下置于独立进程组，超时或取消时向整组发送 `SIGKILL` 并读尽管道。同步模式下 `stdout` 与 `stderr` 各自维护 `32 KiB` 头尾缓冲，任一单流超出 `32 KiB` 时自动触发 `.oops/outputs/` 输出落盘（单文件上限 `4 MiB`）；后台模式最多同时运行 `8` 个活跃进程。
+- **硬性边界**：`stdin` 固定绑定 `/dev/null`，自动清洗敏感环境变量（规则见 [权限模型与安全边界](0003-security-and-permissions.md#bash-环境变量清洗与进程组回收)）。Unix 下置于独立进程组，超时或取消时向整组发送 `SIGKILL` 并读尽管道。同步模式下 `stdout` 与 `stderr` 各自维护 `32 KiB` 头尾缓冲，任一单流超出 `32 KiB` 时自动触发 `.oops/outputs/` 输出落盘（单文件上限 `4 MiB`）；后台模式最多同时运行 `8` 个活跃进程。
 
 ### `glob`
 
