@@ -1,4 +1,6 @@
 mod app;
+mod history;
+mod markdown;
 mod ui;
 
 use std::collections::VecDeque;
@@ -10,7 +12,9 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use crossterm::cursor::Show;
-use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -23,6 +27,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use tokio::time::MissedTickBehavior;
 
 use crate::tui::app::{App, UiAction, no_color_enabled};
+use crate::tui::history::InputHistory;
 
 const MAX_PENDING_COMMANDS: usize = 64;
 const MAX_EVENT_BATCH: usize = 256;
@@ -35,7 +40,7 @@ static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 fn restore_terminal_state() {
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, LeaveAlternateScreen, Show);
+    let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
 }
 
 fn install_panic_hook() {
@@ -61,7 +66,7 @@ impl TerminalGuard {
         TUI_ACTIVE.store(true, Ordering::SeqCst);
 
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
             TUI_ACTIVE.store(false, Ordering::SeqCst);
             let _ = disable_raw_mode();
             return Err(err);
@@ -83,7 +88,12 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         TUI_ACTIVE.store(false, Ordering::SeqCst);
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen, Show);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
     }
 }
 
@@ -128,6 +138,7 @@ pub async fn run_tui(
         config.timeline.messages(),
     );
     app.no_color = no_color_enabled();
+    app.set_history(InputHistory::load_default());
     let handle = spawn_session(provider, config);
     let mut guard = TerminalGuard::enter().map_err(|err| format!("failed to init TUI: {err}"))?;
     let term_events = EventStream::new();
@@ -141,8 +152,9 @@ pub async fn run_tui(
     )
     .await;
 
-    // 先恢复终端再向 stderr 输出错误，避免被 alternate screen 覆盖。
+    // 先恢复终端再落盘历史与输出错误，避免阻塞事件循环或被 alternate screen 覆盖。
     drop(guard);
+    app.save_history();
 
     match result? {
         TuiExit::Clean => Ok(ExitCode::SUCCESS),
@@ -252,6 +264,10 @@ where
                         if clean_quit {
                             break;
                         }
+                    }
+                    Some(Ok(TermEvent::Paste(text))) => {
+                        app.handle_paste(&text);
+                        dirty = true;
                     }
                     Some(Ok(TermEvent::Resize(_, _))) => {
                         dirty = true;
@@ -615,5 +631,37 @@ mod tests {
 
         assert_eq!(exit, TuiExit::Clean);
         assert_eq!(actor.await.unwrap(), 10);
+    }
+
+    #[tokio::test]
+    async fn bracketed_paste_inserts_multiline_text_without_submitting() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let handle = SessionHandle::from_channels(cmd_tx, ev_rx);
+
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let events = vec![
+            Ok(TermEvent::Paste("line1\r\nline2".into())),
+            Ok(TermEvent::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))),
+        ];
+
+        let exit = run_tui_loop(
+            &mut terminal,
+            &mut app,
+            handle,
+            stream::iter(events),
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(exit, TuiExit::Clean);
+        assert_eq!(app.input, "line1\nline2");
+        assert_eq!(cmd_rx.recv().await, Some(Command::Shutdown));
     }
 }

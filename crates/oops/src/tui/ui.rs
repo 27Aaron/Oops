@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::tui::app::{App, PendingApproval, TranscriptItem};
+use crate::tui::markdown::render_markdown_lines;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_VISIBLE_INPUT_LINES: usize = 4;
@@ -153,9 +154,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     }
                 }
                 let clean_text = sanitize_terminal_text(text);
-                for line in clean_text.lines() {
-                    lines.push(Line::raw(line.to_owned()));
-                }
+                lines.extend(render_markdown_lines(&clean_text, app.no_color));
                 lines.push(Line::raw(""));
             }
             TranscriptItem::Tool {

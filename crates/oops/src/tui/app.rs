@@ -9,9 +9,11 @@ use oops_proto::{
 };
 
 use crate::interactive::{SlashCommand, format_tree_node, parse_slash_command};
+use crate::tui::history::InputHistory;
 
 /// 审批弹窗弹出后的防误触窗口，避免运行中输入按键误授权。
 pub const APPROVAL_KEY_GUARD: Duration = Duration::from_millis(250);
+const MAX_PASTE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
@@ -65,6 +67,7 @@ pub struct App {
     pub scroll_from_bottom: u16,
     pub input: String,
     pub cursor: usize,
+    pub history: InputHistory,
     pub pending_approvals: VecDeque<PendingApproval>,
 }
 
@@ -100,10 +103,43 @@ impl App {
             scroll_from_bottom: 0,
             input: String::new(),
             cursor: 0,
+            history: InputHistory::default(),
             pending_approvals: VecDeque::new(),
         };
         app.hydrate_history(initial_history);
         app
+    }
+
+    pub fn set_history(&mut self, history: InputHistory) {
+        self.history = history;
+    }
+
+    pub fn save_history(&mut self) {
+        self.history.save_default();
+    }
+
+    /// 处理终端括号粘贴：统一换行、过滤除换行与制表符外的控制字符并按上限插入光标处。
+    pub fn handle_paste(&mut self, raw: &str) {
+        if !self.pending_approvals.is_empty() || raw.is_empty() {
+            return;
+        }
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let mut clean = String::with_capacity(normalized.len().min(MAX_PASTE_BYTES));
+        for ch in normalized.chars() {
+            if ch.is_control() && ch != '\n' && ch != '\t' {
+                continue;
+            }
+            if clean.len() + ch.len_utf8() > MAX_PASTE_BYTES {
+                break;
+            }
+            clean.push(ch);
+        }
+        if clean.is_empty() {
+            return;
+        }
+        self.history.reset_navigation();
+        self.input.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
     }
 
     pub fn current_approval(&self) -> Option<&PendingApproval> {
@@ -380,6 +416,7 @@ impl App {
                 KeyCode::Char('u') => {
                     self.input.clear();
                     self.cursor = 0;
+                    self.history.reset_navigation();
                     return Vec::new();
                 }
                 KeyCode::Char('j') => {
@@ -418,6 +455,18 @@ impl App {
                     return self.submit_input(true);
                 } else {
                     return self.submit_input(false);
+                }
+            }
+            KeyCode::Up => {
+                if let Some(prev) = self.history.prev(&self.input) {
+                    self.input = prev;
+                    self.cursor = self.input.len();
+                }
+            }
+            KeyCode::Down => {
+                if let Some(next) = self.history.next() {
+                    self.input = next;
+                    self.cursor = self.input.len();
                 }
             }
             KeyCode::Backspace => self.delete_char_before(),
@@ -546,6 +595,7 @@ impl App {
         if text.is_empty() {
             return Vec::new();
         }
+        self.history.push(&text);
         self.input.clear();
         self.cursor = 0;
         self.scroll_from_bottom = 0;
@@ -652,6 +702,7 @@ impl App {
     }
 
     fn insert_char(&mut self, c: char) {
+        self.history.reset_navigation();
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
     }
@@ -660,6 +711,7 @@ impl App {
         if self.cursor == 0 {
             return;
         }
+        self.history.reset_navigation();
         let prev = prev_char_boundary(&self.input, self.cursor);
         self.input.drain(prev..self.cursor);
         self.cursor = prev;
@@ -669,6 +721,7 @@ impl App {
         if self.cursor >= self.input.len() {
             return;
         }
+        self.history.reset_navigation();
         let next = next_char_boundary(&self.input, self.cursor);
         self.input.drain(self.cursor..next);
     }
@@ -875,5 +928,26 @@ mod tests {
             app.transcript.last(),
             Some(TranscriptItem::Notice { text, is_error: true }) if text.contains("max_turns")
         ));
+    }
+
+    #[test]
+    fn paste_normalizes_newlines_and_history_recalls_previous_prompts() {
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        app.handle_paste("first\r\n\x07line");
+        assert_eq!(app.input, "first\nline");
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            actions,
+            vec![UiAction::Send(Command::Prompt {
+                text: "first\nline".into()
+            })]
+        );
+
+        app.input = "draft".into();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, "first\nline");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.input, "draft");
     }
 }
