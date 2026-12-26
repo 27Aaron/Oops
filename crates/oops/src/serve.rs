@@ -390,7 +390,6 @@ async fn drain_on_shutdown(
     .await;
 }
 
-/// 读取一行（不含 `\n`）；超过 `max_bytes` 时丢弃至换行符并返回 `TooLong`。
 pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,

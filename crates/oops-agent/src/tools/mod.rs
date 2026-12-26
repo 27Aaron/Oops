@@ -35,7 +35,7 @@ const DIFF_COMPUTE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolCapability {
-    /// 只读工具：直接放行并可并发执行，路径越界由工具自身在 `execute` 中校验。
+    /// 只读工具：权限策略直接放行（路径边界在 `execute` 内经 `WorkspaceRoot` 校验）；仅当同时满足 `is_concurrent_safe()` 时参与批次并发。
     ReadOnly,
     /// 工作区文件写/改工具：`auto-edit` 模式自动放行，支持 `AllowSession`。
     FileEdit,

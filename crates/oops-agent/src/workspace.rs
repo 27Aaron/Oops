@@ -48,7 +48,7 @@ impl WorkspaceRoot {
         &self.root
     }
 
-    /// 解析已存在路径并校验其规范化结果位于工作区内。
+    /// 解析已存在路径并校验其规范化物理路径位于工作区内（目标缺失返回 `Tool` 错误，越界返回 `PermissionDenied`）。
     pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf, OopsError> {
         let candidate = self.join_candidate(raw)?;
         let canonical = fs::canonicalize(&candidate)

@@ -391,7 +391,6 @@ async fn transport_does_not_retry_auth_errors_and_redacts_secret() {
 
 #[tokio::test]
 async fn transport_cancels_during_backoff_send_and_stream_read() {
-    // 退避期取消
     let retry_url = spawn_mock_server(move |_, _| async move {
         "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\nconnection: close\r\n\r\nslow"
             .to_owned()
@@ -418,7 +417,6 @@ async fn transport_cancels_during_backoff_send_and_stream_read() {
         .unwrap_err();
     assert!(matches!(err, OopsError::Cancelled));
 
-    // 发送阶段取消（响应头未到达）
     let send_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let send_addr = send_listener.local_addr().unwrap();
     let (hold_send_tx, hold_send_rx) = tokio::sync::oneshot::channel::<()>();
@@ -453,7 +451,6 @@ async fn transport_cancels_during_backoff_send_and_stream_read() {
     assert!(matches!(send_err, OopsError::Cancelled));
     let _ = hold_send_tx.send(());
 
-    // 流读取阶段取消
     let stream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stream_addr = stream_listener.local_addr().unwrap();
     let (hold_stream_tx, hold_stream_rx) = tokio::sync::oneshot::channel::<()>();
@@ -825,7 +822,6 @@ impl SseFrameHandler for EmitOnFrameHandler {
 
 #[tokio::test]
 async fn transport_cancels_under_events_backpressure_and_fast_fails_quota_or_huge_retry_after() {
-    // 1. events 通道写满背压时，cancel 必须立即中断 handle_frame，不得永久挂起。
     let url = serve_single_http(sse_response("data: blocked-delta\n\n")).await;
     let transport = SseTransport::new(
         &transport_config(url, "sk-test", 0),
@@ -855,7 +851,6 @@ async fn transport_cancels_under_events_backpressure_and_fast_fails_quota_or_hug
     .expect("stream_sse deadlocked on full events channel despite cancellation");
     assert!(matches!(res, Err(OopsError::Cancelled)));
 
-    // 2. HTTP 429 insufficient_quota 属于账户配额耗尽，不得浪费重试预算。
     let quota_calls = Arc::new(AtomicUsize::new(0));
     let quota_calls_clone = Arc::clone(&quota_calls);
     let quota_url = spawn_mock_server(move |_, _| {
@@ -889,7 +884,6 @@ async fn transport_cancels_under_events_backpressure_and_fast_fails_quota_or_hug
     assert!(!quota_err.is_retryable());
     assert_eq!(quota_calls.load(Ordering::SeqCst), 1);
 
-    // 3. Retry-After: 600 超过 120s 总重试预算时必须立即失败，不得被截断为 16s 白等。
     let long_calls = Arc::new(AtomicUsize::new(0));
     let long_calls_clone = Arc::clone(&long_calls);
     let long_url = spawn_mock_server(move |_, _| {
@@ -921,7 +915,6 @@ async fn transport_cancels_under_events_backpressure_and_fast_fails_quota_or_hug
     assert!(matches!(long_err, OopsError::RateLimited(_)));
     assert_eq!(long_calls.load(Ordering::SeqCst), 1);
 
-    // 4. 跨帧累计 SSE 流量超过 max_stream_bytes 时必须确定性中止，防止多小帧累积导致 OOM。
     let many_frames = "data: 0123456789abcdef\n\n".repeat(32);
     let cap_url = serve_single_http(sse_response(&many_frames)).await;
     let cap_transport = SseTransport::new(

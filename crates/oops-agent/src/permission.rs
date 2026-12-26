@@ -102,7 +102,6 @@ impl PermissionPolicy {
         }
     }
 
-    /// 在 blocking 线程池中评估权限，避免阻塞异步工作线程。
     pub(crate) async fn evaluate_async(&self, request: &PermissionRequest) -> PermissionOutcome {
         if self.tools.is_read_only(&request.tool_name) {
             return PermissionOutcome::Allow;

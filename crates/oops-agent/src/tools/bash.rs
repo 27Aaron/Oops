@@ -356,7 +356,6 @@ fn is_sensitive_env_key(name: &str) -> bool {
         || upper.ends_with("_AUTH_KEY")
 }
 
-/// 有界头尾缓冲，内存占用恒为 O(`max_bytes`)。
 #[derive(Default)]
 struct BoundedHeadTail {
     head_cap: usize,

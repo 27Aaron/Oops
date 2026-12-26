@@ -45,7 +45,6 @@ pub(crate) fn estimate_messages_tokens(messages: &[Message]) -> u64 {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
-/// 消息数不少于 4 条且上下文达到窗口 80% 时返回 `true`。
 pub(crate) fn should_auto_compact(
     messages: &[Message],
     last_input_tokens: u64,

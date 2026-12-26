@@ -87,7 +87,6 @@ pub(crate) trait SseFrameHandler: Send {
     ) -> impl Future<Output = Result<Self::Output, OopsError>> + Send;
 }
 
-/// 统一处理 LLM 流式请求的 HTTP 发送、重试退避、取消、错误脱敏与 SSE 帧泵。
 pub(crate) struct SseTransport {
     http: reqwest::Client,
     endpoint: String,

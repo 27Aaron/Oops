@@ -275,7 +275,6 @@ fn parse_non_negative_f64_ms(value: f64, scale_to_ms: f64) -> Option<u64> {
     Some(capped as u64)
 }
 
-/// 解析 Go/OpenAI 风格的复合时长（如 `6m0s`、`1h2m3s`、`250ms`、`1.5s`）。
 fn parse_compound_duration_ms(raw: &str) -> Option<u64> {
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -326,7 +325,6 @@ fn parse_compound_duration_ms(raw: &str) -> Option<u64> {
     parsed_any.then_some(total_ms)
 }
 
-/// 解析常见 RFC 3339 时间戳（`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`）。
 fn parse_rfc3339(raw: &str) -> Option<SystemTime> {
     let (date_part, rest) = raw.split_once('T').or_else(|| raw.split_once('t'))?;
     let mut date_segs = date_part.split('-');
@@ -592,12 +590,10 @@ mod tests {
         );
         headers.insert("x-ratelimit-reset-tokens", HeaderValue::from_static("6s"));
 
-        // 429 时优先取 remaining == 0 的配额重置时长。
         assert_eq!(
             extract_retry_after_ms_at(StatusCode::TOO_MANY_REQUESTS, &headers, "", UNIX_EPOCH),
             Some(250)
         );
-        // 503 绝不能误用常规限流窗口头。
         assert_eq!(
             extract_retry_after_ms_at(StatusCode::SERVICE_UNAVAILABLE, &headers, "", UNIX_EPOCH),
             None
@@ -623,7 +619,6 @@ mod tests {
             "anthropic-ratelimit-unified-reset",
             HeaderValue::from_static("1767225655"),
         );
-        // 2026-01-01T00:00:55Z == 1_767_225_655
         assert_eq!(
             extract_retry_after_ms_at(StatusCode::TOO_MANY_REQUESTS, &unified, "", now),
             Some(5000)

@@ -175,7 +175,6 @@ pub(crate) struct CompactionResult {
     pub kept_messages: usize,
 }
 
-/// 维护活跃分支消息、`EntryId` 对齐、树状 JSONL 落盘与压缩提交。
 #[derive(Default)]
 pub struct SessionTimeline {
     journal: Option<SessionJournal>,
@@ -250,7 +249,7 @@ impl SessionTimeline {
         self.entry_ids.pop();
     }
 
-    /// 成对落盘暂存的首步 user 与 assistant 回复（`flush` 并 `sync_data` 后返回）。
+    /// 成对提交暂存的首步 user 与 assistant 回复（持久化会话同步 `flush` 与 `sync_data`）。
     pub(crate) fn commit_staged_user_and_assistant(
         &mut self,
         assistant: Message,
@@ -377,7 +376,7 @@ impl SessionTimeline {
         Ok(entry_id)
     }
 
-    /// 先落盘 `Compaction` 节点（`flush` 并 `sync_data`），再重建对齐的活跃历史。
+    /// 先提交 `Compaction` 节点（持久化会话同步 `flush` 与 `sync_data`），再重建对齐的活跃分支消息。
     pub(crate) fn commit_compaction(
         &mut self,
         split: usize,
@@ -419,7 +418,7 @@ impl SessionTimeline {
         Ok((j.session_id.clone(), j.head.clone(), nodes))
     }
 
-    /// 将活动分支头切换到 `target`，后续追加从该节点分叉。
+    /// 将活跃分支头切换到 `target`，后续新节点从该位置分叉。
     pub(crate) fn checkout(&mut self, target: &EntryId) -> Result<usize, OopsError> {
         let Some(j) = self.journal.as_mut() else {
             return Err(OopsError::Config("session persistence is disabled".into()));

@@ -148,7 +148,7 @@ impl App {
         }
     }
 
-    /// 处理终端括号粘贴：统一换行、剥离 ANSI 转义序列与控制字符并按上限插入光标处。
+    /// 审批弹窗打开期间忽略粘贴；其余状态净化控制字符并截断至 `MAX_PASTE_BYTES` 插入光标处。
     pub fn handle_paste(&mut self, raw: &str) {
         if !self.pending_approvals.is_empty() || raw.is_empty() {
             return;

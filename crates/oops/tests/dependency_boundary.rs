@@ -64,7 +64,6 @@ fn workspace_dependency_boundaries_stay_strictly_one_way() {
         "update layer boundary assertions when adding or removing a workspace crate"
     );
 
-    // 1. `oops-proto`: 零 workspace 依赖，且生产依赖禁止引入运行时、I/O、TOML、serde_json 或 UI 库。
     let proto_pkg = package_by_name(packages, "oops-proto");
     let proto_all_deps = dependency_names(proto_pkg, false);
     let proto_normal_deps = dependency_names(proto_pkg, true);
@@ -111,7 +110,6 @@ fn workspace_dependency_boundaries_stay_strictly_one_way() {
         );
     }
 
-    // 2. `oops-agent`: 仅允许依赖 `oops-proto`，且全量依赖禁止引入 CLI/TUI 库。
     let agent_pkg = package_by_name(packages, "oops-agent");
     let agent_all_deps = dependency_names(agent_pkg, false);
     let agent_ws_deps: BTreeSet<&str> = agent_all_deps
@@ -130,7 +128,6 @@ fn workspace_dependency_boundaries_stay_strictly_one_way() {
         );
     }
 
-    // 3. `oops`: 薄前端入口，单向消费 `oops-agent` 与 `oops-proto`。
     let bin_pkg = package_by_name(packages, "oops");
     let bin_all_deps = dependency_names(bin_pkg, false);
     let bin_ws_deps: BTreeSet<&str> = bin_all_deps

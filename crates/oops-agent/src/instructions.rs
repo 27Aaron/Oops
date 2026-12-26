@@ -7,7 +7,7 @@ use crate::workspace::WorkspaceRoot;
 
 const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 
-/// 读取工作区根目录的 `AGENTS.md`（上限 32KB），区分文件不存在与读取、编码、越界错误。
+/// 读取工作区根目录的 `AGENTS.md`（上限 `32 KiB`）；缺失、目录或纯空白返回 `Ok(None)`，编码/读取/越界返回错误。
 pub fn try_load_workspace_instructions(
     workspace: &WorkspaceRoot,
 ) -> Result<Option<String>, OopsError> {
@@ -67,7 +67,7 @@ fn decode_bounded_utf8(buf: &[u8], hit_limit: bool) -> Result<&str, OopsError> {
     }
 }
 
-/// 读取工作区根目录的 `AGENTS.md`（上限 32KB）；缺失或出错时返回 `None`。
+/// 读取工作区根目录的 `AGENTS.md`（上限 `32 KiB`）；缺失或出错时返回 `None`。
 pub fn load_workspace_instructions(workspace: &WorkspaceRoot) -> Option<String> {
     try_load_workspace_instructions(workspace).ok().flatten()
 }

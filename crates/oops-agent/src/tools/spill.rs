@@ -209,7 +209,6 @@ fn run_spill_worker(
     drop(file);
     prune_old_spill_files(&parent);
 
-    // 末尾不带换行符时补计最后一行。
     if written_bytes > 0 && last_byte != Some(b'\n') {
         lines += 1;
     }

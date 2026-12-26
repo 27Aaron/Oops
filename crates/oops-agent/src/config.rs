@@ -233,7 +233,7 @@ impl PartialAppConfig {
     }
 }
 
-/// 按 `CLI > 环境变量 > 项目 .oops/config.toml > 全局配置文件` 解析配置。
+/// 按 `overrides > 环境变量 > 项目 .oops/config.toml > 全局配置文件 > 内置默认值` 解析并校验配置。
 pub fn load_provider_config(
     cwd: &Path,
     overrides: &ConfigOverrides,
@@ -385,7 +385,6 @@ where
         },
     };
 
-    // 切换为异构 provider 时，丢弃原 profile 的端点与凭据配置。
     let profile_for_provider = profile.filter(|p| p.provider == provider);
 
     let provider_base_url_env = match provider {

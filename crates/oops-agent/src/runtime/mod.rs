@@ -178,7 +178,6 @@ async fn drain_and_send_commands(
     }
 }
 
-/// 启动会话 Actor，返回通信与关机句柄。
 pub fn spawn_session(provider: Arc<dyn LlmProvider>, config: SessionConfig) -> SessionHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -606,7 +605,7 @@ impl SessionActor {
         self.shutdown
     }
 
-    /// 达到轮次上限时先补齐错误 `ToolResult` 与合成 `Assistant` 落盘，再发送完成事件。
+    /// 达到单回合步数上限时先补齐错误 `ToolResult` 与合成 `Assistant` 消息（持久化会话同步刷盘），再发出完成事件。
     async fn finish_max_turns(
         &mut self,
         turn_id: &TurnId,

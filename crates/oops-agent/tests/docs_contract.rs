@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 const DOC_FILES: &[&str] = &[
     "README.md",
+    "GLOSSARY.md",
     "docs/README.md",
     "docs/quickstart.md",
     "docs/configuration.md",
@@ -18,6 +19,10 @@ const DOC_FILES: &[&str] = &[
     "docs/security-and-permissions.md",
     "docs/architecture.md",
     "docs/troubleshooting.md",
+    "docs/adr/0001-single-owner-session-actor.md",
+    "docs/adr/0002-append-only-tree-session-journal.md",
+    "docs/adr/0003-static-prompt-and-tool-surface.md",
+    "docs/adr/0004-untrusted-project-config-isolation.md",
 ];
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -407,7 +412,6 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         }
     }
 
-    // 校验协议文档表格中所有行内 Command JSON 示例同样可被 oops-proto 反序列化。
     let rpc_doc = fs::read_to_string(root.join("docs/headless-and-rpc.md")).unwrap();
     let mut inline_commands = 0usize;
     for (idx, line) in rpc_doc.lines().enumerate() {
@@ -428,20 +432,27 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         "expected all 11 Command variants in docs/headless-and-rpc.md table"
     );
 
-    // 确保 docs/ 下新增的任何 Markdown 文档都纳入 DOC_FILES 契约扫描。
-    for entry in fs::read_dir(root.join("docs")).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            let rel = format!("docs/{}", entry.file_name().to_string_lossy());
-            assert!(
-                DOC_FILES.contains(&rel.as_str()),
-                "`{rel}` exists on disk under docs/ but is missing from DOC_FILES"
-            );
+    let mut md_files = Vec::new();
+    collect_md_files(&root.join("docs"), &root.join("docs/local"), &mut md_files)
+        .unwrap_or_else(|err| panic!("failed walking docs/: {err}"));
+    for path in &md_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            DOC_FILES.contains(&rel.as_str()),
+            "`{rel}` exists on disk under docs/ but is missing from DOC_FILES"
+        );
+        if rel.starts_with("docs/adr/") {
+            let body = fs::read_to_string(path).unwrap();
+            if let Err(reason) = validate_adr_document(&rel, &body) {
+                panic!("{reason}");
+            }
         }
     }
 
-    // 校验内置工具数量与逐工具表格均同 default_tools() 注册表保持同步。
     let tool_specs = oops_agent::default_tools().specs();
     let expected_tool_count_phrase = format!("{} 个内置工具", tool_specs.len());
     let docs_index = fs::read_to_string(root.join("docs/README.md")).unwrap();
@@ -462,7 +473,6 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         );
     }
 
-    // 守护 AGENTS.md 自身约束（非符号链接常规 UTF-8 文件、< 32 KiB、单尾随换行）及源码 < 1000 行红线。
     let agents_path = root.join("AGENTS.md");
     let agents_meta = fs::symlink_metadata(&agents_path).unwrap();
     assert!(
@@ -507,6 +517,84 @@ fn validate_rs_source_constraints(rel: &str, src: &str) -> Result<(), String> {
         return Err(format!(
             "`{rel}` has {line_count} lines (must stay strictly under 1000 lines per AGENTS.md)"
         ));
+    }
+    Ok(())
+}
+
+fn collect_md_files(dir: &Path, skip_dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path == skip_dir {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            collect_md_files(&path, skip_dir, out)?;
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn validate_adr_document(rel: &str, body: &str) -> Result<(), String> {
+    let file_name = Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid ADR path `{rel}`"))?;
+    let Some((num, slug_md)) = file_name.split_once('-') else {
+        return Err(format!(
+            "ADR `{rel}` must follow `NNNN-slug.md` naming convention"
+        ));
+    };
+    if num.len() != 4 || !num.chars().all(|c| c.is_ascii_digit()) || num == "0000" {
+        return Err(format!(
+            "ADR `{rel}` prefix `{num}` must be a 4-digit nonzero sequence number"
+        ));
+    }
+    let Some(slug) = slug_md.strip_suffix(".md") else {
+        return Err(format!("ADR `{rel}` must end with `.md`"));
+    };
+    if slug.is_empty()
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(format!(
+            "ADR `{rel}` slug `{slug}` must be non-empty kebab-case"
+        ));
+    }
+
+    let mut non_empty = body.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(title) = non_empty.next() else {
+        return Err(format!("ADR `{rel}` is empty"));
+    };
+    if !title.starts_with("# ") || title.len() <= 2 {
+        return Err(format!("ADR `{rel}` must start with a `# <Title>` heading"));
+    }
+    let Some(date_line) = non_empty.next() else {
+        return Err(format!("ADR `{rel}` missing `Date: YYYY-MM-DD` line"));
+    };
+    let Some(date) = date_line.strip_prefix("Date: ") else {
+        return Err(format!(
+            "ADR `{rel}` second non-empty line must be `Date: YYYY-MM-DD`, got `{date_line}`"
+        ));
+    };
+    let bytes = date.as_bytes();
+    let valid_date = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    if !valid_date {
+        return Err(format!("ADR `{rel}` has invalid ISO date `{date}`"));
+    }
+    if non_empty.next().is_none() {
+        return Err(format!("ADR `{rel}` missing decision body"));
     }
     Ok(())
 }
@@ -584,4 +672,26 @@ typo_max_token = 100
     assert!(validate_rs_source_constraints("a.rs", "fn main() {}").is_err());
     assert!(validate_rs_source_constraints("a.rs", "fn main() {}\n\n").is_err());
     assert!(validate_rs_source_constraints("big.rs", &"// x\n".repeat(1000)).is_err());
+
+    assert!(
+        validate_adr_document(
+            "docs/adr/0001-sample-decision.md",
+            "# Sample\n\nDate: 2026-12-26\n\nWe chose X because Y.\n"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_adr_document(
+            "docs/adr/1-bad-num.md",
+            "# Sample\n\nDate: 2026-12-26\n\nBody.\n"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_adr_document(
+            "docs/adr/0001-missing-date.md",
+            "# Sample\n\nBody without date.\n"
+        )
+        .is_err()
+    );
 }

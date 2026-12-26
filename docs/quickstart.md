@@ -1,12 +1,12 @@
 # 快速上手
 
-本文介绍如何从源码构建 `oops`、配置首个模型凭据，并验证四种运行模式。
+本文介绍如何从源码构建 `oops`、配置模型凭据，并验证四种前端。
 
 ## 环境准备与构建
 
 ### 使用 Nix（推荐）
 
-仓库根目录的 [`flake.nix`](../flake.nix) 已锁定完整开发工具链（`rustc`、`cargo`、`clippy`、`rustfmt`、`cargo-deny`、`cargo-nextest`）：
+仓库根目录的 [`flake.nix`](../flake.nix) 锁定了完整开发工具链（`rustc`、`cargo`、`clippy`、`rustfmt`、`cargo-deny`、`cargo-nextest`）：
 
 ```bash
 nix develop -c cargo build --release
@@ -24,25 +24,25 @@ cargo build --release
 
 ## 配置凭据与默认模型
 
-`oops` 支持免配置文件启动，也支持通过全局 `config.toml` 管理多个模型 Profile。为防止凭据通过进程参数泄露，CLI 不接受明文密钥参数，请通过环境变量或全局配置文件提供凭据。
+`oops` 支持免配置文件启动，也支持通过全局 `config.toml` 管理多个 Profile。为防止密钥通过进程参数表泄露，CLI 不接受明文密钥参数，请通过环境变量或全局配置文件提供凭据。
 
 ### 方式一：仅用环境变量启动
 
-导出对应协议的 API Key，并在启动时指定 `--model`（默认协议为 `anthropic`）：
+导出对应模型协议的 API Key，并在启动时指定 `--model`（默认模型协议为 `anthropic`）：
 
 ```bash
 export ANTHROPIC_API_KEY="sk-ant-..."
 oops --model claude-sonnet-4-5
 ```
 
-使用 OpenAI 协议模型时显式指定 `--provider`：
+使用 OpenAI 模型协议时显式指定 `--provider`：
 
 ```bash
 export OPENAI_API_KEY="sk-..."
 oops --provider openai-responses --model gpt-4.1
 ```
 
-### 方式二：创建全局配置文件（推荐）
+### 方式二：创建全局配置文件
 
 创建 `~/.config/oops/config.toml`（若设置了绝对路径 `$XDG_CONFIG_HOME`，则为 `$XDG_CONFIG_HOME/oops/config.toml`）：
 
@@ -59,9 +59,9 @@ context_window = 200000
 api_key_env = "ANTHROPIC_API_KEY"
 ```
 
-保存并导出 `ANTHROPIC_API_KEY` 后，在任意代码仓库目录下直接运行 `oops` 即可加载该 Profile。多 Profile 与自定义网关写法见 [配置与模型接入](configuration.md)。
+保存并导出 `ANTHROPIC_API_KEY` 后，在任意代码仓库目录下直接运行 `oops` 即可加载该 Profile。多 Profile 与兼容网关接入规则见 [配置与模型接入](configuration.md)。
 
-## 验证四种运行模式
+## 验证四种前端
 
 ### 1. 全屏 TUI（默认）
 
@@ -71,24 +71,24 @@ api_key_env = "ANTHROPIC_API_KEY"
 oops
 ```
 
-- 输入问题后按 `Enter` 发送。
-- 当模型请求写入文件或执行 `bash` 命令时，界面会弹出含 Unified Diff 或命令详情的审批窗口：按 `y` 单次允许，按 `A`（大写）在本会话内允许同类文件编辑，按 `n` 或 `Esc` 拒绝。
-- 按 `Shift+Tab` 可在 `default`、`auto-edit`、`yolo` 三种权限模式间循环切换。
+- 输入问题后按 `Enter` 启动新回合。
+- 当模型请求写入文件或执行 `bash` 命令时，界面弹出含 Unified Diff 或命令详情的审批窗口：按 `y` 单次放行，按大写 `A` 授予本会话同类文件编辑免批（会话免批），按 `n` 或 `Esc` 拒绝。
+- 按 `Shift+Tab` 在 `default`、`auto-edit`、`yolo` 三种权限模式间循环切换。
 - 输入 `/exit` 或在空闲态按 `Ctrl+C` 退出。
 
-### 2. 单轮无头执行（`oops run`）
+### 2. 单回合无头执行（`oops run`）
 
-适合终端单次提问、脚本管道或 CI 任务：
+适合脚本管道、批处理或 CI 任务：
 
 ```bash
-# 纯文本模式：模型正文输出到 stdout，会话 ID、工具摘要与 Token 用量输出到 stderr
+# 纯文本输出：模型正文写入 stdout，会话 ID、工具摘要与 Token 用量写入 stderr
 oops run "概括当前项目的目录结构"
 
-# NDJSON 事件流模式：全部 Event 按行输出到 stdout
+# NDJSON 事件流输出：全部 Event 按行写入 stdout
 oops run "列出 crates 目录下的模块" --json
 ```
 
-`oops run` 无交互终端，遇到需要人工审批的工具调用会自动拒绝并把原因返回给模型。若批处理任务需要修改文件或执行命令，需显式传入 `--permission-mode auto-edit`（自动放行工作区内文件读写）或 `--yolo`（自动放行工作区内全部工具）：
+`oops run` 不读取终端输入，遇到需要人工审批的工具调用会自动拒绝并把原因返回给模型。若批处理任务需要修改工作区文件或执行命令，需显式传入 `--permission-mode auto-edit` 或 `--yolo`：
 
 ```bash
 oops --permission-mode auto-edit run "为 src/lib.rs 补充缺失的单元测试"
@@ -102,7 +102,7 @@ oops --permission-mode auto-edit run "为 src/lib.rs 补充缺失的单元测试
 oops repl
 ```
 
-提示符 `> ` 与审批提示均输出到 `stderr`，模型文本流输出到 `stdout`。输入 `/tree` 查看会话节点，输入 `/exit` 或按 `Ctrl+D` 退出。
+提示符 `> ` 与审批提示均写入 `stderr`，模型正文流写入 `stdout`。输入 `/tree` 查看会话节点树，输入 `/exit` 或按 `Ctrl+D` 退出。
 
 ### 4. JSON-RPC 2.0 服务（`oops serve`）
 
@@ -113,4 +113,4 @@ printf '{"jsonrpc":"2.0","id":1,"method":"prompt","params":{"text":"只回复 OK
   | oops --no-session serve
 ```
 
-`stdout` 会先输出 `{"jsonrpc":"2.0","id":1,"result":{"accepted":true}}`，随后按序输出 `turn_started`、`text_delta`、`turn_completed` 等通知帧，并在 `stdin` 结束后排空退出。完整协议规范见 [无头执行与 JSON-RPC 协议](headless-and-rpc.md)。
+`stdout` 先输出 `{"jsonrpc":"2.0","id":1,"result":{"accepted":true}}`，随后按序输出 `turn_started`、`text_delta`、`turn_completed` 等事件通知帧，并在 `stdin` 结束后进入排空状态退出。完整传输与字段规范见 [无头执行、JSON-RPC 2.0 与消息契约](headless-and-rpc.md)。

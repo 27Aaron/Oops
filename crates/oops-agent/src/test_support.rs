@@ -11,7 +11,6 @@ use crate::workspace::WorkspaceRoot;
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// 仅在测试中自动创建并清理的临时目录守卫。
 pub(crate) struct TestDir {
     path: PathBuf,
 }

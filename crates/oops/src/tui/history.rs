@@ -164,7 +164,6 @@ impl InputHistory {
         self.draft.clear();
     }
 
-    /// 向上翻一条历史；首次进入翻阅模式时暂存当前草稿，便于向下翻回原输入。
     pub fn prev(&mut self, current_input: &str) -> Option<String> {
         if self.entries.is_empty() {
             return None;
@@ -185,7 +184,6 @@ impl InputHistory {
         }
     }
 
-    /// 向下翻一条历史；越过最新条目时恢复进入翻阅前的草稿。
     pub fn next(&mut self) -> Option<String> {
         let idx = self.cursor?;
         if idx + 1 < self.entries.len() {

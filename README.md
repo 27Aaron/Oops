@@ -9,11 +9,13 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 nix develop -c cargo run -- --model claude-sonnet-4-5
 ```
 
-Modes: `oops` (TUI), `oops run "<prompt>" [--json]`, `oops repl`, and `oops serve` (stdio JSON-RPC 2.0).
+Surfaces: `oops` (TUI), `oops run "<prompt>" [--json]`, `oops repl`, and `oops serve` (stdio JSON-RPC 2.0).
 
 ## Documentation
 
-See [`docs/README.md`](docs/README.md) for configuration, interactive usage, JSON-RPC protocol, security boundaries, architecture, and troubleshooting, and [`AGENTS.md`](AGENTS.md) for engineering rules.
+- [`docs/README.md`](docs/README.md): user guides, configuration, JSON-RPC 2.0 & message contracts, security boundaries, architecture, ADRs, and troubleshooting.
+- [`GLOSSARY.md`](GLOSSARY.md): canonical domain terminology.
+- [`AGENTS.md`](AGENTS.md): repository engineering rules.
 
 ## License
 

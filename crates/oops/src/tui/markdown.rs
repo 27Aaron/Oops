@@ -132,7 +132,6 @@ fn parse_inline_spans(text: &str, base: Style, no_color: bool) -> Vec<Span<'stat
     };
 
     while i < bytes.len() {
-        // 1. 行内代码 `...`
         if bytes[i] == b'`'
             && let Some(end_rel) = text[i + 1..].find('`')
             && end_rel > 0
@@ -145,7 +144,6 @@ fn parse_inline_spans(text: &str, base: Style, no_color: bool) -> Vec<Span<'stat
             continue;
         }
 
-        // 2. 粗体 **...**
         if bytes[i..].starts_with(b"**")
             && let Some(end_rel) = text[i + 2..].find("**")
             && end_rel > 0
@@ -160,7 +158,6 @@ fn parse_inline_spans(text: &str, base: Style, no_color: bool) -> Vec<Span<'stat
             continue;
         }
 
-        // 3. 斜体 *...*（避免吞掉未闭合单个星号或空白紧邻）
         if bytes[i] == b'*'
             && !bytes[i..].starts_with(b"**")
             && let Some(end_rel) = text[i + 1..].find('*')
@@ -236,7 +233,6 @@ mod tests {
         assert_eq!(lines[0].to_string(), "正在输出 **中文未闭合 `x");
         assert_eq!(lines[1].to_string(), "─── rust ───");
         assert_eq!(lines[2].to_string(), "│ let a = 1;");
-        // no_color=true 时不注入任何前景色。
         for line in &lines {
             for span in &line.spans {
                 assert_eq!(span.style.fg, None);
