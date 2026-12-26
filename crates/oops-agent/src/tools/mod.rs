@@ -2,6 +2,7 @@ mod bash;
 mod edit;
 mod read;
 mod search;
+mod spill;
 mod write;
 
 use std::collections::HashSet;

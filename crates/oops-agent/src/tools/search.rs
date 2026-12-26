@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::llm::BoxFuture;
+use crate::tools::spill::write_spill_file;
 use crate::tools::{
     Tool, ToolCapability, ToolContext, ToolOutput, parse_args, tool_input_schema_json,
 };
@@ -19,6 +20,8 @@ use crate::workspace::WorkspaceRoot;
 const MAX_GLOB_RESULTS: usize = 200;
 const MAX_GREP_MATCHES: usize = 200;
 const MAX_GREP_BYTES: usize = 32 * 1024;
+const MAX_GREP_SPILL_MATCHES: usize = 5_000;
+const MAX_GREP_SPILL_BYTES: usize = 1024 * 1024;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 4096;
 
@@ -193,17 +196,14 @@ impl Tool for GrepTool {
                     }
                 };
 
-                let mut out = String::new();
-                let mut match_count = 0usize;
-                let mut truncated = false;
+                let mut acc = GrepAccumulator::default();
 
                 if meta.file_type().is_file() {
                     let allowed = glob_filter
                         .as_ref()
                         .is_none_or(|f| matches_glob_filter(&target, workspace.path(), f));
                     if allowed {
-                        truncated =
-                            grep_file(&target, &workspace, &regex, &mut out, &mut match_count);
+                        grep_file(&target, &workspace, &regex, &mut acc);
                     }
                 } else if meta.is_dir() {
                     for entry in build_walker(&target).build().flatten() {
@@ -221,8 +221,7 @@ impl Tool for GrepTool {
                         {
                             continue;
                         }
-                        if grep_file(path, &workspace, &regex, &mut out, &mut match_count) {
-                            truncated = true;
+                        if grep_file(path, &workspace, &regex, &mut acc) {
                             break;
                         }
                     }
@@ -232,17 +231,38 @@ impl Tool for GrepTool {
                     ));
                 }
 
-                if out.is_empty() {
+                if acc.preview.is_empty() {
                     return Ok(ToolOutput::ok("(no matches)"));
                 }
-                if truncated {
-                    out.push_str(&format!(
-                        "[truncated at {match_count} matches / {MAX_GREP_BYTES} bytes]"
-                    ));
-                } else if out.ends_with('\n') {
-                    out.pop();
+                if acc.truncated {
+                    let spill_note = write_spill_file(
+                        &workspace,
+                        "grep",
+                        acc.spill_buf.as_bytes(),
+                        acc.total_bytes,
+                    )
+                    .map(|report| format!("\n{}", report.format_note("grep output")));
+                    let footer = format!(
+                        "[truncated at {} matches / {MAX_GREP_BYTES} bytes]{}",
+                        acc.preview_matches,
+                        spill_note.as_deref().unwrap_or("")
+                    );
+                    let budget = MAX_GREP_BYTES.saturating_sub(footer.len());
+                    let mut preview = acc.preview;
+                    if preview.len() > budget {
+                        let cut = preview.floor_char_boundary(budget);
+                        preview.truncate(cut);
+                        if !preview.ends_with('\n') {
+                            preview.push('\n');
+                        }
+                    }
+                    preview.push_str(&footer);
+                    return Ok(ToolOutput::ok(preview));
                 }
-                Ok(ToolOutput::ok(out))
+                if acc.preview.ends_with('\n') {
+                    acc.preview.pop();
+                }
+                Ok(ToolOutput::ok(acc.preview))
             })
             .await
             .map_err(|err| OopsError::Internal(format!("grep task failed: {err}")))?
@@ -279,12 +299,61 @@ fn matches_glob_filter(path: &Path, base: &Path, filter: &GlobMatcher) -> bool {
     filter.is_match(rel) || name_match
 }
 
+#[derive(Default)]
+struct GrepAccumulator {
+    preview: String,
+    preview_matches: usize,
+    truncated: bool,
+    spill_buf: String,
+    total_matches: usize,
+    total_bytes: usize,
+    spill_capped: bool,
+}
+
+impl GrepAccumulator {
+    fn push_row(&mut self, row: &str) -> bool {
+        self.total_matches += 1;
+        self.total_bytes = self.total_bytes.saturating_add(row.len());
+
+        if !self.truncated {
+            let preview_full = self.preview_matches >= MAX_GREP_MATCHES
+                || (self.preview.is_empty() && row.len() > MAX_GREP_BYTES)
+                || (!self.preview.is_empty() && self.preview.len() + row.len() > MAX_GREP_BYTES);
+            if !preview_full {
+                self.preview.push_str(row);
+                self.preview_matches += 1;
+                return false;
+            }
+
+            // 首次截断时将已有预览转入溢出缓冲，后续匹配按上限落盘，不丢证据。
+            self.spill_buf.push_str(&self.preview);
+            if self.preview.is_empty() && row.len() > MAX_GREP_BYTES {
+                let cut = row.floor_char_boundary(MAX_GREP_BYTES);
+                self.preview.push_str(&row[..cut]);
+                if !self.preview.ends_with('\n') {
+                    self.preview.push('\n');
+                }
+                self.preview_matches += 1;
+            }
+            self.truncated = true;
+        }
+
+        if self.total_matches > MAX_GREP_SPILL_MATCHES
+            || self.spill_buf.len().saturating_add(row.len()) > MAX_GREP_SPILL_BYTES
+        {
+            self.spill_capped = true;
+            return true;
+        }
+        self.spill_buf.push_str(row);
+        false
+    }
+}
+
 fn grep_file(
     file: &Path,
     workspace: &WorkspaceRoot,
     regex: &regex::Regex,
-    out: &mut String,
-    match_count: &mut usize,
+    acc: &mut GrepAccumulator,
 ) -> bool {
     let Ok(meta) = fs::symlink_metadata(file) else {
         return false;
@@ -317,37 +386,32 @@ fn grep_file(
         if !regex.is_match(line) {
             continue;
         }
-        if *match_count >= MAX_GREP_MATCHES {
-            return true;
-        }
         let row = format!("{rel}:{}: {line}\n", idx + 1);
-        if out.is_empty() && row.len() > MAX_GREP_BYTES {
-            let cut = row.floor_char_boundary(MAX_GREP_BYTES);
-            out.push_str(&row[..cut]);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            *match_count += 1;
+        if acc.push_row(&row) {
             return true;
         }
-        if !out.is_empty() && out.len() + row.len() > MAX_GREP_BYTES {
-            return true;
-        }
-        out.push_str(&row);
-        *match_count += 1;
     }
     false
 }
 
 fn build_walker(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
-    // 禁止跟随符号链接，并在非 Git 目录中同样应用 .gitignore。
+    // 禁止跟随符号链接、跳过 .git 与工具溢出目录 .oops/outputs，并在非 Git 目录中同样应用 .gitignore。
     builder
         .follow_links(false)
         .hidden(false)
         .require_git(false)
         .sort_by_file_path(|a, b| a.cmp(b))
-        .filter_entry(|e| e.file_name() != ".git");
+        .filter_entry(|e| {
+            if e.file_name() == ".git" {
+                return false;
+            }
+            !(e.file_name() == "outputs"
+                && e.path()
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|p| p == ".oops"))
+        });
     builder
 }
 
@@ -495,5 +559,37 @@ mod tests {
         assert!(!out.is_error);
         assert!(out.content.contains("truncated"));
         assert!(out.content.len() <= MAX_GREP_BYTES + 128);
+    }
+
+    #[tokio::test]
+    async fn grep_spills_overflow_matches_and_walker_skips_spill_dir() {
+        let (dir, ctx) = make_ctx("grep-spill");
+        let lines: String = (1..=250).map(|i| format!("hit MATCH_{i:03}\n")).collect();
+        fs::write(dir.join("many.txt"), lines).unwrap();
+
+        let out = GrepTool
+            .execute(r#"{"pattern":"MATCH_"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert!(out.content.contains("truncated"));
+        assert!(!out.content.contains("MATCH_240"));
+        assert!(out.content.contains(".oops/outputs/grep-"));
+
+        let spill_path = out
+            .content
+            .split_whitespace()
+            .find(|tok| tok.starts_with(".oops/outputs/grep-"))
+            .expect("spill path should be reported");
+        let full = fs::read_to_string(dir.join(spill_path)).unwrap();
+        assert!(full.contains("MATCH_240"));
+
+        // 溢出目录中的日志文件不应污染后续 grep/glob 搜索结果。
+        let rerun = GrepTool
+            .execute(r#"{"pattern":"MATCH_240"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!rerun.is_error);
+        assert_eq!(rerun.content, "many.txt:240: hit MATCH_240");
     }
 }
