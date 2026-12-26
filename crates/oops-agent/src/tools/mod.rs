@@ -119,16 +119,24 @@ pub trait Tool: Send + Sync {
     ) -> BoxFuture<'a, Result<ToolOutput, OopsError>>;
 }
 
-/// 按固定顺序维护工具列表，保持 Prompt Cache 稳定。
+#[derive(Clone)]
+struct RegisteredTool {
+    spec: ToolSpec,
+    capability: ToolCapability,
+    concurrent_safe: bool,
+    tool: Arc<dyn Tool>,
+}
+
+/// 按固定顺序维护工具列表并缓存 Schema，保持 Prompt Cache 稳定且避免查找时重复生成 JSON Schema。
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
-    tools: Vec<Arc<dyn Tool>>,
+    entries: Vec<RegisteredTool>,
     background_processes: Option<BackgroundProcessManager>,
 }
 
 impl std::fmt::Debug for ToolRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<String> = self.tools.iter().map(|t| t.spec().name).collect();
+        let names: Vec<&str> = self.entries.iter().map(|e| e.spec.name.as_str()).collect();
         f.debug_struct("ToolRegistry")
             .field("tools", &names)
             .finish()
@@ -138,15 +146,22 @@ impl std::fmt::Debug for ToolRegistry {
 impl ToolRegistry {
     pub fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
         let mut seen = HashSet::with_capacity(tools.len());
-        let mut unique = Vec::with_capacity(tools.len());
+        let mut entries = Vec::with_capacity(tools.len());
         for tool in tools {
-            let name = tool.spec().name;
-            if seen.insert(name) {
-                unique.push(tool);
+            let spec = tool.spec();
+            if seen.insert(spec.name.clone()) {
+                let capability = tool.capability();
+                let concurrent_safe = tool.is_concurrent_safe();
+                entries.push(RegisteredTool {
+                    spec,
+                    capability,
+                    concurrent_safe,
+                    tool,
+                });
             }
         }
         Self {
-            tools: unique,
+            entries,
             background_processes: None,
         }
     }
@@ -158,16 +173,21 @@ impl ToolRegistry {
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.iter().map(|t| t.spec()).collect()
+        self.entries.iter().map(|e| e.spec.clone()).collect()
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
-        self.tools.iter().find(|t| t.spec().name == name)
+        self.entries
+            .iter()
+            .find(|e| e.spec.name == name)
+            .map(|e| &e.tool)
     }
 
     pub fn capability(&self, name: &str) -> ToolCapability {
-        self.get(name)
-            .map_or(ToolCapability::Restricted, |t| t.capability())
+        self.entries
+            .iter()
+            .find(|e| e.spec.name == name)
+            .map_or(ToolCapability::Restricted, |e| e.capability)
     }
 
     pub fn is_read_only(&self, name: &str) -> bool {
@@ -175,11 +195,14 @@ impl ToolRegistry {
     }
 
     pub fn is_concurrent_safe(&self, name: &str) -> bool {
-        self.get(name).is_some_and(|t| t.is_concurrent_safe())
+        self.entries
+            .iter()
+            .find(|e| e.spec.name == name)
+            .is_some_and(|e| e.concurrent_safe)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -574,5 +597,54 @@ mod tests {
         let grep = by_name("grep");
         assert_eq!(grep["required"], serde_json::json!(["pattern"]));
         assert_eq!(grep["properties"]["case_insensitive"]["type"], "boolean");
+    }
+
+    #[test]
+    fn registry_computes_tool_spec_once_at_registration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingTool {
+            spec_calls: Arc<AtomicUsize>,
+        }
+
+        impl Tool for CountingTool {
+            fn spec(&self) -> ToolSpec {
+                self.spec_calls.fetch_add(1, Ordering::SeqCst);
+                ToolSpec {
+                    name: "counting".into(),
+                    description: "counts spec builds".into(),
+                    input_schema_json: r#"{"type":"object","additionalProperties":false}"#.into(),
+                }
+            }
+
+            fn capability(&self) -> ToolCapability {
+                ToolCapability::ReadOnly
+            }
+
+            fn execute<'a>(
+                &'a self,
+                _input_json: &'a str,
+                _ctx: &'a ToolContext,
+            ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
+                Box::pin(async { Ok(ToolOutput::ok("ok")) })
+            }
+        }
+
+        let spec_calls = Arc::new(AtomicUsize::new(0));
+        let registry = ToolRegistry::new(vec![Arc::new(CountingTool {
+            spec_calls: Arc::clone(&spec_calls),
+        })]);
+        for _ in 0..10 {
+            assert!(registry.get("counting").is_some());
+            assert_eq!(registry.capability("counting"), ToolCapability::ReadOnly);
+            assert!(registry.is_read_only("counting"));
+            assert!(registry.is_concurrent_safe("counting"));
+            assert_eq!(registry.specs().len(), 1);
+        }
+        assert_eq!(
+            spec_calls.load(Ordering::SeqCst),
+            1,
+            "ToolRegistry recomputed Tool::spec() on lookups"
+        );
     }
 }

@@ -1,9 +1,12 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_HISTORY_ENTRIES: usize = 200;
 const MAX_HISTORY_FILE_BYTES: u64 = 512 * 1024;
+static HISTORY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Clone)]
 pub struct InputHistory {
@@ -65,29 +68,73 @@ impl InputHistory {
     }
 
     pub fn save_to_path(&mut self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "history path has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+        // 拒绝覆写符号链接或非普通文件，并通过同目录独占 0600 临时文件原子替换以收紧既有文件权限。
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_file() => return Ok(()),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
-        // 拒绝跟随指向其他位置的符号链接，避免覆写外部文件。
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Ok(());
-        }
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(path)?;
-        for entry in &self.entries {
-            if let Ok(json) = serde_json::to_string(entry) {
-                writeln!(file, "{json}")?;
+
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut created = None;
+        for _ in 0..32 {
+            let seq = HISTORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".tui-history.tmp-{pid}-{nanos}-{seq}"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&tmp) {
+                Ok(file) => {
+                    created = Some((file, tmp));
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
             }
         }
-        file.flush()?;
+        let (mut file, tmp_path) = created.ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "failed to create history temp file",
+            )
+        })?;
+
+        let write_res = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            for entry in &self.entries {
+                if let Ok(json) = serde_json::to_string(entry) {
+                    writeln!(file, "{json}")?;
+                }
+            }
+            file.sync_all()
+        })();
+        drop(file);
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         self.dirty = false;
         Ok(())
     }
@@ -106,6 +153,10 @@ impl InputHistory {
             self.dirty = true;
         }
         self.reset_navigation();
+    }
+
+    pub fn is_navigating(&self) -> bool {
+        self.cursor.is_some()
     }
 
     pub fn reset_navigation(&mut self) {
@@ -159,10 +210,21 @@ fn resolve_history_path(
     xdg_data_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("oops").join("tui-history.jsonl"));
+    if let Some(xdg) = xdg_data_home
+        && let Some(raw) = xdg.to_str()
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_absolute() {
+                return Some(path.join("oops").join("tui-history.jsonl"));
+            }
+        }
     }
-    let home = home.filter(|v| !v.is_empty())?;
+    let home = home
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
     Some(
         PathBuf::from(home)
             .join(".local")
@@ -205,6 +267,13 @@ mod tests {
         history.push("line1\nline2");
         history.save_to_path(&path).unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
         let mut loaded = InputHistory::load_from_path(&path);
         assert_eq!(loaded.prev(""), Some("line1\nline2".into()));
         assert_eq!(loaded.prev(""), Some("hello world".into()));
@@ -222,5 +291,13 @@ mod tests {
             Some(PathBuf::from("/home/u/.local/share/oops/tui-history.jsonl"))
         );
         assert_eq!(resolve_history_path(None, None), None);
+        // 相对路径 XDG_DATA_HOME 必须回退到 HOME/.local/share，防止向当前工作区写历史文件。
+        assert_eq!(
+            resolve_history_path(
+                Some(OsStr::new("relative/dir")),
+                Some(OsStr::new("/home/u"))
+            ),
+            Some(PathBuf::from("/home/u/.local/share/oops/tui-history.jsonl"))
+        );
     }
 }

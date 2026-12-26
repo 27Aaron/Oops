@@ -112,136 +112,187 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let mut lines: Vec<Line<'_>> = Vec::new();
-
-    if app.transcript.is_empty() {
-        lines.push(Line::styled(
-            format!(
-                "Workspace: {}",
-                sanitize_terminal_text(&app.workspace_display)
-            ),
-            fg_style(app.no_color, Color::DarkGray),
-        ));
-        lines.push(Line::styled(
-            "Type a prompt and press Enter to begin.",
-            fg_style(app.no_color, Color::DarkGray),
-        ));
-    }
-
-    for item in &app.transcript {
-        match item {
-            TranscriptItem::User(text) => {
-                let clean = sanitize_terminal_text(text);
-                for (i, line) in clean.lines().enumerate() {
-                    let prefix = if i == 0 { "you> " } else { "     " };
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            prefix,
-                            fg_style(app.no_color, Color::Cyan).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(line.to_owned()),
-                    ]));
-                }
-                lines.push(Line::raw(""));
-            }
-            TranscriptItem::Assistant { text, thinking } => {
-                if app.show_thinking && !thinking.is_empty() {
-                    let clean_thinking = sanitize_terminal_text(thinking);
-                    for line in clean_thinking.lines() {
-                        lines.push(Line::styled(
-                            format!("  {line}"),
-                            fg_style(app.no_color, Color::DarkGray).add_modifier(Modifier::ITALIC),
-                        ));
-                    }
-                }
-                let clean_text = sanitize_terminal_text(text);
-                lines.extend(render_markdown_lines(&clean_text, app.no_color));
-                lines.push(Line::raw(""));
-            }
-            TranscriptItem::Tool {
-                name,
-                input_json,
-                output,
-                is_error,
-                ..
-            } => {
-                let (badge, color) = match output {
-                    None => ("...", Color::Yellow),
-                    Some(_) if *is_error => ("err", Color::Red),
-                    Some(_) => ("ok", Color::Green),
-                };
-                let clean_name = sanitize_terminal_text(name);
-                let clean_input = sanitize_terminal_text(input_json);
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("[tool:{badge}] "),
-                        fg_style(app.no_color, color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(clean_name, Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(
-                        format!(" {}", compact_one_line(&clean_input, 80)),
-                        fg_style(app.no_color, Color::DarkGray),
-                    ),
-                ]));
-                if let Some(out) = output {
-                    let clean_out = sanitize_terminal_text(out);
-                    for preview_line in clean_out.lines().take(6) {
-                        lines.push(Line::styled(
-                            format!("  {preview_line}"),
-                            fg_style(
-                                app.no_color,
-                                if *is_error {
-                                    Color::Red
-                                } else {
-                                    Color::DarkGray
-                                },
-                            ),
-                        ));
-                    }
-                    if clean_out.lines().nth(6).is_some() {
-                        lines.push(Line::styled(
-                            "  ...",
-                            fg_style(app.no_color, Color::DarkGray),
-                        ));
-                    }
-                }
-            }
-            TranscriptItem::Notice { text, is_error } => {
-                let style = fg_style(
-                    app.no_color,
-                    if *is_error { Color::Red } else { Color::Yellow },
-                );
-                let clean = sanitize_terminal_text(text);
-                for line in clean.lines() {
-                    lines.push(Line::styled(format!("[{line}]"), style));
-                }
-            }
-        }
-    }
-
     let inner_height = area.height.saturating_sub(2) as usize;
     let inner_width = area.width.saturating_sub(2) as usize;
-    let wrapped = wrap_lines_to_width(lines, inner_width);
-    let total_rows = wrapped.len();
+    if inner_width == 0 || inner_height == 0 {
+        app.scroll_from_bottom = 0;
+        let widget =
+            Paragraph::new(Vec::<Line<'_>>::new()).block(Block::default().borders(Borders::ALL));
+        frame.render_widget(widget, area);
+        return;
+    }
+
+    if app.transcript.is_empty() {
+        let intro = wrap_lines_to_width(
+            vec![
+                Line::styled(
+                    format!(
+                        "Workspace: {}",
+                        sanitize_terminal_text(&app.workspace_display)
+                    ),
+                    fg_style(app.no_color, Color::DarkGray),
+                ),
+                Line::styled(
+                    "Type a prompt and press Enter to begin.",
+                    fg_style(app.no_color, Color::DarkGray),
+                ),
+            ],
+            inner_width,
+        );
+        app.scroll_from_bottom = 0;
+        let visible_end = intro.len().min(inner_height);
+        let widget = Paragraph::new(intro[..visible_end].to_vec())
+            .block(Block::default().borders(Borders::ALL));
+        frame.render_widget(widget, area);
+        return;
+    }
+
+    let no_color = app.no_color;
+    let show_thinking = app.show_thinking;
+    if app.render_cache.width != inner_width
+        || app.render_cache.no_color != no_color
+        || app.render_cache.show_thinking != show_thinking
+    {
+        app.render_cache.width = inner_width;
+        app.render_cache.no_color = no_color;
+        app.render_cache.show_thinking = show_thinking;
+        app.render_cache.entries.clear();
+    }
+    app.render_cache.entries.resize(app.transcript.len(), None);
+
+    let mut total_rows = 0usize;
+    for (idx, item) in app.transcript.iter().enumerate() {
+        let entry = app.render_cache.entries[idx].get_or_insert_with(|| {
+            wrap_lines_to_width(
+                render_item_lines(item, no_color, show_thinking),
+                inner_width,
+            )
+        });
+        total_rows = total_rows.saturating_add(entry.len());
+    }
+
     let max_scroll = total_rows.saturating_sub(inner_height);
     let max_scroll_u16 = max_scroll.min(u16::MAX as usize) as u16;
     app.scroll_from_bottom = app.scroll_from_bottom.min(max_scroll_u16);
     let scroll_top = max_scroll.saturating_sub(app.scroll_from_bottom as usize);
     let visible_end = scroll_top.saturating_add(inner_height).min(total_rows);
-    let visible_lines: Vec<Line<'_>> = if inner_height == 0 || scroll_top >= total_rows {
-        Vec::new()
-    } else {
-        wrapped[scroll_top..visible_end].to_vec()
-    };
+
+    let mut visible_lines: Vec<Line<'static>> =
+        Vec::with_capacity(visible_end.saturating_sub(scroll_top));
+    if scroll_top < total_rows {
+        let mut cursor_row = 0usize;
+        for cached in app.render_cache.entries.iter().flatten() {
+            let next_row = cursor_row + cached.len();
+            if next_row > scroll_top && cursor_row < visible_end {
+                let slice_start = scroll_top.saturating_sub(cursor_row);
+                let slice_end = visible_end.saturating_sub(cursor_row).min(cached.len());
+                visible_lines.extend_from_slice(&cached[slice_start..slice_end]);
+            }
+            cursor_row = next_row;
+            if cursor_row >= visible_end {
+                break;
+            }
+        }
+    }
 
     let widget = Paragraph::new(visible_lines).block(Block::default().borders(Borders::ALL));
-
     frame.render_widget(widget, area);
+}
+
+fn render_item_lines(
+    item: &TranscriptItem,
+    no_color: bool,
+    show_thinking: bool,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match item {
+        TranscriptItem::User(text) => {
+            let clean = sanitize_terminal_text(text);
+            for (i, line) in clean.lines().enumerate() {
+                let prefix = if i == 0 { "you> " } else { "     " };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        fg_style(no_color, Color::Cyan).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(line.to_owned()),
+                ]));
+            }
+            lines.push(Line::raw(""));
+        }
+        TranscriptItem::Assistant { text, thinking } => {
+            if show_thinking && !thinking.is_empty() {
+                let clean_thinking = sanitize_terminal_text(thinking);
+                for line in clean_thinking.lines() {
+                    lines.push(Line::styled(
+                        format!("  {line}"),
+                        fg_style(no_color, Color::DarkGray).add_modifier(Modifier::ITALIC),
+                    ));
+                }
+            }
+            let clean_text = sanitize_terminal_text(text);
+            lines.extend(render_markdown_lines(&clean_text, no_color));
+            lines.push(Line::raw(""));
+        }
+        TranscriptItem::Tool {
+            name,
+            input_json,
+            output,
+            is_error,
+            ..
+        } => {
+            let (badge, color) = match output {
+                None => ("...", Color::Yellow),
+                Some(_) if *is_error => ("err", Color::Red),
+                Some(_) => ("ok", Color::Green),
+            };
+            let clean_name = sanitize_terminal_text(name);
+            let clean_input = sanitize_terminal_text(input_json);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("[tool:{badge}] "),
+                    fg_style(no_color, color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(clean_name, Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(" {}", compact_one_line(&clean_input, 80)),
+                    fg_style(no_color, Color::DarkGray),
+                ),
+            ]));
+            if let Some(out) = output {
+                let clean_out = sanitize_terminal_text(out);
+                for preview_line in clean_out.lines().take(6) {
+                    lines.push(Line::styled(
+                        format!("  {preview_line}"),
+                        fg_style(
+                            no_color,
+                            if *is_error {
+                                Color::Red
+                            } else {
+                                Color::DarkGray
+                            },
+                        ),
+                    ));
+                }
+                if clean_out.lines().nth(6).is_some() {
+                    lines.push(Line::styled("  ...", fg_style(no_color, Color::DarkGray)));
+                }
+            }
+        }
+        TranscriptItem::Notice { text, is_error } => {
+            let style = fg_style(no_color, if *is_error { Color::Red } else { Color::Yellow });
+            let clean = sanitize_terminal_text(text);
+            for line in clean.lines() {
+                lines.push(Line::styled(format!("[{line}]"), style));
+            }
+        }
+    }
+    lines
 }
 
 fn char_display_width(c: char) -> usize {
     let mut buf = [0u8; 4];
-    Line::from(&*c.encode_utf8(&mut buf)).width()
+    Span::raw(&*c.encode_utf8(&mut buf)).width()
 }
 
 /// 按终端显示宽度词级折行，使滚动行数与实际渲染行数一致。

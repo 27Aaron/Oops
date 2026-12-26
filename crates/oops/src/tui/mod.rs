@@ -130,6 +130,7 @@ pub async fn run_tui(
     config: SessionConfig,
     model: String,
 ) -> Result<ExitCode, String> {
+    let persist_history = config.timeline.has_journal();
     let workspace_display = config.workspace.path().display().to_string();
     let mut app = App::new(
         model,
@@ -138,7 +139,11 @@ pub async fn run_tui(
         config.timeline.messages(),
     );
     app.no_color = no_color_enabled();
-    app.set_history(InputHistory::load_default());
+    if persist_history
+        && let Ok(history) = tokio::task::spawn_blocking(InputHistory::load_default).await
+    {
+        app.set_history(history);
+    }
     let mut handle = spawn_session(provider, config);
     let mut pending_cmds = VecDeque::new();
     let mut guard = TerminalGuard::enter().map_err(|err| format!("failed to init TUI: {err}"))?;
@@ -154,11 +159,14 @@ pub async fn run_tui(
     )
     .await;
 
-    // 先恢复终端屏幕再排空后台进程组与落盘历史，避免关机超时阻塞用户终端恢复。
+    // 先恢复终端屏幕再排空后台进程组与落盘历史，且 --no-session 时禁止写入历史文件。
     drop(guard);
     let actor_closed = matches!(result, Ok(TuiExit::ActorClosed));
     shutdown_tui_session(handle, pending_cmds, actor_closed).await;
-    app.save_history();
+    if persist_history {
+        let mut history = app.take_history();
+        let _ = tokio::task::spawn_blocking(move || history.save_default()).await;
+    }
 
     match result? {
         TuiExit::Clean => Ok(ExitCode::SUCCESS),

@@ -8,14 +8,18 @@ use oops_proto::{
     SessionId, StopReason, TokenUsage, ToolCallId,
 };
 
+use ratatui::text::Line;
+
 use crate::interactive::{
     SlashCommand, format_tree_node, parse_slash_command, sanitize_paste_text,
+    sanitize_terminal_text,
 };
 use crate::tui::history::InputHistory;
 
 /// 审批弹窗弹出后的防误触窗口，避免运行中输入按键误授权。
 pub const APPROVAL_KEY_GUARD: Duration = Duration::from_millis(250);
 const MAX_PASTE_BYTES: usize = 64 * 1024;
+const MAX_TOOL_OUTPUT_PREVIEW_LINES: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
@@ -52,6 +56,14 @@ pub struct PendingApproval {
     pub received_at: Instant,
 }
 
+#[derive(Default)]
+pub(crate) struct TranscriptRenderCache {
+    pub(crate) width: usize,
+    pub(crate) no_color: bool,
+    pub(crate) show_thinking: bool,
+    pub(crate) entries: Vec<Option<Vec<Line<'static>>>>,
+}
+
 pub struct App {
     pub model: String,
     pub workspace_display: String,
@@ -71,6 +83,8 @@ pub struct App {
     pub cursor: usize,
     pub history: InputHistory,
     pub pending_approvals: VecDeque<PendingApproval>,
+    assistant_open: bool,
+    pub(crate) render_cache: TranscriptRenderCache,
 }
 
 pub fn no_color_from_env_val(val: Option<&OsStr>) -> bool {
@@ -107,6 +121,8 @@ impl App {
             cursor: 0,
             history: InputHistory::default(),
             pending_approvals: VecDeque::new(),
+            assistant_open: false,
+            render_cache: TranscriptRenderCache::default(),
         };
         app.hydrate_history(initial_history);
         app
@@ -116,8 +132,20 @@ impl App {
         self.history = history;
     }
 
-    pub fn save_history(&mut self) {
-        self.history.save_default();
+    pub fn take_history(&mut self) -> InputHistory {
+        std::mem::take(&mut self.history)
+    }
+
+    fn clear_transcript(&mut self) {
+        self.transcript.clear();
+        self.render_cache.entries.clear();
+        self.assistant_open = false;
+    }
+
+    fn invalidate_render_item(&mut self, idx: usize) {
+        if let Some(slot) = self.render_cache.entries.get_mut(idx) {
+            *slot = None;
+        }
     }
 
     /// 处理终端括号粘贴：统一换行、剥离 ANSI 转义序列与控制字符并按上限插入光标处。
@@ -207,23 +235,27 @@ impl App {
         output: String,
         is_error: bool,
     ) {
-        if let Some(TranscriptItem::Tool {
-            output: slot,
-            is_error: err_slot,
-            ..
-        }) =
-            self.transcript.iter_mut().rev().find(
-                |item| matches!(item, TranscriptItem::Tool { id: item_id, .. } if *item_id == id),
-            )
-        {
-            *slot = Some(output);
-            *err_slot = is_error;
+        let preview_output = trim_tool_output_preview(&output);
+        if let Some(idx) = self.transcript.iter().rposition(
+            |item| matches!(item, TranscriptItem::Tool { id: item_id, .. } if *item_id == id),
+        ) {
+            if let TranscriptItem::Tool {
+                output: slot,
+                is_error: err_slot,
+                ..
+            } = &mut self.transcript[idx]
+            {
+                *slot = Some(preview_output);
+                *err_slot = is_error;
+            }
+            self.invalidate_render_item(idx);
         } else {
+            self.assistant_open = false;
             self.transcript.push(TranscriptItem::Tool {
                 id,
                 name: fallback_name,
                 input_json: String::new(),
-                output: Some(output),
+                output: Some(preview_output),
                 is_error,
             });
         }
@@ -244,6 +276,7 @@ impl App {
                 self.in_turn = true;
                 self.busy = true;
                 self.cancel_requested = false;
+                self.assistant_open = false;
             }
             Event::TextDelta { text } => {
                 self.append_assistant_text(&text);
@@ -256,6 +289,7 @@ impl App {
                 name,
                 input_json,
             } => {
+                self.assistant_open = false;
                 self.transcript.push(TranscriptItem::Tool {
                     id,
                     name,
@@ -306,6 +340,7 @@ impl App {
                 self.compacting = false;
                 self.busy = false;
                 self.cancel_requested = false;
+                self.assistant_open = false;
                 self.pending_approvals.clear();
                 if usage.input_tokens > 0 || usage.output_tokens > 0 {
                     self.usage = usage;
@@ -352,7 +387,7 @@ impl App {
                 head,
                 message_count,
             } => {
-                self.transcript.clear();
+                self.clear_transcript();
                 self.scroll_from_bottom = 0;
                 self.transcript.push(TranscriptItem::Notice {
                     text: format!(
@@ -362,6 +397,7 @@ impl App {
                 });
             }
             Event::Warning { message } => {
+                self.assistant_open = false;
                 self.transcript.push(TranscriptItem::Notice {
                     text: format!("warning: {message}"),
                     is_error: false,
@@ -372,6 +408,7 @@ impl App {
                 self.compacting = false;
                 self.busy = false;
                 self.cancel_requested = false;
+                self.assistant_open = false;
                 self.pending_approvals.clear();
                 self.transcript.push(TranscriptItem::Notice {
                     text: message,
@@ -452,12 +489,18 @@ impl App {
                 }
             }
             KeyCode::Up => {
+                if !self.history.is_navigating() && self.move_cursor_vertical(-1) {
+                    return Vec::new();
+                }
                 if let Some(prev) = self.history.prev(&self.input) {
                     self.input = prev;
                     self.cursor = self.input.len();
                 }
             }
             KeyCode::Down => {
+                if !self.history.is_navigating() && self.move_cursor_vertical(1) {
+                    return Vec::new();
+                }
                 if let Some(next) = self.history.next() {
                     self.input = next;
                     self.cursor = self.input.len();
@@ -594,70 +637,64 @@ impl App {
         self.cursor = 0;
         self.scroll_from_bottom = 0;
 
-        let parsed = parse_slash_command(&text, true);
-        if matches!(parsed, Some(SlashCommand::Exit)) {
-            return vec![UiAction::Send(Command::Shutdown), UiAction::Quit];
-        }
-        if matches!(
-            parsed,
-            Some(SlashCommand::Error(ref msg)) if msg == "usage: /exit"
-        ) {
-            self.transcript.push(TranscriptItem::Notice {
-                text: "usage: /exit".into(),
-                is_error: true,
-            });
-            return Vec::new();
+        if let Some(slash) = parse_slash_command(&text, true) {
+            return match slash {
+                SlashCommand::Exit => vec![UiAction::Send(Command::Shutdown), UiAction::Quit],
+                SlashCommand::Clear => {
+                    self.clear_transcript();
+                    Vec::new()
+                }
+                SlashCommand::Mode(mode) => {
+                    self.permission_mode = mode;
+                    self.assistant_open = false;
+                    self.transcript.push(TranscriptItem::Notice {
+                        text: format!("permission mode -> {mode}"),
+                        is_error: false,
+                    });
+                    vec![UiAction::Send(Command::SetPermissionMode { mode })]
+                }
+                SlashCommand::Error(err) => {
+                    self.assistant_open = false;
+                    self.transcript.push(TranscriptItem::Notice {
+                        text: err,
+                        is_error: true,
+                    });
+                    Vec::new()
+                }
+                SlashCommand::Compact | SlashCommand::Tree | SlashCommand::Fork(_) if self.busy => {
+                    self.assistant_open = false;
+                    self.transcript.push(TranscriptItem::Notice {
+                        text: "wait for the active operation to finish (or press Esc to cancel)"
+                            .into(),
+                        is_error: true,
+                    });
+                    Vec::new()
+                }
+                SlashCommand::Compact => {
+                    self.busy = true;
+                    self.compacting = true;
+                    self.cancel_requested = false;
+                    self.assistant_open = false;
+                    self.transcript.push(TranscriptItem::Notice {
+                        text: "compacting context...".into(),
+                        is_error: false,
+                    });
+                    vec![UiAction::Send(Command::Compact)]
+                }
+                SlashCommand::Tree => vec![UiAction::Send(Command::Tree)],
+                SlashCommand::Fork(entry_id) => vec![UiAction::Send(Command::Fork { entry_id })],
+            };
         }
 
         if !self.busy {
-            if let Some(slash) = parsed {
-                match slash {
-                    SlashCommand::Exit => {
-                        return vec![UiAction::Send(Command::Shutdown), UiAction::Quit];
-                    }
-                    SlashCommand::Clear => {
-                        self.transcript.clear();
-                        return Vec::new();
-                    }
-                    SlashCommand::Compact => {
-                        self.busy = true;
-                        self.compacting = true;
-                        self.cancel_requested = false;
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: "compacting context...".into(),
-                            is_error: false,
-                        });
-                        return vec![UiAction::Send(Command::Compact)];
-                    }
-                    SlashCommand::Tree => {
-                        return vec![UiAction::Send(Command::Tree)];
-                    }
-                    SlashCommand::Fork(entry_id) => {
-                        return vec![UiAction::Send(Command::Fork { entry_id })];
-                    }
-                    SlashCommand::Mode(mode) => {
-                        self.permission_mode = mode;
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: format!("permission mode -> {mode}"),
-                            is_error: false,
-                        });
-                        return vec![UiAction::Send(Command::SetPermissionMode { mode })];
-                    }
-                    SlashCommand::Error(err) => {
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: err,
-                            is_error: true,
-                        });
-                        return Vec::new();
-                    }
-                }
-            }
+            self.assistant_open = false;
             self.transcript.push(TranscriptItem::User(text.clone()));
             self.busy = true;
             self.cancel_requested = false;
             return vec![UiAction::Send(Command::Prompt { text })];
         }
 
+        self.assistant_open = false;
         if as_follow_up {
             self.transcript.push(TranscriptItem::Notice {
                 text: format!("[follow-up queued] {text}"),
@@ -674,9 +711,14 @@ impl App {
     }
 
     fn append_assistant_text(&mut self, delta: &str) {
-        if let Some(TranscriptItem::Assistant { text, .. }) = self.transcript.last_mut() {
+        if self.assistant_open
+            && let Some(TranscriptItem::Assistant { text, .. }) = self.transcript.last_mut()
+        {
             text.push_str(delta);
+            let last_idx = self.transcript.len().saturating_sub(1);
+            self.invalidate_render_item(last_idx);
         } else {
+            self.assistant_open = true;
             self.transcript.push(TranscriptItem::Assistant {
                 text: delta.to_owned(),
                 thinking: String::new(),
@@ -685,9 +727,14 @@ impl App {
     }
 
     fn append_assistant_thinking(&mut self, delta: &str) {
-        if let Some(TranscriptItem::Assistant { thinking, .. }) = self.transcript.last_mut() {
+        if self.assistant_open
+            && let Some(TranscriptItem::Assistant { thinking, .. }) = self.transcript.last_mut()
+        {
             thinking.push_str(delta);
+            let last_idx = self.transcript.len().saturating_sub(1);
+            self.invalidate_render_item(last_idx);
         } else {
+            self.assistant_open = true;
             self.transcript.push(TranscriptItem::Assistant {
                 text: String::new(),
                 thinking: delta.to_owned(),
@@ -706,7 +753,9 @@ impl App {
             return;
         }
         self.history.reset_navigation();
-        let prev = prev_char_boundary(&self.input, self.cursor);
+        let prev = self
+            .input
+            .floor_char_boundary(self.cursor.saturating_sub(1));
         self.input.drain(prev..self.cursor);
         self.cursor = prev;
     }
@@ -716,37 +765,76 @@ impl App {
             return;
         }
         self.history.reset_navigation();
-        let next = next_char_boundary(&self.input, self.cursor);
+        let next = self
+            .input
+            .ceil_char_boundary((self.cursor + 1).min(self.input.len()));
         self.input.drain(self.cursor..next);
     }
 
     fn move_cursor_left(&mut self) {
         if self.cursor > 0 {
-            self.cursor = prev_char_boundary(&self.input, self.cursor);
+            self.cursor = self
+                .input
+                .floor_char_boundary(self.cursor.saturating_sub(1));
         }
     }
 
     fn move_cursor_right(&mut self) {
         if self.cursor < self.input.len() {
-            self.cursor = next_char_boundary(&self.input, self.cursor);
+            self.cursor = self
+                .input
+                .ceil_char_boundary((self.cursor + 1).min(self.input.len()));
         }
     }
+
+    /// 在多行输入草稿中按行上下移动光标；若已在首/末行则返回 `false` 以便回退到历史记录翻阅。
+    fn move_cursor_vertical(&mut self, dir: isize) -> bool {
+        if !self.input.contains('\n') {
+            return false;
+        }
+        let clamped = self.cursor.min(self.input.len());
+        let line_start = self.input[..clamped].rfind('\n').map_or(0, |idx| idx + 1);
+        let line_end = self.input[clamped..]
+            .find('\n')
+            .map_or(self.input.len(), |rel| clamped + rel);
+        let col_chars = self.input[line_start..clamped].chars().count();
+
+        let (target_start, target_end) = if dir < 0 {
+            if line_start == 0 {
+                return false;
+            }
+            let prev_end = line_start - 1;
+            let prev_start = self.input[..prev_end].rfind('\n').map_or(0, |idx| idx + 1);
+            (prev_start, prev_end)
+        } else {
+            if line_end >= self.input.len() {
+                return false;
+            }
+            let next_start = line_end + 1;
+            let next_end = self.input[next_start..]
+                .find('\n')
+                .map_or(self.input.len(), |rel| next_start + rel);
+            (next_start, next_end)
+        };
+
+        let target_line = &self.input[target_start..target_end];
+        let byte_offset = target_line
+            .char_indices()
+            .nth(col_chars)
+            .map_or(target_line.len(), |(off, _)| off);
+        self.cursor = target_start + byte_offset;
+        true
+    }
 }
 
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.saturating_sub(1);
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
+fn trim_tool_output_preview(raw: &str) -> String {
+    let clean = sanitize_terminal_text(raw);
+    let mut lines = clean.lines();
+    let mut kept: Vec<&str> = lines.by_ref().take(MAX_TOOL_OUTPUT_PREVIEW_LINES).collect();
+    if lines.next().is_some() {
+        kept.push("...");
     }
-    i
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = (idx + 1).min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
+    kept.join("\n")
 }
 
 #[cfg(test)]
@@ -963,5 +1051,73 @@ mod tests {
         assert_eq!(app.input, "first\nline");
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.input, "draft");
+    }
+
+    #[test]
+    fn busy_slash_commands_never_leak_to_steer_and_followup_turns_do_not_merge_bubbles() {
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        app.apply_event(Event::TurnStarted {
+            turn_id: TurnId::from_seq(1),
+        });
+        app.apply_event(Event::TextDelta {
+            text: "first turn reply".into(),
+        });
+
+        // 运行中输入 /mode 应立即切换模式，输入 /compact 或 /tree 应本地拦截而非作为 Steer 发给模型。
+        assert_eq!(
+            type_and_enter(&mut app, "/mode yolo"),
+            vec![UiAction::Send(Command::SetPermissionMode {
+                mode: PermissionMode::Yolo
+            })]
+        );
+        assert_eq!(app.permission_mode, PermissionMode::Yolo);
+        assert!(type_and_enter(&mut app, "/compact").is_empty());
+        assert!(type_and_enter(&mut app, "/tree").is_empty());
+
+        app.apply_event(Event::TurnCompleted {
+            turn_id: TurnId::from_seq(1),
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        });
+        // FollowUp 触发的新回合不得直接拼接到上一轮 Assistant 气泡末尾。
+        app.apply_event(Event::TurnStarted {
+            turn_id: TurnId::from_seq(2),
+        });
+        app.apply_event(Event::TextDelta {
+            text: "second turn reply".into(),
+        });
+
+        let assistant_texts: Vec<&str> = app
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant_texts,
+            vec!["first turn reply", "second turn reply"]
+        );
+    }
+
+    #[test]
+    fn multiline_draft_moves_cursor_across_lines_before_recalling_history() {
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        let _ = type_and_enter(&mut app, "older history");
+        app.apply_event(Event::TurnCompleted {
+            turn_id: TurnId::from_seq(1),
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        });
+
+        app.handle_paste("alpha\nbeta");
+        assert_eq!(app.input, "alpha\nbeta");
+        assert_eq!(app.cursor, "alpha\nbeta".len());
+
+        // 光标位于第 2 行时按 Up 应移回第 1 行而非覆盖多行草稿。
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, "alpha\nbeta");
+        assert!(app.cursor <= "alpha".len());
     }
 }
