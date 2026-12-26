@@ -18,6 +18,7 @@ const DOC_FILES: &[&str] = &[
     "docs/guides/configuration.md",
     "docs/guides/usage.md",
     "docs/guides/troubleshooting.md",
+    "docs/reference/cli-and-env.md",
     "docs/reference/tools.md",
     "docs/reference/security-and-permissions.md",
     "docs/reference/headless-and-rpc.md",

@@ -307,6 +307,53 @@ mod tests {
                 .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
             "CLI --help must be pure English, got:\n{combined}"
         );
+
+        let cli_doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/cli-and-env.md");
+        let cli_doc = std::fs::read_to_string(&cli_doc_path).unwrap();
+
+        let expected_global_flags: std::collections::BTreeSet<String> = cmd
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .filter(|&name| name != "help" && name != "version")
+            .map(|name| format!("--{name}"))
+            .collect();
+        let documented_global_flags: std::collections::BTreeSet<String> = cli_doc
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim_start().strip_prefix("| `--")?;
+                let end = rest.find([' ', '`'])?;
+                Some(format!("--{}", &rest[..end]))
+            })
+            .collect();
+        assert_eq!(
+            documented_global_flags, expected_global_flags,
+            "docs/reference/cli-and-env.md global flags out of sync with Cli"
+        );
+
+        for sub in cmd.get_subcommands() {
+            let sub_name = sub.get_name();
+            if sub_name == "help" {
+                continue;
+            }
+            let sub_marker = format!("oops [全局参数] {sub_name}");
+            assert!(
+                cli_doc.contains(&sub_marker),
+                "docs/reference/cli-and-env.md missing subcommand `{sub_marker}`"
+            );
+            for arg in sub.get_arguments() {
+                if let Some(long) = arg.get_long()
+                    && long != "help"
+                    && long != "version"
+                {
+                    let flag = format!("--{long}");
+                    assert!(
+                        cli_doc.contains(&flag),
+                        "docs/reference/cli-and-env.md missing `{sub_name}` flag `{flag}`"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

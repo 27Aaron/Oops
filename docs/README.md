@@ -14,12 +14,13 @@
 ## 使用指南（`guides/`）
 
 - [快速上手](guides/quickstart.md)：构建二进制、配置凭据与默认模型，验证四种前端。
-- [配置与模型接入](guides/configuration.md)：五层配置优先级、`config.toml` 字段与多 Profile 切换、模型协议与 `base_url` 版本拼接、项目级配置限制、工作区 `AGENTS.md` 加载及 CLI/环境变量速查。
+- [配置与模型接入](guides/configuration.md)：五层配置优先级、`config.toml` 字段与多 Profile 切换、模型协议与 `base_url` 版本拼接、项目级配置限制及工作区 `AGENTS.md` 加载。
 - [交互操作与会话管理](guides/usage.md)：TUI 布局与快捷键、审批弹窗、REPL 内联交互、斜杠命令、回合中干预、树状会话分叉（`/tree` 与 `/fork`）及上下文压缩。
 - [故障排查手册](guides/troubleshooting.md)：按报错前缀、标准错误码与集成现象定位配置、网关、权限审批、会话恢复及 JSON-RPC 流控问题。
 
 ## 契约与安全参考（`reference/`）
 
+- [CLI 参数与环境变量参考](reference/cli-and-env.md)：前端子命令、全局命令行开关、互斥规则与宿主环境变量字典。
 - [内置工具参考](reference/tools.md)：8 个内置工具的逐项参数 Schema、返回格式、截断/落盘规则与后台进程协作流。
 - [权限模型与安全边界](reference/security-and-permissions.md)：`default` / `auto-edit` / `yolo` 五步权限决策链、工作区路径守卫、输出落盘与本地文件权限、凭据脱敏与 `bash` 环境变量清洗。
 - [无头执行与 JSON-RPC 2.0 服务](reference/headless-and-rpc.md)：`oops run` 输出流与退出码、`oops serve` JSON-RPC 2.0 传输、流控背压、错误码与 EOF 排空时序。

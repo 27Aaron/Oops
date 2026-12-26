@@ -135,40 +135,6 @@ context_window = 200000
 - 原始读取上限为 `32 KiB`（`32,768` 字节）；超长时在合法 UTF-8 字符边界处截断，并在末尾追加 `[AGENTS.md truncated at <N> bytes]`。
 - 加载结果拼入会话固定的 `system_prompt` 中，会话期内保持不变（见 [ADR 0003](../adr/0003-static-prompt-and-tool-surface.md)）。
 
-## CLI 参数与环境变量速查
+## CLI 参数与环境变量
 
-### 全局 CLI 参数（所有前端通用）
-
-| 参数 | 取值 | 说明 |
-| --- | --- | --- |
-| `--config <PATH>` | 文件路径 | 指定全局配置文件路径（覆盖 `OOPS_CONFIG` 与 `XDG_CONFIG_HOME`） |
-| `--profile <NAME>` | 字符串 | 选择 Profile（覆盖 `OOPS_PROFILE` 与 `default_profile`） |
-| `--provider <PROVIDER>` | `anthropic` \| `openai-responses` \| `openai-chat` | 指定模型协议（覆盖 `OOPS_PROVIDER`，兼容下划线别名） |
-| `--base-url <URL>` | HTTP/HTTPS URL | 指定服务端点（覆盖 `OOPS_BASE_URL` 与模型协议环境变量） |
-| `--model <MODEL>` | 字符串 | 指定模型 ID（覆盖 `OOPS_MODEL`） |
-| `--api-key-env <VAR>` | 环境变量名 | 从指定环境变量读取 API Key，同时将该变量名加入 `bash` 工具清洗名单 |
-| `--max-tokens <TOKENS>` | 正整数 | 覆盖单步回复最大输出 Token 数 |
-| `--thinking-budget <TOKENS>` | 正整数 | 启用或覆盖推理 Token 预算（须小于生效的 `max_tokens`） |
-| `--permission-mode <MODE>` | `default` \| `auto-edit` \| `yolo` | 初始权限模式（兼容 `auto_edit`，与 `--yolo` 互斥） |
-| `--yolo` | 布尔开关 | `--permission-mode yolo` 的简写（与 `--permission-mode` 互斥） |
-| `--resume <SESSION_ID>` | 会话 ID | 恢复当前工作区下已持久化的历史会话（仅允许 ASCII 字母、数字、`-`、`_`；与 `--no-session` 互斥） |
-| `--no-session` | 布尔开关 | 禁用 JSONL 会话与 TUI 历史落盘，仅在内存中运行（与 `--resume` 互斥） |
-
-### 环境变量汇总
-
-| 环境变量 | 作用 |
-| --- | --- |
-| `OOPS_CONFIG` | 显式指定全局 `config.toml` 路径 |
-| `OOPS_PROFILE` | 指定生效的 Profile 名称 |
-| `OOPS_PROVIDER` | 覆盖模型协议类型 |
-| `OOPS_BASE_URL` | 覆盖模型 API `base_url`（优先于 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`） |
-| `ANTHROPIC_BASE_URL` | `anthropic` 模型协议下的默认端点覆盖 |
-| `OPENAI_BASE_URL` | `openai-responses` 与 `openai-chat` 模型协议下的默认端点覆盖 |
-| `OOPS_MODEL` | 覆盖模型标识符 |
-| `OOPS_API_KEY` | 覆盖 API Key（优先于 Profile 与模型协议默认密钥变量） |
-| `ANTHROPIC_API_KEY` | `anthropic` 模型协议默认读取的密钥变量 |
-| `OPENAI_API_KEY` | `openai-responses` 与 `openai-chat` 模型协议默认读取的密钥变量 |
-| `XDG_CONFIG_HOME` | 全局配置文件根目录（非空绝对路径时读取 `$XDG_CONFIG_HOME/oops/config.toml`） |
-| `XDG_DATA_HOME` | 本地数据根目录（非空绝对路径时生效，否则回退至用户主目录 `~/.local/share`；存放 `oops/sessions/` 会话日志与 `oops/tui-history.jsonl` TUI 输入历史） |
-| `HOME` | `XDG_DATA_HOME` 未设置时，用于定位 `~/.config` 与 TUI 历史目录 `~/.local/share` |
-| `NO_COLOR` | 设为任意非空值时禁用 TUI 的 ANSI 颜色渲染 |
+完整的命令行子命令、全局参数（`--config`、`--profile`、`--provider`、`--api-key-env`、`--permission-mode`、`--resume` 等）及环境变量字典见 [CLI 参数与环境变量参考](../reference/cli-and-env.md)。
