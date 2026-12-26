@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -11,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::llm::BoxFuture;
 use crate::tools::{
-    Tool, ToolCapability, ToolContext, ToolInspection, ToolOutput, parse_args, truncate_generic,
+    Tool, ToolCapability, ToolContext, ToolInspection, ToolOutput, parse_args,
+    tool_input_schema_json, truncate_generic,
 };
 use crate::workspace::WorkspaceRoot;
 
@@ -35,13 +37,19 @@ impl BashTool {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct BashArgs {
+    #[schemars(description = "Shell command to execute via bash -c.")]
     command: String,
     #[serde(default)]
+    #[schemars(description = "Optional working directory inside the workspace.")]
     workdir: Option<String>,
     #[serde(default)]
+    #[schemars(
+        range(min = 1, max = 600),
+        description = "Timeout in seconds (default 120)."
+    )]
     timeout_secs: Option<u64>,
 }
 
@@ -51,8 +59,7 @@ impl Tool for BashTool {
             name: "bash".into(),
             description: "Execute a stateless shell command inside the workspace with timeout and output limits."
                 .into(),
-            input_schema_json: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute via bash -c."},"workdir":{"type":"string","description":"Optional working directory inside the workspace."},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"description":"Timeout in seconds (default 120)."}},"required":["command"],"additionalProperties":false}"#
-                .into(),
+            input_schema_json: tool_input_schema_json::<BashArgs>(),
         }
     }
 

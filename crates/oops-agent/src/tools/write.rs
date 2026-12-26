@@ -1,6 +1,7 @@
 use std::fs;
 
 use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use similar::TextDiff;
 
@@ -8,16 +9,18 @@ use crate::llm::BoxFuture;
 use crate::tools::{
     BoundedRead, MAX_PREVIEW_DIFF_BYTES, MAX_PREVIEW_FILE_BYTES, Tool, ToolCapability, ToolContext,
     ToolInspection, ToolOutput, atomic_write_file, parse_args, read_regular_file_bounded,
-    truncate_diff, truncate_generic,
+    tool_input_schema_json, truncate_diff, truncate_generic,
 };
 use crate::workspace::WorkspaceRoot;
 
 pub(crate) struct WriteTool;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WriteArgs {
+    #[schemars(description = "Relative or workspace-contained path to write.")]
     path: String,
+    #[schemars(description = "Complete file contents.")]
     content: String,
 }
 
@@ -27,8 +30,7 @@ impl Tool for WriteTool {
             name: "write".into(),
             description: "Create or overwrite a file inside the workspace, creating parent directories as needed."
                 .into(),
-            input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative or workspace-contained path to write."},"content":{"type":"string","description":"Complete file contents."}},"required":["path","content"],"additionalProperties":false}"#
-                .into(),
+            input_schema_json: tool_input_schema_json::<WriteArgs>(),
         }
     }
 

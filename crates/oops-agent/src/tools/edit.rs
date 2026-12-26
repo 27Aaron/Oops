@@ -1,4 +1,5 @@
 use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use similar::TextDiff;
 
@@ -6,7 +7,7 @@ use crate::llm::BoxFuture;
 use crate::tools::{
     BoundedRead, MAX_PREVIEW_DIFF_BYTES, MAX_PREVIEW_FILE_BYTES, Tool, ToolCapability, ToolContext,
     ToolInspection, ToolOutput, atomic_write_file, parse_args, read_regular_file_bounded,
-    truncate_diff, truncate_generic,
+    tool_input_schema_json, truncate_diff, truncate_generic,
 };
 use crate::workspace::WorkspaceRoot;
 
@@ -15,13 +16,17 @@ const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub(crate) struct EditTool;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct EditArgs {
+    #[schemars(description = "Relative or workspace-contained path to edit.")]
     path: String,
+    #[schemars(description = "Exact text to replace.")]
     old_string: String,
+    #[schemars(description = "Replacement text.")]
     new_string: String,
     #[serde(default)]
+    #[schemars(description = "Replace every occurrence when true (default false).")]
     replace_all: bool,
 }
 
@@ -31,8 +36,7 @@ impl Tool for EditTool {
             name: "edit".into(),
             description: "Replace an exact string inside a workspace file and return a unified diff. Fails if old_string is missing or ambiguous unless replace_all is true."
                 .into(),
-            input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative or workspace-contained path to edit."},"old_string":{"type":"string","description":"Exact text to replace."},"new_string":{"type":"string","description":"Replacement text."},"replace_all":{"type":"boolean","description":"Replace every occurrence when true (default false)."}},"required":["path","old_string","new_string"],"additionalProperties":false}"#
-                .into(),
+            input_schema_json: tool_input_schema_json::<EditArgs>(),
         }
     }
 

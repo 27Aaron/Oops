@@ -2,10 +2,13 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 
 use oops_proto::{OopsError, ToolSpec};
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolCapability, ToolContext, ToolOutput, parse_args};
+use crate::tools::{
+    Tool, ToolCapability, ToolContext, ToolOutput, parse_args, tool_input_schema_json,
+};
 
 const DEFAULT_LINE_LIMIT: usize = 2000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
@@ -14,13 +17,22 @@ const BINARY_PROBE_BYTES: usize = 8192;
 
 pub(crate) struct ReadTool;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
+    #[schemars(description = "Relative or workspace-contained path to read.")]
     path: String,
     #[serde(default)]
+    #[schemars(
+        range(min = 1),
+        description = "1-based starting line number (default 1)."
+    )]
     offset: Option<usize>,
     #[serde(default)]
+    #[schemars(
+        range(min = 1, max = 2000),
+        description = "Maximum number of lines to return (default 2000)."
+    )]
     limit: Option<usize>,
 }
 
@@ -30,8 +42,7 @@ impl Tool for ReadTool {
             name: "read".into(),
             description: "Read a UTF-8 text file inside the workspace with 1-based line numbers."
                 .into(),
-            input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative or workspace-contained path to read."},"offset":{"type":"integer","minimum":1,"description":"1-based starting line number (default 1)."},"limit":{"type":"integer","minimum":1,"maximum":2000,"description":"Maximum number of lines to return (default 2000)."}},"required":["path"],"additionalProperties":false}"#
-                .into(),
+            input_schema_json: tool_input_schema_json::<ReadArgs>(),
         }
     }
 

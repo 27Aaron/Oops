@@ -7,10 +7,13 @@ use globset::{Glob, GlobMatcher};
 use ignore::WalkBuilder;
 use oops_proto::{OopsError, ToolSpec};
 use regex::RegexBuilder;
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::llm::BoxFuture;
-use crate::tools::{Tool, ToolCapability, ToolContext, ToolOutput, parse_args};
+use crate::tools::{
+    Tool, ToolCapability, ToolContext, ToolOutput, parse_args, tool_input_schema_json,
+};
 use crate::workspace::WorkspaceRoot;
 
 const MAX_GLOB_RESULTS: usize = 200;
@@ -22,23 +25,29 @@ const BINARY_PROBE_BYTES: usize = 4096;
 pub(crate) struct GlobTool;
 pub(crate) struct GrepTool;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct GlobArgs {
+    #[schemars(description = "Glob pattern relative to search root (e.g. '**/*.rs').")]
     pattern: String,
     #[serde(default)]
+    #[schemars(description = "Optional subdirectory inside the workspace.")]
     path: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct GrepArgs {
+    #[schemars(description = "Regular expression to search for.")]
     pattern: String,
     #[serde(default)]
+    #[schemars(description = "Optional file or subdirectory inside the workspace.")]
     path: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Optional glob filter for file names/paths (e.g. '*.rs').")]
     glob: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Case-insensitive search when true.")]
     case_insensitive: bool,
 }
 
@@ -46,10 +55,9 @@ impl Tool for GlobTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "glob".into(),
-            description: "Find files in the workspace matching a glob pattern, respecting .gitignore."
-                .into(),
-            input_schema_json: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to search root (e.g. '**/*.rs')."},"path":{"type":"string","description":"Optional subdirectory inside the workspace."}},"required":["pattern"],"additionalProperties":false}"#
-                .into(),
+            description:
+                "Find files in the workspace matching a glob pattern, respecting .gitignore.".into(),
+            input_schema_json: tool_input_schema_json::<GlobArgs>(),
         }
     }
 
@@ -131,8 +139,7 @@ impl Tool for GrepTool {
             name: "grep".into(),
             description: "Search UTF-8 text files inside the workspace with a regex pattern, respecting .gitignore."
                 .into(),
-            input_schema_json: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for."},"path":{"type":"string","description":"Optional file or subdirectory inside the workspace."},"glob":{"type":"string","description":"Optional glob filter for file names/paths (e.g. '*.rs')."},"case_insensitive":{"type":"boolean","description":"Case-insensitive search when true."}},"required":["pattern"],"additionalProperties":false}"#
-                .into(),
+            input_schema_json: tool_input_schema_json::<GrepArgs>(),
         }
     }
 

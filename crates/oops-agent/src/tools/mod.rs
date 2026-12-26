@@ -249,6 +249,53 @@ pub(crate) fn parse_args<T: for<'de> serde::Deserialize<'de>>(
         .map_err(|err| ToolOutput::err(format!("invalid arguments: {err}")))
 }
 
+/// 从参数结构体派生紧凑且确定性的工具输入 JSON Schema，消除手写 JSON 字符串与结构体的漂移。
+pub(crate) fn tool_input_schema_json<T: schemars::JsonSchema>() -> String {
+    let mut value = schemars::schema_for!(T).to_value();
+    normalize_tool_schema(&mut value);
+    serde_json::to_string(&value)
+        .unwrap_or_else(|_| r#"{"type":"object","additionalProperties":false}"#.to_owned())
+}
+
+fn normalize_tool_schema(value: &mut serde_json::Value) {
+    let Some(root) = value.as_object_mut() else {
+        return;
+    };
+    root.remove("$schema");
+    root.remove("title");
+
+    if let Some(props) = root
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for prop in props.values_mut() {
+            normalize_property_schema(prop);
+        }
+    }
+}
+
+fn normalize_property_schema(prop: &mut serde_json::Value) {
+    let Some(map) = prop.as_object_mut() else {
+        return;
+    };
+    // 移除 Rust 整数宽度 format 噪声，并将 `Option<T>` 派生的 `[T, "null"]` 收敛为单一类型以兼容严格模型端点。
+    map.remove("format");
+    if let Some(types) = map
+        .get("type")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| arr.len() == 2)
+    {
+        let non_null: Vec<&serde_json::Value> = types
+            .iter()
+            .filter(|v| v.as_str() != Some("null"))
+            .collect();
+        if non_null.len() == 1 {
+            let collapsed = non_null[0].clone();
+            map.insert("type".into(), collapsed);
+        }
+    }
+}
+
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 在同父目录创建唯一临时文件，保留权限、`sync_all` 后原子 `rename`，避免截断损坏与跟随目标 symlink。
@@ -394,5 +441,75 @@ mod tests {
         assert!(!registry.is_read_only("write"));
         assert!(!registry.is_read_only("edit"));
         assert!(!registry.is_read_only("bash"));
+    }
+
+    #[test]
+    fn derived_tool_schemas_are_strict_normalized_and_bounded() {
+        let registry = default_tools();
+        let specs = registry.specs();
+        assert_eq!(specs.len(), 6);
+
+        let by_name = |name: &str| -> serde_json::Value {
+            let spec = specs
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing tool spec `{name}`"));
+            serde_json::from_str(&spec.input_schema_json)
+                .unwrap_or_else(|err| panic!("invalid schema JSON for `{name}`: {err}"))
+        };
+
+        for spec in &specs {
+            let schema = by_name(&spec.name);
+            assert_eq!(schema["type"], "object", "{} type", spec.name);
+            assert_eq!(
+                schema["additionalProperties"], false,
+                "{} additionalProperties",
+                spec.name
+            );
+            assert!(schema.get("$schema").is_none());
+            assert!(schema.get("title").is_none());
+            for (field, prop) in schema["properties"].as_object().unwrap() {
+                assert!(
+                    prop["type"].is_string(),
+                    "{}.{field} type should be single string, got {:?}",
+                    spec.name,
+                    prop["type"]
+                );
+                assert!(
+                    prop["description"].as_str().is_some_and(|d| !d.is_empty()),
+                    "{}.{field} should carry a non-empty description",
+                    spec.name
+                );
+                assert!(prop.get("format").is_none());
+            }
+        }
+
+        let read = by_name("read");
+        assert_eq!(read["required"], serde_json::json!(["path"]));
+        assert_eq!(read["properties"]["offset"]["minimum"], 1);
+        assert_eq!(read["properties"]["limit"]["minimum"], 1);
+        assert_eq!(read["properties"]["limit"]["maximum"], 2000);
+
+        let write = by_name("write");
+        assert_eq!(write["required"], serde_json::json!(["path", "content"]));
+
+        let edit = by_name("edit");
+        assert_eq!(
+            edit["required"],
+            serde_json::json!(["path", "old_string", "new_string"])
+        );
+        assert_eq!(edit["properties"]["replace_all"]["type"], "boolean");
+
+        let bash = by_name("bash");
+        assert_eq!(bash["required"], serde_json::json!(["command"]));
+        assert_eq!(bash["properties"]["timeout_secs"]["minimum"], 1);
+        assert_eq!(bash["properties"]["timeout_secs"]["maximum"], 600);
+
+        let glob = by_name("glob");
+        assert_eq!(glob["required"], serde_json::json!(["pattern"]));
+
+        let grep = by_name("grep");
+        assert_eq!(grep["required"], serde_json::json!(["pattern"]));
+        assert_eq!(grep["properties"]["case_insensitive"]["type"], "boolean");
     }
 }
