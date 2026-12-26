@@ -64,13 +64,13 @@
 | --- | --- | --- | --- | --- |
 | `command` | `string` | 是 | 无 | 待执行的非空 Shell 命令串 |
 | `workdir` | `string` | 否 | 工作区根目录 | 工作区内已存在的子目录路径 |
-| `timeout_secs` | `u64` | 否 | `120` | 同步执行超时秒数（范围 `1..=600`；`background: true` 时忽略） |
+| `timeout_secs` | `u64` | 否 | `120` | 同步等待超时秒数（范围 `1..=600`；`background: true` 时忽略；超时时若命令仍在运行则自动转入后台托管） |
 | `background` | `bool` | 否 | `false` | 为 `true` 时后台启动并立即返回 `process_id`（如 `bg-1`） |
 
 - **输出格式**：
-  - 同步执行：合并返回有界 `stdout` 与 `stderr`（总内联预算 `32 KiB`）；非零退出码、超时或被信号终止时标记 `is_error: true` 并附带退出状态说明。
+  - 同步执行：合并返回有界 `stdout` 与 `stderr`（总内联预算 `32 KiB`）；非零退出码或被信号终止时标记 `is_error: true` 并附带退出状态说明。若到达 `timeout_secs` 时命令仍在运行，不直接强杀，而是保留进程并自动转入后台管理器，返回 `is_error: false`、`bg-<N>` 进程 ID 与已捕获的部分输出（仅当活跃后台进程已达上限 `8` 个时回退为强杀并返回超时错误）。
   - 后台执行：立即返回进程标识（例如 `started background process bg-1 (pid 12345)`）。
-- **硬性边界**：`stdin` 固定绑定 `/dev/null`，自动清洗敏感环境变量（规则见 [权限模型与安全边界](0003-security-and-permissions.md#bash-环境变量清洗与进程组回收)）。Unix 下置于独立进程组，超时或取消时向整组发送 `SIGKILL` 并读尽管道。同步模式下 `stdout` 与 `stderr` 各自维护 `32 KiB` 头尾缓冲，任一单流超出 `32 KiB` 时自动触发 `.oops/outputs/` 输出落盘（单文件上限 `4 MiB`）；后台模式最多同时运行 `8` 个活跃进程。
+- **硬性边界**：`stdin` 固定绑定 `/dev/null`，自动清洗敏感环境变量（规则见 [权限模型与安全边界](0003-security-and-permissions.md#bash-环境变量清洗与进程组回收)）。Unix 下置于独立进程组，用户取消、达到后台上限回退终止或会话退出时向整组发送 `SIGKILL` 并读尽管道。同步模式下 `stdout` 与 `stderr` 各自维护 `32 KiB` 头尾缓冲，任一单流超出 `32 KiB` 时自动触发 `.oops/outputs/` 输出落盘（单文件上限 `4 MiB`）；后台模式（含超时自动转入）最多同时运行 `8` 个活跃进程。
 
 ### `glob`
 
@@ -100,7 +100,7 @@
 
 ### `read_background_process`
 
-查询由 `bash(background=true)` 启动的后台进程列表或读取增量输出。
+查询由 `bash` 启动或超时转入的后台进程列表或读取增量输出。
 
 | 参数 | 类型 | 必填 | 默认值 | 说明与约束 |
 | --- | --- | --- | --- | --- |

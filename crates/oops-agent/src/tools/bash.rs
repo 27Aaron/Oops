@@ -11,7 +11,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::BoxFuture;
-use crate::tools::background::BackgroundProcessManager;
+use crate::tools::background::{AdoptOutcome, BackgroundProcessManager};
 use crate::tools::spill::{AsyncSpillWriter, SpillReport};
 use crate::tools::{
     Tool, ToolCapability, ToolContext, ToolInspection, ToolOutput, parse_args,
@@ -57,7 +57,7 @@ struct BashArgs {
     #[serde(default)]
     #[schemars(
         range(min = 1, max = 600),
-        description = "Timeout in seconds (default 120; ignored when background is true)."
+        description = "Foreground wait timeout in seconds (default 120; ignored when background is true). If still running when it elapses, the command moves to the background and returns a process_id with partial output."
     )]
     timeout_secs: Option<u64>,
     #[serde(default)]
@@ -71,7 +71,7 @@ impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description: "Execute a shell command inside the workspace with timeout and output limits, or start a background process when background is true."
+            description: "Execute a shell command inside the workspace with output limits. Set background=true to start long-lived processes immediately; if a foreground command is still running after timeout_secs, it is moved to the background with a process_id and partial output instead of being killed (unless the background limit is reached)."
                 .into(),
             input_schema_json: tool_input_schema_json::<BashArgs>(),
         }
@@ -177,7 +177,15 @@ impl Tool for BashTool {
                     .clamp(1, MAX_TIMEOUT_SECS),
             );
 
-            run_command(&args.command, &cwd, timeout, &self.extra_scrub_vars, ctx).await
+            run_command(
+                &args.command,
+                &cwd,
+                timeout,
+                &self.extra_scrub_vars,
+                &self.background,
+                ctx,
+            )
+            .await
         })
     }
 
@@ -193,6 +201,7 @@ async fn run_command(
     cwd: &std::path::Path,
     timeout: Duration,
     extra_scrub_vars: &[String],
+    background: &BackgroundProcessManager,
     ctx: &ToolContext,
 ) -> Result<ToolOutput, OopsError> {
     let mut cmd = Command::new("bash");
@@ -262,22 +271,57 @@ async fn run_command(
             Err(OopsError::Cancelled)
         }
         WaitOutcome::TimedOut => {
-            kill_process_group(child_pid, &mut child).await;
-            let body = collect_output_bounded(
+            // 超时时不直接强杀，先停止前台排空并收回尚未消费的管道句柄，再交由后台管理器托管。
+            drain_stop.cancel();
+            let (body, stdout_reader, stderr_reader) = match collect_handoff_bounded(
                 stdout_task,
                 stderr_task,
-                drain_stop,
-                child_pid,
                 DRAIN_GRACE_AFTER_KILL,
                 &ctx.cancel,
             )
-            .await?;
-            let msg = if body.is_empty() {
-                format!("command timed out after {}s", timeout.as_secs())
-            } else {
-                format!("command timed out after {}s\n{body}", timeout.as_secs())
+            .await
+            {
+                Ok(res) => res,
+                Err(OopsError::Cancelled) => {
+                    kill_process_group(child_pid, &mut child).await;
+                    return Err(OopsError::Cancelled);
+                }
+                Err(err) => {
+                    kill_process_group(child_pid, &mut child).await;
+                    return Err(err);
+                }
             };
-            Ok(ToolOutput::err(msg))
+            match background
+                .adopt(command, child, child_pid, stdout_reader, stderr_reader)
+                .await
+            {
+                AdoptOutcome::Adopted { id, pid } => {
+                    let pid_info = pid.map_or(String::new(), |p| format!(" (pid {p})"));
+                    let header = format!(
+                        "command still running after {}s; moved to background as {id}{pid_info}\nUse read_background_process to inspect later output and stop_background_process to terminate it.",
+                        timeout.as_secs()
+                    );
+                    let msg = if body.is_empty() {
+                        header
+                    } else {
+                        format!("{header}\n{body}")
+                    };
+                    Ok(ToolOutput::ok(msg))
+                }
+                AdoptOutcome::LimitReached { mut child, reason } => {
+                    kill_process_group(child_pid, &mut child).await;
+                    let header = format!(
+                        "command timed out after {}s and could not move to background ({reason}); process killed",
+                        timeout.as_secs()
+                    );
+                    let msg = if body.is_empty() {
+                        header
+                    } else {
+                        format!("{header}\n{body}")
+                    };
+                    Ok(ToolOutput::err(msg))
+                }
+            }
         }
         WaitOutcome::Exited(status_res) => {
             let status = match status_res {
@@ -516,25 +560,39 @@ impl DrainedStream {
     }
 }
 
+struct DrainOutcome<R> {
+    stream: DrainedStream,
+    reader: Option<R>,
+}
+
+impl<R> DrainOutcome<R> {
+    fn empty() -> Self {
+        Self {
+            stream: DrainedStream::empty(),
+            reader: None,
+        }
+    }
+}
+
 fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     stop: CancellationToken,
     cancel: CancellationToken,
     workspace: WorkspaceRoot,
     prefix: &'static str,
-) -> tokio::task::JoinHandle<DrainedStream> {
+) -> tokio::task::JoinHandle<DrainOutcome<R>> {
     tokio::spawn(async move {
         let mut buf = BoundedHeadTail::new(MAX_OUTPUT_BYTES);
         let mut spill_writer: Option<AsyncSpillWriter> = None;
         let mut chunk = [0u8; DRAIN_CHUNK_BYTES];
-        loop {
+        let returned_reader = loop {
             tokio::select! {
-                // 管道持续输出时优先响应停止或取消信号。
+                // 管道持续输出时优先响应停止或取消信号；因 AsyncReadExt::read 取消安全，归还的 reader 不丢字节。
                 biased;
-                _ = cancel.cancelled() => break,
-                _ = stop.cancelled() => break,
+                _ = cancel.cancelled() => break None,
+                _ = stop.cancelled() => break Some(reader),
                 res = reader.read(&mut chunk) => match res {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => break None,
                     Ok(n) => {
                         if spill_writer.is_none()
                             && buf.omitted_bytes == 0
@@ -553,7 +611,7 @@ fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                     }
                 },
             }
-        }
+        };
         let spill = match spill_writer {
             Some(writer) if cancel.is_cancelled() => {
                 writer.abort().await;
@@ -562,31 +620,34 @@ fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
             Some(writer) => writer.finish().await,
             None => None,
         };
-        DrainedStream { buf, spill }
+        DrainOutcome {
+            stream: DrainedStream { buf, spill },
+            reader: returned_reader,
+        }
     })
 }
 
-async fn await_join_opt(
-    slot: &mut Option<tokio::task::JoinHandle<DrainedStream>>,
-) -> DrainedStream {
+async fn await_join_opt<R>(
+    slot: &mut Option<tokio::task::JoinHandle<DrainOutcome<R>>>,
+) -> DrainOutcome<R> {
     match slot.as_mut() {
-        Some(handle) => handle.await.unwrap_or_else(|_| DrainedStream::empty()),
+        Some(handle) => handle.await.unwrap_or_else(|_| DrainOutcome::empty()),
         None => std::future::pending().await,
     }
 }
 
-fn abort_if_some(slot: &mut Option<tokio::task::JoinHandle<DrainedStream>>) {
+fn abort_if_some<R>(slot: &mut Option<tokio::task::JoinHandle<DrainOutcome<R>>>) {
     if let Some(handle) = slot.take() {
         handle.abort();
     }
 }
 
-async fn finish_or_abort(
-    slot: &mut Option<tokio::task::JoinHandle<DrainedStream>>,
-) -> Option<DrainedStream> {
+async fn finish_or_abort<R>(
+    slot: &mut Option<tokio::task::JoinHandle<DrainOutcome<R>>>,
+) -> Option<DrainOutcome<R>> {
     let mut handle = slot.take()?;
     match tokio::time::timeout(DRAIN_ABORT_GRACE, &mut handle).await {
-        Ok(Ok(stream)) => Some(stream),
+        Ok(Ok(outcome)) => Some(outcome),
         _ => {
             handle.abort();
             None
@@ -594,9 +655,54 @@ async fn finish_or_abort(
     }
 }
 
-async fn collect_output_bounded(
-    mut stdout_task: Option<tokio::task::JoinHandle<DrainedStream>>,
-    mut stderr_task: Option<tokio::task::JoinHandle<DrainedStream>>,
+async fn collect_handoff_bounded<R1, R2>(
+    mut stdout_task: Option<tokio::task::JoinHandle<DrainOutcome<R1>>>,
+    mut stderr_task: Option<tokio::task::JoinHandle<DrainOutcome<R2>>>,
+    grace: Duration,
+    cancel: &CancellationToken,
+) -> Result<(String, Option<R1>, Option<R2>), OopsError> {
+    let mut stdout_res: Option<DrainOutcome<R1>> = None;
+    let mut stderr_res: Option<DrainOutcome<R2>> = None;
+    let deadline = tokio::time::sleep(grace);
+    tokio::pin!(deadline);
+
+    while stdout_task.is_some() || stderr_task.is_some() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                abort_if_some(&mut stdout_task);
+                abort_if_some(&mut stderr_task);
+                return Err(OopsError::Cancelled);
+            }
+            outcome = await_join_opt(&mut stdout_task), if stdout_task.is_some() => {
+                stdout_task = None;
+                stdout_res = Some(outcome);
+            }
+            outcome = await_join_opt(&mut stderr_task), if stderr_task.is_some() => {
+                stderr_task = None;
+                stderr_res = Some(outcome);
+            }
+            _ = &mut deadline => {
+                if let Some(outcome) = finish_or_abort(&mut stdout_task).await {
+                    stdout_res = Some(outcome);
+                }
+                if let Some(outcome) = finish_or_abort(&mut stderr_task).await {
+                    stderr_res = Some(outcome);
+                }
+                break;
+            }
+        }
+    }
+
+    let stdout = stdout_res.unwrap_or_else(DrainOutcome::empty);
+    let stderr = stderr_res.unwrap_or_else(DrainOutcome::empty);
+    let body = combine_streams(stdout.stream, stderr.stream, MAX_OUTPUT_BYTES);
+    Ok((body, stdout.reader, stderr.reader))
+}
+
+async fn collect_output_bounded<R1, R2>(
+    mut stdout_task: Option<tokio::task::JoinHandle<DrainOutcome<R1>>>,
+    mut stderr_task: Option<tokio::task::JoinHandle<DrainOutcome<R2>>>,
     drain_stop: CancellationToken,
     child_pid: Option<u32>,
     grace: Duration,
@@ -619,13 +725,13 @@ async fn collect_output_bounded(
                 abort_if_some(&mut stderr_task);
                 return Err(OopsError::Cancelled);
             }
-            stream = await_join_opt(&mut stdout_task), if stdout_task.is_some() => {
+            outcome = await_join_opt(&mut stdout_task), if stdout_task.is_some() => {
                 stdout_task = None;
-                stdout_res = Some(stream);
+                stdout_res = Some(outcome.stream);
             }
-            stream = await_join_opt(&mut stderr_task), if stderr_task.is_some() => {
+            outcome = await_join_opt(&mut stderr_task), if stderr_task.is_some() => {
                 stderr_task = None;
-                stderr_res = Some(stream);
+                stderr_res = Some(outcome.stream);
             }
             _ = &mut deadline => {
                 // 宽限期满仍未 EOF（例如后台子进程继承管道）：清理进程组并终止排空任务。
@@ -633,11 +739,11 @@ async fn collect_output_bounded(
                     kill_process_group_by_pid(pid).await;
                 }
                 drain_stop.cancel();
-                if let Some(stream) = finish_or_abort(&mut stdout_task).await {
-                    stdout_res = Some(stream);
+                if let Some(outcome) = finish_or_abort(&mut stdout_task).await {
+                    stdout_res = Some(outcome.stream);
                 }
-                if let Some(stream) = finish_or_abort(&mut stderr_task).await {
-                    stderr_res = Some(stream);
+                if let Some(outcome) = finish_or_abort(&mut stderr_task).await {
+                    stderr_res = Some(outcome.stream);
                 }
                 break;
             }

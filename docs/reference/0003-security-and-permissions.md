@@ -59,4 +59,4 @@
    - 后缀或包含匹配：`*_API_KEY`、`*_API_KEY_*`、`*_APIKEY`、`*SECRET*`、`*_TOKEN`、`*_TOKEN_*`、`*_PASSWORD`、`*_PASSWORD_*`、`*_PASSWD`、`*CREDENTIAL*`、`*PRIVATE_KEY*`、`*_AUTH_KEY`
 2. **配置追踪匹配**：`--api-key-env` 与合并配置中所有 Profile 声明过的 `api_key_env` 变量名（即便变量名不含 `KEY` 或 `TOKEN`，也会一并从子进程环境中移除）。
 
-当命令触发超时、用户取消（`Esc` / `Ctrl+C`）或会话退出时，`oops` 向独立进程组发送 `SIGKILL` 并在有界宽限期内读尽子进程标准输出/错误管道以达成关机静默，防止后台孙进程残留占用文件锁或句柄。
+当命令触发用户取消（`Esc` / `Ctrl+C`）、超时转后台受限回退、显式调用 `stop_background_process` 或会话退出时，`oops` 向独立进程组发送 `SIGKILL` 并在有界宽限期内读尽子进程标准输出/错误管道以达成关机静默，防止后台孙进程残留占用文件锁或句柄。

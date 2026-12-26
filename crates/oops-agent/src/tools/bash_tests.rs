@@ -40,15 +40,46 @@ async fn truncates_large_utf8_output_head_and_tail() {
 }
 
 #[tokio::test]
-async fn timeout_kills_process_group_including_grandchild() {
-    let (dir, ctx) = make_ctx("timeout");
+async fn timeout_moves_running_command_to_background_and_stop_kills_process_group() {
+    let (dir, ctx) = make_ctx("timeout-bg");
     let pid_file = dir.join("child.pid");
-    let cmd = format!("sleep 30 & echo $! > {} && wait", pid_file.display());
+    let gate_file = dir.join("go");
+    let manager = BackgroundProcessManager::default();
+    let bash = BashTool::with_background(Vec::new(), manager.clone());
+    let cmd = format!(
+        "echo before-timeout; sleep 30 & echo $! > {}; while [ ! -f {} ]; do sleep 0.05; done; echo after-handoff; wait",
+        pid_file.display(),
+        gate_file.display()
+    );
     let input = serde_json::json!({ "command": cmd, "timeout_secs": 1 }).to_string();
 
-    let out = BashTool::default().execute(&input, &ctx).await.unwrap();
-    assert!(out.is_error);
-    assert!(out.content.contains("timed out"));
+    let out = bash.execute(&input, &ctx).await.unwrap();
+    assert!(
+        !out.is_error,
+        "expected auto-background success: {}",
+        out.content
+    );
+    assert!(out.content.contains("moved to background as bg-1"));
+    assert!(out.content.contains("before-timeout"));
+
+    // 放行命令输出后续内容，验证管道无缝交接不丢输出。
+    fs::write(&gate_file, "ok").unwrap();
+    let mut saw_later = false;
+    for _ in 0..40 {
+        let read = manager.read("bg-1").await.unwrap();
+        if read.contains("after-handoff") {
+            saw_later = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_later,
+        "adopted background process should stream subsequent stdout"
+    );
+
+    let stop_out = manager.stop("bg-1", &ctx.cancel).await.unwrap().unwrap();
+    assert!(stop_out.contains("stopped background process bg-1"));
 
     if let Ok(pid_str) = fs::read_to_string(&pid_file)
         && let Ok(pid) = pid_str.trim().parse::<u32>()
@@ -60,8 +91,54 @@ async fn timeout_kills_process_group_including_grandchild() {
             .await
             .map(|s| s.success())
             .unwrap_or(false);
-        assert!(!alive, "grandchild process {pid} should be killed");
+        assert!(!alive, "grandchild process {pid} should be killed on stop");
     }
+}
+
+#[tokio::test]
+async fn timeout_kills_process_group_when_background_limit_reached() {
+    let (dir, ctx) = make_ctx("timeout-full");
+    let manager = BackgroundProcessManager::default();
+    let bash = BashTool::with_background(Vec::new(), manager.clone());
+
+    for _ in 0..8 {
+        let started = bash
+            .execute(r#"{"command":"sleep 30","background":true}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(
+            !started.is_error,
+            "unexpected spawn error: {}",
+            started.content
+        );
+    }
+
+    let pid_file = dir.join("child.pid");
+    let cmd = format!("sleep 30 & echo $! > {} && wait", pid_file.display());
+    let input = serde_json::json!({ "command": cmd, "timeout_secs": 1 }).to_string();
+
+    let out = bash.execute(&input, &ctx).await.unwrap();
+    assert!(out.is_error);
+    assert!(out.content.contains("timed out"));
+    assert!(out.content.contains("background process limit reached"));
+
+    if let Ok(pid_str) = fs::read_to_string(&pid_file)
+        && let Ok(pid) = pid_str.trim().parse::<u32>()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "grandchild process {pid} should be killed when background full"
+        );
+    }
+
+    bash.shutdown().await;
 }
 
 #[tokio::test]

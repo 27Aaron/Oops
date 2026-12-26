@@ -140,6 +140,17 @@ struct BackgroundProcessTable {
     processes: BTreeMap<String, ManagedProcess>,
 }
 
+pub(crate) enum AdoptOutcome {
+    Adopted {
+        id: String,
+        pid: Option<u32>,
+    },
+    LimitReached {
+        child: tokio::process::Child,
+        reason: String,
+    },
+}
+
 /// 会话级后台进程管理器：无全局单例，会话退出时统一终止并等待所有子进程组与管道排空静默。
 #[derive(Clone, Default)]
 pub(crate) struct BackgroundProcessManager {
@@ -154,13 +165,7 @@ impl BackgroundProcessManager {
         extra_scrub_vars: &[String],
     ) -> Result<(String, Option<u32>), String> {
         let mut guard = self.table.lock().await;
-        let mut active = 0usize;
-        for proc in guard.processes.values() {
-            if proc.shared.lock().await.state.is_running() {
-                active += 1;
-            }
-        }
-        if active >= MAX_ACTIVE_BACKGROUND_PROCESSES {
+        if count_active_processes(&guard).await >= MAX_ACTIVE_BACKGROUND_PROCESSES {
             return Err(format!(
                 "background process limit reached ({MAX_ACTIVE_BACKGROUND_PROCESSES} active); stop an existing process first"
             ));
@@ -191,41 +196,43 @@ impl BackgroundProcessManager {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        guard.next_seq += 1;
-        let id = format!("bg-{}", guard.next_seq);
-        let stop = CancellationToken::new();
-        let shared = Arc::new(Mutex::new(SharedOutput {
-            state: ProcessState::Running,
-            stdout: UnreadRing::default(),
-            stderr: UnreadRing::default(),
-        }));
-
-        let supervisor = tokio::spawn(supervise_process(
-            child,
-            pid,
-            stdout,
-            stderr,
-            stop.clone(),
-            Arc::clone(&shared),
-        ));
-
-        guard.processes.insert(
-            id.clone(),
-            ManagedProcess {
-                command: command.to_owned(),
-                pid,
-                stop,
-                shared,
-                supervisor: Some(supervisor),
-            },
-        );
-        let evicted_pids = prune_finished_entries(&mut guard).await;
+        let (id, evicted_pids) =
+            insert_managed_process(&mut guard, command, child, pid, stdout, stderr).await;
         drop(guard);
         for evicted_pid in evicted_pids {
             kill_process_group_by_pid(evicted_pid).await;
         }
 
         Ok((id, pid))
+    }
+
+    /// 接管已在独立进程组中运行的前台子进程及剩余管道；若活跃槽位已满则交还 `child` 由调用方终止。
+    pub(crate) async fn adopt(
+        &self,
+        command: &str,
+        child: tokio::process::Child,
+        pid: Option<u32>,
+        stdout: Option<tokio::process::ChildStdout>,
+        stderr: Option<tokio::process::ChildStderr>,
+    ) -> AdoptOutcome {
+        let mut guard = self.table.lock().await;
+        if count_active_processes(&guard).await >= MAX_ACTIVE_BACKGROUND_PROCESSES {
+            return AdoptOutcome::LimitReached {
+                child,
+                reason: format!(
+                    "background process limit reached ({MAX_ACTIVE_BACKGROUND_PROCESSES} active); stop an existing process first"
+                ),
+            };
+        }
+
+        let (id, evicted_pids) =
+            insert_managed_process(&mut guard, command, child, pid, stdout, stderr).await;
+        drop(guard);
+        for evicted_pid in evicted_pids {
+            kill_process_group_by_pid(evicted_pid).await;
+        }
+
+        AdoptOutcome::Adopted { id, pid }
     }
 
     pub(crate) async fn list(&self) -> String {
@@ -340,6 +347,56 @@ impl BackgroundProcessManager {
         }))
         .await;
     }
+}
+
+async fn count_active_processes(table: &BackgroundProcessTable) -> usize {
+    let mut active = 0usize;
+    for proc in table.processes.values() {
+        if proc.shared.lock().await.state.is_running() {
+            active += 1;
+        }
+    }
+    active
+}
+
+async fn insert_managed_process(
+    table: &mut BackgroundProcessTable,
+    command: &str,
+    child: tokio::process::Child,
+    pid: Option<u32>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+) -> (String, Vec<u32>) {
+    table.next_seq += 1;
+    let id = format!("bg-{}", table.next_seq);
+    let stop = CancellationToken::new();
+    let shared = Arc::new(Mutex::new(SharedOutput {
+        state: ProcessState::Running,
+        stdout: UnreadRing::default(),
+        stderr: UnreadRing::default(),
+    }));
+
+    let supervisor = tokio::spawn(supervise_process(
+        child,
+        pid,
+        stdout,
+        stderr,
+        stop.clone(),
+        Arc::clone(&shared),
+    ));
+
+    table.processes.insert(
+        id.clone(),
+        ManagedProcess {
+            command: command.to_owned(),
+            pid,
+            stop,
+            shared,
+            supervisor: Some(supervisor),
+        },
+    );
+    let evicted_pids = prune_finished_entries(table).await;
+    (id, evicted_pids)
 }
 
 async fn prune_finished_entries(table: &mut BackgroundProcessTable) -> Vec<u32> {
@@ -500,7 +557,7 @@ impl ReadBackgroundProcessTool {
 struct ReadBackgroundProcessArgs {
     #[serde(default)]
     #[schemars(
-        description = "Background process id returned by bash(background=true). Omit to list all retained processes."
+        description = "Background process id returned by bash. Omit to list all retained processes."
     )]
     process_id: Option<String>,
 }
@@ -509,7 +566,7 @@ impl Tool for ReadBackgroundProcessTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_background_process".into(),
-            description: "List background processes started by bash(background=true) or read new stdout/stderr output for a specific process_id."
+            description: "List background processes retained by bash or read new stdout/stderr output for a specific process_id."
                 .into(),
             input_schema_json: tool_input_schema_json::<ReadBackgroundProcessArgs>(),
         }
@@ -562,7 +619,7 @@ impl StopBackgroundProcessTool {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StopBackgroundProcessArgs {
-    #[schemars(description = "Background process id returned by bash(background=true).")]
+    #[schemars(description = "Background process id returned by bash.")]
     process_id: String,
 }
 
@@ -570,8 +627,9 @@ impl Tool for StopBackgroundProcessTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "stop_background_process".into(),
-            description: "Stop a background process group started by bash(background=true) and return any remaining output."
-                .into(),
+            description:
+                "Stop a background process group retained by bash and return any remaining output."
+                    .into(),
             input_schema_json: tool_input_schema_json::<StopBackgroundProcessArgs>(),
         }
     }
