@@ -1,21 +1,6 @@
-# 工具能力、权限与安全边界
+# 权限模型与安全边界
 
-`oops` 默认以最小权限运行。工作区路径封锁、原子文件覆写、子进程组隔离、输出落盘隔离、敏感环境变量清洗与全链路密钥脱敏均在引擎层强制执行，不依赖提示词约束。
-
-## 内置工具规格与资源限额
-
-8 个内置工具按固定顺序注册在 `ToolRegistry` 中（会话期内绝不动态增删或重排，保障缓存前缀稳定，见 [ADR 0003](../adr/0003-static-prompt-and-tool-surface.md)），全部参数结构体均启用 `deny_unknown_fields` 并由 `schemars` 自动派生 JSON Schema：
-
-| 工具名 | 工具能力分级 | 必填 / 可选参数 | 硬性安全与资源边界 |
-| --- | --- | --- | --- |
-| `read` | `ReadOnly` | `path`；可选 `offset`（1-based，默认 `1`）、`limit`（默认/上限 `2000`） | 仅允许工作区内普通 UTF-8 文件；拒绝目录、FIFO/Socket、二进制文件（前 `8 KiB` NUL 探测）与 `> 16 MiB` 文件；单次返回上限 `50 KiB` |
-| `write` | `FileEdit` | `path`、`content` | 自动创建工作区内父目录；通过同父目录独占临时文件 + 保留原权限 + `sync_all` + 原子 `rename` 落盘，不跟随目标符号链接；原文件与新内容均 `<= 256 KiB` 时在 `500ms` 预算内生成上限 `16 KiB` 的审批 Diff（超限降级为 `1 KiB` 摘要预览） |
-| `edit` | `FileEdit` | `path`、`old_string`、`new_string`；可选 `replace_all`（默认 `false`） | 精确字符串替换（原文件与替换结果上限均为 `10 MiB`）；`old_string` 为空、与 `new_string` 相同、未命中或命中多处（且未设 `replace_all: true`）均直接报错；审批预览限额同 `write`（`256 KiB` / `16 KiB`），执行成功后返回上限 `32 KiB` 的 Unified Diff |
-| `bash` | `Restricted` | `command`；可选 `workdir`、`timeout_secs`（`1..=600`，默认 `120`）、`background`（默认 `false`） | `stdin` 绑定 `/dev/null`；Unix 下置于独立进程组，超时、取消或会话关闭时以 `SIGKILL` 强杀整棵进程组并读尽管道残余字节；同步执行时 `stdout` 与 `stderr` 各自维护 `32 KiB` 头尾缓冲，单流超 `32 KiB` 惰性触发输出落盘（单文件上限 `4 MiB`），合并内联返回总预算 `32 KiB`；后台执行最多同时运行 `8` 个进程；自动清洗敏感环境变量 |
-| `glob` | `ReadOnly` | `pattern`；可选 `path` | 遵循 `.gitignore`（非 Git 目录亦生效），包含隐藏点文件，跳过符号链接、`.git`、`.oops/outputs` 与非普通文件，按字典序返回最多 `200` 条相对路径 |
-| `grep` | `ReadOnly` | `pattern`（正则）；可选 `path`、`glob`、`case_insensitive` | 遍历过滤规则同 `glob`，额外跳过二进制文件（前 `4 KiB` NUL 探测）与 `> 2 MiB` 文件；内联预览上限 `200` 条匹配行或 `32 KiB` 输出，超限时将有界结果（上限 `5000` 条匹配行 / `1 MiB`）落盘至 `.oops/outputs/` |
-| `read_background_process` | `ReadOnly` | 可选 `process_id` | 省略 `process_id` 时列出当前会话保留的后台进程（最多保留 `32` 条记录，超出时按序淘汰最早结束的进程）；指定 `process_id` 时返回状态与增量未读输出（单流环形缓冲上限 `64 KiB`）；因消费会话内读取游标，不参与只读批次并发 |
-| `stop_background_process` | `Restricted` | `process_id` | 以 `SIGKILL` 强杀指定后台进程组并在超时预算内读尽管道输出，返回残留未读内容；对已结束进程重复调用幂等 |
+`oops` 默认以最小权限运行。工作区路径封锁、原子文件覆写、子进程组隔离、输出落盘隔离、敏感环境变量清洗与全链路密钥脱敏均在引擎层强制执行，不依赖提示词约束。8 个内置工具的逐项参数、返回格式与资源配额见 [内置工具参考](tools.md)。
 
 ## 权限模式与五步决策链
 

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oops_agent::{ConfigOverrides, load_provider_config};
-use oops_proto::{Command, Event, JournalRecord, SecretString};
+use oops_proto::{Command, Event, JournalRecord, SecretString, ToolSpec};
 use serde_json::{Map, Value};
 
 const DOC_FILES: &[&str] = &[
@@ -16,6 +16,7 @@ const DOC_FILES: &[&str] = &[
     "docs/guides/configuration.md",
     "docs/guides/usage.md",
     "docs/guides/troubleshooting.md",
+    "docs/reference/tools.md",
     "docs/reference/headless-and-rpc.md",
     "docs/reference/security-and-permissions.md",
     "docs/dev-rules/architecture.md",
@@ -466,12 +467,9 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         security_doc.contains(&expected_tool_count_phrase),
         "docs/reference/security-and-permissions.md must mention `{expected_tool_count_phrase}`"
     );
-    for spec in &tool_specs {
-        let row_prefix = format!("| `{}` |", spec.name);
-        assert!(
-            security_doc.contains(&row_prefix),
-            "docs/reference/security-and-permissions.md missing tool table row `{row_prefix}`"
-        );
+    let tools_doc = fs::read_to_string(root.join("docs/reference/tools.md")).unwrap();
+    if let Err(reason) = validate_tools_reference(&tools_doc, &tool_specs) {
+        panic!("docs/reference/tools.md out of sync with ToolRegistry: {reason}");
     }
 
     let agents_path = root.join("AGENTS.md");
@@ -600,6 +598,66 @@ fn validate_adr_document(rel: &str, body: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_tools_reference(tools_doc: &str, tool_specs: &[ToolSpec]) -> Result<(), String> {
+    let expected_count_phrase = format!("{} 个内置工具", tool_specs.len());
+    if !tools_doc.contains(&expected_count_phrase) {
+        return Err(format!("missing `{expected_count_phrase}`"));
+    }
+
+    let mut last_heading_pos = 0usize;
+    for spec in tool_specs {
+        let row_prefix = format!("| `{}` |", spec.name);
+        if !tools_doc.contains(&row_prefix) {
+            return Err(format!("missing summary table row `{row_prefix}`"));
+        }
+
+        let heading_line = format!("### `{}`", spec.name);
+        let rel_pos = tools_doc[last_heading_pos..]
+            .find(&heading_line)
+            .ok_or_else(|| {
+                format!("missing or out-of-order tool section heading `{heading_line}`")
+            })?;
+        let section_start = last_heading_pos + rel_pos + heading_line.len();
+        last_heading_pos = section_start;
+
+        let section_body = tools_doc[section_start..]
+            .lines()
+            .skip(1)
+            .take_while(|line| {
+                let t = line.trim_start();
+                !t.starts_with("### ") && !t.starts_with("## ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let schema: Value = serde_json::from_str(&spec.input_schema_json)
+            .map_err(|e| format!("invalid schema JSON for `{}`: {e}", spec.name))?;
+        let expected_props: std::collections::BTreeSet<String> = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let mut documented_props = std::collections::BTreeSet::new();
+        for line in section_body.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("| `")
+                && let Some((param, _)) = rest.split_once("` |")
+            {
+                documented_props.insert(param.to_owned());
+            }
+        }
+
+        if documented_props != expected_props {
+            return Err(format!(
+                "parameter rows for `{}` mismatch schema (documented: {documented_props:?}, schema: {expected_props:?})",
+                spec.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -695,4 +753,17 @@ typo_max_token = 100
         )
         .is_err()
     );
+
+    let sample_specs = vec![ToolSpec {
+        name: "demo".into(),
+        description: "demo tool".into(),
+        input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}"#.into(),
+    }];
+    let valid_tools_doc = "共 1 个内置工具\n\n| `demo` | ReadOnly |\n\n### `demo`\n\n| `path` | string |\n| `limit` | usize |\n";
+    assert!(validate_tools_reference(valid_tools_doc, &sample_specs).is_ok());
+    let missing_param_doc =
+        "共 1 个内置工具\n\n| `demo` | ReadOnly |\n\n### `demo`\n\n| `path` | string |\n";
+    assert!(validate_tools_reference(missing_param_doc, &sample_specs).is_err());
+    let stale_param_doc = "共 1 个内置工具\n\n| `demo` | ReadOnly |\n\n### `demo`\n\n| `path` | string |\n| `limit` | usize |\n| `removed_arg` | bool |\n";
+    assert!(validate_tools_reference(stale_param_doc, &sample_specs).is_err());
 }

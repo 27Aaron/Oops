@@ -73,7 +73,7 @@ oops (二进制入口与四种薄前端)
    - `execute()`：所有路径经 `ctx.workspace` 解析，阻塞文件或目录操作放入 `tokio::task::spawn_blocking`，长循环与子进程监听 `ctx.cancel`。
    - `is_concurrent_safe()` / `shutdown()`（按需覆盖）：若只读工具会消费或推进会话内状态，返回 `false` 使其串行调度；若工具持有后台子进程等跨回合资源，在 `shutdown()` 中实现幂等回收。
 2. 在 [`crates/oops-agent/src/tools/mod.rs`](../../crates/oops-agent/src/tools/mod.rs) 的 `default_tools_with_scrubbed_env` **末尾**追加注册，保持既有工具顺序稳定。
-3. 同步更新 [工具能力、权限与安全边界](../reference/security-and-permissions.md) 与 [`docs/README.md`](../README.md) 中的内置工具数量说明，补齐正常、未知字段、工作区符号链接逃逸、取消与预览截断的接口测试。
+3. 同步更新 [内置工具参考](../reference/tools.md)、[权限模型与安全边界](../reference/security-and-permissions.md) 与 [`docs/README.md`](../README.md) 中的内置工具清单，补齐正常、未知字段、工作区符号链接逃逸、取消与预览截断的接口测试。
 
 ### 2. 新增模型协议适配器
 
