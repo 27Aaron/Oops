@@ -124,7 +124,7 @@ max_tokens = 8192
 context_window = 200000
 ```
 
-为防止不受信任的第三方仓库劫持 API 请求或诱导读取宿主机敏感环境变量，项目级 `.oops/config.toml` **严禁包含 `base_url`、`api_key` 或 `api_key_env`**，一旦出现即终止启动；若项目级配置在同名 Profile 上更改了 `provider`，从全局 Profile 继承的 `base_url`、`api_key` 与 `api_key_env` 也会自动清空，阻断跨供应商密钥泄露。
+为防止不受信任的第三方仓库劫持 API 请求或诱导读取宿主机敏感环境变量，项目级 `.oops/config.toml` **严禁包含 `base_url`、`api_key` 或 `api_key_env`**，一旦出现即终止启动；若项目级配置在同名 Profile 上更改了 `provider`，从全局 Profile 继承的 `base_url`、`api_key` 与 `api_key_env` 也会自动清空，阻断跨供应商密钥泄露。此外，当 `bash` 或 `grep` 输出超出内联上限时，引擎会在工作区内惰性创建权限为 `0700` 的 `.oops/outputs/` 目录存放溢出日志，并自动写入内容为 `*` 的本地 `.gitignore`，避免临时日志被误提交。
 
 ### 工作区 `AGENTS.md` 自动加载
 
@@ -169,5 +169,5 @@ context_window = 200000
 | `ANTHROPIC_API_KEY` | `anthropic` 协议默认读取的密钥变量 |
 | `OPENAI_API_KEY` | OpenAI 协议默认读取的密钥变量 |
 | `XDG_CONFIG_HOME` | 全局配置文件根目录（绝对路径时读取 `$XDG_CONFIG_HOME/oops/config.toml`） |
-| `XDG_DATA_HOME` | 会话日志存储根目录（默认 `~/.local/share`，会话存于 `$XDG_DATA_HOME/oops/sessions/`） |
+| `XDG_DATA_HOME` | 本地数据根目录（仅在非空绝对路径时生效，否则默认 `~/.local/share`；存放 `$XDG_DATA_HOME/oops/sessions/` 会话日志与 `$XDG_DATA_HOME/oops/tui-history.jsonl` TUI 输入历史，`--no-session` 时均不落盘） |
 | `NO_COLOR` | 设为任意非空值时禁用 TUI 的 ANSI 颜色渲染 |

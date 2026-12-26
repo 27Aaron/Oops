@@ -19,8 +19,8 @@ oops (二进制入口与四种薄前端)
 | | [`crates/oops-proto/src/command.rs`](../crates/oops-proto/src/command.rs) / [`event.rs`](../crates/oops-proto/src/event.rs) | 前后端唯一通信契约 `Command`（11 种）与 `Event`（17 种） | |
 | | [`crates/oops-proto/src/permission.rs`](../crates/oops-proto/src/permission.rs) / [`session.rs`](../crates/oops-proto/src/session.rs) | `PermissionMode`、`ApprovalPreview`、树状 JSONL `JournalRecord` | |
 | | [`crates/oops-proto/src/config.rs`](../crates/oops-proto/src/config.rs) / [`secret.rs`](../crates/oops-proto/src/secret.rs) / [`error.rs`](../crates/oops-proto/src/error.rs) | `ProviderKind`、`ThinkingConfig`、`SecretString`（`[REDACTED]`）、`OopsError` / `ErrorCode` | |
-| `oops-agent` | [`crates/oops-agent/src/runtime/`](../crates/oops-agent/src/runtime/mod.rs) | 独占会话状态的 `SessionActor`、`SessionConfig` 与无死锁 `SessionHandle` | `clap` CLI 参数、`ratatui` / `crossterm` 终端渲染、JSON-RPC 2.0 封包或前端视图状态 |
-| | [`crates/oops-agent/src/llm/`](../crates/oops-agent/src/llm/mod.rs) | `LlmProvider`、`SseTransport` / `SseFrameHandler`（`http.rs`、`sse.rs`）与三个私有协议适配器（`anthropic.rs`、`openai_responses.rs`、`openai_chat.rs`） | |
+| `oops-agent` | [`crates/oops-agent/src/runtime/`](../crates/oops-agent/src/runtime/mod.rs) | 独占会话状态的 `SessionActor`（`mod.rs`、`turn.rs`）、`SessionConfig` 与无死锁 `SessionHandle` | `clap` CLI 参数、`ratatui` / `crossterm` 终端渲染、JSON-RPC 2.0 封包或前端视图状态 |
+| | [`crates/oops-agent/src/llm/`](../crates/oops-agent/src/llm/mod.rs) | `LlmProvider`、`SseTransport` / `SseFrameHandler`（`http.rs`、`retry_after.rs`、`sse.rs`）与三个私有协议适配器（`anthropic.rs`、`openai_responses.rs`、`openai_chat.rs`） | |
 | | [`crates/oops-agent/src/tools/`](../crates/oops-agent/src/tools/mod.rs) | `Tool` / `ToolRegistry`、8 个内置工具（含后台进程管理与输出溢出落盘）与 `atomic_write_file` | |
 | | [`crates/oops-agent/src/workspace.rs`](../crates/oops-agent/src/workspace.rs) / [`permission.rs`](../crates/oops-agent/src/permission.rs) | `WorkspaceRoot` 路径守卫、`PermissionPolicy` 决策链 | |
 | | [`crates/oops-agent/src/session.rs`](../crates/oops-agent/src/session.rs) / [`compact.rs`](../crates/oops-agent/src/compact.rs) | `SessionStore`、`SessionTimeline` 树状 JSONL 回放与修复、上下文估算与安全切分压缩 | |
@@ -28,7 +28,7 @@ oops (二进制入口与四种薄前端)
 | `oops` | [`crates/oops/src/main.rs`](../crates/oops/src/main.rs) | `clap` CLI 解析、配置装配与子命令路由 | 直接持有 `Arc<Mutex<SessionState>>`、操作供应商 wire 类型、直接调用工具或复制引擎队列/权限策略 |
 | | [`crates/oops/src/run.rs`](../crates/oops/src/run.rs) / [`repl.rs`](../crates/oops/src/repl.rs) / [`render.rs`](../crates/oops/src/render.rs) | 单轮无头执行、行式 REPL 与纯文本/NDJSON 事件渲染器 | |
 | | [`crates/oops/src/interactive.rs`](../crates/oops/src/interactive.rs) | REPL 与 TUI 共用的 `/` 命令解析与 `Ctrl+C` 监听器 | |
-| | [`crates/oops/src/tui/`](../crates/oops/src/tui/mod.rs) | `TerminalGuard` 生命周期与事件循环（`mod.rs`）、纯状态机（`app.rs`）、界面绘制（`ui.rs`） | |
+| | [`crates/oops/src/tui/`](../crates/oops/src/tui/mod.rs) | `TerminalGuard` 生命周期与事件循环（`mod.rs`）、纯状态机（`app.rs`）、界面绘制（`ui.rs`）、Markdown 渲染（`markdown.rs`）与输入历史（`history.rs`） | |
 | | [`crates/oops/src/serve.rs`](../crates/oops/src/serve.rs) | `stdio` JSON-RPC 2.0 异步读写循环、流控背压与 EOF 自动排空 | |
 
 ## 核心架构不变量
@@ -49,15 +49,15 @@ oops (二进制入口与四种薄前端)
 单轮请求最多循环 `max_turns` 步（默认 `50`）：
 
 - **成对落盘防悬空**：回合首步流式推理成功返回 `Assistant` 回复后，才将首条 `User` 消息与该 `Assistant` 回复连续写盘刷盘；若首步推理在完成前被 `Cancel`，直接丢弃内存中的临时 `User` 消息，不在日志中留下孤立提问。
-- **只读批次并发，其余严格串行**：仅当模型单步返回 `> 1` 个工具调用，且**全部**满足 `ToolCapability::ReadOnly` 并被 `PermissionPolicy` 直接放行时，使用 `join_all` 并发执行；只要包含任意 `FileEdit` / `Restricted` 工具或需审批项，整批按返回顺序串行执行，并在每个工具执行前设置 `Cancel` 与 `Steer` 检查点（被跳过的工具自动补齐带原因的 `ToolResult`）。
+- **只读无状态批次并发，其余严格串行**：仅当模型单步返回 `> 1` 个工具调用，且**全部**满足 `ToolCapability::ReadOnly`、`Tool::is_concurrent_safe() == true` 并被 `PermissionPolicy` 直接放行时，使用 `join_all` 并发执行；只要包含消费会话状态的只读工具（如 `read_background_process`）、`FileEdit` / `Restricted` 工具或需审批项，整批按返回顺序串行执行，并在每个工具执行前设置 `Cancel` 与 `Steer` 检查点（被跳过的工具自动补齐带原因的 `ToolResult`）。会话关闭时统一经 `Tool::shutdown()` 并行回收后台进程组。
 - **超步数闭合**：当工具调用到达 `max_turns` 仍未收敛时，引擎为该步未执行的工具补齐 `is_error: true` 的 `ToolResult` 与合成 `Assistant` 收尾消息落盘，并以 `StopReason::MaxTurns` 发出 `TurnCompleted`。
 
 ### `SseTransport` 流式传输与重试规则
 
 [`crates/oops-agent/src/llm/http.rs`](../crates/oops-agent/src/llm/http.rs) 统一收口三个协议适配器的网络生命周期：
 
-- **超时、重定向与错误体限额**：TCP/TLS 连接超时 `30s`，TCP keepalive `30s`，流式分块读取超时 `120s`，显式禁用 HTTP 自动重定向（避免自定义认证头在 3xx 跳转时透传），非 2xx 错误响应体最多读取 `8 KiB` 并经 `redact_secret` 脱敏密钥与 URL 凭据。
-- **重试范围与退避**：对连接瞬断、请求超时、HTTP `408`、`429`、`529` 及 `5xx` 执行指数退避重试（基数 `500ms`，单次上限 `16s`，单轮总重试时间预算 `120s`，优先遵守 `retry-after-ms`、`Retry-After` 及 HTTP `429` 厂商限流 reset 头/JSON 提示），每次等待前发出 `Event::RetryScheduled` 且全程响应 `CancellationToken`。
+- **超时、重定向、流内存与错误体限额**：TCP/TLS 连接超时 `30s`，TCP keepalive `30s`，流式分块读取超时 `120s`，显式禁用 HTTP 自动重定向（避免自定义认证头在 3xx 跳转时透传）；单次 SSE 响应累计载荷上限 `32 MiB`（单文本/思考块 `8 MiB`，单工具参数 JSON `4 MiB`，最多 `256` 个内容块）；非 2xx 错误响应体最多读取 `8 KiB` 并经 `redact_secret` 脱敏密钥与 URL 凭据。
+- **重试范围与退避**：对连接瞬断、请求超时、HTTP `408`、可恢复 `429`（命中 `insufficient_quota` 配额耗尽时立即终止不重试）、`529` 及 `5xx` 执行指数退避重试（基数 `500ms`，指数退避单次上限 `16s`，单轮总重试时间预算 `120s`；服务端显式给出的 `retry-after-ms`、`Retry-After` 及厂商限流 reset 头/JSON 提示在总预算内原样遵守，不被 `16s` 截断），每次等待前发出 `Event::RetryScheduled` 且全程响应 `CancellationToken`。
 - **流式零重放**：响应状态码为 2xx 且通过 `text/event-stream` 校验进入 SSE 帧消费阶段后，一旦连接中断直接报错返回，**绝不重试**，避免前端收到重复的增量文本或重复触发工具调用。
 
 ## 标准扩展指南
@@ -71,6 +71,7 @@ oops (二进制入口与四种薄前端)
    - `capability()`：按副作用边界声明 `ReadOnly`、`FileEdit` 或 `Restricted`。
    - `inspect()`：使用同一参数结构体校验 `WorkspaceRoot` 路径边界（越界返回 `ToolInspection::WorkspaceEscape`），并在 `build_preview == true` 时构造结构化 `ApprovalPreview`。
    - `execute()`：所有路径经 `ctx.workspace` 解析，阻塞文件或目录操作放入 `tokio::task::spawn_blocking`，长循环与子进程监听 `ctx.cancel`。
+   - `is_concurrent_safe()` / `shutdown()`（按需覆盖）：若只读工具会消费或推进会话内状态，返回 `false` 使其串行调度；若工具持有后台子进程等跨回合资源，在 `shutdown()` 中实现幂等回收。
 2. 在 [`crates/oops-agent/src/tools/mod.rs`](../crates/oops-agent/src/tools/mod.rs) 的 `default_tools_with_scrubbed_env` **末尾**追加注册，保持既有工具顺序稳定。
 3. 补齐正常、非法未知字段、工作区符号链接逃逸、取消与预览截断的接口测试。
 

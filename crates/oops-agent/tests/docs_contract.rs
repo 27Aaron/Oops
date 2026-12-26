@@ -427,6 +427,103 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         inline_commands, 11,
         "expected all 11 Command variants in docs/headless-and-rpc.md table"
     );
+
+    // 确保 docs/ 下新增的任何 Markdown 文档都纳入 DOC_FILES 契约扫描。
+    for entry in fs::read_dir(root.join("docs")).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            let rel = format!("docs/{}", entry.file_name().to_string_lossy());
+            assert!(
+                DOC_FILES.contains(&rel.as_str()),
+                "`{rel}` exists on disk under docs/ but is missing from DOC_FILES"
+            );
+        }
+    }
+
+    // 校验内置工具数量与逐工具表格均同 default_tools() 注册表保持同步。
+    let tool_specs = oops_agent::default_tools().specs();
+    let expected_tool_count_phrase = format!("{} 个内置工具", tool_specs.len());
+    let docs_index = fs::read_to_string(root.join("docs/README.md")).unwrap();
+    assert!(
+        docs_index.contains(&expected_tool_count_phrase),
+        "docs/README.md must mention `{expected_tool_count_phrase}`"
+    );
+    let security_doc = fs::read_to_string(root.join("docs/security-and-permissions.md")).unwrap();
+    assert!(
+        security_doc.contains(&expected_tool_count_phrase),
+        "docs/security-and-permissions.md must mention `{expected_tool_count_phrase}`"
+    );
+    for spec in &tool_specs {
+        let row_prefix = format!("| `{}` |", spec.name);
+        assert!(
+            security_doc.contains(&row_prefix),
+            "docs/security-and-permissions.md missing tool table row `{row_prefix}`"
+        );
+    }
+
+    // 守护 AGENTS.md 自身约束（非符号链接常规 UTF-8 文件、< 32 KiB、单尾随换行）及源码 < 1000 行红线。
+    let agents_path = root.join("AGENTS.md");
+    let agents_meta = fs::symlink_metadata(&agents_path).unwrap();
+    assert!(
+        agents_meta.file_type().is_file(),
+        "AGENTS.md must be a regular file, not a symlink"
+    );
+    let agents_body = fs::read_to_string(&agents_path).unwrap();
+    assert!(
+        agents_body.len() < 32 * 1024,
+        "AGENTS.md exceeds 32 KiB loader cap ({} bytes)",
+        agents_body.len()
+    );
+    assert!(
+        agents_body.ends_with('\n') && !agents_body.ends_with("\n\n"),
+        "AGENTS.md must end with a single trailing newline"
+    );
+
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files)
+        .unwrap_or_else(|err| panic!("failed walking crates/: {err}"));
+    assert!(
+        !rs_files.is_empty(),
+        "expected Rust source files under crates/"
+    );
+    for rs_path in rs_files {
+        let rel = rs_path.strip_prefix(&root).unwrap_or(&rs_path);
+        let rel_str = rel.to_string_lossy();
+        let src = fs::read_to_string(&rs_path)
+            .unwrap_or_else(|err| panic!("failed reading `{rel_str}`: {err}"));
+        if let Err(reason) = validate_rs_source_constraints(&rel_str, &src) {
+            panic!("{reason}");
+        }
+    }
+}
+
+fn validate_rs_source_constraints(rel: &str, src: &str) -> Result<(), String> {
+    if !src.ends_with('\n') || src.ends_with("\n\n") {
+        return Err(format!("`{rel}` must end with a single trailing newline"));
+    }
+    let line_count = src.lines().count();
+    if line_count >= 1000 {
+        return Err(format!(
+            "`{rel}` has {line_count} lines (must stay strictly under 1000 lines per AGENTS.md)"
+        ));
+    }
+    Ok(())
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -482,4 +579,9 @@ typo_max_token = 100
         .is_err()
     );
     assert!(validate_json_wire_line(r#"{"type":"unknown_variant"}"#).is_err());
+
+    assert!(validate_rs_source_constraints("a.rs", "fn main() {}\n").is_ok());
+    assert!(validate_rs_source_constraints("a.rs", "fn main() {}").is_err());
+    assert!(validate_rs_source_constraints("a.rs", "fn main() {}\n\n").is_err());
+    assert!(validate_rs_source_constraints("big.rs", &"// x\n".repeat(1000)).is_err());
 }

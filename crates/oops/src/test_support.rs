@@ -77,6 +77,47 @@ pub(crate) fn sse_tool_call_body(call_id: &str, name: &str, args_json: &str) -> 
     )
 }
 
+/// 排空完整 HTTP 请求头与 `Content-Length` 正文，避免服务端提前关闭连接触发客户端 TCP RST。
+async fn drain_http_request(stream: &mut tokio::net::TcpStream) {
+    let mut buf = Vec::with_capacity(16 * 1024);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() > 256 * 1024 {
+                    return;
+                }
+            }
+        }
+    };
+
+    let content_len = std::str::from_utf8(&buf[..header_end])
+        .ok()
+        .and_then(|headers| {
+            headers.lines().find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+        })
+        .unwrap_or(0);
+
+    let target_total = header_end.saturating_add(content_len);
+    while buf.len() < target_total {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
 pub(crate) async fn spawn_mock_provider(sse_bodies: Vec<String>) -> Arc<dyn LlmProvider> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -85,8 +126,7 @@ pub(crate) async fn spawn_mock_provider(sse_bodies: Vec<String>) -> Arc<dyn LlmP
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let mut req_buf = vec![0u8; 8192];
-            let _ = stream.read(&mut req_buf).await;
+            drain_http_request(&mut stream).await;
             let resp = sse_http_response(&body);
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.shutdown().await;
