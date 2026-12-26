@@ -356,6 +356,9 @@ impl SessionActor {
                 break;
             }
         }
+
+        // 会话结束前强制清理所有后台子进程组，确保停机静默。
+        self.config.tools.shutdown_background_processes().await;
     }
 
     async fn run_prompt_turn(&mut self, turn_id: &TurnId, prompt_text: String) -> bool {

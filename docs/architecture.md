@@ -21,7 +21,7 @@ oops (二进制入口与四种薄前端)
 | | [`crates/oops-proto/src/config.rs`](../crates/oops-proto/src/config.rs) / [`secret.rs`](../crates/oops-proto/src/secret.rs) / [`error.rs`](../crates/oops-proto/src/error.rs) | `ProviderKind`、`ThinkingConfig`、`SecretString`（`[REDACTED]`）、`OopsError` / `ErrorCode` | |
 | `oops-agent` | [`crates/oops-agent/src/runtime/`](../crates/oops-agent/src/runtime/mod.rs) | 独占会话状态的 `SessionActor`、`SessionConfig` 与无死锁 `SessionHandle` | `clap` CLI 参数、`ratatui` / `crossterm` 终端渲染、JSON-RPC 2.0 封包或前端视图状态 |
 | | [`crates/oops-agent/src/llm/`](../crates/oops-agent/src/llm/mod.rs) | `LlmProvider`、`SseTransport` / `SseFrameHandler`（`http.rs`、`sse.rs`）与三个私有协议适配器（`anthropic.rs`、`openai_responses.rs`、`openai_chat.rs`） | |
-| | [`crates/oops-agent/src/tools/`](../crates/oops-agent/src/tools/mod.rs) | `Tool` / `ToolRegistry`、6 个内置工具与 `atomic_write_file` | |
+| | [`crates/oops-agent/src/tools/`](../crates/oops-agent/src/tools/mod.rs) | `Tool` / `ToolRegistry`、8 个内置工具（含后台进程管理与输出溢出落盘）与 `atomic_write_file` | |
 | | [`crates/oops-agent/src/workspace.rs`](../crates/oops-agent/src/workspace.rs) / [`permission.rs`](../crates/oops-agent/src/permission.rs) | `WorkspaceRoot` 路径守卫、`PermissionPolicy` 决策链 | |
 | | [`crates/oops-agent/src/session.rs`](../crates/oops-agent/src/session.rs) / [`compact.rs`](../crates/oops-agent/src/compact.rs) | `SessionStore`、`SessionTimeline` 树状 JSONL 回放与修复、上下文估算与安全切分压缩 | |
 | | [`crates/oops-agent/src/config.rs`](../crates/oops-agent/src/config.rs) / [`instructions.rs`](../crates/oops-agent/src/instructions.rs) | 分层配置合并校验（`ResolvedProviderConfig`）、`AGENTS.md` 有界加载 | |

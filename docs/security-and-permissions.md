@@ -4,16 +4,18 @@
 
 ## 内置工具规格与资源限额
 
-6 个内置工具按固定顺序注册在 `ToolRegistry` 中（运行期绝不动态增删或重排，确保 Prompt Cache 前缀稳定），全部参数结构体均启用 `deny_unknown_fields`：
+8 个内置工具按固定顺序注册在 `ToolRegistry` 中（运行期绝不动态增删或重排，确保 Prompt Cache 前缀稳定），全部参数结构体均启用 `deny_unknown_fields` 并由 `schemars` 自动派生 JSON Schema：
 
 | 工具名 | 能力分级 | 必填 / 可选参数 | 硬性安全与资源边界 |
 | --- | --- | --- | --- |
 | `read` | `ReadOnly` | `path`；可选 `offset`（1-based，默认 `1`）、`limit`（默认/上限 `2000`） | 仅允许工作区内普通 UTF-8 文件；拒绝目录、FIFO/Socket、二进制文件与 `> 16 MiB` 文件；单次返回上限 `50 KiB` |
 | `write` | `FileEdit` | `path`、`content` | 自动创建工作区内父目录；通过同父目录独占临时文件 + 保留原权限 + `sync_all` + 原子 `rename` 落盘，绝不跟随目标符号链接；文件 `<= 256 KiB` 时生成上限 `16 KiB` 的审批 Diff |
 | `edit` | `FileEdit` | `path`、`old_string`、`new_string`；可选 `replace_all`（默认 `false`） | 精确字符串替换（文件上限 `10 MiB`）；`old_string` 为空、与 `new_string` 相同、未命中或命中多处（且未设 `replace_all: true`）均直接报错；成功后返回上限 `32 KiB` 的 Unified Diff |
-| `bash` | `Restricted` | `command`；可选 `workdir`、`timeout_secs`（`1..=600`，默认 `120`） | `stdin` 绑定 `/dev/null`；Unix 下置于独立进程组，超时或取消时强杀整棵子进程树；`stdout`/`stderr` 采用头尾有界缓冲（共 `32 KiB`：头部 `16 KiB` + 尾部 `16 KiB`）；自动清洗敏感环境变量 |
-| `glob` | `ReadOnly` | `pattern`；可选 `path` | 遵循 `.gitignore`，跳过符号链接与非普通文件，按字典序返回最多 `200` 条相对路径 |
-| `grep` | `ReadOnly` | `pattern`（正则）；可选 `path`、`glob`、`case_insensitive` | 遵循 `.gitignore`，跳过符号链接、二进制文件与 `> 2 MiB` 文件；上限 `200` 处命中或 `32 KiB` 输出 |
+| `bash` | `Restricted` | `command`；可选 `workdir`、`timeout_secs`（`1..=600`，默认 `120`）、`background`（默认 `false`） | `stdin` 绑定 `/dev/null`；Unix 下置于独立进程组，超时、取消或会话退出时强杀整棵子进程树；同步模式 `stdout`/`stderr` 采用 `32 KiB` 头尾有界缓冲并在超限时惰性落盘至 `.oops/outputs/`（单文件上限 `4 MiB`）；后台模式最多同时运行 `8` 个进程；自动清洗敏感环境变量 |
+| `glob` | `ReadOnly` | `pattern`；可选 `path` | 遵循 `.gitignore`，跳过符号链接、`.oops/outputs` 与非普通文件，按字典序返回最多 `200` 条相对路径 |
+| `grep` | `ReadOnly` | `pattern`（正则）；可选 `path`、`glob`、`case_insensitive` | 遵循 `.gitignore`，跳过符号链接、`.oops/outputs`、二进制文件与 `> 2 MiB` 文件；预览上限 `200` 处命中或 `32 KiB` 输出，超限时将完整结果（上限 `5000` 条 / `1 MiB`）落盘至 `.oops/outputs/` |
+| `read_background_process` | `ReadOnly` | 可选 `process_id` | 省略 `process_id` 时列出当前会话全部后台进程；指定 `process_id` 时返回状态与增量未读输出（单流环形缓冲上限 `64 KiB`） |
+| `stop_background_process` | `Restricted` | `process_id` | 强杀指定后台进程组并等待管道排空，返回残留未读输出；对已结束进程重复调用幂等 |
 
 ## 权限模式与五步决策链
 
@@ -31,9 +33,9 @@
 
 | 工具级别 | `default` 模式 | `auto-edit` 模式 | `yolo` 模式 | 支持 `AllowSession` 会话级免批 |
 | --- | --- | --- | --- | --- |
-| `ReadOnly`（`read` / `glob` / `grep`） | 自动放行 | 自动放行 | 自动放行 | 无需审批 |
+| `ReadOnly`（`read` / `glob` / `grep` / `read_background_process`） | 自动放行 | 自动放行 | 自动放行 | 无需审批 |
 | `FileEdit`（`write` / `edit`） | 每次弹窗（可按 `A` 升为本会话免批） | 自动放行 | 自动放行 | **是** |
-| `Restricted`（`bash` 及未知工具） | 每次弹窗审批 | 每次弹窗审批 | 自动放行 | **否**（即便发送 `allow_session` 也只放行当次） |
+| `Restricted`（`bash` / `stop_background_process` 及未知工具） | 每次弹窗审批 | 每次弹窗审批 | 自动放行 | **否**（即便发送 `allow_session` 也只放行当次） |
 | 逃逸工作区的路径参数 | **硬拒绝** | **硬拒绝** | **硬拒绝** | **否** |
 
 > **降级自动撤权**：当会话权限模式向更严格方向切换（例如从 `yolo` 切回 `auto-edit`，或从任意模式切回 `default`）时，引擎自动清空已记录的 `session_allowed` 集合。

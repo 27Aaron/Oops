@@ -1,3 +1,4 @@
+mod background;
 mod bash;
 mod edit;
 mod read;
@@ -19,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::llm::BoxFuture;
 use crate::workspace::WorkspaceRoot;
 
+use background::{BackgroundProcessManager, ReadBackgroundProcessTool, StopBackgroundProcessTool};
 use bash::BashTool;
 use edit::EditTool;
 use read::ReadTool;
@@ -114,6 +116,7 @@ pub trait Tool: Send + Sync {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
+    background_processes: Option<BackgroundProcessManager>,
 }
 
 impl std::fmt::Debug for ToolRegistry {
@@ -135,7 +138,16 @@ impl ToolRegistry {
                 unique.push(tool);
             }
         }
-        Self { tools: unique }
+        Self {
+            tools: unique,
+            background_processes: None,
+        }
+    }
+
+    pub(crate) async fn shutdown_background_processes(&self) {
+        if let Some(manager) = &self.background_processes {
+            manager.shutdown_all().await;
+        }
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -165,14 +177,22 @@ pub fn default_tools() -> ToolRegistry {
 }
 
 pub(crate) fn default_tools_with_scrubbed_env(extra_scrub_vars: Vec<String>) -> ToolRegistry {
-    ToolRegistry::new(vec![
+    let background = BackgroundProcessManager::default();
+    let mut registry = ToolRegistry::new(vec![
         Arc::new(ReadTool),
         Arc::new(WriteTool),
         Arc::new(EditTool),
-        Arc::new(BashTool::with_extra_scrub_vars(extra_scrub_vars)),
+        Arc::new(BashTool::with_background(
+            extra_scrub_vars,
+            background.clone(),
+        )),
         Arc::new(GlobTool),
         Arc::new(GrepTool),
-    ])
+        Arc::new(ReadBackgroundProcessTool::new(background.clone())),
+        Arc::new(StopBackgroundProcessTool::new(background.clone())),
+    ]);
+    registry.background_processes = Some(background);
+    registry
 }
 
 pub(crate) enum BoundedRead {
@@ -397,6 +417,11 @@ mod tests {
             ("glob", r#"{"pattern":"*.rs","unexpected":1}"#),
             ("grep", r#"{"pattern":"foo","unexpected":1}"#),
             ("bash", r#"{"command":"echo hi","unexpected":1}"#),
+            ("read_background_process", r#"{"unexpected":1}"#),
+            (
+                "stop_background_process",
+                r#"{"process_id":"bg-1","unexpected":1}"#,
+            ),
         ];
 
         let registry = default_tools();
@@ -434,21 +459,31 @@ mod tests {
         assert_eq!(registry.capability("write"), ToolCapability::FileEdit);
         assert_eq!(registry.capability("edit"), ToolCapability::FileEdit);
         assert_eq!(registry.capability("bash"), ToolCapability::Restricted);
+        assert_eq!(
+            registry.capability("read_background_process"),
+            ToolCapability::ReadOnly
+        );
+        assert_eq!(
+            registry.capability("stop_background_process"),
+            ToolCapability::Restricted
+        );
         assert_eq!(registry.capability("unknown"), ToolCapability::Restricted);
 
         assert!(registry.is_read_only("read"));
         assert!(registry.is_read_only("glob"));
         assert!(registry.is_read_only("grep"));
+        assert!(registry.is_read_only("read_background_process"));
         assert!(!registry.is_read_only("write"));
         assert!(!registry.is_read_only("edit"));
         assert!(!registry.is_read_only("bash"));
+        assert!(!registry.is_read_only("stop_background_process"));
     }
 
     #[test]
     fn derived_tool_schemas_are_strict_normalized_and_bounded() {
         let registry = default_tools();
         let specs = registry.specs();
-        assert_eq!(specs.len(), 6);
+        assert_eq!(specs.len(), 8);
 
         let by_name = |name: &str| -> serde_json::Value {
             let spec = specs

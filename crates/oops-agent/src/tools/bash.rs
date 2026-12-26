@@ -11,6 +11,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::BoxFuture;
+use crate::tools::background::BackgroundProcessManager;
 use crate::tools::spill::{AsyncSpillWriter, SpillReport};
 use crate::tools::{
     Tool, ToolCapability, ToolContext, ToolInspection, ToolOutput, parse_args,
@@ -30,11 +31,18 @@ const KILL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(crate) struct BashTool {
     extra_scrub_vars: Vec<String>,
+    background: BackgroundProcessManager,
 }
 
 impl BashTool {
-    pub(crate) fn with_extra_scrub_vars(extra_scrub_vars: Vec<String>) -> Self {
-        Self { extra_scrub_vars }
+    pub(crate) fn with_background(
+        extra_scrub_vars: Vec<String>,
+        background: BackgroundProcessManager,
+    ) -> Self {
+        Self {
+            extra_scrub_vars,
+            background,
+        }
     }
 }
 
@@ -49,16 +57,21 @@ struct BashArgs {
     #[serde(default)]
     #[schemars(
         range(min = 1, max = 600),
-        description = "Timeout in seconds (default 120)."
+        description = "Timeout in seconds (default 120; ignored when background is true)."
     )]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Run command in the background and return a process_id immediately (default false)."
+    )]
+    background: bool,
 }
 
 impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description: "Execute a stateless shell command inside the workspace with timeout and output limits."
+            description: "Execute a shell command inside the workspace with timeout and output limits, or start a background process when background is true."
                 .into(),
             input_schema_json: tool_input_schema_json::<BashArgs>(),
         }
@@ -85,8 +98,13 @@ impl Tool for BashTool {
                 if !build_preview {
                     return ToolInspection::Safe;
                 }
+                let command = if args.background {
+                    format!("[background] {}", args.command)
+                } else {
+                    args.command
+                };
                 ToolInspection::Preview(ApprovalPreview::Command {
-                    command: args.command,
+                    command,
                     workdir: args.workdir,
                 })
             }
@@ -128,6 +146,22 @@ impl Tool for BashTool {
                 },
                 None => ctx.workspace.path().to_path_buf(),
             };
+
+            if args.background {
+                return match self
+                    .background
+                    .spawn(&args.command, &cwd, &self.extra_scrub_vars)
+                    .await
+                {
+                    Ok((id, pid)) => {
+                        let pid_info = pid.map_or(String::new(), |p| format!(" (pid {p})"));
+                        Ok(ToolOutput::ok(format!(
+                            "started background process {id}{pid_info}\nUse read_background_process to inspect output and stop_background_process to terminate it."
+                        )))
+                    }
+                    Err(msg) => Ok(ToolOutput::err(msg)),
+                };
+            }
 
             let timeout = Duration::from_secs(
                 args.timeout_secs
@@ -270,7 +304,7 @@ async fn run_command(
     }
 }
 
-fn scrub_sensitive_env(
+pub(super) fn scrub_sensitive_env(
     cmd: &mut Command,
     keys: impl IntoIterator<Item = OsString>,
     extra_scrub_vars: &[String],
@@ -669,7 +703,7 @@ fn combine_streams(stdout: DrainedStream, stderr: DrainedStream, max_bytes: usiz
     }
 }
 
-async fn kill_process_group_by_pid(pid: u32) {
+pub(super) async fn kill_process_group_by_pid(pid: u32) {
     #[cfg(unix)]
     {
         let pgid = format!("-{pid}");

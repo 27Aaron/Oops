@@ -287,7 +287,16 @@ async fn prompt_prefix_and_tool_order_stay_fixed_across_turns_and_permission_mod
     let captured = provider.captured();
     assert_eq!(captured.len(), 5, "expected 5 model requests");
 
-    let expected_order = ["read", "write", "edit", "bash", "glob", "grep"];
+    let expected_order = [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "glob",
+        "grep",
+        "read_background_process",
+        "stop_background_process",
+    ];
     let baseline_fp = stable_prefix_fingerprint(&captured[0].system_prompt, &captured[0].tools);
 
     for (idx, req) in captured.iter().enumerate() {
