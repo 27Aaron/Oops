@@ -23,6 +23,7 @@ enum ReplOpOutcome {
 
 enum ReplApprovalOutcome {
     Decision(ApprovalDecision),
+    Eof,
     Cancelled,
     ForceQuit,
 }
@@ -37,7 +38,7 @@ pub(crate) async fn run_repl(
     let mut ctrl_c = CtrlCListener::spawn();
     let mut stdin = BufReader::new(tokio::io::stdin());
 
-    let result = run_repl_inner(
+    let result = run_repl_session(
         handle,
         has_journal,
         &mut stdin,
@@ -46,6 +47,18 @@ pub(crate) async fn run_repl(
     )
     .await;
     ctrl_c.shutdown().await;
+    result
+}
+
+async fn run_repl_session<R: AsyncBufRead + Unpin>(
+    mut handle: SessionHandle,
+    has_journal: bool,
+    reader: &mut R,
+    renderer: &mut OutputRenderer,
+    ctrl_c_rx: &mut mpsc::Receiver<()>,
+) -> Result<ExitCode, String> {
+    let result = run_repl_inner(&mut handle, has_journal, reader, renderer, ctrl_c_rx).await;
+    handle.shutdown_with_timeout(SHUTDOWN_SEND_TIMEOUT).await;
     result
 }
 
@@ -95,7 +108,7 @@ async fn run_repl_slash_op(
 }
 
 async fn run_repl_inner<R: AsyncBufRead + Unpin>(
-    mut handle: SessionHandle,
+    handle: &mut SessionHandle,
     has_journal: bool,
     reader: &mut R,
     renderer: &mut OutputRenderer,
@@ -173,9 +186,7 @@ async fn run_repl_inner<R: AsyncBufRead + Unpin>(
                     continue;
                 }
                 SlashCommand::Compact => {
-                    match run_repl_slash_op(&mut handle, Command::Compact, renderer, ctrl_c_rx)
-                        .await?
-                    {
+                    match run_repl_slash_op(handle, Command::Compact, renderer, ctrl_c_rx).await? {
                         ReplOpOutcome::Done => continue,
                         ReplOpOutcome::ActorClosed => {
                             let _ = writeln!(
@@ -188,8 +199,7 @@ async fn run_repl_inner<R: AsyncBufRead + Unpin>(
                     }
                 }
                 SlashCommand::Tree => {
-                    match run_repl_slash_op(&mut handle, Command::Tree, renderer, ctrl_c_rx).await?
-                    {
+                    match run_repl_slash_op(handle, Command::Tree, renderer, ctrl_c_rx).await? {
                         ReplOpOutcome::Done => continue,
                         ReplOpOutcome::ActorClosed => {
                             let _ = writeln!(
@@ -202,13 +212,8 @@ async fn run_repl_inner<R: AsyncBufRead + Unpin>(
                     }
                 }
                 SlashCommand::Fork(entry_id) => {
-                    match run_repl_slash_op(
-                        &mut handle,
-                        Command::Fork { entry_id },
-                        renderer,
-                        ctrl_c_rx,
-                    )
-                    .await?
+                    match run_repl_slash_op(handle, Command::Fork { entry_id }, renderer, ctrl_c_rx)
+                        .await?
                     {
                         ReplOpOutcome::Done => continue,
                         ReplOpOutcome::ActorClosed => {
@@ -278,6 +283,16 @@ async fn run_repl_inner<R: AsyncBufRead + Unpin>(
                                     return Ok(ExitCode::FAILURE);
                                 }
                             }
+                            ReplApprovalOutcome::Eof => {
+                                let _ = handle.commands.try_send(Command::ApproveTool {
+                                    tool_use_id,
+                                    decision: ApprovalDecision::Deny {
+                                        reason: Some("stdin closed".into()),
+                                    },
+                                });
+                                let _ = handle.commands.try_send(Command::Cancel);
+                                return Ok(ExitCode::SUCCESS);
+                            }
                             ReplApprovalOutcome::Cancelled => {
                                 cancel_requested = true;
                                 let _ = writeln!(
@@ -287,7 +302,6 @@ async fn run_repl_inner<R: AsyncBufRead + Unpin>(
                                 let _ = handle.commands.try_send(Command::Cancel);
                             }
                             ReplApprovalOutcome::ForceQuit => {
-                                let _ = handle.commands.try_send(Command::Shutdown);
                                 return Ok(ExitCode::from(130));
                             }
                         }
@@ -313,7 +327,6 @@ async fn run_repl_inner<R: AsyncBufRead + Unpin>(
                         );
                         let _ = handle.commands.try_send(Command::Cancel);
                     } else {
-                        let _ = handle.commands.try_send(Command::Shutdown);
                         return Ok(ExitCode::from(130));
                     }
                 }
@@ -321,7 +334,6 @@ async fn run_repl_inner<R: AsyncBufRead + Unpin>(
         }
     }
 
-    handle.shutdown_with_timeout(SHUTDOWN_SEND_TIMEOUT).await;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -339,19 +351,21 @@ async fn prompt_repl_approval<R: AsyncBufRead + Unpin>(
 
     tokio::select! {
         read_res = read_bounded_line(reader, MAX_REPL_LINE_BYTES) => {
-            let decision = match read_res? {
-                LineRead::Line(bytes) => match String::from_utf8(bytes) {
-                    Ok(reply) => parse_approval_reply(&reply),
-                    Err(_) => ApprovalDecision::Deny {
-                        reason: Some("invalid UTF-8 approval reply".into()),
-                    },
-                },
-                LineRead::TooLong => ApprovalDecision::Deny {
+            match read_res? {
+                LineRead::Line(bytes) => {
+                    let decision = match String::from_utf8(bytes) {
+                        Ok(reply) => parse_approval_reply(&reply),
+                        Err(_) => ApprovalDecision::Deny {
+                            reason: Some("invalid UTF-8 approval reply".into()),
+                        },
+                    };
+                    Ok(ReplApprovalOutcome::Decision(decision))
+                }
+                LineRead::TooLong => Ok(ReplApprovalOutcome::Decision(ApprovalDecision::Deny {
                     reason: Some("approval reply exceeded line limit".into()),
-                },
-                LineRead::Eof => ApprovalDecision::Deny { reason: None },
-            };
-            Ok(ReplApprovalOutcome::Decision(decision))
+                })),
+                LineRead::Eof => Ok(ReplApprovalOutcome::Eof),
+            }
         }
         Some(()) = ctrl_c_rx.recv() => {
             if cancel_requested {
@@ -460,6 +474,13 @@ mod tests {
             .unwrap();
         assert!(matches!(second, ReplApprovalOutcome::ForceQuit));
 
+        let mut eof_reader = BufReader::new(&b""[..]);
+        let eof_approval =
+            prompt_repl_approval("bash", &preview, &mut eof_reader, &mut ctrl_rx, false)
+                .await
+                .unwrap();
+        assert!(matches!(eof_approval, ReplApprovalOutcome::Eof));
+
         let (cmd_tx_repl, mut cmd_rx_repl) = mpsc::channel(8);
         let (_ev_tx_repl, ev_rx_repl) = mpsc::channel(8);
         let repl_handle = SessionHandle::from_channels(cmd_tx_repl, ev_rx_repl);
@@ -475,7 +496,7 @@ mod tests {
             );
             assert_eq!(cmd_rx_repl.recv().await, Some(Command::Shutdown));
         });
-        let repl_exit = run_repl_inner(
+        let repl_exit = run_repl_session(
             repl_handle,
             false,
             &mut repl_input,

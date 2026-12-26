@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -14,7 +15,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::BoxFuture;
-use crate::tools::bash::{kill_process_group_by_pid, scrub_sensitive_env};
+use crate::tools::bash::{
+    kill_process_group_by_pid, scrub_sensitive_env, trim_leading_utf8_continuations,
+    trim_trailing_incomplete_utf8,
+};
 use crate::tools::{
     Tool, ToolCapability, ToolContext, ToolInspection, ToolOutput, parse_args,
     tool_input_schema_json, truncate_generic,
@@ -82,17 +86,36 @@ impl UnreadRing {
         self.bytes.extend(chunk);
     }
 
-    fn take_text(&mut self) -> String {
-        let dropped = std::mem::take(&mut self.dropped);
-        let raw: Vec<u8> = self.bytes.drain(..).collect();
-        if raw.is_empty() && dropped == 0 {
+    fn take_text(&mut self, stream_finished: bool) -> String {
+        if self.bytes.is_empty() && self.dropped == 0 {
             return String::new();
         }
-        let text = String::from_utf8_lossy(&raw);
+        let mut dropped = std::mem::take(&mut self.dropped);
+        let contiguous: &[u8] = self.bytes.make_contiguous();
+        let after_lead = if dropped > 0 {
+            let trimmed = trim_leading_utf8_continuations(contiguous);
+            dropped = dropped.saturating_add(contiguous.len() - trimmed.len());
+            trimmed
+        } else {
+            contiguous
+        };
+        let valid = if stream_finished {
+            after_lead
+        } else {
+            trim_trailing_incomplete_utf8(after_lead)
+        };
+        let lead_skip = contiguous.len() - after_lead.len();
+        let consume_len = lead_skip + valid.len();
+        let text = String::from_utf8_lossy(valid).into_owned();
+        self.bytes.drain(..consume_len);
+
+        if text.is_empty() && dropped == 0 {
+            return String::new();
+        }
         if dropped > 0 {
             format!("[... dropped {dropped} older bytes ...]\n{text}")
         } else {
-            text.into_owned()
+            text
         }
     }
 }
@@ -196,7 +219,11 @@ impl BackgroundProcessManager {
                 supervisor: Some(supervisor),
             },
         );
-        prune_finished_entries(&mut guard).await;
+        let evicted_pids = prune_finished_entries(&mut guard).await;
+        drop(guard);
+        for evicted_pid in evicted_pids {
+            kill_process_group_by_pid(evicted_pid).await;
+        }
 
         Ok((id, pid))
     }
@@ -226,19 +253,25 @@ impl BackgroundProcessManager {
         };
 
         let mut out = shared.lock().await;
+        let finished = !out.state.is_running();
         let state = out.state.label();
-        let stdout = out.stdout.take_text();
-        let stderr = out.stderr.take_text();
+        let stdout = out.stdout.take_text(finished);
+        let stderr = out.stderr.take_text(finished);
         Ok(format_read_output(id, &state, &stdout, &stderr))
     }
 
-    pub(crate) async fn stop(&self, id: &str) -> Result<String, String> {
-        let (stop_token, handle, shared) = {
+    pub(crate) async fn stop(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Result<String, String>, OopsError> {
+        let (pid, stop_token, handle, shared) = {
             let mut guard = self.table.lock().await;
             let Some(proc) = guard.processes.get_mut(id) else {
-                return Err(format!("unknown background process `{id}`"));
+                return Ok(Err(format!("unknown background process `{id}`")));
             };
             (
+                proc.pid,
                 proc.stop.clone(),
                 proc.supervisor.take(),
                 Arc::clone(&proc.shared),
@@ -247,38 +280,70 @@ impl BackgroundProcessManager {
 
         let was_running = shared.lock().await.state.is_running();
         stop_token.cancel();
-        if let Some(handle) = handle {
-            let _ = tokio::time::timeout(STOP_WAIT_TIMEOUT, handle).await;
+        if let Some(mut handle) = handle {
+            let wait_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    if let Some(proc) = self.table.lock().await.processes.get_mut(id)
+                        && proc.supervisor.is_none()
+                    {
+                        proc.supervisor = Some(handle);
+                    }
+                    return Err(OopsError::Cancelled);
+                }
+                res = tokio::time::timeout(STOP_WAIT_TIMEOUT, &mut handle) => res,
+            };
+            if wait_res.is_err() {
+                handle.abort();
+                let _ = handle.await;
+                shared.lock().await.state = ProcessState::Stopped;
+            }
+        }
+        // 即便顶层 bash 已退出，也强制清理同进程组内可能残留的后台孙守护进程。
+        if let Some(pid) = pid {
+            kill_process_group_by_pid(pid).await;
         }
 
         let mut out = shared.lock().await;
         let state = out.state.label();
-        let stdout = out.stdout.take_text();
-        let stderr = out.stderr.take_text();
+        let stdout = out.stdout.take_text(true);
+        let stderr = out.stderr.take_text(true);
         let header = if was_running {
             format!("stopped background process {id} [{state}]")
         } else {
             format!("background process {id} already finished [{state}]")
         };
-        Ok(append_remaining_output(header, &stdout, &stderr))
+        Ok(Ok(append_remaining_output(header, &stdout, &stderr)))
     }
 
-    /// 会话关闭时终止所有活跃后台进程组并等待监管任务退出，重复调用幂等。
+    /// 会话关闭时并发终止所有活跃与已退出条目的后台进程组并等待监管任务退出，重复调用幂等。
     pub(crate) async fn shutdown_all(&self) {
         let entries: Vec<ManagedProcess> = {
             let mut guard = self.table.lock().await;
             std::mem::take(&mut guard.processes).into_values().collect()
         };
-        for proc in entries {
+        for proc in &entries {
             proc.stop.cancel();
-            if let Some(handle) = proc.supervisor {
-                let _ = tokio::time::timeout(STOP_WAIT_TIMEOUT, handle).await;
-            }
         }
+        join_all(entries.into_iter().map(|proc| async move {
+            if let Some(mut handle) = proc.supervisor
+                && tokio::time::timeout(STOP_WAIT_TIMEOUT, &mut handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+            if let Some(pid) = proc.pid {
+                kill_process_group_by_pid(pid).await;
+            }
+        }))
+        .await;
     }
 }
 
-async fn prune_finished_entries(table: &mut BackgroundProcessTable) {
+async fn prune_finished_entries(table: &mut BackgroundProcessTable) -> Vec<u32> {
+    let mut evicted_pids = Vec::new();
     while table.processes.len() > MAX_RETAINED_PROCESSES {
         let mut candidate = None;
         for (id, proc) in &table.processes {
@@ -289,11 +354,16 @@ async fn prune_finished_entries(table: &mut BackgroundProcessTable) {
         }
         match candidate {
             Some(id) => {
-                table.processes.remove(&id);
+                if let Some(removed) = table.processes.remove(&id)
+                    && let Some(pid) = removed.pid
+                {
+                    evicted_pids.push(pid);
+                }
             }
             None => break,
         }
     }
+    evicted_pids
 }
 
 async fn supervise_process(
@@ -339,30 +409,32 @@ async fn supervise_process(
         Outcome::Exited(Err(_)) => ProcessState::Exited(None),
     };
 
-    // 子进程结束后短宽限排空剩余管道输出，随后强制终止滞留读取任务。
+    // 子进程结束后并发短宽限排空剩余管道输出，随后强制终止滞留读取任务与残余进程组。
     let grace = Duration::from_millis(150);
-    if let Some(mut task) = stdout_task
-        && tokio::time::timeout(grace, &mut task).await.is_err()
-    {
+    let (out_timed_out, err_timed_out) = tokio::join!(
+        await_pipe_drain(stdout_task, grace),
+        await_pipe_drain(stderr_task, grace),
+    );
+    if out_timed_out || err_timed_out {
         drain_stop.cancel();
         if let Some(pid) = pid {
             kill_process_group_by_pid(pid).await;
         }
-        task.abort();
-        let _ = task.await;
-    }
-    if let Some(mut task) = stderr_task
-        && tokio::time::timeout(grace, &mut task).await.is_err()
-    {
-        drain_stop.cancel();
-        if let Some(pid) = pid {
-            kill_process_group_by_pid(pid).await;
-        }
-        task.abort();
-        let _ = task.await;
     }
 
     shared.lock().await.state = final_state;
+}
+
+async fn await_pipe_drain(mut task: Option<JoinHandle<()>>, grace: Duration) -> bool {
+    let Some(ref mut handle) = task else {
+        return false;
+    };
+    if tokio::time::timeout(grace, &mut *handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+        return true;
+    }
+    false
 }
 
 async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
@@ -447,6 +519,10 @@ impl Tool for ReadBackgroundProcessTool {
         ToolCapability::ReadOnly
     }
 
+    fn is_concurrent_safe(&self) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         input_json: &'a str,
@@ -526,7 +602,7 @@ impl Tool for StopBackgroundProcessTool {
     fn execute<'a>(
         &'a self,
         input_json: &'a str,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolOutput, OopsError>> {
         Box::pin(async move {
             let args: StopBackgroundProcessArgs = match parse_args(input_json) {
@@ -537,7 +613,7 @@ impl Tool for StopBackgroundProcessTool {
             if id.is_empty() {
                 return Ok(ToolOutput::err("process_id must not be empty"));
             }
-            match self.manager.stop(id).await {
+            match self.manager.stop(id, &ctx.cancel).await? {
                 Ok(text) => Ok(ToolOutput::ok(text)),
                 Err(msg) => Ok(ToolOutput::err(msg)),
             }
@@ -699,5 +775,109 @@ mod tests {
             .unwrap();
         assert!(s.is_error);
         assert!(s.content.contains("unknown background process"));
+    }
+
+    #[tokio::test]
+    async fn stop_and_shutdown_reap_detached_grandchild_daemon_after_leader_exits() {
+        let dir = TestDir::new("bg-detached-daemon");
+        let ctx = dir.tool_context();
+        let manager = BackgroundProcessManager::default();
+        let bash = BashTool::with_background(Vec::new(), manager.clone());
+        let read_tool = ReadBackgroundProcessTool::new(manager.clone());
+        let stop_tool = StopBackgroundProcessTool::new(manager.clone());
+
+        let pid1_file = dir.join("daemon1.pid");
+        let pid2_file = dir.join("daemon2.pid");
+        for (idx, pid_file) in [(1, &pid1_file), (2, &pid2_file)] {
+            let cmd = format!(
+                "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > {}",
+                pid_file.display()
+            );
+            let out = bash
+                .execute(
+                    &serde_json::json!({ "command": cmd, "background": true }).to_string(),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!out.is_error, "bg-{idx} failed: {}", out.content);
+        }
+
+        // 等待顶层 bash 进程退出到 [exited (0)]，此时两个孙守护进程仍在各自进程组中存活。
+        let mut leaders_exited = false;
+        for _ in 0..50 {
+            let list = read_tool.execute("{}", &ctx).await.unwrap().content;
+            if list.contains("bg-1 [exited (0)]")
+                && list.contains("bg-2 [exited (0)]")
+                && pid1_file.exists()
+                && pid2_file.exists()
+            {
+                leaders_exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(leaders_exited, "expected top-level bash leaders to exit");
+
+        let pid1: u32 = fs::read_to_string(&pid1_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid2: u32 = fs::read_to_string(&pid2_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let _ = stop_tool
+            .execute(r#"{"process_id":"bg-1"}"#, &ctx)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let alive1 = Command::new("kill")
+            .args(["-0", &pid1.to_string()])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive1,
+            "detached grandchild daemon {pid1} leaked after stop_background_process"
+        );
+
+        manager.shutdown_all().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let alive2 = Command::new("kill")
+            .args(["-0", &pid2.to_string()])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive2,
+            "detached grandchild daemon {pid2} leaked after shutdown_all"
+        );
+    }
+
+    #[test]
+    fn unread_ring_preserves_multibyte_utf8_across_chunk_splits_and_overflow() {
+        let mut ring = UnreadRing::default();
+        let sample = "你好世界".as_bytes(); // 12 字节（每字 3 字节）
+        ring.push(&sample[..5]); // "你" + "好" 的前 2 字节
+        let part1 = ring.take_text(false);
+        ring.push(&sample[5..]); // "好" 的第 3 字节 + "世界"
+        let part2 = ring.take_text(true);
+        assert_eq!(format!("{part1}{part2}"), "你好世界");
+
+        let mut overflow_ring = UnreadRing::default();
+        // 写入 65536 + 1 字节，使环形缓冲淘汰点恰好落在 3 字节中文字符中间。
+        let payload = format!("a{}", "中".repeat(21_846));
+        overflow_ring.push(payload.as_bytes());
+        let drained = overflow_ring.take_text(true);
+        assert!(
+            !drained.contains('\u{FFFD}'),
+            "ring overflow produced replacement char: {drained}"
+        );
     }
 }

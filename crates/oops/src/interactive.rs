@@ -4,7 +4,7 @@ use std::time::Duration;
 use oops_proto::{BranchNode, EntryId, PermissionMode};
 use tokio::sync::mpsc;
 
-pub(crate) const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
+pub(crate) const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) struct CtrlCListener {
     pub(crate) rx: mpsc::Receiver<()>,

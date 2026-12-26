@@ -677,7 +677,7 @@ impl SessionActor {
     ) -> Vec<ContentBlock> {
         let all_read_only = tool_calls.len() > 1
             && tool_calls.iter().all(|c| {
-                self.config.tools.is_read_only(&c.name)
+                self.config.tools.is_concurrent_safe(&c.name)
                     && matches!(
                         self.policy.evaluate(&PermissionRequest {
                             tool_use_id: c.id.clone(),

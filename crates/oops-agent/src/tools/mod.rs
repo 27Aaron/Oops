@@ -92,6 +92,11 @@ pub trait Tool: Send + Sync {
         self.capability() == ToolCapability::ReadOnly
     }
 
+    /// 是否允许在同一工具批次中与其他只读工具并发执行（有状态消费型只读工具可覆写为 `false`）。
+    fn is_concurrent_safe(&self) -> bool {
+        self.is_read_only()
+    }
+
     /// 执行前由工具按自身参数结构校验工作区边界，并在需要审批时构造预览。
     fn inspect(
         &self,
@@ -167,6 +172,10 @@ impl ToolRegistry {
 
     pub fn is_read_only(&self, name: &str) -> bool {
         self.capability(name) == ToolCapability::ReadOnly
+    }
+
+    pub fn is_concurrent_safe(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|t| t.is_concurrent_safe())
     }
 
     pub fn is_empty(&self) -> bool {

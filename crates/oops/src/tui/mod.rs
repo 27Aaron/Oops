@@ -26,12 +26,12 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use tokio::time::MissedTickBehavior;
 
+use crate::interactive::SHUTDOWN_SEND_TIMEOUT;
 use crate::tui::app::{App, UiAction, no_color_enabled};
 use crate::tui::history::InputHistory;
 
 const MAX_PENDING_COMMANDS: usize = 64;
 const MAX_EVENT_BATCH: usize = 256;
-const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 // panic hook 全局只装一次，靠该标记限制仅在 TUI 激活态 panic 时恢复终端。
@@ -139,21 +139,25 @@ pub async fn run_tui(
     );
     app.no_color = no_color_enabled();
     app.set_history(InputHistory::load_default());
-    let handle = spawn_session(provider, config);
+    let mut handle = spawn_session(provider, config);
+    let mut pending_cmds = VecDeque::new();
     let mut guard = TerminalGuard::enter().map_err(|err| format!("failed to init TUI: {err}"))?;
     let term_events = EventStream::new();
 
-    let result = run_tui_loop(
+    let result = run_tui_event_loop(
         &mut guard.terminal,
         &mut app,
-        handle,
+        &mut handle,
+        &mut pending_cmds,
         term_events,
         wait_termination_signal(),
     )
     .await;
 
-    // 先恢复终端再落盘历史与输出错误，避免阻塞事件循环或被 alternate screen 覆盖。
+    // 先恢复终端屏幕再排空后台进程组与落盘历史，避免关机超时阻塞用户终端恢复。
     drop(guard);
+    let actor_closed = matches!(result, Ok(TuiExit::ActorClosed));
+    shutdown_tui_session(handle, pending_cmds, actor_closed).await;
     app.save_history();
 
     match result? {
@@ -171,10 +175,59 @@ enum TuiExit {
     ActorClosed,
 }
 
+async fn shutdown_tui_session(
+    handle: SessionHandle,
+    mut pending_cmds: VecDeque<Command>,
+    actor_closed: bool,
+) {
+    if actor_closed {
+        handle.wait_quiescent(SHUTDOWN_SEND_TIMEOUT).await;
+    } else {
+        if !pending_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Shutdown))
+        {
+            pending_cmds.push_back(Command::Shutdown);
+        }
+        handle
+            .shutdown_with_pending(pending_cmds, SHUTDOWN_SEND_TIMEOUT)
+            .await;
+    }
+}
+
+#[cfg(test)]
 async fn run_tui_loop<B, S, F>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     mut handle: SessionHandle,
+    term_events: S,
+    term_signal: F,
+) -> Result<TuiExit, String>
+where
+    B: Backend,
+    S: Stream<Item = io::Result<TermEvent>> + Unpin,
+    F: Future<Output = ()>,
+{
+    let mut pending_cmds = VecDeque::new();
+    let res = run_tui_event_loop(
+        terminal,
+        app,
+        &mut handle,
+        &mut pending_cmds,
+        term_events,
+        term_signal,
+    )
+    .await;
+    let actor_closed = matches!(res, Ok(TuiExit::ActorClosed));
+    shutdown_tui_session(handle, pending_cmds, actor_closed).await;
+    res
+}
+
+async fn run_tui_event_loop<B, S, F>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    handle: &mut SessionHandle,
+    pending_cmds: &mut VecDeque<Command>,
     mut term_events: S,
     term_signal: F,
 ) -> Result<TuiExit, String>
@@ -186,11 +239,9 @@ where
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut pending_cmds: VecDeque<Command> = VecDeque::new();
     let mut dirty = true;
     let mut clean_quit = false;
     let mut actor_closed = false;
-    let mut shutdown_queued = false;
 
     tokio::pin!(term_signal);
 
@@ -252,12 +303,7 @@ where
                         dirty = true;
                         for action in actions {
                             match action {
-                                UiAction::Send(cmd) => {
-                                    if matches!(cmd, Command::Shutdown) {
-                                        shutdown_queued = true;
-                                    }
-                                    pending_cmds.push_back(cmd);
-                                }
+                                UiAction::Send(cmd) => pending_cmds.push_back(cmd),
                                 UiAction::Quit => clean_quit = true,
                             }
                         }
@@ -285,15 +331,6 @@ where
                 break;
             }
         }
-    }
-
-    if !actor_closed {
-        if !shutdown_queued {
-            pending_cmds.push_back(Command::Shutdown);
-        }
-        handle
-            .shutdown_with_pending(pending_cmds, SHUTDOWN_SEND_TIMEOUT)
-            .await;
     }
 
     if actor_closed && !clean_quit {
@@ -663,5 +700,46 @@ mod tests {
         assert_eq!(exit, TuiExit::Clean);
         assert_eq!(app.input, "line1\nline2");
         assert_eq!(cmd_rx.recv().await, Some(Command::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn event_loop_exits_before_awaiting_session_shutdown() {
+        // 容量为 1 且预填满的命令通道：若 event_loop 内部阻塞等待 Shutdown 发送，则会在此处卡住。
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        cmd_tx.try_send(Command::Tree).unwrap();
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let mut handle = SessionHandle::from_channels(cmd_tx, ev_rx);
+        let mut pending_cmds = VecDeque::new();
+        let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let quit = stream::iter(vec![Ok(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )))]);
+
+        let exit = tokio::time::timeout(
+            Duration::from_millis(200),
+            run_tui_event_loop(
+                &mut terminal,
+                &mut app,
+                &mut handle,
+                &mut pending_cmds,
+                quit,
+                std::future::pending::<()>(),
+            ),
+        )
+        .await
+        .expect("event loop should return immediately so TerminalGuard can drop first")
+        .unwrap();
+        assert_eq!(exit, TuiExit::Clean);
+
+        // 随后由 shutdown_tui_session 排空发送 Shutdown。
+        let drain_task = tokio::spawn(async move {
+            assert_eq!(cmd_rx.recv().await, Some(Command::Tree));
+            assert_eq!(cmd_rx.recv().await, Some(Command::Shutdown));
+        });
+        shutdown_tui_session(handle, pending_cmds, false).await;
+        drain_task.await.unwrap();
     }
 }

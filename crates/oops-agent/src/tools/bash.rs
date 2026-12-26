@@ -134,16 +134,24 @@ impl Tool for BashTool {
                 return Ok(ToolOutput::err("command must not be empty"));
             }
 
-            let cwd = match args.workdir.as_deref() {
-                Some(dir) => match ctx.workspace.resolve_existing(dir) {
-                    Ok(p) if p.is_dir() => p,
-                    Ok(_) => {
-                        return Ok(ToolOutput::err(format!(
-                            "workdir `{dir}` is not a directory"
-                        )));
+            let cwd = match args.workdir {
+                Some(dir) => {
+                    let ws = ctx.workspace.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        ws.resolve_existing(&dir).map(|p| (p.is_dir(), p, dir))
+                    })
+                    .await
+                    .map_err(|err| OopsError::Internal(format!("workdir task panicked: {err}")))?;
+                    match resolved {
+                        Ok((true, p, _)) => p,
+                        Ok((false, _, dir)) => {
+                            return Ok(ToolOutput::err(format!(
+                                "workdir `{dir}` is not a directory"
+                            )));
+                        }
+                        Err(err) => return Ok(ToolOutput::err(err.to_string())),
                     }
-                    Err(err) => return Ok(ToolOutput::err(err.to_string())),
-                },
+                }
                 None => ctx.workspace.path().to_path_buf(),
             };
 
@@ -448,7 +456,7 @@ impl BoundedHeadTail {
     }
 }
 
-fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
+pub(super) fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
     if bytes.is_empty() {
         return bytes;
     }
@@ -481,7 +489,7 @@ fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+pub(super) fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
     let mut skip = 0usize;
     while skip < bytes.len().min(3) && (bytes[skip] & 0xC0) == 0x80 {
         skip += 1;
@@ -744,30 +752,14 @@ fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
         return text.to_owned();
     }
     let half = max_bytes / 2;
-    let head_end = floor_char_boundary(text, half);
-    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(half));
+    let head_end = text.floor_char_boundary(half);
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(half));
     let omitted = tail_start.saturating_sub(head_end);
     format!(
         "{}\n[... omitted {omitted} bytes ...]\n{}",
         &text[..head_end],
         &text[tail_start..]
     )
-}
-
-fn floor_char_boundary(s: &str, max: usize) -> usize {
-    let mut idx = max.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn ceil_char_boundary(s: &str, min: usize) -> usize {
-    let mut idx = min.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
 }
 
 #[cfg(test)]

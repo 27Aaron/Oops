@@ -55,13 +55,15 @@ where
         .is_err()
     {
         write_err("error: session actor terminated unexpectedly");
+        handle.wait_quiescent(SHUTDOWN_SEND_TIMEOUT).await;
         return Ok(ExitCode::FAILURE);
     }
 
     let mut renderer = OutputRenderer::new(json_mode);
     let mut exit_code = ExitCode::SUCCESS;
     let mut cancel_requested = false;
-    let mut saw_terminal = false;
+    let mut actor_closed = false;
+    let mut render_err: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -69,9 +71,16 @@ where
                 let Some(event) = maybe_event else {
                     write_err("error: session actor terminated unexpectedly");
                     exit_code = ExitCode::FAILURE;
+                    actor_closed = true;
                     break;
                 };
-                let terminal = render_event(&mut renderer, &event).map_err(|err| err.to_string())?;
+                let terminal = match render_event(&mut renderer, &event) {
+                    Ok(done) => done,
+                    Err(err) => {
+                        render_err = Some(err.to_string());
+                        break;
+                    }
+                };
                 match &event {
                     Event::ApprovalRequired { tool_use_id, .. } => {
                         if handle
@@ -90,6 +99,7 @@ where
                         {
                             write_err("error: session actor terminated unexpectedly");
                             exit_code = ExitCode::FAILURE;
+                            actor_closed = true;
                             break;
                         }
                     }
@@ -105,7 +115,6 @@ where
                     _ => {}
                 }
                 if terminal {
-                    saw_terminal = true;
                     break;
                 }
             }
@@ -115,7 +124,6 @@ where
                     write_err("\n[cancelling... press Ctrl-C again to force quit]");
                     let _ = handle.commands.try_send(Command::Cancel);
                 } else {
-                    let _ = handle.commands.try_send(Command::Shutdown);
                     exit_code = ExitCode::from(130);
                     break;
                 }
@@ -123,8 +131,14 @@ where
         }
     }
 
-    if saw_terminal {
+    // 任意退出路径（含第二次 Ctrl-C 与 stdout BrokenPipe）均需排空并等待子进程组静默回收。
+    if actor_closed {
+        handle.wait_quiescent(SHUTDOWN_SEND_TIMEOUT).await;
+    } else {
         handle.shutdown_with_timeout(SHUTDOWN_SEND_TIMEOUT).await;
+    }
+    if let Some(err) = render_err {
+        return Err(err);
     }
     Ok(exit_code)
 }
@@ -356,5 +370,63 @@ mod tests {
         let err4_text = String::from_utf8(err4).unwrap();
         assert!(err4_text.contains("[stopped: max_turns limit reached]"));
         assert!(err4_text.contains("in=5 out=2"));
+    }
+
+    #[tokio::test]
+    async fn run_once_render_error_still_shuts_down_background_processes() {
+        let dir = TestDir::new("run_once_broken_pipe_quiescence");
+        let ws = dir.workspace();
+        let pid_file = dir.join("bg_pipe.pid");
+        let cmd_json = serde_json::json!({
+            "command": format!("sleep 30 </dev/null >/dev/null 2>&1 & echo $! > {}; wait", pid_file.display()),
+            "background": true
+        })
+        .to_string();
+        let provider = spawn_mock_provider(vec![
+            sse_tool_call_body("call-bg", "bash", &cmd_json),
+            sse_text_body("streaming text into broken pipe"),
+        ])
+        .await;
+
+        let handle = spawn_session(provider, make_session_config(ws, PermissionMode::Yolo));
+        let (_tx, mut rx) = mpsc::channel(4);
+        let res = run_once_on_handle(
+            handle,
+            "start bg".into(),
+            false,
+            &mut rx,
+            |_r, ev| {
+                if matches!(ev, Event::TextDelta { .. }) {
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
+                } else {
+                    Ok(false)
+                }
+            },
+            |_| {},
+        )
+        .await;
+        assert!(res.is_err());
+
+        for _ in 0..30 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = tokio::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "background pid {pid} leaked when stdout broke mid-run"
+        );
     }
 }
