@@ -327,19 +327,12 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
 
     #[tokio::test]
     async fn all_default_tools_reject_unknown_argument_fields() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oops-tools-args-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        let ctx = ToolContext {
-            workspace: WorkspaceRoot::new(&dir).unwrap(),
-            cancel: CancellationToken::new(),
-        };
+        let dir = TestDir::new("tools-args");
+        let ctx = dir.tool_context();
 
         let cases: &[(&str, &str)] = &[
             ("read", r#"{"path":"a.txt","unexpected":1}"#),
@@ -364,8 +357,6 @@ mod tests {
                 out.content
             );
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

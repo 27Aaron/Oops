@@ -126,13 +126,12 @@ fn mode_rank(mode: PermissionMode) -> u8 {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use oops_proto::{OopsError, ToolSpec};
 
     use crate::llm::BoxFuture;
+    use crate::test_support::TestDir;
     use crate::tools::{
         MAX_GENERIC_PREVIEW_BYTES, MAX_PREVIEW_DIFF_BYTES, Tool, ToolContext, ToolOutput,
         default_tools,
@@ -140,14 +139,9 @@ mod tests {
 
     use super::*;
 
-    fn temp_ws(tag: &str) -> (PathBuf, WorkspaceRoot) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oops-perm-{tag}-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        let ws = WorkspaceRoot::new(&dir).unwrap();
+    fn temp_ws(tag: &str) -> (TestDir, WorkspaceRoot) {
+        let dir = TestDir::new(tag);
+        let ws = dir.workspace();
         (dir, ws)
     }
 
@@ -242,13 +236,11 @@ mod tests {
             policy.evaluate(&req("custom_tool", "{}")),
             PermissionOutcome::Allow
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn honors_custom_tool_capabilities_without_hardcoded_names() {
-        let (dir, ws) = temp_ws("custom_caps");
+        let (_dir, ws) = temp_ws("custom_caps");
         let tools = ToolRegistry::new(vec![
             Arc::new(CustomTool {
                 name: "inspect_ast",
@@ -301,13 +293,11 @@ mod tests {
             policy.evaluate(&req("format_file", "{}")),
             PermissionOutcome::Allow
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn switching_to_stricter_mode_clears_session_allowlist() {
-        let (dir, ws) = temp_ws("stricter_clears");
+        let (_dir, ws) = temp_ws("stricter_clears");
         let mut policy = PermissionPolicy::new(PermissionMode::Default, ws, default_tools());
 
         policy.allow_for_session("write");
@@ -333,13 +323,11 @@ mod tests {
         policy.set_mode(PermissionMode::Yolo);
         policy.set_mode(PermissionMode::AutoEdit);
         assert!(policy.session_allowed.is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn denies_workspace_escape_directly_across_modes() {
-        let (dir, ws) = temp_ws("escape_deny");
+        let (_dir, ws) = temp_ws("escape_deny");
         let mut policy = PermissionPolicy::new(PermissionMode::Default, ws, default_tools());
 
         for mode in [
@@ -367,8 +355,6 @@ mod tests {
                 PermissionOutcome::Deny(_)
             ));
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -394,8 +380,6 @@ mod tests {
             PermissionOutcome::NeedApproval(ApprovalPreview::Diff { ref unified_diff, .. })
                 if unified_diff.contains("+hello")
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -466,8 +450,6 @@ mod tests {
             PermissionOutcome::NeedApproval(ApprovalPreview::Generic { ref summary })
                 if summary.ends_with("...[truncated]") && summary.len() <= MAX_GENERIC_PREVIEW_BYTES + 32
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -503,7 +485,5 @@ mod tests {
             PermissionOutcome::NeedApproval(ApprovalPreview::Generic { ref summary })
                 if summary.contains("not a regular file")
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

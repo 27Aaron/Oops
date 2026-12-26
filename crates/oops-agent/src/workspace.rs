@@ -190,16 +190,12 @@ fn lexical_normalize(path: &Path) -> Result<PathBuf, OopsError> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+    use crate::test_support::TestDir;
 
-    fn temp_workspace(tag: &str) -> (PathBuf, PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("oops-ws-{tag}-{nanos}"));
+    fn temp_workspace(tag: &str) -> (TestDir, PathBuf) {
+        let base = TestDir::new(tag);
         let ws = base.join("repo");
         let outside = base.join("outside");
         fs::create_dir_all(&ws).unwrap();
@@ -209,7 +205,7 @@ mod tests {
 
     #[test]
     fn allows_relative_and_nested_new_paths() {
-        let (base, ws) = temp_workspace("ok");
+        let (_base, ws) = temp_workspace("ok");
         fs::write(ws.join("a.txt"), "hi").unwrap();
         let guard = WorkspaceRoot::new(&ws).unwrap();
 
@@ -219,8 +215,6 @@ mod tests {
         let new_file = guard.resolve_for_write("sub/dir/b.txt").unwrap();
         assert!(new_file.ends_with("sub/dir/b.txt"));
         assert!(new_file.starts_with(guard.path()));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -242,8 +236,6 @@ mod tests {
             guard.resolve_existing(outside_file.to_str().unwrap()),
             Err(OopsError::PermissionDenied(_))
         ));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -270,8 +262,6 @@ mod tests {
             guard.resolve_for_write("link_dir/nested/pwn.txt"),
             Err(OopsError::PermissionDenied(_))
         ));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -299,8 +289,6 @@ mod tests {
             guard.resolve_for_write("dangling_dir/sub/pwn.txt"),
             Err(OopsError::PermissionDenied(_))
         ));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -333,7 +321,5 @@ mod tests {
             guard.resolve_existing(link_root.join("../outside/secret.txt").to_str().unwrap()),
             Err(OopsError::PermissionDenied(_))
         ));
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

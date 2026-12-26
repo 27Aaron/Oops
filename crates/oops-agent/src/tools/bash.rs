@@ -625,34 +625,19 @@ fn ceil_char_boundary(s: &str, min: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::workspace::WorkspaceRoot;
+    use crate::test_support::TestDir;
 
-    fn make_ctx(tag: &str) -> (PathBuf, ToolContext) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oops-bash-{tag}-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        let workspace = WorkspaceRoot::new(&dir).unwrap();
-        (
-            dir,
-            ToolContext {
-                workspace,
-                cancel: CancellationToken::new(),
-            },
-        )
+    fn make_ctx(tag: &str) -> (TestDir, ToolContext) {
+        let dir = TestDir::new(tag);
+        let ctx = dir.tool_context();
+        (dir, ctx)
     }
 
     #[tokio::test]
     async fn captures_stdout_stderr_and_exit_code() {
-        let (dir, ctx) = make_ctx("io");
+        let (_dir, ctx) = make_ctx("io");
 
         let ok = BashTool
             .execute(r#"{"command":"echo out && echo err >&2"}"#, &ctx)
@@ -669,8 +654,6 @@ mod tests {
         assert!(fail.is_error);
         assert!(fail.content.contains("exit code 7"));
         assert!(fail.content.contains("bad"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -705,13 +688,11 @@ mod tests {
                 .unwrap_or(false);
             assert!(!alive, "grandchild process {pid} should be killed");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn cancels_running_command() {
-        let (dir, ctx) = make_ctx("cancel");
+        let (_dir, ctx) = make_ctx("cancel");
         let trigger = ctx.cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -723,8 +704,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OopsError::Cancelled));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -789,7 +768,7 @@ mod tests {
 
     #[tokio::test]
     async fn bash_tool_does_not_leak_parent_sensitive_env() {
-        let (dir, ctx) = make_ctx("env-scrub");
+        let (_dir, ctx) = make_ctx("env-scrub");
         let out = BashTool
             .execute(r#"{"command":"env | cut -d= -f1"}"#, &ctx)
             .await
@@ -801,7 +780,6 @@ mod tests {
                 "sensitive env leaked into bash child: {key}"
             );
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -823,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn streams_large_command_output_without_unbounded_buffering() {
-        let (dir, ctx) = make_ctx("stream-bound");
+        let (_dir, ctx) = make_ctx("stream-bound");
         let out = BashTool
             .execute(
                 r#"{"command":"head -c 524288 /dev/zero | tr '\\0' 'a'"}"#,
@@ -834,7 +812,6 @@ mod tests {
         assert!(!out.is_error);
         assert!(out.content.contains("omitted"));
         assert!(out.content.len() <= MAX_OUTPUT_BYTES + 128);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -867,13 +844,11 @@ mod tests {
                 .unwrap_or(false);
             assert!(!alive, "background child {pid} should be cleaned up");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn cancel_during_exit_drain_grace_returns_cancelled() {
-        let (dir, ctx) = make_ctx("cancel-drain");
+        let (_dir, ctx) = make_ctx("cancel-drain");
         let trigger = ctx.cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -887,7 +862,5 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, OopsError::Cancelled));
         assert!(started.elapsed() < Duration::from_secs(2));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

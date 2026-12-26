@@ -199,29 +199,13 @@ fn read_lines_streaming<R: Read>(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use tokio_util::sync::CancellationToken;
-
     use super::*;
-    use crate::workspace::WorkspaceRoot;
+    use crate::test_support::TestDir;
 
-    fn make_ctx(tag: &str) -> (PathBuf, ToolContext) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oops-read-{tag}-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        let workspace = WorkspaceRoot::new(&dir).unwrap();
-        (
-            dir,
-            ToolContext {
-                workspace,
-                cancel: CancellationToken::new(),
-            },
-        )
+    fn make_ctx(tag: &str) -> (TestDir, ToolContext) {
+        let dir = TestDir::new(tag);
+        let ctx = dir.tool_context();
+        (dir, ctx)
     }
 
     #[tokio::test]
@@ -238,8 +222,6 @@ mod tests {
             out.content,
             "2| b\n3| c\n[truncated: showing lines 2..=3 of 5]"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -284,8 +266,6 @@ mod tests {
                 .content
                 .contains("exceeds maximum readable file size")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -305,7 +285,5 @@ mod tests {
             .unwrap();
         assert!(out.is_error);
         assert!(out.content.contains("not a regular file"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

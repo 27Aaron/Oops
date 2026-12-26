@@ -1,6 +1,41 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use oops_proto::{BranchNode, EntryId, PermissionMode};
+use tokio::sync::mpsc;
+
+pub(crate) const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
+
+pub(crate) struct CtrlCListener {
+    pub(crate) rx: mpsc::Receiver<()>,
+    stop_tx: mpsc::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CtrlCListener {
+    pub(crate) fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.recv() => break,
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_err() || tx.send(()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self { rx, stop_tx, task }
+    }
+
+    pub(crate) async fn shutdown(self) {
+        drop(self.stop_tx);
+        let _ = self.task.await;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SlashCommand {

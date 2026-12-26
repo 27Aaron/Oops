@@ -761,13 +761,10 @@ mod tests {
     use oops_proto::ContentBlock;
 
     use super::*;
+    use crate::test_support::TestDir;
 
-    fn temp_dirs(tag: &str) -> (PathBuf, WorkspaceRoot, SessionStore) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("oops-sess-{tag}-{nanos}"));
+    fn temp_dirs(tag: &str) -> (TestDir, WorkspaceRoot, SessionStore) {
+        let base = TestDir::new(tag);
         let repo = base.join("repo");
         let data = base.join("data");
         fs::create_dir_all(&repo).unwrap();
@@ -778,7 +775,7 @@ mod tests {
 
     #[test]
     fn create_append_flush_and_reopen_restores_messages() {
-        let (base, ws, store) = temp_dirs("roundtrip");
+        let (_base, ws, store) = temp_dirs("roundtrip");
         let mut timeline = store.create(&ws, "test-model").unwrap();
         assert!(!timeline.path().unwrap().starts_with(ws.path()));
 
@@ -802,8 +799,6 @@ mod tests {
         assert_eq!(reopened.messages()[0], Message::user_text("hi"));
         assert_eq!(reopened.entry_ids, vec![Some(e1.clone()), Some(e2)]);
         assert_eq!(e1, EntryId::from_seq(1));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -850,7 +845,7 @@ mod tests {
 
     #[test]
     fn compaction_appends_without_deleting_history_and_replays_tail() {
-        let (base, ws, store) = temp_dirs("compact");
+        let (_base, ws, store) = temp_dirs("compact");
         let mut timeline = store.create(&ws, "test-model").unwrap();
         let _e1 = timeline
             .append_message(Message::user_text("old 1"))
@@ -896,13 +891,11 @@ mod tests {
             reopened.entry_ids,
             vec![None, None, Some(e3), Some(e4), Some(e6)]
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn checkout_forks_from_earlier_entry_without_losing_original_branch() {
-        let (base, ws, store) = temp_dirs("fork");
+        let (_base, ws, store) = temp_dirs("fork");
         let mut timeline = store.create(&ws, "test-model").unwrap();
         let e1 = timeline
             .append_message(Message::user_text("root"))
@@ -931,13 +924,11 @@ mod tests {
         assert_eq!(tree[2].parent_id, Some(e1));
         assert!(tree[2].is_head);
         assert_eq!(tree[2].id, e3);
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn tolerates_single_truncated_trailing_line_and_rejects_midfile_corruption() {
-        let (base, ws, store) = temp_dirs("truncated_tail");
+        let (_base, ws, store) = temp_dirs("truncated_tail");
         let mut timeline = store.create(&ws, "test-model").unwrap();
         let e1 = timeline
             .append_message(Message::user_text("ok 1"))
@@ -979,8 +970,6 @@ mod tests {
         raw.push('\n');
         fs::write(&path, raw).unwrap();
         assert!(matches!(store.open(&ws, &id), Err(OopsError::Protocol(_))));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1010,7 +999,7 @@ mod tests {
 
     #[test]
     fn next_entry_seq_uses_max_existing_seq_plus_one() {
-        let (base, ws, store) = temp_dirs("seq_gap");
+        let (_base, ws, store) = temp_dirs("seq_gap");
         let timeline = store.create(&ws, "test-model").unwrap();
         let id = timeline.session_id().unwrap().clone();
         let path = timeline.path().unwrap().to_path_buf();
@@ -1037,13 +1026,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(next, EntryId::from_seq(11));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn session_id_includes_pid_and_xdg_data_home_requires_absolute_path() {
-        let (base, ws, store) = temp_dirs("pid_xdg");
+        let (_base, ws, store) = temp_dirs("pid_xdg");
         let timeline = store.create(&ws, "test-model").unwrap();
         let pid_segment = format!("-{}-", std::process::id());
         assert!(
@@ -1073,13 +1060,11 @@ mod tests {
             resolve_data_home(None, home).unwrap(),
             PathBuf::from("/home/tester/.local/share")
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn open_and_checkout_preserve_ids_across_compaction_in_single_pass() {
-        let (base, ws, store) = temp_dirs("replay_ids");
+        let (_base, ws, store) = temp_dirs("replay_ids");
         let mut timeline = store.create(&ws, "test-model").unwrap();
         let e1 = timeline
             .append_message(Message::user_text("u1"))
@@ -1122,13 +1107,11 @@ mod tests {
         assert_eq!(reopened.entry_ids[0], Some(e1));
         assert_eq!(reopened.entry_ids[2], Some(e3));
         assert_eq!(reopened.entry_ids[3], Some(e4));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn checkout_rejects_unclosed_assistant_tool_use_entry() {
-        let (base, ws, store) = temp_dirs("checkout_tool_use");
+        let (_base, ws, store) = temp_dirs("checkout_tool_use");
         let mut timeline = store.create(&ws, "test-model").unwrap();
         let _e1 = timeline.append_message(Message::user_text("run")).unwrap();
         let e2 = timeline
@@ -1164,8 +1147,6 @@ mod tests {
         assert!(timeline.checkout(&e4).is_ok());
         assert_eq!(timeline.head(), Some(&e4));
         assert_eq!(e3, EntryId::from_seq(3));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

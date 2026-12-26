@@ -78,19 +78,13 @@ pub fn load_workspace_instructions(workspace: &WorkspaceRoot) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+    use crate::test_support::TestDir;
 
-    fn temp_ws(tag: &str) -> (PathBuf, WorkspaceRoot) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oops-inst-{tag}-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        let ws = WorkspaceRoot::new(&dir).unwrap();
+    fn temp_ws(tag: &str) -> (TestDir, WorkspaceRoot) {
+        let dir = TestDir::new(tag);
+        let ws = dir.workspace();
         (dir, ws)
     }
 
@@ -110,8 +104,6 @@ mod tests {
             load_workspace_instructions(&ws).as_deref(),
             Some("# Rules\nAlways test.")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -129,8 +121,6 @@ mod tests {
 
         fs::write(dir.join("AGENTS.md"), "\u{feff}   \n\t  ").unwrap();
         assert_eq!(try_load_workspace_instructions(&ws).unwrap(), None);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -156,8 +146,6 @@ mod tests {
             .strip_suffix("\n[AGENTS.md truncated at 32767 bytes]")
             .unwrap();
         assert_eq!(prefix_split.len(), 32_767);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -174,21 +162,13 @@ mod tests {
         assert_eq!(try_load_workspace_instructions(&ws).unwrap(), None);
 
         fs::remove_dir(dir.join("AGENTS.md")).unwrap();
-        let outside = dir.parent().unwrap().join(format!(
-            "oops-inst-outside-{}.md",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let outside_dir = TestDir::new("outside");
+        let outside = outside_dir.join("outside.md");
         fs::write(&outside, "secret outside rules").unwrap();
         symlink(&outside, dir.join("AGENTS.md")).unwrap();
         let err = try_load_workspace_instructions(&ws).unwrap_err();
         assert!(matches!(err, OopsError::PermissionDenied(_)));
         assert_eq!(load_workspace_instructions(&ws), None);
-
-        let _ = fs::remove_file(&outside);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -205,6 +185,5 @@ mod tests {
         }
 
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

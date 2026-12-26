@@ -346,46 +346,34 @@ fn build_walker(root: &Path) -> WalkBuilder {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::test_support::TestDir;
 
-    fn make_ctx(tag: &str) -> (PathBuf, ToolContext) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oops-search-{tag}-{nanos}"));
+    fn make_ctx(tag: &str) -> (TestDir, ToolContext) {
+        let dir = TestDir::new(tag);
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("src/a.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
         fs::write(dir.join("src/b.txt"), "Beta note\n").unwrap();
-        let workspace = WorkspaceRoot::new(&dir).unwrap();
-        (
-            dir,
-            ToolContext {
-                workspace,
-                cancel: CancellationToken::new(),
-            },
-        )
+        let ctx = dir.tool_context();
+        (dir, ctx)
     }
 
     #[tokio::test]
     async fn glob_finds_matching_files_sorted() {
-        let (dir, ctx) = make_ctx("glob");
+        let (_dir, ctx) = make_ctx("glob");
         let out = GlobTool
             .execute(r#"{"pattern":"**/*.rs"}"#, &ctx)
             .await
             .unwrap();
         assert!(!out.is_error);
         assert_eq!(out.content, "src/a.rs");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn grep_matches_regex_with_glob_and_case_flag() {
-        let (dir, ctx) = make_ctx("grep");
+        let (_dir, ctx) = make_ctx("grep");
         let out = GrepTool
             .execute(
                 r#"{"pattern":"beta","case_insensitive":true,"glob":"*.rs"}"#,
@@ -395,7 +383,6 @@ mod tests {
             .unwrap();
         assert!(!out.is_error);
         assert_eq!(out.content, "src/a.rs:2: fn beta() {}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -403,11 +390,7 @@ mod tests {
     async fn glob_and_grep_skip_symlinks_pointing_outside_workspace() {
         use std::os::unix::fs::symlink;
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("oops-search-symlink-{nanos}"));
+        let base = TestDir::new("search-symlink");
         let ws = base.join("ws");
         let outside = base.join("outside");
         fs::create_dir_all(ws.join("src")).unwrap();
@@ -437,8 +420,6 @@ mod tests {
             .unwrap();
         assert!(!grep_out.is_error);
         assert_eq!(grep_out.content, "(no matches)");
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -458,8 +439,6 @@ mod tests {
         assert_eq!(lines[0], "item_000.txt");
         assert_eq!(lines[MAX_GLOB_RESULTS - 1], "item_199.txt");
         assert!(lines[MAX_GLOB_RESULTS].contains("truncated"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -494,8 +473,6 @@ mod tests {
             .unwrap();
         assert!(!ignored.is_error);
         assert_eq!(ignored.content, "src/a.rs:1: fn alpha() {}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -511,7 +488,5 @@ mod tests {
         assert!(!out.is_error);
         assert!(out.content.contains("truncated"));
         assert!(out.content.len() <= MAX_GREP_BYTES + 128);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

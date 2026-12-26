@@ -5,6 +5,8 @@ mod llm;
 mod permission;
 mod runtime;
 mod session;
+#[cfg(test)]
+mod test_support;
 mod tools;
 mod workspace;
 

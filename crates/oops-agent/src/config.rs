@@ -548,20 +548,14 @@ fn default_base_url(provider: ProviderKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use oops_proto::secret::REDACTED;
 
     use super::*;
+    use crate::test_support::TestDir;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oops-cfg-{tag}-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(tag: &str) -> TestDir {
+        TestDir::new(tag)
     }
 
     fn map_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -628,8 +622,6 @@ max_tokens = 4096
         assert_eq!(resolved.max_retries, 5);
         assert!(!format!("{resolved:?}").contains("env-secret"));
         assert!(format!("{resolved:?}").contains(REDACTED));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -667,8 +659,6 @@ max_tokens = 4096
             assert!(msg.contains(field), "expected `{field}` in error: {msg}");
             assert!(msg.contains("global config"));
             assert!(!msg.contains("sk-project-leaked-secret"));
-
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -763,8 +753,6 @@ thinking = { budget_tokens = 1024 }
             })
         );
         assert_eq!(resolved.api_key.expose(), "sk-work");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -788,8 +776,6 @@ max_tokens = 2048
         )
         .unwrap_err();
         assert!(matches!(err, OopsError::Config(msg) if msg.contains("broken")));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -826,8 +812,6 @@ max_tokens = 2048
                 "TOML error leaked secret `{secret}`: {msg}"
             );
             assert!(msg.contains("invalid TOML in"));
-
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -861,8 +845,6 @@ max_tokens = 2048
                 matches!(err, OopsError::Config(ref msg) if msg.contains("unknown field")),
                 "case `{tag}` should reject unknown field, got: {err}"
             );
-
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -918,8 +900,6 @@ api_key_env = "CLAUDE_CUSTOM_KEY"
         assert!(matches!(err, OopsError::Config(_)));
         assert!(msg.contains("OPENAI_API_KEY"));
         assert!(!msg.contains("CLAUDE_CUSTOM_KEY"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1049,8 +1029,6 @@ api_key_env = "CLAUDE_CUSTOM_KEY"
         )
         .unwrap_err();
         assert!(matches!(err, OopsError::Config(ref m) if m.contains("context_window")));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1129,8 +1107,6 @@ model = "claude-b"
         .unwrap();
         assert_eq!(resolved.profile_name.as_deref(), Some("beta"));
         assert_eq!(resolved.model, "claude-b");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
