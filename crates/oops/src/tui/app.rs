@@ -367,7 +367,7 @@ impl App {
                     is_error: false,
                 });
             }
-            Event::Error { message, .. } => {
+            Event::Error { code, message, .. } => {
                 self.in_turn = false;
                 self.compacting = false;
                 self.busy = false;
@@ -375,7 +375,7 @@ impl App {
                 self.pending_approvals.clear();
                 self.transcript.push(TranscriptItem::Notice {
                     text: message,
-                    is_error: true,
+                    is_error: code != oops_proto::ErrorCode::Cancelled,
                 });
             }
             Event::ToolCallStarted { .. } | Event::ToolCallDelta { .. } => {}
@@ -865,6 +865,26 @@ mod tests {
             kept_messages: 4,
         });
         assert!(app.busy);
+
+        let mut app_cancel = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
+        assert_eq!(
+            type_and_enter(&mut app_cancel, "/compact"),
+            vec![UiAction::Send(Command::Compact)]
+        );
+        assert!(app_cancel.busy && app_cancel.compacting);
+        app_cancel.apply_event(Event::Error {
+            code: oops_proto::ErrorCode::Cancelled,
+            message: "compaction cancelled".into(),
+            retryable: false,
+        });
+        assert!(!app_cancel.busy && !app_cancel.compacting);
+        assert!(matches!(
+            app_cancel.transcript.last(),
+            Some(TranscriptItem::Notice {
+                is_error: false,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -1731,7 +1731,11 @@ async fn auto_compaction_triggers_mid_tool_loop_and_manual_compact_is_cancelable
         .unwrap();
     assert!(matches!(
         ev,
-        Event::Warning { message } if message.contains("cancelled")
+        Event::Error {
+            code: oops_proto::ErrorCode::Cancelled,
+            message,
+            retryable: false,
+        } if message.contains("cancelled")
     ));
 
     handle2.commands.send(Command::Compact).await.unwrap();

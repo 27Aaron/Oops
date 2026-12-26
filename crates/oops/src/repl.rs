@@ -519,5 +519,59 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(closed, ReplOpOutcome::ActorClosed));
+
+        // 取消手动 /compact 必须干净返回提示符，不得永久阻塞在 run_repl_slash_op 中。
+        let dir = crate::test_support::TestDir::new("repl-compact-cancel");
+        let ws = dir.workspace();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cancel_tx, mut cancel_rx) = mpsc::channel(4);
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            let _ = cancel_tx.send(()).await;
+            std::future::pending::<()>().await;
+        });
+        let provider_cfg =
+            oops_agent::ResolvedProviderConfig::from_overrides(&oops_agent::ConfigOverrides {
+                provider: Some(oops_proto::ProviderKind::OpenAiChat),
+                base_url: Some(format!("http://{addr}")),
+                model: Some("mock-model".into()),
+                max_tokens: Some(1024),
+                api_key: Some(oops_proto::SecretString::new("sk-mock")),
+                ..Default::default()
+            })
+            .unwrap()
+            .with_max_retries(0);
+        let provider = oops_agent::build_provider(&provider_cfg).unwrap();
+        let mut cfg = crate::test_support::make_session_config(ws, PermissionMode::Default);
+        cfg.keep_recent_tokens = 1;
+        cfg.timeline = oops_agent::SessionTimeline::in_memory(vec![
+            oops_proto::Message::user_text("u1".repeat(40)),
+            oops_proto::Message::assistant(vec![oops_proto::ContentBlock::Text {
+                text: "a1".repeat(40),
+            }]),
+            oops_proto::Message::user_text("u2"),
+            oops_proto::Message::assistant(vec![oops_proto::ContentBlock::Text {
+                text: "a2".into(),
+            }]),
+        ]);
+        let mut live_handle = spawn_session(provider, cfg);
+        let cancel_outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_repl_slash_op(
+                &mut live_handle,
+                Command::Compact,
+                &mut renderer,
+                &mut cancel_rx,
+            ),
+        )
+        .await
+        .expect("REPL deadlocked on cancelled /compact")
+        .unwrap();
+        server.abort();
+        assert!(matches!(cancel_outcome, ReplOpOutcome::Done));
+        live_handle
+            .shutdown_with_timeout(SHUTDOWN_SEND_TIMEOUT)
+            .await;
     }
 }

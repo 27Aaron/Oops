@@ -137,9 +137,16 @@ impl SessionHandle {
         }
     }
 
-    /// 在超时预算内等待 Actor 任务自行收尾退出。
+    /// 在超时预算内释放通道并等待 Actor 任务自行收尾退出。
     pub async fn wait_quiescent(self, timeout: Duration) {
-        if let Some(task) = self.task {
+        let Self {
+            commands,
+            events,
+            task,
+        } = self;
+        drop(commands);
+        drop(events);
+        if let Some(task) = task {
             let _ = tokio::time::timeout(timeout, task).await;
         }
     }
@@ -287,7 +294,14 @@ impl SessionActor {
                             Ok(CompactionOutcome::Completed) => {}
                             Ok(CompactionOutcome::Cancelled) => {
                                 self.follow_ups.clear();
-                                if !self.emit_warning("compaction cancelled").await {
+                                if !self
+                                    .send_event(Event::Error {
+                                        code: oops_proto::ErrorCode::Cancelled,
+                                        message: "compaction cancelled".into(),
+                                        retryable: false,
+                                    })
+                                    .await
+                                {
                                     break;
                                 }
                             }

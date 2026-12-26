@@ -78,10 +78,10 @@ oops [全局参数] serve
 | 错误码 | 含义 | 触发条件 |
 | --- | --- | --- |
 | `-32700` | Parse error | 单行超过 `1 MiB`、包含非法 UTF-8 字节，或 JSON 语法解析失败 |
-| `-32600` | Invalid Request | 顶层非 JSON 对象、`jsonrpc` 字段不等于 `"2.0"`、`id` 类型非字符串/数字/`null`，或缺失字符串类型的 `method` |
+| `-32600` | Invalid Request | 顶层非 JSON 对象、包含未知信封字段、`jsonrpc` 字段不等于 `"2.0"`、`id` 类型非字符串/数字/`null`，或缺失字符串类型的 `method` |
 | `-32601` | Method not found | `method` 既非 `"command"`，也不属于已知的 11 个 `Command` 标签 |
-| `-32602` | Invalid params | `params` 字段缺失必填项、类型不匹配，或 `EntryId` / `ToolCallId` 为空串 |
-| `-32000` | Actor closed | `SessionActor` 已关闭，无法继续派发已排队的命令 |
+| `-32602` | Invalid params | `params` 字段缺失必填项、包含未知参数字段、类型不匹配，或 `EntryId` / `ToolCallId` 为空串 |
+| `-32000` | Actor closed | `SessionActor` 已关闭或服务端正在关机，无法继续派发已排队的命令 |
 
 ### 事件通知推送格式
 
