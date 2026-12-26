@@ -45,10 +45,7 @@ pub fn try_load_workspace_instructions(
     if !hit_limit && trimmed.len() <= MAX_INSTRUCTIONS_BYTES {
         Ok(Some(trimmed.to_owned()))
     } else {
-        let mut cut = trimmed.len().min(MAX_INSTRUCTIONS_BYTES);
-        while cut > 0 && !trimmed.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = trimmed.floor_char_boundary(MAX_INSTRUCTIONS_BYTES);
         Ok(Some(format!(
             "{}\n[AGENTS.md truncated at {cut} bytes]",
             &trimmed[..cut],

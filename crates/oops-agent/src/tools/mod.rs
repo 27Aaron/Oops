@@ -117,6 +117,11 @@ pub trait Tool: Send + Sync {
         input_json: &'a str,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolOutput, OopsError>>;
+
+    /// 会话关闭时的清理钩子（例如回收后台子进程组）；无状态工具默认无操作。
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 #[derive(Clone)]
@@ -131,7 +136,6 @@ struct RegisteredTool {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     entries: Vec<RegisteredTool>,
-    background_processes: Option<BackgroundProcessManager>,
 }
 
 impl std::fmt::Debug for ToolRegistry {
@@ -160,15 +164,12 @@ impl ToolRegistry {
                 });
             }
         }
-        Self {
-            entries,
-            background_processes: None,
-        }
+        Self { entries }
     }
 
-    pub(crate) async fn shutdown_background_processes(&self) {
-        if let Some(manager) = &self.background_processes {
-            manager.shutdown_all().await;
+    pub(crate) async fn shutdown_all(&self) {
+        for entry in &self.entries {
+            entry.tool.shutdown().await;
         }
     }
 
@@ -212,7 +213,7 @@ pub fn default_tools() -> ToolRegistry {
 
 pub(crate) fn default_tools_with_scrubbed_env(extra_scrub_vars: Vec<String>) -> ToolRegistry {
     let background = BackgroundProcessManager::default();
-    let mut registry = ToolRegistry::new(vec![
+    ToolRegistry::new(vec![
         Arc::new(ReadTool),
         Arc::new(WriteTool),
         Arc::new(EditTool),
@@ -223,10 +224,8 @@ pub(crate) fn default_tools_with_scrubbed_env(extra_scrub_vars: Vec<String>) -> 
         Arc::new(GlobTool),
         Arc::new(GrepTool),
         Arc::new(ReadBackgroundProcessTool::new(background.clone())),
-        Arc::new(StopBackgroundProcessTool::new(background.clone())),
-    ]);
-    registry.background_processes = Some(background);
-    registry
+        Arc::new(StopBackgroundProcessTool::new(background)),
+    ])
 }
 
 pub(crate) enum BoundedRead {

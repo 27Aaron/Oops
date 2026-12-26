@@ -180,6 +180,12 @@ impl Tool for BashTool {
             run_command(&args.command, &cwd, timeout, &self.extra_scrub_vars, ctx).await
         })
     }
+
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.background.shutdown_all().await;
+        })
+    }
 }
 
 async fn run_command(
