@@ -5,6 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
+use crate::interactive::{compact_one_line, sanitize_terminal_text};
 use crate::tui::app::{App, PendingApproval, TranscriptItem};
 use crate::tui::markdown::render_markdown_lines;
 
@@ -596,76 +597,6 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
-}
-
-fn compact_one_line(raw: &str, max_chars: usize) -> String {
-    let first = raw.lines().next().unwrap_or("").trim();
-    let mut chars = first.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() || raw.lines().nth(1).is_some() {
-        format!("{head}...")
-    } else {
-        head
-    }
-}
-
-/// 剥离 ANSI 转义序列（CSI/OSC/DCS/单字节 ESC）与 `\r` 等控制字符。
-pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    // CSI: 参数字节 0x30..=0x3F，中间字节 0x20..=0x2F，终结字节 0x40..=0x7E
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
-                    let is_osc = chars.next() == Some(']');
-                    while let Some(next) = chars.next() {
-                        if is_osc && next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(next) if (' '..='~').contains(&next) => {
-                    chars.next();
-                    // 字符集选择序列（如 ESC ( B）后额外跟一个终结字节。
-                    if matches!(next, '(' | ')' | '*' | '+')
-                        && chars.peek().is_some_and(|ch| (' '..='~').contains(ch))
-                    {
-                        chars.next();
-                    }
-                }
-                _ => {}
-            },
-            '\u{009b}' => {
-                // 8 位 CSI
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            '\r' => {}
-            '\t' => out.push_str("    "),
-            '\n' => out.push('\n'),
-            ch if ch.is_control() => {}
-            ch => out.push(ch),
-        }
-    }
-
-    out
 }
 
 #[cfg(test)]

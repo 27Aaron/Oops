@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use oops_proto::{Event, StopReason};
 
-use crate::interactive::format_tree_node;
+use crate::interactive::{compact_one_line, format_tree_node, sanitize_terminal_text};
 
 const TOOL_PREVIEW_CHARS: usize = 120;
 
@@ -62,14 +62,19 @@ impl OutputRenderer {
                 self.flush_line_break(out)?;
                 writeln!(
                     err,
-                    "[tool] {name} {}",
-                    compact_preview(input_json, TOOL_PREVIEW_CHARS)
+                    "[tool] {} {}",
+                    sanitize_terminal_text(name),
+                    compact_one_line(input_json, TOOL_PREVIEW_CHARS)
                 )?;
                 Ok(false)
             }
             Event::ApprovalRequired { tool_name, .. } => {
                 self.flush_line_break(out)?;
-                writeln!(err, "[approval required] {tool_name}")?;
+                writeln!(
+                    err,
+                    "[approval required] {}",
+                    sanitize_terminal_text(tool_name)
+                )?;
                 Ok(false)
             }
             Event::ToolExecutionCompleted {
@@ -81,8 +86,9 @@ impl OutputRenderer {
                 let tag = if *is_error { "tool err" } else { "tool ok" };
                 writeln!(
                     err,
-                    "[{tag}] {name}: {}",
-                    compact_preview(output, TOOL_PREVIEW_CHARS)
+                    "[{tag}] {}: {}",
+                    sanitize_terminal_text(name),
+                    compact_one_line(output, TOOL_PREVIEW_CHARS)
                 )?;
                 Ok(false)
             }
@@ -95,7 +101,8 @@ impl OutputRenderer {
                 self.flush_line_break(out)?;
                 writeln!(
                     err,
-                    "[retry {attempt}/{max_attempts} in {delay_ms}ms] {reason}"
+                    "[retry {attempt}/{max_attempts} in {delay_ms}ms] {}",
+                    sanitize_terminal_text(reason)
                 )?;
                 Ok(false)
             }
@@ -131,7 +138,7 @@ impl OutputRenderer {
                 writeln!(
                     err,
                     "[compacted] kept={kept_messages} summary={}",
-                    compact_preview(summary, TOOL_PREVIEW_CHARS)
+                    compact_one_line(summary, TOOL_PREVIEW_CHARS)
                 )?;
                 Ok(false)
             }
@@ -147,17 +154,21 @@ impl OutputRenderer {
                 message_count,
             } => {
                 self.flush_line_break(out)?;
-                writeln!(err, "[branch] head={head} messages={message_count}")?;
+                writeln!(
+                    err,
+                    "[branch] head={} messages={message_count}",
+                    sanitize_terminal_text(head.as_str())
+                )?;
                 Ok(false)
             }
             Event::Warning { message } => {
                 self.flush_line_break(out)?;
-                writeln!(err, "[warning] {message}")?;
+                writeln!(err, "[warning] {}", sanitize_terminal_text(message))?;
                 Ok(false)
             }
             Event::Error { message, .. } => {
                 self.flush_line_break(out)?;
-                writeln!(err, "error: {message}")?;
+                writeln!(err, "error: {}", sanitize_terminal_text(message))?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -171,17 +182,6 @@ impl OutputRenderer {
             self.ended_with_newline = true;
         }
         Ok(())
-    }
-}
-
-fn compact_preview(raw: &str, max_chars: usize) -> String {
-    let single_line = raw.lines().next().unwrap_or("").trim();
-    let mut chars = single_line.chars();
-    let preview: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() || raw.lines().nth(1).is_some() {
-        format!("{preview}...")
-    } else {
-        preview
     }
 }
 
@@ -254,5 +254,25 @@ mod tests {
         assert!(lines[0].contains(r#""type":"session_opened""#));
         assert!(lines[2].contains(r#""type":"warning""#));
         assert!(lines[4].contains(r#""type":"tool_execution_completed""#));
+
+        let mut dirty_out = Vec::new();
+        let mut dirty_err = Vec::new();
+        plain
+            .render(
+                &Event::ToolExecutionCompleted {
+                    id: ToolCallId::parse("c2").unwrap(),
+                    name: "bash\x1b[2K".into(),
+                    output: "spoof\rSAFE\x1b]52;c;leak\x07\u{202E}".into(),
+                    is_error: true,
+                },
+                &mut dirty_out,
+                &mut dirty_err,
+            )
+            .unwrap();
+        let clean_err = String::from_utf8(dirty_err).unwrap();
+        assert!(!clean_err.contains('\x1b'));
+        assert!(!clean_err.contains('\r'));
+        assert!(!clean_err.contains('\u{202E}'));
+        assert!(clean_err.contains("spoofSAFE"));
     }
 }

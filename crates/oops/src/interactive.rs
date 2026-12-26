@@ -106,7 +106,108 @@ pub(crate) fn format_tree_node(node: &BranchNode) -> String {
         .as_ref()
         .map(|p| p.as_str())
         .unwrap_or("root");
-    format!("{mark} {} <- {parent}: {}", node.id, node.preview)
+    format!(
+        "{mark} {} <- {parent}: {}",
+        sanitize_terminal_text(node.id.as_str()),
+        sanitize_terminal_text(&node.preview)
+    )
+}
+
+pub(crate) fn compact_one_line(raw: &str, max_chars: usize) -> String {
+    let clean = sanitize_terminal_text(raw);
+    let first = clean.lines().next().unwrap_or("").trim();
+    let mut chars = first.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() || clean.lines().nth(1).is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+/// 剥离 ANSI 转义序列（CSI/OSC/DCS/单字节 ESC）、Unicode Bidi 覆盖控制符与 `\r` 等控制字符。
+pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
+    sanitize_terminal_text_with_tab(raw, "    ")
+}
+
+/// 清理括号粘贴文本：保留制表符并将独立 `\r` 归一为 `\n`，剥离 ANSI 转义序列与 Bidi 欺骗控制符。
+pub(crate) fn sanitize_paste_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    sanitize_terminal_text_with_tab(&normalized, "\t")
+}
+
+fn sanitize_terminal_text_with_tab(raw: &str, tab_replacement: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+                    let is_osc = chars.next() == Some(']');
+                    while let Some(next) = chars.next() {
+                        if next == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                        if (is_osc && next == '\x07') || next == '\u{009c}' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
+                    if matches!(next, '(' | ')' | '*' | '+')
+                        && chars.peek().is_some_and(|ch| (' '..='~').contains(ch))
+                    {
+                        chars.next();
+                    }
+                }
+                _ => {}
+            },
+            '\u{009b}' => {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            '\r' => {}
+            '\t' => out.push_str(tab_replacement),
+            '\n' => out.push('\n'),
+            ch if ch.is_control() || is_bidi_control(ch) => {}
+            ch => out.push(ch),
+        }
+    }
+
+    out
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 #[cfg(test)]
@@ -187,5 +288,11 @@ mod tests {
         };
         assert_eq!(format_tree_node(&root), "  e-1 <- root: first");
         assert_eq!(format_tree_node(&child), "* e-2 <- e-1: second");
+
+        // 未闭合的畸形 CSI/OSC 不得跨换行吞没后续行，且 Bidi 控制符必须被剥离。
+        assert_eq!(
+            sanitize_terminal_text("bad\x1b[31\nnext\u{202E}ok\x1b]0;unclosed\nend"),
+            "bad\nnextok\nend"
+        );
     }
 }

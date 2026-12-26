@@ -8,7 +8,9 @@ use oops_proto::{
     SessionId, StopReason, TokenUsage, ToolCallId,
 };
 
-use crate::interactive::{SlashCommand, format_tree_node, parse_slash_command};
+use crate::interactive::{
+    SlashCommand, format_tree_node, parse_slash_command, sanitize_paste_text,
+};
 use crate::tui::history::InputHistory;
 
 /// 审批弹窗弹出后的防误触窗口，避免运行中输入按键误授权。
@@ -118,27 +120,19 @@ impl App {
         self.history.save_default();
     }
 
-    /// 处理终端括号粘贴：统一换行、过滤除换行与制表符外的控制字符并按上限插入光标处。
+    /// 处理终端括号粘贴：统一换行、剥离 ANSI 转义序列与控制字符并按上限插入光标处。
     pub fn handle_paste(&mut self, raw: &str) {
         if !self.pending_approvals.is_empty() || raw.is_empty() {
             return;
         }
-        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-        let mut clean = String::with_capacity(normalized.len().min(MAX_PASTE_BYTES));
-        for ch in normalized.chars() {
-            if ch.is_control() && ch != '\n' && ch != '\t' {
-                continue;
-            }
-            if clean.len() + ch.len_utf8() > MAX_PASTE_BYTES {
-                break;
-            }
-            clean.push(ch);
-        }
+        let sanitized = sanitize_paste_text(raw);
+        let cut = sanitized.floor_char_boundary(MAX_PASTE_BYTES);
+        let clean = &sanitized[..cut];
         if clean.is_empty() {
             return;
         }
         self.history.reset_navigation();
-        self.input.insert_str(self.cursor, &clean);
+        self.input.insert_str(self.cursor, clean);
         self.cursor += clean.len();
     }
 
@@ -933,7 +927,7 @@ mod tests {
     #[test]
     fn paste_normalizes_newlines_and_history_recalls_previous_prompts() {
         let mut app = App::new("m".into(), "/ws".into(), PermissionMode::Default, &[]);
-        app.handle_paste("first\r\n\x07line");
+        app.handle_paste("\x1b[31mfirst\x1b[0m\r\n\x07\u{202E}line");
         assert_eq!(app.input, "first\nline");
         let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(
