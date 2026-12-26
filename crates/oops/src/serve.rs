@@ -18,19 +18,6 @@ const MAX_STDIN_LINE_BYTES: usize = 1024 * 1024;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-const KNOWN_SHORTHAND_METHODS: &[&str] = &[
-    "prompt",
-    "steer",
-    "follow_up",
-    "approve_tool",
-    "set_permission_mode",
-    "compact",
-    "tree",
-    "fork",
-    "cancel",
-    "shutdown",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RpcId {
     Omitted,
@@ -84,7 +71,7 @@ struct PendingCommand {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum LineRead {
+pub(crate) enum LineRead {
     Line(Vec<u8>),
     TooLong,
     Eof,
@@ -119,27 +106,19 @@ where
     let mut pending_cmds: VecDeque<PendingCommand> = VecDeque::new();
     let mut writer_closed = false;
     let mut stdin_closed = false;
+    let mut drain_queued = false;
     let mut shutting_down = false;
     let mut shutdown_sent = false;
-    let mut active_turn = false;
-    let mut queued_turns: usize = 0;
-    let mut pending_idle_ops: usize = 0;
     let mut unexpected_actor_exit = false;
 
     tokio::pin!(ctrl_c);
 
     loop {
-        if stdin_closed
-            && !shutting_down
-            && pending_cmds.is_empty()
-            && !active_turn
-            && queued_turns == 0
-            && pending_idle_ops == 0
-        {
-            shutting_down = true;
+        if stdin_closed && !shutting_down && !drain_queued {
+            drain_queued = true;
             pending_cmds.push_back(PendingCommand {
                 id: RpcId::Omitted,
-                cmd: Command::Shutdown,
+                cmd: Command::Drain,
             });
         }
 
@@ -168,6 +147,9 @@ where
                     Ok(permit) => {
                         if let Some(pending) = pending_cmds.pop_front() {
                             let is_shutdown = matches!(pending.cmd, Command::Shutdown);
+                            if matches!(pending.cmd, Command::Drain) {
+                                drain_queued = true;
+                            }
                             permit.send(pending.cmd);
                             if let Some(id) = pending.id.response_id() {
                                 enqueue_ok(&mut out_queue, id).map_err(|e| e.to_string())?;
@@ -180,7 +162,7 @@ where
                         }
                     }
                     Err(_) => {
-                        if !shutting_down {
+                        if !shutting_down && !drain_queued {
                             unexpected_actor_exit = true;
                         }
                         while let Some(pending) = pending_cmds.pop_front() {
@@ -197,45 +179,22 @@ where
                 match maybe_event {
                     Some(event) => {
                         enqueue_notification(&mut out_queue, &event).map_err(|e| e.to_string())?;
-                        match &event {
-                            Event::TurnStarted { .. } => {
-                                active_turn = true;
-                                queued_turns = queued_turns.saturating_sub(1);
-                            }
-                            Event::TurnCompleted { .. } => {
-                                active_turn = false;
-                            }
-                            Event::Error { .. } => {
-                                if active_turn {
-                                    active_turn = false;
-                                    queued_turns = 0;
-                                } else {
-                                    pending_idle_ops = pending_idle_ops.saturating_sub(1);
-                                }
-                            }
-                            Event::Compacted { .. }
-                            | Event::SessionTree { .. }
-                            | Event::BranchSwitched { .. } => {
-                                if !active_turn {
-                                    pending_idle_ops = pending_idle_ops.saturating_sub(1);
-                                }
-                            }
-                            Event::ApprovalRequired { tool_use_id, .. } if stdin_closed => {
-                                pending_cmds.push_back(PendingCommand {
-                                    id: RpcId::Omitted,
-                                    cmd: Command::ApproveTool {
-                                        tool_use_id: tool_use_id.clone(),
-                                        decision: ApprovalDecision::Deny {
-                                            reason: Some("stdin closed".into()),
-                                        },
+                        if let Event::ApprovalRequired { tool_use_id, .. } = &event
+                            && stdin_closed
+                        {
+                            pending_cmds.push_back(PendingCommand {
+                                id: RpcId::Omitted,
+                                cmd: Command::ApproveTool {
+                                    tool_use_id: tool_use_id.clone(),
+                                    decision: ApprovalDecision::Deny {
+                                        reason: Some("stdin closed".into()),
                                     },
-                                });
-                            }
-                            _ => {}
+                                },
+                            });
                         }
                     }
                     None => {
-                        if !shutting_down {
+                        if !shutting_down && !drain_queued {
                             unexpected_actor_exit = true;
                         }
                         break;
@@ -275,24 +234,6 @@ where
                         }
                         match parse_rpc_command(&line) {
                             Ok((id, cmd)) => {
-                                match &cmd {
-                                    Command::Prompt { .. } | Command::FollowUp { .. } => {
-                                        queued_turns += 1;
-                                    }
-                                    Command::Steer { .. }
-                                        if !active_turn && queued_turns == 0 =>
-                                    {
-                                        queued_turns += 1;
-                                    }
-                                    Command::Compact
-                                    | Command::Tree
-                                    | Command::Fork { .. }
-                                        if !active_turn && queued_turns == 0 =>
-                                    {
-                                        pending_idle_ops += 1;
-                                    }
-                                    _ => {}
-                                }
                                 pending_cmds.push_back(PendingCommand { id, cmd });
                             }
                             Err(err) => {
@@ -332,6 +273,7 @@ where
     }
 
     let writer_res = flush_writer(out_tx, out_queue, writer_handle, writer_closed).await;
+    handle.wait_quiescent(SHUTDOWN_DRAIN_TIMEOUT).await;
     if unexpected_actor_exit {
         let _ = writeln!(io::stderr(), "error: session actor terminated unexpectedly");
         return Ok(ExitCode::FAILURE);
@@ -392,7 +334,7 @@ async fn drain_on_shutdown(
 }
 
 /// 按单行字节上限读取一行（含 `\n` 前内容），超限时丢弃至下一个换行符避免无界内存增长。
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<LineRead> {
@@ -574,7 +516,7 @@ fn parse_rpc_command(line: &str) -> Result<(RpcId, Command), RpcParseError> {
             message: format!("invalid params: {err}"),
             force_response: false,
         })?
-    } else if KNOWN_SHORTHAND_METHODS.contains(&method.as_str()) {
+    } else if Command::is_known_tag(&method) {
         let mut map = match params {
             Value::Null => Map::new(),
             Value::Object(map) => map,
@@ -689,6 +631,11 @@ mod tests {
         assert_eq!(id4, RpcId::Omitted);
         assert_eq!(id4.response_id(), None);
         assert_eq!(cmd4, Command::Tree);
+
+        let (id5, cmd5) =
+            parse_rpc_command(r#"{"jsonrpc":"2.0","id":5,"method":"drain"}"#).unwrap();
+        assert_eq!(id5, RpcId::Value(Value::from(5)));
+        assert_eq!(cmd5, Command::Drain);
     }
 
     #[test]
@@ -854,6 +801,8 @@ mod tests {
         let actor = tokio::spawn(async move {
             let cmd = cmd_rx.recv().await.unwrap();
             assert_eq!(cmd, Command::Prompt { text: "hi".into() });
+            let drain = cmd_rx.recv().await.unwrap();
+            assert_eq!(drain, Command::Drain);
             event_tx
                 .send(Event::TurnStarted {
                     turn_id: TurnId::from_seq(1),
@@ -881,9 +830,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let shutdown = cmd_rx.recv().await.unwrap();
-            assert_eq!(shutdown, Command::Shutdown);
-            // 模拟收到 Shutdown 后仍有尾事件
+            // 模拟排空收尾前仍有尾事件，随后 Actor 自然关闭事件流退出。
             event_tx
                 .send(Event::TextDelta {
                     text: "tail".into(),

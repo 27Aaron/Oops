@@ -39,7 +39,44 @@ pub enum Command {
         entry_id: EntryId,
     },
     Cancel,
+    /// 停止接受后续新回合，待当前活跃任务与已排队跟进回合全部完成后优雅退出。
+    Drain,
     Shutdown,
+}
+
+impl Command {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Prompt { .. } => "prompt",
+            Self::Steer { .. } => "steer",
+            Self::FollowUp { .. } => "follow_up",
+            Self::ApproveTool { .. } => "approve_tool",
+            Self::SetPermissionMode { .. } => "set_permission_mode",
+            Self::Compact => "compact",
+            Self::Tree => "tree",
+            Self::Fork { .. } => "fork",
+            Self::Cancel => "cancel",
+            Self::Drain => "drain",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    pub fn is_known_tag(tag: &str) -> bool {
+        matches!(
+            tag,
+            "prompt"
+                | "steer"
+                | "follow_up"
+                | "approve_tool"
+                | "set_permission_mode"
+                | "compact"
+                | "tree"
+                | "fork"
+                | "cancel"
+                | "drain"
+                | "shutdown"
+        )
+    }
 }
 
 #[cfg(test)]
@@ -99,14 +136,21 @@ mod tests {
                 entry_id: EntryId::parse("e1").unwrap(),
             },
             Command::Cancel,
+            Command::Drain,
             Command::Shutdown,
         ];
 
         for cmd in commands {
+            let tag = cmd.tag();
+            assert!(Command::is_known_tag(tag), "missing known tag `{tag}`");
             let json = serde_json::to_string(&cmd).unwrap();
-            assert!(json.contains("\"type\":"));
+            assert!(
+                json.contains(&format!("\"type\":\"{tag}\"")),
+                "serialized JSON `{json}` did not match tag `{tag}`"
+            );
             assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
         }
+        assert!(!Command::is_known_tag("unknown"));
 
         assert!(serde_json::from_str::<Command>(r#"{"type":"fork","entry_id":""}"#).is_err());
         assert!(

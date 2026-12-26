@@ -2,7 +2,7 @@ mod interactive;
 mod serve;
 mod tui;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +16,14 @@ use oops_proto::{
     ApprovalDecision, ApprovalPreview, Command, Event, PermissionMode, ProviderKind, SecretString,
     SessionId, StopReason,
 };
+use tokio::io::{AsyncBufRead, BufReader};
 use tokio::sync::mpsc;
 
 use crate::interactive::{SlashCommand, format_tree_node, parse_slash_command};
+use crate::serve::{LineRead, read_bounded_line};
 
 const TOOL_PREVIEW_CHARS: usize = 120;
+const MAX_REPL_LINE_BYTES: usize = 1024 * 1024;
 const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
 
 fn parse_secret_string(raw: &str) -> Result<SecretString, std::convert::Infallible> {
@@ -166,16 +169,35 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
-fn spawn_ctrl_c_listener() -> (mpsc::Receiver<()>, tokio::task::JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel(4);
-    let task = tokio::spawn(async move {
-        while tokio::signal::ctrl_c().await.is_ok() {
-            if tx.send(()).await.is_err() {
-                break;
+struct CtrlCListener {
+    rx: mpsc::Receiver<()>,
+    stop_tx: mpsc::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CtrlCListener {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.recv() => break,
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_err() || tx.send(()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
-        }
-    });
-    (rx, task)
+        });
+        Self { rx, stop_tx, task }
+    }
+
+    async fn shutdown(self) {
+        drop(self.stop_tx);
+        let _ = self.task.await;
+    }
 }
 
 async fn run_once(
@@ -185,12 +207,12 @@ async fn run_once(
     json_mode: bool,
 ) -> Result<ExitCode, String> {
     let handle = spawn_session(provider, config);
-    let (ctrl_c_rx, ctrl_c_task) = spawn_ctrl_c_listener();
+    let mut ctrl_c = CtrlCListener::spawn();
     let res = run_once_on_handle(
         handle,
         prompt,
         json_mode,
-        ctrl_c_rx,
+        &mut ctrl_c.rx,
         |renderer, event| {
             let mut stdout = io::stdout().lock();
             let mut stderr = io::stderr().lock();
@@ -201,7 +223,7 @@ async fn run_once(
         },
     )
     .await;
-    ctrl_c_task.abort();
+    ctrl_c.shutdown().await;
     res
 }
 
@@ -209,7 +231,7 @@ async fn run_once_on_handle<FRender, FErr>(
     mut handle: SessionHandle,
     prompt: String,
     json_mode: bool,
-    mut ctrl_c_rx: mpsc::Receiver<()>,
+    ctrl_c_rx: &mut mpsc::Receiver<()>,
     mut render_event: FRender,
     mut write_err: FErr,
 ) -> Result<ExitCode, String>
@@ -356,16 +378,25 @@ async fn run_repl(
     let has_journal = config.timeline.has_journal();
     let handle = spawn_session(provider, config);
     let mut renderer = OutputRenderer::new(false);
-    let (mut ctrl_c_rx, ctrl_c_task) = spawn_ctrl_c_listener();
+    let mut ctrl_c = CtrlCListener::spawn();
+    let mut stdin = BufReader::new(tokio::io::stdin());
 
-    let result = run_repl_inner(handle, has_journal, &mut renderer, &mut ctrl_c_rx).await;
-    ctrl_c_task.abort();
+    let result = run_repl_inner(
+        handle,
+        has_journal,
+        &mut stdin,
+        &mut renderer,
+        &mut ctrl_c.rx,
+    )
+    .await;
+    ctrl_c.shutdown().await;
     result
 }
 
-async fn run_repl_inner(
+async fn run_repl_inner<R: AsyncBufRead + Unpin>(
     mut handle: SessionHandle,
     has_journal: bool,
+    reader: &mut R,
     renderer: &mut OutputRenderer,
     ctrl_c_rx: &mut mpsc::Receiver<()>,
 ) -> Result<ExitCode, String> {
@@ -381,8 +412,6 @@ async fn run_repl_inner(
             .map_err(|err| err.to_string())?;
     }
 
-    let mut lines_rx = spawn_stdin_reader();
-
     loop {
         {
             let mut stderr = io::stderr().lock();
@@ -391,9 +420,23 @@ async fn run_repl_inner(
         }
 
         let line = tokio::select! {
-            maybe_line = lines_rx.recv() => match maybe_line {
-                Some(l) => l,
-                None => break,
+            read_res = read_bounded_line(reader, MAX_REPL_LINE_BYTES) => match read_res {
+                Ok(LineRead::Eof) => break,
+                Ok(LineRead::TooLong) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "error: input line exceeds {MAX_REPL_LINE_BYTES} byte limit"
+                    );
+                    continue;
+                }
+                Ok(LineRead::Line(bytes)) => match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        let _ = writeln!(io::stderr(), "error: invalid UTF-8 input: {err}");
+                        continue;
+                    }
+                },
+                Err(err) => return Err(format!("stdin read failed: {err}")),
             },
             Some(()) = ctrl_c_rx.recv() => {
                 let _ = writeln!(io::stderr(), "\n(use /exit or Ctrl-D to quit)");
@@ -510,7 +553,7 @@ async fn run_repl_inner(
                         match prompt_repl_approval(
                             &tool_name,
                             &preview,
-                            &mut lines_rx,
+                            reader,
                             ctrl_c_rx,
                             cancel_requested,
                         )
@@ -587,10 +630,10 @@ enum ReplApprovalOutcome {
     ForceQuit,
 }
 
-async fn prompt_repl_approval(
+async fn prompt_repl_approval<R: AsyncBufRead + Unpin>(
     tool_name: &str,
     preview: &ApprovalPreview,
-    lines_rx: &mut mpsc::Receiver<String>,
+    reader: &mut R,
     ctrl_c_rx: &mut mpsc::Receiver<()>,
     cancel_requested: bool,
 ) -> io::Result<ReplApprovalOutcome> {
@@ -617,9 +660,20 @@ async fn prompt_repl_approval(
     }
 
     tokio::select! {
-        line = lines_rx.recv() => {
-            let reply = line.unwrap_or_default();
-            Ok(ReplApprovalOutcome::Decision(parse_approval_reply(&reply)))
+        read_res = read_bounded_line(reader, MAX_REPL_LINE_BYTES) => {
+            let decision = match read_res? {
+                LineRead::Line(bytes) => match String::from_utf8(bytes) {
+                    Ok(reply) => parse_approval_reply(&reply),
+                    Err(_) => ApprovalDecision::Deny {
+                        reason: Some("invalid UTF-8 approval reply".into()),
+                    },
+                },
+                LineRead::TooLong => ApprovalDecision::Deny {
+                    reason: Some("approval reply exceeded line limit".into()),
+                },
+                LineRead::Eof => ApprovalDecision::Deny { reason: None },
+            };
+            Ok(ReplApprovalOutcome::Decision(decision))
         }
         Some(()) = ctrl_c_rx.recv() => {
             if cancel_requested {
@@ -641,24 +695,6 @@ fn parse_approval_reply(raw: &str) -> ApprovalDecision {
             reason: Some(trimmed.to_owned()),
         },
     }
-}
-
-fn spawn_stdin_reader() -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel(16);
-    std::thread::spawn(move || {
-        let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(text) => {
-                    if tx.blocking_send(text).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    rx
 }
 
 struct OutputRenderer {
@@ -1076,7 +1112,7 @@ mod tests {
             Arc::clone(&provider),
             make_session_config(ws.clone(), PermissionMode::Default),
         );
-        let (_tx1, rx1) = mpsc::channel(4);
+        let (_tx1, mut rx1) = mpsc::channel(4);
         let mut out1 = Vec::new();
         let mut err1 = Vec::new();
         let mut errs1 = Vec::new();
@@ -1084,7 +1120,7 @@ mod tests {
             handle1,
             "say hi".into(),
             false,
-            rx1,
+            &mut rx1,
             |renderer, ev| renderer.render(ev, &mut out1, &mut err1),
             |m| errs1.push(m.to_owned()),
         )
@@ -1096,14 +1132,14 @@ mod tests {
         assert!(errs1.is_empty());
 
         let handle2 = spawn_session(provider, make_session_config(ws, PermissionMode::Default));
-        let (_tx2, rx2) = mpsc::channel(4);
+        let (_tx2, mut rx2) = mpsc::channel(4);
         let mut out2 = Vec::new();
         let mut err2 = Vec::new();
         let code2 = run_once_on_handle(
             handle2,
             "say json".into(),
             true,
-            rx2,
+            &mut rx2,
             |renderer, ev| renderer.render(ev, &mut out2, &mut err2),
             |_| {},
         )
@@ -1128,14 +1164,14 @@ mod tests {
         .await;
 
         let handle = spawn_session(provider, make_session_config(ws, PermissionMode::Default));
-        let (_tx, rx) = mpsc::channel(4);
+        let (_tx, mut rx) = mpsc::channel(4);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_once_on_handle(
             handle,
             "run bash".into(),
             false,
-            rx,
+            &mut rx,
             |renderer, ev| renderer.render(ev, &mut out, &mut err),
             |_| {},
         )
@@ -1157,7 +1193,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let (_ev_tx, ev_rx) = mpsc::channel(8);
         let handle = SessionHandle::from_channels(cmd_tx, ev_rx);
-        let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
         let errs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let errs_clone = Arc::clone(&errs);
 
@@ -1166,7 +1202,7 @@ mod tests {
                 handle,
                 "stuck".into(),
                 false,
-                ctrl_rx,
+                &mut ctrl_rx,
                 |_, _| Ok(false),
                 move |m| errs_clone.lock().unwrap().push(m.to_owned()),
             )
@@ -1196,13 +1232,13 @@ mod tests {
         let (ev_tx2, ev_rx2) = mpsc::channel(8);
         let handle2 = SessionHandle::from_channels(cmd_tx2, ev_rx2);
         drop(ev_tx2);
-        let (_c2, rx2) = mpsc::channel(4);
+        let (_c2, mut rx2) = mpsc::channel(4);
         let mut errs2 = Vec::new();
         let code2 = run_once_on_handle(
             handle2,
             "hi".into(),
             false,
-            rx2,
+            &mut rx2,
             |_, _| Ok(false),
             |m| errs2.push(m.to_owned()),
         )
@@ -1231,14 +1267,14 @@ mod tests {
                 })
                 .await;
         });
-        let (_c3, rx3) = mpsc::channel(4);
+        let (_c3, mut rx3) = mpsc::channel(4);
         let mut out3 = Vec::new();
         let mut err3 = Vec::new();
         let code3 = run_once_on_handle(
             handle3,
             "hi".into(),
             false,
-            rx3,
+            &mut rx3,
             |r, ev| r.render(ev, &mut out3, &mut err3),
             |_| {},
         )
@@ -1270,14 +1306,14 @@ mod tests {
                 })
                 .await;
         });
-        let (_c4, rx4) = mpsc::channel(4);
+        let (_c4, mut rx4) = mpsc::channel(4);
         let mut out4 = Vec::new();
         let mut err4 = Vec::new();
         let code4 = run_once_on_handle(
             handle4,
             "loop".into(),
             false,
-            rx4,
+            &mut rx4,
             |r, ev| r.render(ev, &mut out4, &mut err4),
             |_| {},
         )
@@ -1294,7 +1330,11 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
         let (dir, ws) = make_temp_workspace("serve_e2e");
-        let provider = spawn_mock_provider(vec![sse_text_body("serve ok")]).await;
+        let provider = spawn_mock_provider(vec![
+            sse_text_body("serve ok"),
+            sse_text_body("follow up ok"),
+        ])
+        .await;
         let handle = spawn_session(provider, make_session_config(ws, PermissionMode::Default));
 
         let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
@@ -1311,10 +1351,13 @@ mod tests {
         });
 
         stdin_w
-            .write_all(br#"{"jsonrpc":"2.0","id":42,"method":"prompt","params":{"text":"ping"}}"#)
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":42,"method":"prompt","params":{"text":"ping"}}
+{"jsonrpc":"2.0","id":43,"method":"follow_up","params":{"text":"pong"}}
+"#,
+            )
             .await
             .unwrap();
-        stdin_w.write_all(b"\n").await.unwrap();
         stdin_w.shutdown().await.unwrap();
 
         let read_task = tokio::spawn(async move {
@@ -1327,7 +1370,9 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         let out = read_task.await.unwrap();
         assert!(out.contains(r#""id":42"#));
+        assert!(out.contains(r#""id":43"#));
         assert!(out.contains("serve ok"));
+        assert!(out.contains("follow up ok"));
         assert!(out.contains(r#""type":"turn_completed""#));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1335,23 +1380,52 @@ mod tests {
 
     #[tokio::test]
     async fn repl_approval_ctrl_c_and_slash_op_handle_cancel_and_actor_close() {
-        let (_lines_tx, mut lines_rx) = mpsc::channel::<String>(4);
+        let (_stdin_w, stdin_r) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(stdin_r);
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<()>(4);
         let preview = ApprovalPreview::Generic {
             summary: "test".into(),
         };
 
         ctrl_tx.send(()).await.unwrap();
-        let first = prompt_repl_approval("bash", &preview, &mut lines_rx, &mut ctrl_rx, false)
+        let first = prompt_repl_approval("bash", &preview, &mut reader, &mut ctrl_rx, false)
             .await
             .unwrap();
         assert!(matches!(first, ReplApprovalOutcome::Cancelled));
 
         ctrl_tx.send(()).await.unwrap();
-        let second = prompt_repl_approval("bash", &preview, &mut lines_rx, &mut ctrl_rx, true)
+        let second = prompt_repl_approval("bash", &preview, &mut reader, &mut ctrl_rx, true)
             .await
             .unwrap();
         assert!(matches!(second, ReplApprovalOutcome::ForceQuit));
+
+        // 管道输入驱动 REPL `/mode` 与 `/exit`（无游离 OS 线程且正常关机）
+        let (cmd_tx_repl, mut cmd_rx_repl) = mpsc::channel(8);
+        let (_ev_tx_repl, ev_rx_repl) = mpsc::channel(8);
+        let repl_handle = SessionHandle::from_channels(cmd_tx_repl, ev_rx_repl);
+        let mut repl_input = BufReader::new(&b"/mode auto-edit\n/exit\n"[..]);
+        let mut repl_renderer = OutputRenderer::new(false);
+        let (_repl_ctrl_tx, mut repl_ctrl_rx) = mpsc::channel(4);
+        let repl_actor = tokio::spawn(async move {
+            assert_eq!(
+                cmd_rx_repl.recv().await,
+                Some(Command::SetPermissionMode {
+                    mode: PermissionMode::AutoEdit
+                })
+            );
+            assert_eq!(cmd_rx_repl.recv().await, Some(Command::Shutdown));
+        });
+        let repl_exit = run_repl_inner(
+            repl_handle,
+            false,
+            &mut repl_input,
+            &mut repl_renderer,
+            &mut repl_ctrl_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(repl_exit, ExitCode::SUCCESS);
+        repl_actor.await.unwrap();
 
         // slash op 遇 Warning 继续等待，遇 Compacted 完成
         let (cmd_tx, mut cmd_rx) = mpsc::channel(4);

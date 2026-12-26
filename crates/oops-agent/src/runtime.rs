@@ -136,6 +136,13 @@ impl SessionHandle {
             let _ = tokio::time::timeout_at(deadline, task).await;
         }
     }
+
+    /// 在事件通道自然关闭后，在超时预算内等待 Session Actor 任务收尾退出。
+    pub async fn wait_quiescent(self, timeout: Duration) {
+        if let Some(task) = self.task {
+            let _ = tokio::time::timeout(timeout, task).await;
+        }
+    }
 }
 
 async fn drain_and_send_commands(
@@ -210,6 +217,7 @@ struct SessionActor {
     event_tx: mpsc::Sender<Event>,
     cmd_closed: bool,
     event_closed: bool,
+    draining: bool,
     shutdown: bool,
 }
 
@@ -241,6 +249,7 @@ impl SessionActor {
             event_tx,
             cmd_closed: false,
             event_closed: false,
+            draining: false,
             shutdown: false,
         }
     }
@@ -258,6 +267,8 @@ impl SessionActor {
             }
             let prompt_text = if let Some(next) = self.follow_ups.pop_front() {
                 next
+            } else if self.draining {
+                break;
             } else {
                 let next_cmd = tokio::select! {
                     _ = self.event_tx.closed() => break,
@@ -325,7 +336,7 @@ impl SessionActor {
                         }
                         continue;
                     }
-                    Some(Command::Shutdown) | None => break,
+                    Some(Command::Drain) | Some(Command::Shutdown) | None => break,
                     Some(Command::Cancel) | Some(Command::ApproveTool { .. }) => continue,
                 }
             };
@@ -903,17 +914,48 @@ impl SessionActor {
                 }
             }
             Some(Command::Steer { text }) => {
-                if let Some(slot) = pending_steer {
+                if self.draining {
+                    if !self
+                        .emit_warning("session is draining; ignoring new input")
+                        .await
+                    {
+                        self.event_closed = true;
+                        self.shutdown = true;
+                        *cancelled = true;
+                        if let Some(token) = cancel {
+                            token.cancel();
+                        }
+                        return false;
+                    }
+                } else if let Some(slot) = pending_steer {
                     append_steer(slot, text);
                 } else {
                     self.follow_ups.push_back(text);
                 }
             }
             Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
-                self.follow_ups.push_back(text);
+                if self.draining {
+                    if !self
+                        .emit_warning("session is draining; ignoring new input")
+                        .await
+                    {
+                        self.event_closed = true;
+                        self.shutdown = true;
+                        *cancelled = true;
+                        if let Some(token) = cancel {
+                            token.cancel();
+                        }
+                        return false;
+                    }
+                } else {
+                    self.follow_ups.push_back(text);
+                }
             }
             Some(Command::SetPermissionMode { mode }) => {
                 self.policy.set_mode(mode);
+            }
+            Some(Command::Drain) => {
+                self.draining = true;
             }
             Some(Command::Shutdown) => {
                 self.shutdown = true;
@@ -1036,11 +1078,36 @@ impl SessionActor {
                 }
                 Command::Cancel => return ApprovalWaitResult::Cancelled,
                 Command::Steer { text } => {
-                    append_steer(pending_steer, text);
-                    return ApprovalWaitResult::Steered;
+                    if self.draining {
+                        if !self
+                            .emit_warning("session is draining; ignoring new input")
+                            .await
+                        {
+                            self.event_closed = true;
+                            self.shutdown = true;
+                            return ApprovalWaitResult::Cancelled;
+                        }
+                    } else {
+                        append_steer(pending_steer, text);
+                        return ApprovalWaitResult::Steered;
+                    }
                 }
                 Command::FollowUp { text } | Command::Prompt { text } => {
-                    self.follow_ups.push_back(text);
+                    if self.draining {
+                        if !self
+                            .emit_warning("session is draining; ignoring new input")
+                            .await
+                        {
+                            self.event_closed = true;
+                            self.shutdown = true;
+                            return ApprovalWaitResult::Cancelled;
+                        }
+                    } else {
+                        self.follow_ups.push_back(text);
+                    }
+                }
+                Command::Drain => {
+                    self.draining = true;
                 }
                 Command::Shutdown => {
                     self.shutdown = true;
@@ -3173,6 +3240,92 @@ mod tests {
             cleaned.load(Ordering::SeqCst),
             "shutdown must await actor task completion"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn drain_completes_active_turn_queued_follow_ups_and_compaction_before_exit() {
+        let (dir, ws) = temp_ws("drain_graceful");
+
+        // 1. 活跃回合 + FollowUp + Drain：不取消当前工作，跑完两轮后自然关闭事件流退出。
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            (50, text_resp("first")),
+            (20, text_resp("second")),
+        ]));
+        let mut handle = spawn_session(
+            provider,
+            SessionConfig {
+                workspace: ws.clone(),
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 4,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                timeline: SessionTimeline::default(),
+            },
+        );
+        handle
+            .commands
+            .send(Command::Prompt { text: "one".into() })
+            .await
+            .unwrap();
+        handle
+            .commands
+            .send(Command::FollowUp { text: "two".into() })
+            .await
+            .unwrap();
+        handle.commands.send(Command::Drain).await.unwrap();
+
+        let mut completed_reasons = Vec::new();
+        while let Some(ev) = handle.events.recv().await {
+            if let Event::TurnCompleted { stop_reason, .. } = ev {
+                completed_reasons.push(stop_reason);
+            }
+        }
+        assert_eq!(
+            completed_reasons,
+            vec![StopReason::EndTurn, StopReason::EndTurn]
+        );
+        handle.wait_quiescent(Duration::from_secs(2)).await;
+
+        // 2. 手动 Compact 执行期间收到 Drain：等待摘要写盘并发出 Compacted 后再优雅退出。
+        let provider2 = Arc::new(ScriptedProvider::new(vec![(50, text_resp("drained sum"))]));
+        let mut handle2 = spawn_session(
+            provider2,
+            SessionConfig {
+                workspace: ws,
+                system_prompt: String::new(),
+                max_tokens: 128,
+                max_turns: 2,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                keep_recent_tokens: 8,
+                thinking: None,
+                tools: ToolRegistry::default(),
+                permission_mode: PermissionMode::Yolo,
+                timeline: SessionTimeline::in_memory(vec![
+                    Message::user_text("u1"),
+                    Message::assistant(vec![ContentBlock::Text { text: "a1".into() }]),
+                    Message::user_text("u2"),
+                    Message::assistant(vec![ContentBlock::Text { text: "a2".into() }]),
+                ]),
+            },
+        );
+        handle2.commands.send(Command::Compact).await.unwrap();
+        handle2.commands.send(Command::Drain).await.unwrap();
+
+        let mut saw_compacted = false;
+        while let Some(ev) = handle2.events.recv().await {
+            if let Event::Compacted { summary, .. } = ev {
+                assert_eq!(summary, "drained sum");
+                saw_compacted = true;
+            }
+        }
+        assert!(saw_compacted, "Drain must not abort active Compact");
+        handle2.wait_quiescent(Duration::from_secs(2)).await;
 
         let _ = fs::remove_dir_all(&dir);
     }
