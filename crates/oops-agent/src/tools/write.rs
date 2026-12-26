@@ -3,13 +3,12 @@ use std::fs;
 use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use similar::TextDiff;
 
 use crate::llm::BoxFuture;
 use crate::tools::{
     BoundedRead, MAX_PREVIEW_DIFF_BYTES, MAX_PREVIEW_FILE_BYTES, Tool, ToolCapability, ToolContext,
     ToolInspection, ToolOutput, atomic_write_file, parse_args, read_regular_file_bounded,
-    tool_input_schema_json, truncate_diff, truncate_generic,
+    render_unified_diff, tool_input_schema_json, truncate_generic,
 };
 use crate::workspace::WorkspaceRoot;
 
@@ -122,14 +121,14 @@ impl Tool for WriteTool {
             });
         }
 
-        let diff = TextDiff::from_lines(&original, &args.content)
-            .unified_diff()
-            .context_radius(3)
-            .header(&format!("a/{rel}"), &format!("b/{rel}"))
-            .to_string();
         ToolInspection::Preview(ApprovalPreview::Diff {
-            path: rel,
-            unified_diff: truncate_diff(diff, MAX_PREVIEW_DIFF_BYTES),
+            path: rel.clone(),
+            unified_diff: render_unified_diff(
+                &original,
+                &args.content,
+                &rel,
+                MAX_PREVIEW_DIFF_BYTES,
+            ),
         })
     }
 
@@ -169,12 +168,26 @@ impl Tool for WriteTool {
                     }
                 }
 
-                if let Some(parent) = target.parent()
-                    && let Err(err) = fs::create_dir_all(parent)
-                {
-                    return Ok(ToolOutput::err(format!(
-                        "failed to create parent directory: {err}"
-                    )));
+                if let Some(parent) = target.parent() {
+                    if let Err(err) = fs::create_dir_all(parent) {
+                        return Ok(ToolOutput::err(format!(
+                            "failed to create parent directory: {err}"
+                        )));
+                    }
+                    // 创建缺失父目录后再次校验规范路径，封堵并发符号链接替换竞争窗口。
+                    match fs::canonicalize(parent) {
+                        Ok(canon) if canon.starts_with(workspace.path()) => {}
+                        Ok(_) => {
+                            return Ok(ToolOutput::err(format!(
+                                "parent directory of `{rel}` escapes workspace root"
+                            )));
+                        }
+                        Err(err) => {
+                            return Ok(ToolOutput::err(format!(
+                                "failed to verify parent directory: {err}"
+                            )));
+                        }
+                    }
                 }
 
                 if let Err(err) = atomic_write_file(&target, args.content.as_bytes()) {

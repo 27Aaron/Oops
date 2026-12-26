@@ -1,13 +1,12 @@
 use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use similar::TextDiff;
 
 use crate::llm::BoxFuture;
 use crate::tools::{
     BoundedRead, MAX_PREVIEW_DIFF_BYTES, MAX_PREVIEW_FILE_BYTES, Tool, ToolCapability, ToolContext,
     ToolInspection, ToolOutput, atomic_write_file, parse_args, read_regular_file_bounded,
-    tool_input_schema_json, truncate_diff, truncate_generic,
+    render_unified_diff, tool_input_schema_json, truncate_generic,
 };
 use crate::workspace::WorkspaceRoot;
 
@@ -135,11 +134,23 @@ impl Tool for EditTool {
                 )),
             });
         }
-        if args.new_string.len() as u64 > MAX_PREVIEW_FILE_BYTES {
+        let replace_count = if args.replace_all { match_count } else { 1 };
+        let Some(expanded_len) = checked_replaced_len(
+            original.len(),
+            args.old_string.len(),
+            args.new_string.len(),
+            replace_count,
+        ) else {
             return ToolInspection::Preview(ApprovalPreview::Generic {
                 summary: truncate_generic(&format!(
-                    "edit {rel}: replacement exceeds preview limit ({} bytes)",
-                    args.new_string.len()
+                    "edit {rel}: replacement overflows preview limit"
+                )),
+            });
+        };
+        if expanded_len as u64 > MAX_PREVIEW_FILE_BYTES {
+            return ToolInspection::Preview(ApprovalPreview::Generic {
+                summary: truncate_generic(&format!(
+                    "edit {rel}: replacement result ({expanded_len} bytes) exceeds preview limit ({MAX_PREVIEW_FILE_BYTES} bytes)"
                 )),
             });
         }
@@ -149,14 +160,9 @@ impl Tool for EditTool {
         } else {
             original.replacen(&args.old_string, &args.new_string, 1)
         };
-        let diff = TextDiff::from_lines(&original, &updated)
-            .unified_diff()
-            .context_radius(3)
-            .header(&format!("a/{rel}"), &format!("b/{rel}"))
-            .to_string();
         ToolInspection::Preview(ApprovalPreview::Diff {
-            path: rel,
-            unified_diff: truncate_diff(diff, MAX_PREVIEW_DIFF_BYTES),
+            path: rel.clone(),
+            unified_diff: render_unified_diff(&original, &updated, &rel, MAX_PREVIEW_DIFF_BYTES),
         })
     }
 
@@ -223,6 +229,23 @@ impl Tool for EditTool {
                     )));
                 }
 
+                let replace_count = if args.replace_all { count } else { 1 };
+                let Some(expanded_len) = checked_replaced_len(
+                    original.len(),
+                    args.old_string.len(),
+                    args.new_string.len(),
+                    replace_count,
+                ) else {
+                    return Ok(ToolOutput::err(format!(
+                        "`{rel}` edit result exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
+                    )));
+                };
+                if expanded_len as u64 > MAX_EDIT_FILE_BYTES {
+                    return Ok(ToolOutput::err(format!(
+                        "`{rel}` edit result ({expanded_len} bytes) exceeds maximum editable file size ({MAX_EDIT_FILE_BYTES} bytes)"
+                    )));
+                }
+
                 let updated = if args.replace_all {
                     original.replace(&args.old_string, &args.new_string)
                 } else {
@@ -233,18 +256,28 @@ impl Tool for EditTool {
                     return Ok(ToolOutput::err(format!("failed to write `{rel}`: {err}")));
                 }
 
-                let diff = TextDiff::from_lines(&original, &updated)
-                    .unified_diff()
-                    .context_radius(3)
-                    .header(&format!("a/{rel}"), &format!("b/{rel}"))
-                    .to_string();
-
-                Ok(ToolOutput::ok(truncate_diff(diff, MAX_DIFF_BYTES)))
+                Ok(ToolOutput::ok(render_unified_diff(
+                    &original,
+                    &updated,
+                    &rel,
+                    MAX_DIFF_BYTES,
+                )))
             })
             .await
             .map_err(|err| OopsError::Internal(format!("edit task failed: {err}")))?
         })
     }
+}
+
+fn checked_replaced_len(
+    original_len: usize,
+    old_len: usize,
+    new_len: usize,
+    replace_count: usize,
+) -> Option<usize> {
+    let removed = replace_count.checked_mul(old_len)?;
+    let added = replace_count.checked_mul(new_len)?;
+    original_len.checked_sub(removed)?.checked_add(added)
 }
 
 #[cfg(test)]
@@ -396,5 +429,40 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".oops-tmp-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_replace_all_memory_amplification_in_inspect_and_execute() {
+        let (dir, ctx) = make_ctx("amplify");
+        fs::write(dir.join("seed.txt"), "a".repeat(5_000)).unwrap();
+
+        let inspect_input = serde_json::json!({
+            "path": "seed.txt",
+            "old_string": "a",
+            "new_string": "x".repeat(200),
+            "replace_all": true,
+        })
+        .to_string();
+        let inspection = EditTool.inspect(&inspect_input, &ctx.workspace, true);
+        assert!(
+            matches!(
+                inspection,
+                ToolInspection::Preview(ApprovalPreview::Generic { ref summary })
+                    if summary.contains("preview limit")
+            ),
+            "inspect should refuse >256KiB replace_all expansion, got: {inspection:?}"
+        );
+
+        let exec_input = serde_json::json!({
+            "path": "seed.txt",
+            "old_string": "a",
+            "new_string": "x".repeat(3_000),
+            "replace_all": true,
+        })
+        .to_string();
+        let out = EditTool.execute(&exec_input, &ctx).await.unwrap();
+        assert!(out.is_error, "execute should reject >10MiB expansion");
+        assert!(out.content.contains("exceeds maximum editable file size"));
+        assert_eq!(fs::metadata(dir.join("seed.txt")).unwrap().len(), 5_000);
     }
 }

@@ -12,9 +12,10 @@ use std::io::{ErrorKind, Read, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oops_proto::{ApprovalPreview, OopsError, ToolSpec};
+use similar::TextDiff;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::BoxFuture;
@@ -30,6 +31,7 @@ use write::WriteTool;
 pub(crate) const MAX_PREVIEW_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_PREVIEW_DIFF_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_GENERIC_PREVIEW_BYTES: usize = 1024;
+const DIFF_COMPUTE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolCapability {
@@ -237,6 +239,22 @@ pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> BoundedR
         Ok(text) => BoundedRead::Text(text),
         Err(err) => BoundedRead::Binary(err.into_bytes().len()),
     }
+}
+
+pub(crate) fn render_unified_diff(
+    original: &str,
+    updated: &str,
+    rel: &str,
+    max_bytes: usize,
+) -> String {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_COMPUTE_TIMEOUT)
+        .diff_lines(original, updated)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{rel}"), &format!("b/{rel}"))
+        .to_string();
+    truncate_diff(diff, max_bytes)
 }
 
 pub(crate) fn truncate_diff(diff: String, max_bytes: usize) -> String {

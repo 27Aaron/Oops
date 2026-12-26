@@ -240,6 +240,7 @@ impl Tool for GrepTool {
                         "grep",
                         acc.spill_buf.as_bytes(),
                         acc.total_bytes,
+                        acc.spill_capped,
                     )
                     .map(|report| format!("\n{}", report.format_note("grep output")));
                     let footer = format!(
@@ -591,5 +592,20 @@ mod tests {
             .unwrap();
         assert!(!rerun.is_error);
         assert_eq!(rerun.content, "many.txt:240: hit MATCH_240");
+
+        // 超过 MAX_GREP_SPILL_MATCHES (5000) 提前截断时，提示语严禁谎称 [full grep output ...]。
+        let huge_lines: String = (1..=5_010).map(|i| format!("cap CAP_{i:04}\n")).collect();
+        fs::write(dir.join("capped.txt"), huge_lines).unwrap();
+        let capped_out = GrepTool
+            .execute(r#"{"pattern":"CAP_"}"#, &ctx)
+            .await
+            .unwrap();
+        assert!(!capped_out.is_error);
+        assert!(
+            !capped_out.content.contains("[full grep output"),
+            "must not claim full grep output when spill_capped: {}",
+            capped_out.content
+        );
+        assert!(capped_out.content.contains("[grep output: first"));
     }
 }
