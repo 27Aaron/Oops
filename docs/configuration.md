@@ -65,12 +65,12 @@ api_key_env = "LOCAL_LLM_API_KEY"
 | 字段 | 类型 | 默认值 | 约束与说明 |
 | --- | --- | --- | --- |
 | `provider` | `string` | `"anthropic"` | 协议类型：`anthropic`、`openai-responses`（别名 `openai_responses`）、`openai-chat`（别名 `openai_chat`） |
-| `base_url` | `string` | 按协议决定 | 必须以 `http://` 或 `https://` 开头且包含合法主机名；禁止在项目级 `.oops/config.toml` 中设置 |
+| `base_url` | `string` | 按协议决定 | 必须以 `http://` 或 `https://` 开头且包含合法主机名（禁止包含 `#fragment` 或内嵌 `user:pass@` 凭据）；禁止在项目级 `.oops/config.toml` 中设置 |
 | `model` | `string` | 无（必填） | 模型标识符；合并后仍为空则报错 |
 | `max_tokens` | `u32` | `8192` | 单次模型回复的最大输出 Token 数，必须 `> 0` |
 | `context_window` | `u64` | `200000` | 模型上下文窗口大小（用于计算 80% 自动压缩阈值），必须 `> 0` |
 | `thinking` | `table` | 无 | 推理预算配置，格式为 `{ budget_tokens = <u32> }`，要求 `0 < budget_tokens < max_tokens` |
-| `api_key_env` | `string` | 按协议决定 | 存放 API Key 的环境变量名；禁止在项目级 `.oops/config.toml` 中设置 |
+| `api_key_env` | `string` | 按协议决定 | 存放 API Key 的环境变量名（须符合 `[A-Za-z_][A-Za-z0-9_]*`）；禁止在项目级 `.oops/config.toml` 中设置 |
 | `api_key` | `string` | 无 | 明文密钥（仅建议优先使用 `api_key_env`）；禁止在项目级 `.oops/config.toml` 中设置 |
 
 ## Profile 选择与跨协议隔离
@@ -124,7 +124,7 @@ max_tokens = 8192
 context_window = 200000
 ```
 
-为防止不受信任的第三方仓库劫持 API 请求或诱导读取宿主机敏感环境变量，项目级 `.oops/config.toml` **严禁包含 `base_url`、`api_key` 或 `api_key_env`**，一旦出现即终止启动。
+为防止不受信任的第三方仓库劫持 API 请求或诱导读取宿主机敏感环境变量，项目级 `.oops/config.toml` **严禁包含 `base_url`、`api_key` 或 `api_key_env`**，一旦出现即终止启动；若项目级配置在同名 Profile 上更改了 `provider`，从全局 Profile 继承的 `base_url`、`api_key` 与 `api_key_env` 也会自动清空，阻断跨供应商密钥泄露。
 
 ### 工作区 `AGENTS.md` 自动加载
 

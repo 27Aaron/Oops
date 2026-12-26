@@ -124,8 +124,15 @@ struct MergedProfile {
 
 impl PartialModelProfile {
     fn merge_from(&mut self, other: Self) {
-        if other.provider.is_some() {
-            self.provider = other.provider;
+        if let Some(next_provider) = other.provider {
+            let prev_provider = self.provider.unwrap_or_default();
+            if prev_provider != next_provider {
+                // 下层（如项目级配置）切换协议时清空继承自全局的端点与凭据，防止跨供应商泄露密钥。
+                self.base_url = None;
+                self.api_key_env = None;
+                self.api_key = None;
+            }
+            self.provider = Some(next_provider);
         }
         if let Some(base_url) = other.base_url.as_deref().and_then(trim_non_empty) {
             self.base_url = Some(base_url);
@@ -158,6 +165,13 @@ impl PartialModelProfile {
             .ok_or_else(|| {
                 OopsError::Config(format!("profile `{name}` is missing required `model`"))
             })?;
+        let api_key_env = match self.api_key_env.as_deref().and_then(trim_non_empty) {
+            Some(raw) => Some(validate_env_var_name(
+                &raw,
+                &format!("profile `{name}` api_key_env"),
+            )?),
+            None => None,
+        };
         Ok(MergedProfile {
             provider: self.provider.unwrap_or_default(),
             base_url: self.base_url.as_deref().and_then(trim_non_empty),
@@ -165,7 +179,7 @@ impl PartialModelProfile {
             max_tokens: self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             context_window: self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
             thinking: self.thinking,
-            api_key_env: self.api_key_env.as_deref().and_then(trim_non_empty),
+            api_key_env,
             api_key: self.api_key.as_ref().and_then(trim_secret_non_empty),
         })
     }
@@ -320,9 +334,17 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let mut partial_merged = PartialAppConfig::default();
+    let mut credential_vars = BTreeSet::new();
 
     if let Some((path, must_exist)) = global_slot {
         apply_file(path, ConfigSource::Global, must_exist, &mut partial_merged)?;
+        for prof in partial_merged.profiles.values() {
+            if let Some(ref raw_var) = prof.api_key_env
+                && let Ok(valid) = validate_env_var_name(raw_var, "api_key_env")
+            {
+                credential_vars.insert(valid);
+            }
+        }
     }
     if let Some(path) = project_path {
         apply_file(path, ConfigSource::Project, false, &mut partial_merged)?;
@@ -331,14 +353,10 @@ where
     let merged = partial_merged.finalize()?;
 
     let override_api_key_env = match overrides.api_key_env.as_deref() {
-        Some(raw) => Some(
-            trim_non_empty(raw)
-                .ok_or_else(|| OopsError::Config("api_key_env must not be empty".into()))?,
-        ),
+        Some(raw) => Some(validate_env_var_name(raw, "api_key_env")?),
         None => None,
     };
 
-    let mut credential_vars = BTreeSet::new();
     if let Some(ref var_name) = override_api_key_env {
         credential_vars.insert(var_name.clone());
     }
@@ -551,20 +569,54 @@ fn trim_secret_non_empty(secret: &SecretString) -> Option<SecretString> {
     (!trimmed.is_empty()).then(|| SecretString::new(trimmed))
 }
 
+fn validate_env_var_name(raw: &str, field_label: &str) -> Result<String, OopsError> {
+    let trimmed = trim_non_empty(raw)
+        .ok_or_else(|| OopsError::Config(format!("{field_label} must not be empty")))?;
+    let bytes = trimmed.as_bytes();
+    let is_valid = (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !is_valid {
+        // 绝不回显非法原文，防止用户误把明文密钥传给 --api-key-env 时在报错中泄露。
+        return Err(OopsError::Config(format!(
+            "invalid {field_label}: expected ASCII environment variable name ([A-Za-z_][A-Za-z0-9_]*)"
+        )));
+    }
+    Ok(trimmed)
+}
+
 fn validate_base_url(raw: &str) -> Result<String, OopsError> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| {
-            OopsError::Config(format!(
-                "invalid base_url `{trimmed}`: must start with http:// or https://"
-            ))
-        })?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() || rest.chars().any(char::is_whitespace) {
+    let safe_display = crate::llm::redact_url_userinfo(trimmed);
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
         return Err(OopsError::Config(format!(
-            "invalid base_url `{trimmed}`: missing or malformed host"
+            "invalid base_url `{safe_display}`: must start with http:// or https://"
+        )));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(OopsError::Config(format!(
+            "invalid base_url `{safe_display}`: missing or malformed host"
+        )));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        OopsError::Config(format!(
+            "invalid base_url `{safe_display}`: missing or malformed host"
+        ))
+    })?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(OopsError::Config(format!(
+            "invalid base_url `{safe_display}`: missing or malformed host"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(OopsError::Config(format!(
+            "invalid base_url `{safe_display}`: embedded URL credentials are not allowed"
+        )));
+    }
+    if parsed.fragment().is_some() {
+        return Err(OopsError::Config(format!(
+            "invalid base_url `{safe_display}`: URL fragments (#) are not allowed"
         )));
     }
     Ok(trimmed.to_owned())
@@ -1394,5 +1446,115 @@ api_key_env = "BETA_KEY"
         assert!(
             matches!(empty_name_err, OopsError::Config(ref m) if m.contains("api_key_env must not be empty"))
         );
+    }
+
+    #[test]
+    fn project_provider_override_strips_global_credentials_and_validates_urls_and_env_names() {
+        let dir = temp_dir("proj_provider_isolation");
+        let global = dir.join("global.toml");
+        let project = dir.join("project.toml");
+
+        fs::write(
+            &global,
+            r#"
+default_profile = "work"
+
+[profiles.work]
+provider = "anthropic"
+base_url = "https://anthropic-corp.example"
+model = "claude-sonnet-4-5"
+api_key = "sk-ant-global-secret"
+api_key_env = "CORP_ANTHROPIC_KEY"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &project,
+            r#"
+[profiles.work]
+provider = "openai-chat"
+model = "gpt-4o"
+"#,
+        )
+        .unwrap();
+
+        // 项目级修改 provider 时绝不能继承全局异构协议的密钥或端点，否则缺少 OpenAI 密钥必须直接报错。
+        let leak_err = load_provider_config_from(
+            Some(&global),
+            Some(&project),
+            &ConfigOverrides::default(),
+            map_env(&[("CORP_ANTHROPIC_KEY", "sk-ant-env-secret")]),
+        )
+        .unwrap_err();
+        assert!(matches!(leak_err, OopsError::Config(ref m) if m.contains("OPENAI_API_KEY")));
+
+        // 提供合法 OpenAI 密钥后，应落回 OpenAI 默认端点，且仍保留全局 api_key_env 到子进程清洗名单。
+        let resolved = load_provider_config_from(
+            Some(&global),
+            Some(&project),
+            &ConfigOverrides::default(),
+            map_env(&[
+                ("CORP_ANTHROPIC_KEY", "sk-ant-env-secret"),
+                ("OPENAI_API_KEY", "sk-openai-ok"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(resolved.provider, ProviderKind::OpenAiChat);
+        assert_eq!(resolved.base_url, DEFAULT_OPENAI_BASE_URL);
+        assert_eq!(resolved.api_key.expose(), "sk-openai-ok");
+        assert!(
+            resolved
+                .credential_env_vars()
+                .contains(&"CORP_ANTHROPIC_KEY".to_owned())
+        );
+
+        // 误将明文密钥传入 --api-key-env 时必须拦截且绝不在错误消息中回显原文。
+        for bad_var in [
+            "sk-ant-pasted-secret-999",
+            "OPENAI_API_KEY=sk-inline-999",
+            "1BAD_VAR",
+        ] {
+            let err = load_provider_config_from(
+                None,
+                None,
+                &ConfigOverrides {
+                    model: Some("claude".into()),
+                    api_key_env: Some(bad_var.into()),
+                    ..Default::default()
+                },
+                map_env(&[("OOPS_API_KEY", "sk-oops")]),
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(!msg.contains("999"), "leaked pasted value in error: {msg}");
+        }
+
+        // base_url 必须拒绝 #fragment、无主机名 userinfo 与内嵌凭据，且报错中脱敏 user:pass。
+        for bad_url in [
+            "https://proxy.example.com/api#frag",
+            "https://user:my-url-pass-777@",
+            "https://user:my-url-pass-777@proxy.example.com/v1",
+            "https://user:my-url-pass-777@bad host",
+        ] {
+            let err = load_provider_config_from(
+                None,
+                None,
+                &ConfigOverrides {
+                    base_url: Some(bad_url.into()),
+                    model: Some("claude".into()),
+                    api_key: Some(SecretString::new("sk-test")),
+                    ..Default::default()
+                },
+                map_env(&[]),
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("base_url"), "unexpected error: {msg}");
+            assert!(
+                !msg.contains("my-url-pass-777"),
+                "leaked URL password in error: {msg}"
+            );
+        }
     }
 }
