@@ -124,7 +124,7 @@ max_tokens = 8192
 context_window = 200000
 ```
 
-项目级 `.oops/config.toml` **严禁设置 `base_url`、`api_key` 或 `api_key_env`**，一旦出现即终止启动（决策背景见 [ADR 0004](adr/0004-untrusted-project-config-isolation.md)）。有关 `.oops/outputs/` 工具输出落盘目录的隔离规则，见 [输出落盘与本地文件权限](security-and-permissions.md#输出落盘与本地文件权限)。
+项目级 `.oops/config.toml` **严禁设置 `base_url`、`api_key` 或 `api_key_env`**，一旦出现即终止启动（决策背景见 [ADR 0004](../adr/0004-untrusted-project-config-isolation.md)）。有关 `.oops/outputs/` 工具输出落盘目录的隔离规则，见 [输出落盘与本地文件权限](../reference/security-and-permissions.md#输出落盘与本地文件权限)。
 
 ### 工作区 `AGENTS.md` 自动加载
 
@@ -133,7 +133,7 @@ context_window = 200000
 - 必须解析在工作区边界内且目标为普通 UTF-8 文本文件（指向工作区内部的符号链接允许加载，指向工作区外部的符号链接或非法 UTF-8 编码会在启动时向 `stderr` 打印警告并跳过；目录或空白文件直接忽略）。
 - 自动剥离 UTF-8 BOM 并裁剪首尾空白。
 - 原始读取上限为 `32 KiB`（`32,768` 字节）；超长时在合法 UTF-8 字符边界处截断，并在末尾追加 `[AGENTS.md truncated at <N> bytes]`。
-- 加载结果拼入会话固定的 `system_prompt` 中，会话期内保持不变（见 [ADR 0003](adr/0003-static-prompt-and-tool-surface.md)）。
+- 加载结果拼入会话固定的 `system_prompt` 中，会话期内保持不变（见 [ADR 0003](../adr/0003-static-prompt-and-tool-surface.md)）。
 
 ## CLI 参数与环境变量速查
 

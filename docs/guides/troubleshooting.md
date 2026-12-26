@@ -36,7 +36,7 @@
 - **修复**：在 `~/.config/oops/config.toml` 顶层添加 `default_profile = "<名称>"`，或启动时指定 `oops --profile <名称>`。
 
 ### `project config ... must not set base_url / api_key / api_key_env`
-- **原因**：当前工作区下的 `.oops/config.toml` 写入了端点或凭据字段，触发仓库隔离保护（见 [ADR 0004](adr/0004-untrusted-project-config-isolation.md)）。
+- **原因**：当前工作区下的 `.oops/config.toml` 写入了端点或凭据字段，触发仓库隔离保护（见 [ADR 0004](../adr/0004-untrusted-project-config-isolation.md)）。
 - **修复**：将 `base_url`、`api_key_env`、`api_key` 移至全局 `~/.config/oops/config.toml` 或环境变量中，项目 `.oops/config.toml` 仅保留 `model`、`max_tokens`、`context_window`、`thinking`、`max_turns` 等非敏感参数。
 
 ### `thinking.budget_tokens (N) must be less than max_tokens (M)`

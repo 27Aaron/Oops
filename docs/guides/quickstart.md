@@ -6,7 +6,7 @@
 
 ### 使用 Nix（推荐）
 
-仓库根目录的 [`flake.nix`](../flake.nix) 锁定了完整开发工具链（`rustc`、`cargo`、`clippy`、`rustfmt`、`cargo-deny`、`cargo-nextest`）：
+仓库根目录的 [`flake.nix`](../../flake.nix) 锁定了完整开发工具链（`rustc`、`cargo`、`clippy`、`rustfmt`、`cargo-deny`、`cargo-nextest`）：
 
 ```bash
 nix develop -c cargo build --release
@@ -113,4 +113,4 @@ printf '{"jsonrpc":"2.0","id":1,"method":"prompt","params":{"text":"只回复 OK
   | oops --no-session serve
 ```
 
-`stdout` 先输出 `{"jsonrpc":"2.0","id":1,"result":{"accepted":true}}`，随后按序输出 `turn_started`、`text_delta`、`turn_completed` 等事件通知帧，并在 `stdin` 结束后进入排空状态退出。完整传输与字段规范见 [无头执行、JSON-RPC 2.0 与消息契约](headless-and-rpc.md)。
+`stdout` 先输出 `{"jsonrpc":"2.0","id":1,"result":{"accepted":true}}`，随后按序输出 `turn_started`、`text_delta`、`turn_completed` 等事件通知帧，并在 `stdin` 结束后进入排空状态退出。完整传输与字段规范见 [无头执行、JSON-RPC 2.0 与消息契约](../reference/headless-and-rpc.md)。

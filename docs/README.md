@@ -9,24 +9,24 @@
 | `oops repl` | 轻量终端连接、无全屏环境 | 行式交互会话，支持内联审批与 `/mode`、`/compact`、`/tree`、`/fork` |
 | `oops serve` | 编辑器扩展、桌面宿主或编排器集成 | `stdio` JSON-RPC 2.0 服务，双向流式收发 `Command` 与 `Event` |
 
-全仓统一领域概念定义见根目录 [GLOSSARY.md](../GLOSSARY.md)。
+全仓统一领域概念定义见 [领域术语表（`glossary.md`）](glossary.md)。
 
-## 使用与配置
+## 使用指南（`guides/`）
 
-- [快速上手](quickstart.md)：构建二进制、配置凭据与默认模型，验证四种前端。
-- [配置与模型接入](configuration.md)：五层配置优先级、`config.toml` 字段与多 Profile 切换、模型协议与 `base_url` 版本拼接、项目级配置限制、工作区 `AGENTS.md` 加载及 CLI/环境变量速查。
-- [交互操作与会话管理](usage.md)：TUI 布局与快捷键、审批弹窗、REPL 内联交互、斜杠命令、回合中干预、树状会话分叉（`/tree` 与 `/fork`）及上下文压缩。
+- [快速上手](guides/quickstart.md)：构建二进制、配置凭据与默认模型，验证四种前端。
+- [配置与模型接入](guides/configuration.md)：五层配置优先级、`config.toml` 字段与多 Profile 切换、模型协议与 `base_url` 版本拼接、项目级配置限制、工作区 `AGENTS.md` 加载及 CLI/环境变量速查。
+- [交互操作与会话管理](guides/usage.md)：TUI 布局与快捷键、审批弹窗、REPL 内联交互、斜杠命令、回合中干预、树状会话分叉（`/tree` 与 `/fork`）及上下文压缩。
+- [故障排查手册](guides/troubleshooting.md)：按报错前缀、标准错误码与集成现象定位配置、网关、权限审批、会话恢复及 JSON-RPC 流控问题。
 
-## 安全、集成与排障
+## 契约与安全参考（`reference/`）
 
-- [工具能力、权限与安全边界](security-and-permissions.md)：8 个内置工具的参数与资源限额、`default` / `auto-edit` / `yolo` 权限决策链、工作区路径守卫、输出落盘与本地文件权限、凭据脱敏与 `bash` 环境变量清洗。
-- [无头执行、JSON-RPC 2.0 与消息契约](headless-and-rpc.md)：`oops run` 输出流与退出码、`oops serve` JSON-RPC 2.0 传输规范、`Command` / `Event` 全字段表与会话 JSONL 持久化格式。
-- [故障排查手册](troubleshooting.md)：按报错前缀、标准错误码与集成现象定位配置、网关、权限审批、会话恢复及 JSON-RPC 流控问题。
+- [无头执行、JSON-RPC 2.0 与消息契约](reference/headless-and-rpc.md)：`oops run` 输出流与退出码、`oops serve` JSON-RPC 2.0 传输规范、`Command` / `Event` 全字段表与会话 JSONL 持久化格式。
+- [工具能力、权限与安全边界](reference/security-and-permissions.md)：8 个内置工具的参数与资源限额、`default` / `auto-edit` / `yolo` 权限决策链、工作区路径守卫、输出落盘与本地文件权限、凭据脱敏与 `bash` 环境变量清洗。
 
-## 架构与工程决策
+## 架构规范与工程决策（`dev-rules/` & `adr/`）
 
-- [架构设计与开发指南](architecture.md)：三层 Crate 单向依赖、六条核心运行时不变量、工具调度与 `SseTransport` 重试机制、标准扩展切口及本地 CI 验证门禁。
-- 架构决策记录（`docs/adr/`）：
+- [架构设计与开发指南](dev-rules/architecture.md)：三层 Crate 单向依赖、六条核心运行时不变量、工具调度与 `SseTransport` 重试机制、标准扩展切口及本地 CI 验证门禁。
+- 架构决策记录（`adr/`）：
   - [0001：单所有者 SessionActor 与有界双工消息通道](adr/0001-single-owner-session-actor.md)
   - [0002：追加式树状 JSONL 会话日志作为唯一上下文真值](adr/0002-append-only-tree-session-journal.md)
   - [0003：会话期内固定系统提示词与工具表结构](adr/0003-static-prompt-and-tool-surface.md)

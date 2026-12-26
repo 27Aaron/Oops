@@ -148,7 +148,7 @@ oops [全局参数] serve
 | `session_tree` | `session_id`, 可选 `head`, `nodes` | 响应 `tree` 命令，返回全部 `BranchNode` 列表 |
 | `branch_switched` | `head`, `message_count` | 响应 `fork` 命令，成功切换活跃分支头后发出 |
 | `warning` | `message` | 非致命告警（如自动压缩失败 `"auto compaction failed: ..."`、忙碌态忽略空闲命令、空白输入或排空期忽略新输入） |
-| `error` | `code`, `message`, `retryable` | 终止当前回合或空闲命令的错误（同时清空跟进队列）；`code` 枚举见 [故障排查手册](troubleshooting.md#标准错误码对照表) |
+| `error` | `code`, `message`, `retryable` | 终止当前回合或空闲命令的错误（同时清空跟进队列）；`code` 枚举见 [故障排查手册](../guides/troubleshooting.md#标准错误码对照表) |
 
 ## 会话 JSONL 持久化格式
 

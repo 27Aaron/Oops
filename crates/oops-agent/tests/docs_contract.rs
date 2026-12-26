@@ -10,15 +10,15 @@ use serde_json::{Map, Value};
 
 const DOC_FILES: &[&str] = &[
     "README.md",
-    "GLOSSARY.md",
     "docs/README.md",
-    "docs/quickstart.md",
-    "docs/configuration.md",
-    "docs/usage.md",
-    "docs/headless-and-rpc.md",
-    "docs/security-and-permissions.md",
-    "docs/architecture.md",
-    "docs/troubleshooting.md",
+    "docs/glossary.md",
+    "docs/guides/quickstart.md",
+    "docs/guides/configuration.md",
+    "docs/guides/usage.md",
+    "docs/guides/troubleshooting.md",
+    "docs/reference/headless-and-rpc.md",
+    "docs/reference/security-and-permissions.md",
+    "docs/dev-rules/architecture.md",
     "docs/adr/0001-single-owner-session-actor.md",
     "docs/adr/0002-append-only-tree-session-journal.md",
     "docs/adr/0003-static-prompt-and-tool-surface.md",
@@ -412,14 +412,14 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         }
     }
 
-    let rpc_doc = fs::read_to_string(root.join("docs/headless-and-rpc.md")).unwrap();
+    let rpc_doc = fs::read_to_string(root.join("docs/reference/headless-and-rpc.md")).unwrap();
     let mut inline_commands = 0usize;
     for (idx, line) in rpc_doc.lines().enumerate() {
         for part in line.split('`').skip(1).step_by(2) {
             if part.starts_with("{\"type\":") {
                 serde_json::from_str::<Command>(part).unwrap_or_else(|err| {
                     panic!(
-                        "docs/headless-and-rpc.md:{}: invalid inline Command `{part}`: {err}",
+                        "docs/reference/headless-and-rpc.md:{}: invalid inline Command `{part}`: {err}",
                         idx + 1
                     )
                 });
@@ -429,7 +429,7 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
     }
     assert_eq!(
         inline_commands, 11,
-        "expected all 11 Command variants in docs/headless-and-rpc.md table"
+        "expected all 11 Command variants in docs/reference/headless-and-rpc.md table"
     );
 
     let mut md_files = Vec::new();
@@ -460,16 +460,17 @@ fn all_documented_files_links_and_wire_examples_stay_in_sync_with_code() {
         docs_index.contains(&expected_tool_count_phrase),
         "docs/README.md must mention `{expected_tool_count_phrase}`"
     );
-    let security_doc = fs::read_to_string(root.join("docs/security-and-permissions.md")).unwrap();
+    let security_doc =
+        fs::read_to_string(root.join("docs/reference/security-and-permissions.md")).unwrap();
     assert!(
         security_doc.contains(&expected_tool_count_phrase),
-        "docs/security-and-permissions.md must mention `{expected_tool_count_phrase}`"
+        "docs/reference/security-and-permissions.md must mention `{expected_tool_count_phrase}`"
     );
     for spec in &tool_specs {
         let row_prefix = format!("| `{}` |", spec.name);
         assert!(
             security_doc.contains(&row_prefix),
-            "docs/security-and-permissions.md missing tool table row `{row_prefix}`"
+            "docs/reference/security-and-permissions.md missing tool table row `{row_prefix}`"
         );
     }
 

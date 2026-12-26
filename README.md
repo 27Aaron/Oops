@@ -14,7 +14,7 @@ Surfaces: `oops` (TUI), `oops run "<prompt>" [--json]`, `oops repl`, and `oops s
 ## Documentation
 
 - [`docs/README.md`](docs/README.md): user guides, configuration, JSON-RPC 2.0 & message contracts, security boundaries, architecture, ADRs, and troubleshooting.
-- [`GLOSSARY.md`](GLOSSARY.md): canonical domain terminology.
+- [`docs/glossary.md`](docs/glossary.md): canonical domain terminology.
 - [`AGENTS.md`](AGENTS.md): repository engineering rules.
 
 ## License

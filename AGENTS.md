@@ -43,7 +43,7 @@ Crate dependencies must remain strictly one-way: `oops` -> `oops-agent` -> `oops
 - **Cross-surface sync (update in the same change)**:
   - Adding or changing a `Command` or `Event` variant in `oops-proto` -> update `Command::tag` / `Command::is_known_tag`, `SessionActor` (both idle and active-turn handling), all frontends (`run.rs`, `repl.rs`, `render.rs`, `tui/`, `serve.rs`), and `oops-proto` roundtrip wire tests together.
   - Changing serialized `oops-proto` session/event/config types -> treat field renames/removals as wire-breaking, never serialize internal-only state, and preserve `SESSION_SCHEMA_VERSION` reader safety (truncate a single crash-truncated trailing line on open, fail loud with `OopsError::Protocol` on mid-file corruption).
-  - Changing config schema, CLI flags, slash commands, JSON-RPC contracts, domain terms, or security/permission behavior -> update the paired docs in `README.md`, `GLOSSARY.md`, and `docs/` in the same change and keep `crates/oops-agent/tests/docs_contract.rs` passing.
+  - Changing config schema, CLI flags, slash commands, JSON-RPC contracts, domain terms, or security/permission behavior -> update the paired docs in `README.md` and `docs/` (including `docs/glossary.md` and `docs/adr/`) in the same change and keep `crates/oops-agent/tests/docs_contract.rs` passing.
 
 ## Rust Engineering, Concurrency & Shutdown Quiescence
 

@@ -4,7 +4,7 @@
 
 ## 内置工具规格与资源限额
 
-8 个内置工具按固定顺序注册在 `ToolRegistry` 中（会话期内绝不动态增删或重排，保障缓存前缀稳定，见 [ADR 0003](adr/0003-static-prompt-and-tool-surface.md)），全部参数结构体均启用 `deny_unknown_fields` 并由 `schemars` 自动派生 JSON Schema：
+8 个内置工具按固定顺序注册在 `ToolRegistry` 中（会话期内绝不动态增删或重排，保障缓存前缀稳定，见 [ADR 0003](../adr/0003-static-prompt-and-tool-surface.md)），全部参数结构体均启用 `deny_unknown_fields` 并由 `schemars` 自动派生 JSON Schema：
 
 | 工具名 | 工具能力分级 | 必填 / 可选参数 | 硬性安全与资源边界 |
 | --- | --- | --- | --- |
@@ -62,7 +62,7 @@
 ### 凭据输入与全链路脱敏
 
 1. **拒绝命令行明文密钥**：CLI 不提供 `--api-key` 参数，防止多用户宿主上通过 `ps` / `/proc/<pid>/cmdline` 窥探密钥。
-2. **项目配置隔离**：项目级 `.oops/config.toml` 硬性拒绝 `base_url`、`api_key` 与 `api_key_env`（见 [ADR 0004](adr/0004-untrusted-project-config-isolation.md)）。
+2. **项目配置隔离**：项目级 `.oops/config.toml` 硬性拒绝 `base_url`、`api_key` 与 `api_key_env`（见 [ADR 0004](../adr/0004-untrusted-project-config-isolation.md)）。
 3. **`SecretString` 统一脱敏**：内存中 API Key 封装于 `SecretString`，其 `Debug` 与 `Serialize` 实现恒输出 `"[REDACTED]"`；HTTP 非 2xx 或非 SSE 错误响应体（读取含密钥长度余量的有界字节后脱敏并截断至 `8 KiB`）与网络异常消息在转入 `OopsError` / `Event::Error` 前均会抹除密钥原文与 URL 内嵌凭据；TOML 解析失败仅报告文件路径与行列号，不回显原始配置行。
 
 ### `bash` 环境变量清洗与进程组回收
