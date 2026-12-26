@@ -1,15 +1,25 @@
-# Rust build outputs.
+# Rust & Nix build outputs.
 target/
+/result
+/result-*
 
 # Local runtime state and secrets. Never commit credentials or session logs.
 .oops/*
 !.oops/config.toml
+.env
+.env.*
+!.env.example
 
-# Local docs and development notes.
-docs/
+# Local-only notes and private scratch docs.
+docs/local/
+.scratch/
 
-# Local environment and worktree metadata.
+# Local agent, environment, and worktree metadata.
+.agents/
+.claude/
+.codex/
 .direnv/
+.gemini/
 .worktrees/
 
 # Editor and OS noise.
