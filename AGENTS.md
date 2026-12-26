@@ -21,9 +21,9 @@ Crate dependencies must remain strictly one-way: `oops` -> `oops-agent` -> `oops
 
 | Layer | Crate | Owns | Must NOT Own / Depend On |
 |---|---|---|---|
-| **Contract** | `oops-proto` | Validated newtype IDs (`SessionId`, `EntryId`, `TurnId`, `ToolCallId`), block messages, `ToolSpec`, `Command`, `Event`, `PermissionMode`, `ApprovalPreview`, JSONL session records, config structs, `SecretString`, typed `OopsError` | Tokio runtime, HTTP/IO, provider wire structs, `serde_json::Value` domain fields, or policy logic |
-| **Engine** | `oops-agent` | `SessionActor` runtime (`runtime.rs`), `SseTransport` & private provider adapters (`llm/`), `Tool` / `ToolCapability` / `Tool::inspect` & builtin tools (`tools/`), `WorkspaceRoot`, `PermissionPolicy`, `SessionTimeline` tree JSONL (`session.rs`), `compact.rs`, layered config & `AGENTS.md` loader | CLI flags (`clap`), terminal rendering (`ratatui`/`crossterm`), JSON-RPC framing, or UI state |
-| **Surfaces** | `oops` | Thin frontends: headless `run` & `repl` (`main.rs`), shared slash commands (`interactive.rs`), `ratatui` TUI (`tui/`), and stdio JSON-RPC 2.0 (`serve.rs`) | Direct engine state (`Arc<Mutex<...>>`), provider wire types, tool execution, or duplicate permission/session policy |
+| **Contract** | `oops-proto` | Validated newtype IDs (`SessionId`, `EntryId`, `TurnId`, `ToolCallId`), block messages, `ToolSpec`, `Command`, `Event`, `PermissionMode`, `ApprovalPreview`, JSONL session records, `ProviderKind` / `ThinkingConfig`, `SecretString`, typed `OopsError` | Tokio runtime, HTTP/IO, provider wire structs, TOML/resolved engine config, `serde_json::Value` domain fields, or policy logic |
+| **Engine** | `oops-agent` | `SessionActor` runtime (`runtime/`), `SseTransport` & private provider adapters (`llm/`), `Tool` / `ToolCapability` / `Tool::inspect` & builtin tools (`tools/`), `WorkspaceRoot`, `PermissionPolicy`, `SessionTimeline` tree JSONL (`session.rs`), `compact.rs`, layered `ResolvedProviderConfig` (`config.rs`) & `AGENTS.md` loader | CLI flags (`clap`), terminal rendering (`ratatui`/`crossterm`), JSON-RPC framing, or UI state |
+| **Surfaces** | `oops` | Thin frontends: CLI bootstrap (`main.rs`), headless `run` (`run.rs`), line `repl` (`repl.rs`), event renderer (`render.rs`), shared slash commands (`interactive.rs`), `ratatui` TUI (`tui/`), and stdio JSON-RPC 2.0 (`serve.rs`) | Direct engine state (`Arc<Mutex<...>>`), provider wire types, tool execution, or duplicate permission/session/queue policy |
 
 - **Actor isolation & single owner**: Session state (`SessionTimeline`, `PermissionPolicy`, turn queues) has one owner—the Tokio `SessionActor` task—accessed solely via bounded `Command` / `Event` `mpsc` channels. Never introduce `Arc<Mutex<SessionState>>` or module-level mutable singletons.
 - **Extend through registered seams, not center-layer branches**: Generic orchestrators (`SessionActor`, `PermissionPolicy`, `SseTransport`) carry generic lifecycle and policy—never hardcode per-tool or per-provider string branches inside them. Put tool-specific schema, workspace pre-checks, approval previews, and execution behind `Tool` (`ToolCapability` + `Tool::inspect`), and keep provider wire translation behind `SseTransport` / `SseFrameHandler` in private `llm/<provider>.rs` modules.
@@ -40,7 +40,7 @@ Crate dependencies must remain strictly one-way: `oops` -> `oops-agent` -> `oops
 - **Valid alternation & tool pairing**: Every turn exit path (normal completion, `Cancel`, `Steer`, error, `max_turns`, persistence failure, compaction, `/fork`) must leave both memory and disk with strict `User`/`Assistant` alternation and paired `ToolUse` <-> `ToolResult` blocks.
 - **Tool scheduling**: Only multi-tool batches where every tool has `ToolCapability::ReadOnly` and is directly allowed by `PermissionPolicy` run concurrently; all other batches run sequentially with `Cancel`/`Steer` checkpoints between tools.
 - **Cross-surface sync (update in the same change)**:
-  - Adding or changing a `Command` or `Event` variant in `oops-proto` -> update `SessionActor` (both idle and active-turn handling), all frontends (`main.rs` run/REPL, `tui/`, `serve.rs` JSON-RPC shorthand & turn accounting), and `oops-proto` roundtrip wire tests together.
+  - Adding or changing a `Command` or `Event` variant in `oops-proto` -> update `Command::tag` / `Command::is_known_tag`, `SessionActor` (both idle and active-turn handling), all frontends (`run.rs`, `repl.rs`, `render.rs`, `tui/`, `serve.rs`), and `oops-proto` roundtrip wire tests together.
   - Changing serialized `oops-proto` session/event/config types -> treat field renames/removals as wire-breaking; preserve `SESSION_SCHEMA_VERSION` reader safety (truncate a single crash-truncated trailing line on open, fail loud with `OopsError::Protocol` on mid-file corruption).
 
 ## Rust Engineering, Concurrency & Shutdown Quiescence
@@ -72,8 +72,11 @@ Crate dependencies must remain strictly one-way: `oops` -> `oops-agent` -> `oops
 ```bash
 git diff --check
 nix develop -c cargo fmt --all --check
+nix develop -c cargo deny check
 nix develop -c cargo clippy --locked --workspace --all-targets -- -D warnings
-nix develop -c cargo test --locked --workspace
+nix develop -c cargo nextest run --locked --no-fail-fast --workspace
+nix develop -c cargo test --locked --workspace --doc
+RUSTDOCFLAGS="-D warnings" nix develop -c cargo doc --locked --no-deps --workspace
 ```
 
 ## Git & Change Safety

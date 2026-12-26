@@ -27,6 +27,8 @@
         default = pkgs.mkShell {
           packages = [
             pkgs.cargo
+            pkgs.cargo-deny
+            pkgs.cargo-nextest
             pkgs.clippy
             pkgs.git
             pkgs.nixfmt-rs
