@@ -2,7 +2,7 @@ use std::fs;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use oops_proto::{ApprovalPreview, EntryId, ToolSpec};
+use oops_proto::{ApprovalPreview, EntryId, ErrorCode, ToolSpec};
 
 use super::*;
 use crate::config::DEFAULT_CONTEXT_WINDOW;
@@ -1732,7 +1732,7 @@ async fn auto_compaction_triggers_mid_tool_loop_and_manual_compact_is_cancelable
     assert!(matches!(
         ev,
         Event::Error {
-            code: oops_proto::ErrorCode::Cancelled,
+            code: ErrorCode::Cancelled,
             message,
             retryable: false,
         } if message.contains("cancelled")
@@ -1912,4 +1912,124 @@ async fn drain_completes_active_turn_queued_follow_ups_and_compaction_before_exi
     }
     assert!(saw_compacted, "Drain must not abort active Compact");
     handle2.wait_quiescent(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn dropping_events_mid_tool_and_resuming_crashed_session_preserve_strict_alternation() {
+    let (dir, ws) = temp_ws("closed_events_durability");
+    let store = SessionStore::new(dir.join("sessions"));
+    let timeline = store.create(&ws, "test-model").unwrap();
+    let session_id = timeline.session_id().unwrap().clone();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![(
+        0,
+        tool_resp(vec![("c1", "bash", r#"{"command":"echo hi"}"#)]),
+    )]));
+    let mut handle = spawn_session(
+        provider,
+        SessionConfig {
+            workspace: ws.clone(),
+            system_prompt: String::new(),
+            max_tokens: 128,
+            max_turns: 4,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+            thinking: None,
+            tools: default_tools(),
+            permission_mode: PermissionMode::Default,
+            timeline,
+        },
+    );
+
+    handle
+        .commands
+        .send(Command::Prompt {
+            text: "run restricted tool".into(),
+        })
+        .await
+        .unwrap();
+    // 等待 ApprovalRequired（此时 User + Assistant(ToolUse) 已刷入磁盘），随后模拟前端意外断开丢弃 events。
+    while let Some(ev) = handle.events.recv().await {
+        if matches!(ev, Event::ApprovalRequired { .. }) {
+            break;
+        }
+    }
+    handle.wait_quiescent(Duration::from_secs(2)).await;
+
+    let mut reopened = store.open(&ws, &session_id).unwrap();
+    assert_strict_alternation_and_paired_tools(reopened.messages());
+    assert_eq!(reopened.messages().last().unwrap().role, Role::Assistant);
+
+    // 再模拟进程 SIGKILL 留下悬空 Assistant(ToolUse)，验证 --resume 后新回合自动修复历史并拒绝空白 Prompt。
+    let _ = reopened
+        .append_message(Message::user_text("before sigkill"))
+        .unwrap();
+    let _ = reopened
+        .append_message(Message::assistant(vec![ContentBlock::ToolUse {
+            id: ToolCallId::parse("crash-1").unwrap(),
+            name: "read".into(),
+            input_json: r#"{"path":"README.md"}"#.into(),
+        }]))
+        .unwrap();
+    drop(reopened);
+
+    let resumed_timeline = store.open(&ws, &session_id).unwrap();
+    let provider2 = Arc::new(ScriptedProvider::new(vec![(0, text_resp("recovered ok"))]));
+    let mut handle2 = spawn_session(
+        Arc::clone(&provider2) as Arc<dyn LlmProvider>,
+        SessionConfig {
+            workspace: ws.clone(),
+            system_prompt: String::new(),
+            max_tokens: 128,
+            max_turns: 4,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+            thinking: None,
+            tools: default_tools(),
+            permission_mode: PermissionMode::Default,
+            timeline: resumed_timeline,
+        },
+    );
+
+    handle2
+        .commands
+        .send(Command::Prompt {
+            text: "   \t  ".into(),
+        })
+        .await
+        .unwrap();
+    handle2
+        .commands
+        .send(Command::Prompt {
+            text: "continue after crash".into(),
+        })
+        .await
+        .unwrap();
+    handle2.commands.send(Command::Drain).await.unwrap();
+
+    let mut saw_empty_err = false;
+    let mut saw_turn_done = false;
+    while let Some(ev) = handle2.events.recv().await {
+        match ev {
+            Event::Error {
+                code: ErrorCode::Config,
+                ..
+            } => saw_empty_err = true,
+            Event::TurnCompleted {
+                stop_reason: StopReason::EndTurn,
+                ..
+            } => saw_turn_done = true,
+            _ => {}
+        }
+    }
+    handle2.wait_quiescent(Duration::from_secs(2)).await;
+    assert!(saw_empty_err);
+    assert!(saw_turn_done);
+
+    let recorded = provider2.seen_requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_strict_alternation_and_paired_tools(&recorded[0]);
+
+    let final_reopened = store.open(&ws, &session_id).unwrap();
+    assert_strict_alternation_and_paired_tools(final_reopened.messages());
 }

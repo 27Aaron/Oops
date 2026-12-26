@@ -48,6 +48,16 @@ impl SessionStore {
                 dir.display()
             ))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                OopsError::Io(format!(
+                    "failed to set permissions on session directory {}: {err}",
+                    dir.display()
+                ))
+            })?;
+        }
 
         let now_ms = unix_millis();
         let pid = std::process::id();
@@ -55,16 +65,30 @@ impl SessionStore {
         let session_id = SessionId::from_parts(now_ms, pid, seq);
         let path = dir.join(format!("{}.jsonl", session_id.as_str()));
 
-        let file = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .open(&path)
-            .map_err(|err| {
-                OopsError::Io(format!(
-                    "failed to create session file {}: {err}",
-                    path.display()
-                ))
-            })?;
+        let mut open_opts = OpenOptions::new();
+        open_opts.create_new(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let file = open_opts.open(&path).map_err(|err| {
+            OopsError::Io(format!(
+                "failed to create session file {}: {err}",
+                path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    OopsError::Io(format!(
+                        "failed to set permissions on session file {}: {err}",
+                        path.display()
+                    ))
+                })?;
+        }
 
         let mut journal = SessionJournal {
             session_id: session_id.clone(),
@@ -307,6 +331,41 @@ impl SessionTimeline {
         }
     }
 
+    /// 修复上次进程异常终止遗留的未闭合 `ToolUse` 或悬空 `User`，恢复严格交替。
+    pub(crate) fn repair_unclosed_turn(&mut self) -> Result<(), OopsError> {
+        let pending_tool_ids: Vec<oops_proto::ToolCallId> = self
+            .messages
+            .last()
+            .filter(|msg| msg.role == Role::Assistant)
+            .into_iter()
+            .flat_map(|msg| msg.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+
+        if !pending_tool_ids.is_empty() {
+            let result_blocks = pending_tool_ids
+                .into_iter()
+                .map(|tool_use_id| ContentBlock::ToolResult {
+                    tool_use_id,
+                    content: "[tool interrupted by unexpected session termination]".into(),
+                    is_error: true,
+                })
+                .collect();
+            self.append_tool_result_or_close(Message {
+                role: Role::User,
+                content: result_blocks,
+            })?;
+        }
+
+        if self.messages.last().is_some_and(|m| m.role == Role::User) {
+            self.close_trailing_user("[turn interrupted by unexpected session termination]")?;
+        }
+        Ok(())
+    }
+
     /// 仅供单测直接追加消息并落盘；生产路径必须走成对落盘与角色闭合接口。
     #[cfg(test)]
     pub(crate) fn append_message(
@@ -478,14 +537,18 @@ impl SessionJournal {
             return Err(OopsError::Config(format!("unknown entry id `{target}`")));
         }
         let pairs = replay_entries_with_ids(&entries, Some(target));
-        // 禁止停在未闭合的 Assistant(ToolUse) 上，防止产生悬空工具调用。
-        if pairs
-            .last()
-            .is_some_and(|(msg, _)| has_unclosed_tool_use(msg))
-        {
-            return Err(OopsError::Config(format!(
-                "cannot checkout entry `{target}`: unclosed assistant tool_use without tool_result"
-            )));
+        // 禁止停在未闭合的 Assistant(ToolUse) 或 User 节点上，防止破坏角色交替与工具配对。
+        if let Some((last_msg, _)) = pairs.last() {
+            if has_unclosed_tool_use(last_msg) {
+                return Err(OopsError::Config(format!(
+                    "cannot checkout entry `{target}`: unclosed assistant tool_use without tool_result"
+                )));
+            }
+            if last_msg.role != Role::Assistant {
+                return Err(OopsError::Config(format!(
+                    "cannot checkout entry `{target}`: branch must end on a completed assistant turn"
+                )));
+            }
         }
         self.head = Some(target.clone());
         let (messages, entry_ids) = pairs.into_iter().unzip();
@@ -534,6 +597,7 @@ fn parse_journal_file(
     let mut reader = BufReader::new(read_file);
     let mut header: Option<SessionHeader> = None;
     let mut entries: Vec<SessionEntry> = Vec::new();
+    let mut seen_ids: HashSet<EntryId> = HashSet::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut line_no: usize = 0;
     let mut offset: u64 = 0;
@@ -578,15 +642,41 @@ fn parse_journal_file(
                 }
                 match record {
                     JournalRecord::Header(h) => {
+                        if header.is_some() || !entries.is_empty() {
+                            return Err(OopsError::Protocol(format!(
+                                "unexpected session header at line {line_no}"
+                            )));
+                        }
                         if h.schema_version != SESSION_SCHEMA_VERSION {
                             return Err(OopsError::Protocol(format!(
                                 "unsupported session schema version {}",
                                 h.schema_version
                             )));
                         }
+                        if let Some(expected_id) = not_found_session_id
+                            && &h.session_id != expected_id
+                        {
+                            return Err(OopsError::Protocol(format!(
+                                "session header id `{}` does not match `{expected_id}`",
+                                h.session_id
+                            )));
+                        }
                         header = Some(h);
                     }
-                    JournalRecord::Entry(entry) => entries.push(entry),
+                    JournalRecord::Entry(entry) => {
+                        if header.is_none() {
+                            return Err(OopsError::Protocol(format!(
+                                "session entry appeared before header at line {line_no}"
+                            )));
+                        }
+                        if !seen_ids.insert(entry.id.clone()) {
+                            return Err(OopsError::Protocol(format!(
+                                "duplicate session entry id `{}` at line {line_no}",
+                                entry.id
+                            )));
+                        }
+                        entries.push(entry);
+                    }
                 }
                 valid_end_offset = offset;
             }
@@ -758,421 +848,5 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use oops_proto::ContentBlock;
-
-    use super::*;
-    use crate::test_support::TestDir;
-
-    fn temp_dirs(tag: &str) -> (TestDir, WorkspaceRoot, SessionStore) {
-        let base = TestDir::new(tag);
-        let repo = base.join("repo");
-        let data = base.join("data");
-        fs::create_dir_all(&repo).unwrap();
-        let ws = WorkspaceRoot::new(&repo).unwrap();
-        let store = SessionStore::new(data);
-        (base, ws, store)
-    }
-
-    #[test]
-    fn create_append_flush_and_reopen_restores_messages() {
-        let (_base, ws, store) = temp_dirs("roundtrip");
-        let mut timeline = store.create(&ws, "test-model").unwrap();
-        assert!(!timeline.path().unwrap().starts_with(ws.path()));
-
-        let e1 = timeline
-            .append_message(Message::user_text("hi"))
-            .unwrap()
-            .unwrap();
-        let e2 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "hello".into(),
-            }]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(timeline.head(), Some(&e2));
-        let id = timeline.session_id().unwrap().clone();
-        drop(timeline);
-
-        let reopened = store.open(&ws, &id).unwrap();
-        assert_eq!(reopened.head(), Some(&e2));
-        assert_eq!(reopened.messages().len(), 2);
-        assert_eq!(reopened.messages()[0], Message::user_text("hi"));
-        assert_eq!(reopened.entry_ids, vec![Some(e1.clone()), Some(e2)]);
-        assert_eq!(e1, EntryId::from_seq(1));
-    }
-
-    #[test]
-    fn replays_only_active_branch_via_parent_links() {
-        let entries = vec![
-            SessionEntry {
-                id: EntryId::from_seq(1),
-                parent_id: None,
-                timestamp_ms: 1,
-                kind: EntryKind::Message {
-                    message: Message::user_text("root"),
-                },
-            },
-            SessionEntry {
-                id: EntryId::from_seq(2),
-                parent_id: Some(EntryId::from_seq(1)),
-                timestamp_ms: 2,
-                kind: EntryKind::Message {
-                    message: Message::user_text("abandoned branch"),
-                },
-            },
-            SessionEntry {
-                id: EntryId::from_seq(3),
-                parent_id: Some(EntryId::from_seq(1)),
-                timestamp_ms: 3,
-                kind: EntryKind::Message {
-                    message: Message::user_text("active branch"),
-                },
-            },
-        ];
-
-        let history: Vec<Message> = replay_entries_with_ids(&entries, Some(&EntryId::from_seq(3)))
-            .into_iter()
-            .map(|(m, _)| m)
-            .collect();
-        assert_eq!(
-            history,
-            vec![
-                Message::user_text("root"),
-                Message::user_text("active branch")
-            ]
-        );
-    }
-
-    #[test]
-    fn compaction_appends_without_deleting_history_and_replays_tail() {
-        let (_base, ws, store) = temp_dirs("compact");
-        let mut timeline = store.create(&ws, "test-model").unwrap();
-        let _e1 = timeline
-            .append_message(Message::user_text("old 1"))
-            .unwrap();
-        let _e2 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "old 2".into(),
-            }]))
-            .unwrap();
-        let e3 = timeline
-            .append_message(Message::user_text("recent 1"))
-            .unwrap()
-            .unwrap();
-        let e4 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "recent 2".into(),
-            }]))
-            .unwrap()
-            .unwrap();
-        let comp = timeline.commit_compaction(2, "earlier summary").unwrap();
-        assert_eq!(comp.kept_messages, 2);
-        assert!(comp.entry_id.is_some());
-        let e6 = timeline
-            .append_message(Message::user_text("after"))
-            .unwrap()
-            .unwrap();
-        let id = timeline.session_id().unwrap().clone();
-        let path = timeline.path().unwrap().to_path_buf();
-        drop(timeline);
-
-        let line_count = fs::read_to_string(&path).unwrap().lines().count();
-        assert_eq!(line_count, 7);
-
-        let reopened = store.open(&ws, &id).unwrap();
-        assert_eq!(reopened.messages().len(), 5);
-        assert!(matches!(
-            &reopened.messages()[0].content[0],
-            ContentBlock::Text { text } if text.contains("earlier summary")
-        ));
-        assert_eq!(reopened.messages()[2], Message::user_text("recent 1"));
-        assert_eq!(reopened.messages()[4], Message::user_text("after"));
-        assert_eq!(
-            reopened.entry_ids,
-            vec![None, None, Some(e3), Some(e4), Some(e6)]
-        );
-    }
-
-    #[test]
-    fn checkout_forks_from_earlier_entry_without_losing_original_branch() {
-        let (_base, ws, store) = temp_dirs("fork");
-        let mut timeline = store.create(&ws, "test-model").unwrap();
-        let e1 = timeline
-            .append_message(Message::user_text("root"))
-            .unwrap()
-            .unwrap();
-        let _e2 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "branch A".into(),
-            }]))
-            .unwrap();
-
-        let count = timeline.checkout(&e1).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(timeline.messages(), &[Message::user_text("root")]);
-        assert_eq!(timeline.entry_ids, vec![Some(e1.clone())]);
-        let e3 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "branch B".into(),
-            }]))
-            .unwrap()
-            .unwrap();
-
-        let (_, _, tree) = timeline.list_tree().unwrap();
-        assert_eq!(tree.len(), 3);
-        assert_eq!(tree[1].parent_id, Some(e1.clone()));
-        assert_eq!(tree[2].parent_id, Some(e1));
-        assert!(tree[2].is_head);
-        assert_eq!(tree[2].id, e3);
-    }
-
-    #[test]
-    fn tolerates_single_truncated_trailing_line_and_rejects_midfile_corruption() {
-        let (_base, ws, store) = temp_dirs("truncated_tail");
-        let mut timeline = store.create(&ws, "test-model").unwrap();
-        let e1 = timeline
-            .append_message(Message::user_text("ok 1"))
-            .unwrap()
-            .unwrap();
-        let id = timeline.session_id().unwrap().clone();
-        let path = timeline.path().unwrap().to_path_buf();
-        drop(timeline);
-
-        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-        f.write_all(br#"{"record":"entry","id":"e-2","broken"#)
-            .unwrap();
-        drop(f);
-
-        let mut reopened = store.open(&ws, &id).unwrap();
-        assert_eq!(reopened.messages(), &[Message::user_text("ok 1")]);
-        assert_eq!(reopened.head(), Some(&e1));
-
-        let e2 = reopened
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "ok 2".into(),
-            }]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(e2, EntryId::from_seq(2));
-        drop(reopened);
-
-        let reopened2 = store.open(&ws, &id).unwrap();
-        assert_eq!(reopened2.messages().len(), 2);
-
-        let mut raw = fs::read_to_string(&path).unwrap();
-        raw.push_str("{broken mid line\n");
-        raw.push_str(
-            r#"{"record":"entry","id":"e-3","parent_id":"e-2","timestamp_ms":1,"kind":{"type":"message","message":{"role":"user","content":[{"type":"text","text":"tail"}]}}}"#,
-        );
-        raw.push('\n');
-        fs::write(&path, raw).unwrap();
-        assert!(matches!(store.open(&ws, &id), Err(OopsError::Protocol(_))));
-    }
-
-    #[test]
-    fn cycle_detection_stops_without_duplicating_messages() {
-        let entries = vec![
-            SessionEntry {
-                id: EntryId::from_seq(1),
-                parent_id: Some(EntryId::from_seq(2)),
-                timestamp_ms: 1,
-                kind: EntryKind::Message {
-                    message: Message::user_text("a"),
-                },
-            },
-            SessionEntry {
-                id: EntryId::from_seq(2),
-                parent_id: Some(EntryId::from_seq(1)),
-                timestamp_ms: 2,
-                kind: EntryKind::Message {
-                    message: Message::assistant(vec![ContentBlock::Text { text: "b".into() }]),
-                },
-            },
-        ];
-
-        let msgs = replay_entries_with_ids(&entries, Some(&EntryId::from_seq(2)));
-        assert_eq!(msgs.len(), 2);
-    }
-
-    #[test]
-    fn next_entry_seq_uses_max_existing_seq_plus_one() {
-        let (_base, ws, store) = temp_dirs("seq_gap");
-        let timeline = store.create(&ws, "test-model").unwrap();
-        let id = timeline.session_id().unwrap().clone();
-        let path = timeline.path().unwrap().to_path_buf();
-        drop(timeline);
-
-        let gap_entry = JournalRecord::Entry(SessionEntry {
-            id: EntryId::from_seq(10),
-            parent_id: None,
-            timestamp_ms: 1,
-            kind: EntryKind::Message {
-                message: Message::user_text("jumped"),
-            },
-        });
-        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-        writeln!(f, "{}", serde_json::to_string(&gap_entry).unwrap()).unwrap();
-        drop(f);
-
-        let mut reopened = store.open(&ws, &id).unwrap();
-        let next = reopened
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "after gap".into(),
-            }]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(next, EntryId::from_seq(11));
-    }
-
-    #[test]
-    fn session_id_includes_pid_and_xdg_data_home_requires_absolute_path() {
-        let (_base, ws, store) = temp_dirs("pid_xdg");
-        let timeline = store.create(&ws, "test-model").unwrap();
-        let pid_segment = format!("-{}-", std::process::id());
-        assert!(
-            timeline
-                .session_id()
-                .unwrap()
-                .as_str()
-                .contains(&pid_segment),
-            "expected pid segment {pid_segment} in {}",
-            timeline.session_id().unwrap()
-        );
-
-        let home = Some(PathBuf::from("/home/tester"));
-        assert_eq!(
-            resolve_data_home(Some(OsStr::new("/var/data")), home.clone()).unwrap(),
-            PathBuf::from("/var/data")
-        );
-        assert_eq!(
-            resolve_data_home(Some(OsStr::new("   ")), home.clone()).unwrap(),
-            PathBuf::from("/home/tester/.local/share")
-        );
-        assert_eq!(
-            resolve_data_home(Some(OsStr::new("relative/path")), home.clone()).unwrap(),
-            PathBuf::from("/home/tester/.local/share")
-        );
-        assert_eq!(
-            resolve_data_home(None, home).unwrap(),
-            PathBuf::from("/home/tester/.local/share")
-        );
-    }
-
-    #[test]
-    fn open_and_checkout_preserve_ids_across_compaction_in_single_pass() {
-        let (_base, ws, store) = temp_dirs("replay_ids");
-        let mut timeline = store.create(&ws, "test-model").unwrap();
-        let e1 = timeline
-            .append_message(Message::user_text("u1"))
-            .unwrap()
-            .unwrap();
-        let _e2 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "a1".into(),
-            }]))
-            .unwrap();
-        let e3 = timeline
-            .append_message(Message::user_text("u2"))
-            .unwrap()
-            .unwrap();
-        let e4 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "a2".into(),
-            }]))
-            .unwrap()
-            .unwrap();
-        let _c = timeline.commit_compaction(2, "sum").unwrap();
-        let e6 = timeline
-            .append_message(Message::user_text("u3"))
-            .unwrap()
-            .unwrap();
-        let id = timeline.session_id().unwrap().clone();
-        drop(timeline);
-
-        let mut reopened = store.open(&ws, &id).unwrap();
-        assert_eq!(reopened.messages().len(), 5);
-        assert_eq!(
-            reopened.entry_ids,
-            vec![None, None, Some(e3.clone()), Some(e4.clone()), Some(e6)]
-        );
-        assert_eq!(reopened.messages()[2], Message::user_text("u2"));
-        assert_eq!(reopened.messages()[4], Message::user_text("u3"));
-
-        let count = reopened.checkout(&e4).unwrap();
-        assert_eq!(count, 4);
-        assert_eq!(reopened.entry_ids[0], Some(e1));
-        assert_eq!(reopened.entry_ids[2], Some(e3));
-        assert_eq!(reopened.entry_ids[3], Some(e4));
-    }
-
-    #[test]
-    fn checkout_rejects_unclosed_assistant_tool_use_entry() {
-        let (_base, ws, store) = temp_dirs("checkout_tool_use");
-        let mut timeline = store.create(&ws, "test-model").unwrap();
-        let _e1 = timeline.append_message(Message::user_text("run")).unwrap();
-        let e2 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::ToolUse {
-                id: oops_proto::ToolCallId::parse("c1").unwrap(),
-                name: "read".into(),
-                input_json: "{}".into(),
-            }]))
-            .unwrap()
-            .unwrap();
-        let e3 = timeline
-            .append_message(Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: oops_proto::ToolCallId::parse("c1").unwrap(),
-                    content: "ok".into(),
-                    is_error: false,
-                }],
-            })
-            .unwrap()
-            .unwrap();
-        let e4 = timeline
-            .append_message(Message::assistant(vec![ContentBlock::Text {
-                text: "done".into(),
-            }]))
-            .unwrap()
-            .unwrap();
-
-        let err = timeline.checkout(&e2).unwrap_err();
-        assert!(matches!(err, OopsError::Config(_)));
-        assert_eq!(timeline.head(), Some(&e4));
-
-        assert!(timeline.checkout(&e4).is_ok());
-        assert_eq!(timeline.head(), Some(&e4));
-        assert_eq!(e3, EntryId::from_seq(3));
-    }
-
-    #[test]
-    fn in_memory_timeline_maintains_staged_turn_alternation_and_disables_tree_ops() {
-        let mut timeline = SessionTimeline::in_memory(Vec::new());
-        assert!(!timeline.has_journal());
-        assert!(matches!(timeline.list_tree(), Err(OopsError::Config(_))));
-        assert!(matches!(
-            timeline.checkout(&EntryId::from_seq(1)),
-            Err(OopsError::Config(_))
-        ));
-
-        timeline.stage_user(Message::user_text("cancelled first"));
-        timeline.unstage_user();
-        assert!(timeline.messages().is_empty());
-
-        timeline.stage_user(Message::user_text("hello"));
-        timeline
-            .commit_staged_user_and_assistant(Message::assistant(vec![ContentBlock::Text {
-                text: "world".into(),
-            }]))
-            .unwrap();
-        assert_eq!(timeline.messages().len(), 2);
-
-        timeline
-            .append_tool_result_or_close(Message::user_text("trailing user"))
-            .unwrap();
-        timeline.close_trailing_user("[closed]").unwrap();
-        assert_eq!(timeline.messages().len(), 4);
-        assert_eq!(timeline.messages().last().unwrap().role, Role::Assistant);
-    }
-}
+#[path = "session_tests.rs"]
+mod tests;

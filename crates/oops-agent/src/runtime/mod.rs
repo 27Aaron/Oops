@@ -355,6 +355,16 @@ impl SessionActor {
                 }
             };
 
+            if prompt_text.trim().is_empty() {
+                if !self
+                    .emit_error(&OopsError::Config("prompt text must not be empty".into()))
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
+
             self.turn_seq += 1;
             let turn_id = TurnId::from_seq(self.turn_seq);
             if !self
@@ -375,9 +385,17 @@ impl SessionActor {
         self.config.tools.shutdown_background_processes().await;
     }
 
-    async fn run_prompt_turn(&mut self, turn_id: &TurnId, prompt_text: String) -> bool {
+    async fn run_prompt_turn(&mut self, turn_id: &TurnId, mut prompt_text: String) -> bool {
         let mut turn_usage = TokenUsage::default();
         let mut pending_steer: Option<String> = None;
+
+        if let Err(err) = self.timeline.repair_unclosed_turn() {
+            self.follow_ups.clear();
+            if !self.emit_error(&err).await {
+                return true;
+            }
+            return self.shutdown;
+        }
 
         if let Some(stop_actor) = self
             .maybe_auto_compact(turn_id, turn_usage, false, &mut pending_steer)
@@ -385,12 +403,23 @@ impl SessionActor {
         {
             return stop_actor;
         }
+        if let Some(steer_text) = pending_steer.take() {
+            if !prompt_text.is_empty() && !steer_text.is_empty() {
+                prompt_text.push('\n');
+            }
+            prompt_text.push_str(&steer_text);
+        }
 
         self.timeline.stage_user(Message::user_text(prompt_text));
         let mut initial_user_persisted = false;
 
         for step in 0..self.max_turns {
             if self.event_tx.is_closed() {
+                if initial_user_persisted {
+                    let _ = self
+                        .timeline
+                        .close_trailing_user("[turn interrupted: client disconnected]");
+                }
                 return true;
             }
             if step > 0
@@ -514,16 +543,13 @@ impl SessionActor {
                 return self.shutdown;
             }
 
-            if step + 1 >= self.max_turns {
+            if !cancelled && step + 1 >= self.max_turns {
                 return self.finish_max_turns(turn_id, tool_calls, turn_usage).await;
             }
 
-            let Some(mut result_blocks) = self
+            let mut result_blocks = self
                 .execute_tool_batch(&tool_calls, &mut cancelled, &mut pending_steer)
-                .await
-            else {
-                return true;
-            };
+                .await;
 
             if cancelled {
                 let result_msg = Message {
@@ -544,13 +570,15 @@ impl SessionActor {
                     return true;
                 }
                 self.follow_ups.clear();
-                if !self
-                    .send_event(Event::TurnCompleted {
-                        turn_id: turn_id.clone(),
-                        stop_reason: StopReason::Cancelled,
-                        usage: turn_usage,
-                    })
-                    .await
+                let _ = pending_steer.take();
+                if self.event_tx.is_closed()
+                    || !self
+                        .send_event(Event::TurnCompleted {
+                            turn_id: turn_id.clone(),
+                            stop_reason: StopReason::Cancelled,
+                            usage: turn_usage,
+                        })
+                        .await
                 {
                     return true;
                 }
@@ -578,33 +606,22 @@ impl SessionActor {
         self.shutdown
     }
 
-    /// 达到轮次上限时补齐错误 `ToolResult` 与合成 `Assistant`，保证恢复会话时工具配对合法。
+    /// 达到轮次上限时先补齐错误 `ToolResult` 与合成 `Assistant` 落盘，再发送完成事件。
     async fn finish_max_turns(
         &mut self,
         turn_id: &TurnId,
         tool_calls: Vec<PendingToolCall>,
         turn_usage: TokenUsage,
     ) -> bool {
-        let mut blocks = Vec::with_capacity(tool_calls.len());
-        for call in tool_calls {
-            let msg = format!("max_turns limit reached ({})", self.max_turns);
-            blocks.push(ContentBlock::ToolResult {
+        let msg = format!("max_turns limit reached ({})", self.max_turns);
+        let blocks: Vec<ContentBlock> = tool_calls
+            .iter()
+            .map(|call| ContentBlock::ToolResult {
                 tool_use_id: call.id.clone(),
                 content: msg.clone(),
                 is_error: true,
-            });
-            if !self
-                .send_event(Event::ToolExecutionCompleted {
-                    id: call.id,
-                    name: call.name,
-                    output: msg,
-                    is_error: true,
-                })
-                .await
-            {
-                return true;
-            }
-        }
+            })
+            .collect();
         let result_msg = Message {
             role: Role::User,
             content: blocks,
@@ -626,6 +643,19 @@ impl SessionActor {
             }
             return self.shutdown;
         }
+        for call in tool_calls {
+            if !self
+                .send_event(Event::ToolExecutionCompleted {
+                    id: call.id,
+                    name: call.name,
+                    output: msg.clone(),
+                    is_error: true,
+                })
+                .await
+            {
+                return true;
+            }
+        }
         if !self
             .send_event(Event::TurnCompleted {
                 turn_id: turn_id.clone(),
@@ -644,7 +674,7 @@ impl SessionActor {
         tool_calls: &[PendingToolCall],
         cancelled: &mut bool,
         pending_steer: &mut Option<String>,
-    ) -> Option<Vec<ContentBlock>> {
+    ) -> Vec<ContentBlock> {
         let all_read_only = tool_calls.len() > 1
             && tool_calls.iter().all(|c| {
                 self.config.tools.is_read_only(&c.name)
@@ -672,21 +702,17 @@ impl SessionActor {
         tool_calls: &[PendingToolCall],
         cancelled: &mut bool,
         pending_steer: &mut Option<String>,
-    ) -> Option<Vec<ContentBlock>> {
+    ) -> Vec<ContentBlock> {
         if !self.drain_pending_commands(cancelled, pending_steer).await || self.event_tx.is_closed()
         {
-            return None;
+            self.abort_on_closed_events(None, cancelled);
         }
 
         let mut result_blocks = Vec::with_capacity(tool_calls.len() + 1);
         if *cancelled {
-            if !self
-                .fill_skipped_tools(tool_calls, "cancelled by user", &mut result_blocks)
-                .await
-            {
-                return None;
-            }
-            return Some(result_blocks);
+            self.fill_skipped_tools(tool_calls, "cancelled by user", &mut result_blocks)
+                .await;
+            return result_blocks;
         }
         if pending_steer.is_some() {
             if !self
@@ -697,9 +723,9 @@ impl SessionActor {
                 )
                 .await
             {
-                return None;
+                self.abort_on_closed_events(None, cancelled);
             }
-            return Some(result_blocks);
+            return result_blocks;
         }
 
         let batch_cancel = CancellationToken::new();
@@ -735,19 +761,20 @@ impl SessionActor {
                 content: out.content.clone(),
                 is_error: out.is_error,
             });
-            if !self
-                .send_event(Event::ToolExecutionCompleted {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    output: out.content,
-                    is_error: out.is_error,
-                })
-                .await
+            if !self.event_closed
+                && !self
+                    .send_event(Event::ToolExecutionCompleted {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: out.content,
+                        is_error: out.is_error,
+                    })
+                    .await
             {
-                return None;
+                self.abort_on_closed_events(None, cancelled);
             }
         }
-        Some(result_blocks)
+        result_blocks
     }
 
     async fn execute_sequential_batch(
@@ -755,22 +782,22 @@ impl SessionActor {
         tool_calls: &[PendingToolCall],
         cancelled: &mut bool,
         pending_steer: &mut Option<String>,
-    ) -> Option<Vec<ContentBlock>> {
+    ) -> Vec<ContentBlock> {
         let mut result_blocks = Vec::with_capacity(tool_calls.len() + 1);
         for (idx, call) in tool_calls.iter().enumerate() {
             if !self.drain_pending_commands(cancelled, pending_steer).await
                 || self.event_tx.is_closed()
             {
-                return None;
+                self.abort_on_closed_events(None, cancelled);
             }
 
             if *cancelled {
-                if !self
-                    .fill_skipped_tools(&tool_calls[idx..], "cancelled by user", &mut result_blocks)
-                    .await
-                {
-                    return None;
-                }
+                self.fill_skipped_tools(
+                    &tool_calls[idx..],
+                    "cancelled by user",
+                    &mut result_blocks,
+                )
+                .await;
                 break;
             }
 
@@ -783,7 +810,7 @@ impl SessionActor {
                     )
                     .await
                 {
-                    return None;
+                    self.abort_on_closed_events(None, cancelled);
                 }
                 break;
             }
@@ -805,24 +832,26 @@ impl SessionActor {
                         })
                         .await
                     {
-                        return None;
+                        self.abort_on_closed_events(None, cancelled);
+                        self.fill_skipped_tools(
+                            &tool_calls[idx..],
+                            "cancelled by user",
+                            &mut result_blocks,
+                        )
+                        .await;
+                        break;
                     }
                     match self.wait_for_approval(&perm_req, pending_steer).await {
                         ApprovalWaitResult::Approved => Ok(()),
                         ApprovalWaitResult::Denied(reason) => Err(reason),
                         ApprovalWaitResult::Cancelled => {
                             *cancelled = true;
-                            if self.event_tx.is_closed()
-                                || !self
-                                    .fill_skipped_tools(
-                                        &tool_calls[idx..],
-                                        "cancelled by user",
-                                        &mut result_blocks,
-                                    )
-                                    .await
-                            {
-                                return None;
-                            }
+                            self.fill_skipped_tools(
+                                &tool_calls[idx..],
+                                "cancelled by user",
+                                &mut result_blocks,
+                            )
+                            .await;
                             break;
                         }
                         ApprovalWaitResult::Steered => {
@@ -834,7 +863,7 @@ impl SessionActor {
                                 )
                                 .await
                             {
-                                return None;
+                                self.abort_on_closed_events(None, cancelled);
                             }
                             break;
                         }
@@ -866,17 +895,12 @@ impl SessionActor {
                             Ok(out) => out,
                             Err(OopsError::Cancelled) => {
                                 *cancelled = true;
-                                if self.event_tx.is_closed()
-                                    || !self
-                                        .fill_skipped_tools(
-                                            &tool_calls[idx..],
-                                            "cancelled by user",
-                                            &mut result_blocks,
-                                        )
-                                        .await
-                                {
-                                    return None;
-                                }
+                                self.fill_skipped_tools(
+                                    &tool_calls[idx..],
+                                    "cancelled by user",
+                                    &mut result_blocks,
+                                )
+                                .await;
                                 break;
                             }
                             Err(err) => ToolOutput::err(err.to_string()),
@@ -890,19 +914,20 @@ impl SessionActor {
                 content: tool_output.content.clone(),
                 is_error: tool_output.is_error,
             });
-            if !self
-                .send_event(Event::ToolExecutionCompleted {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    output: tool_output.content,
-                    is_error: tool_output.is_error,
-                })
-                .await
+            if !self.event_closed
+                && !self
+                    .send_event(Event::ToolExecutionCompleted {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: tool_output.content,
+                        is_error: tool_output.is_error,
+                    })
+                    .await
             {
-                return None;
+                self.abort_on_closed_events(None, cancelled);
             }
         }
-        Some(result_blocks)
+        result_blocks
     }
 
     async fn poll_cancellable<F, T>(
@@ -958,6 +983,11 @@ impl SessionActor {
                         self.abort_on_closed_events(cancel, cancelled);
                         return false;
                     }
+                } else if text.trim().is_empty() {
+                    if !self.emit_warning("ignoring empty input").await {
+                        self.abort_on_closed_events(cancel, cancelled);
+                        return false;
+                    }
                 } else if let Some(slot) = pending_steer {
                     append_steer(slot, text);
                 } else {
@@ -967,6 +997,11 @@ impl SessionActor {
             Some(Command::FollowUp { text }) | Some(Command::Prompt { text }) => {
                 if self.draining {
                     if !self.warn_draining_input().await {
+                        self.abort_on_closed_events(cancel, cancelled);
+                        return false;
+                    }
+                } else if text.trim().is_empty() {
+                    if !self.emit_warning("ignoring empty input").await {
                         self.abort_on_closed_events(cancel, cancelled);
                         return false;
                     }
@@ -1116,6 +1151,12 @@ impl SessionActor {
                             self.shutdown = true;
                             return ApprovalWaitResult::Cancelled;
                         }
+                    } else if text.trim().is_empty() {
+                        if !self.emit_warning("ignoring empty input").await {
+                            self.event_closed = true;
+                            self.shutdown = true;
+                            return ApprovalWaitResult::Cancelled;
+                        }
                     } else {
                         append_steer(pending_steer, text);
                         return ApprovalWaitResult::Steered;
@@ -1124,6 +1165,12 @@ impl SessionActor {
                 Command::FollowUp { text } | Command::Prompt { text } => {
                     if self.draining {
                         if !self.warn_draining_input().await {
+                            self.event_closed = true;
+                            self.shutdown = true;
+                            return ApprovalWaitResult::Cancelled;
+                        }
+                    } else if text.trim().is_empty() {
+                        if !self.emit_warning("ignoring empty input").await {
                             self.event_closed = true;
                             self.shutdown = true;
                             return ApprovalWaitResult::Cancelled;
@@ -1214,6 +1261,11 @@ impl SessionActor {
                     .emit_warning(format!("auto compaction failed: {err}"))
                     .await
                 {
+                    if close_trailing_on_cancel {
+                        let _ = self
+                            .timeline
+                            .close_trailing_user("[turn interrupted: client disconnected]");
+                    }
                     return Some(true);
                 }
                 None
@@ -1229,6 +1281,7 @@ impl SessionActor {
         if self.event_tx.is_closed() {
             return Ok(CompactionOutcome::Shutdown);
         }
+        self.timeline.repair_unclosed_turn()?;
         let Some(split) = self
             .timeline
             .select_compaction_split(self.config.keep_recent_tokens)
@@ -1251,11 +1304,12 @@ impl SessionActor {
         let mut cancelled = false;
         let provider = Arc::clone(&self.provider);
         let prefix = self.timeline.messages()[..split].to_vec();
+        let event_tx = self.event_tx.clone();
         let cancel_for_sum = cancel.clone();
 
         let sum_res = self
             .poll_cancellable(
-                async move { summarize_messages(&provider, &prefix, cancel_for_sum).await },
+                async move { summarize_messages(&provider, &prefix, &event_tx, cancel_for_sum).await },
                 &cancel,
                 &mut cancelled,
                 pending_steer,
@@ -1297,30 +1351,33 @@ impl SessionActor {
     }
 
     async fn fill_skipped_tools(
-        &self,
+        &mut self,
         calls: &[PendingToolCall],
         reason: &str,
         out_blocks: &mut Vec<ContentBlock>,
     ) -> bool {
+        let mut all_sent = !self.event_closed && !self.event_tx.is_closed();
         for call in calls {
             out_blocks.push(ContentBlock::ToolResult {
                 tool_use_id: call.id.clone(),
                 content: reason.to_owned(),
                 is_error: true,
             });
-            if !self
-                .send_event(Event::ToolExecutionCompleted {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    output: reason.to_owned(),
-                    is_error: true,
-                })
-                .await
+            if all_sent
+                && !self
+                    .send_event(Event::ToolExecutionCompleted {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: reason.to_owned(),
+                        is_error: true,
+                    })
+                    .await
             {
-                return false;
+                self.event_closed = true;
+                all_sent = false;
             }
         }
-        true
+        all_sent
     }
 
     async fn send_event(&self, event: Event) -> bool {

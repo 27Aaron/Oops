@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use oops_proto::{ContentBlock, Message, OopsError, Role};
+use oops_proto::{ContentBlock, Event, Message, OopsError, Role};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +15,7 @@ const COMPACT_MAX_TOKENS: u32 = 2048;
 const MAX_SUMMARY_TEXT_BYTES: usize = 4_000;
 const MAX_SUMMARY_TOOL_INPUT_BYTES: usize = 1_000;
 const MAX_SUMMARY_TOOL_RESULT_BYTES: usize = 1_000;
+const MAX_INITIAL_GOAL_BYTES: usize = 6_000;
 const MAX_SUMMARY_TRANSCRIPT_BYTES: usize = 32_000;
 
 pub(crate) fn estimate_message_tokens(msg: &Message) -> u64 {
@@ -113,6 +114,7 @@ pub(crate) fn build_compacted_history(summary: &str, kept_tail: Vec<Message>) ->
 pub(crate) async fn summarize_messages(
     provider: &Arc<dyn LlmProvider>,
     messages: &[Message],
+    events: &mpsc::Sender<Event>,
     cancel: CancellationToken,
 ) -> Result<String, OopsError> {
     let transcript = format_transcript_for_summary(messages);
@@ -124,11 +126,24 @@ pub(crate) async fn summarize_messages(
         thinking: None,
     };
     let (sink_tx, mut sink_rx) = mpsc::channel(64);
-    let drain = tokio::spawn(async move { while sink_rx.recv().await.is_some() {} });
-
-    let resp = provider.stream_completion(&req, &sink_tx, cancel).await;
-    drop(sink_tx);
-    let _ = drain.await;
+    let cancel_for_forward = cancel.clone();
+    let forward_fut = async {
+        while let Some(ev) = sink_rx.recv().await {
+            if matches!(ev, Event::RetryScheduled { .. }) {
+                tokio::select! {
+                    biased;
+                    _ = cancel_for_forward.cancelled() => {}
+                    _ = events.send(ev) => {}
+                }
+            }
+        }
+    };
+    let stream_fut = async {
+        let res = provider.stream_completion(&req, &sink_tx, cancel).await;
+        drop(sink_tx);
+        res
+    };
+    let (resp, ()) = tokio::join!(stream_fut, forward_fut);
 
     let resp = resp?;
     let summary: String = resp
@@ -156,60 +171,114 @@ fn is_clean_user_turn(msg: &Message) -> bool {
 }
 
 fn format_transcript_for_summary(messages: &[Message]) -> String {
-    let mut out = String::from("Conversation to summarize:\n\n");
-    for msg in messages {
-        let role = match msg.role {
-            Role::User => "USER",
-            Role::Assistant => "ASSISTANT",
-        };
-        if !push_within_budget(&mut out, &format!("{role}:\n")) {
-            return out;
+    const HEADER: &str = "Conversation to summarize:\n\n";
+    const TRUNC_MARKER: &str = "\n...[transcript truncated]\n\n";
+
+    let mut out = String::from(HEADER);
+    if messages.is_empty() {
+        return out;
+    }
+
+    let first = format_message_for_summary(&messages[0]);
+    if messages.len() == 1 {
+        if out.len().saturating_add(first.len()) <= MAX_SUMMARY_TRANSCRIPT_BYTES {
+            out.push_str(&first);
+        } else {
+            let rem = MAX_SUMMARY_TRANSCRIPT_BYTES.saturating_sub(out.len());
+            out.push_str(&first[..first.floor_char_boundary(rem)]);
+            out.push_str(TRUNC_MARKER);
         }
-        for block in &msg.content {
-            let chunk = match block {
-                ContentBlock::Text { text } => {
-                    let preview = truncate_utf8(text, MAX_SUMMARY_TEXT_BYTES);
-                    format!("{preview}\n")
-                }
-                ContentBlock::Thinking { .. } => continue,
-                ContentBlock::ToolUse {
-                    name, input_json, ..
-                } => {
-                    let preview = truncate_utf8(input_json, MAX_SUMMARY_TOOL_INPUT_BYTES);
-                    format!("[tool_use {name}] {preview}\n")
-                }
-                ContentBlock::ToolResult {
-                    content, is_error, ..
-                } => {
-                    let preview = truncate_utf8(content, MAX_SUMMARY_TOOL_RESULT_BYTES);
-                    let tag = if *is_error { "tool_err" } else { "tool_ok" };
-                    format!("[{tag}] {preview}\n")
-                }
-            };
-            if !push_within_budget(&mut out, &chunk) {
-                return out;
-            }
+        return out;
+    }
+
+    // 保留首条消息锚定初始目标，并从 split 向前倒序填充预算以保留近期关键决策与修改上下文。
+    let capped_first_len = first.floor_char_boundary(MAX_INITIAL_GOAL_BYTES.min(first.len()));
+    let truncated_prefix_len = HEADER
+        .len()
+        .saturating_add(capped_first_len)
+        .saturating_add(TRUNC_MARKER.len());
+
+    let mut recent_rev: Vec<String> = Vec::new();
+    let mut recent_bytes = 0usize;
+    let mut all_fit_if_untruncated = true;
+    for msg in messages[1..].iter().rev() {
+        let formatted = format_message_for_summary(msg);
+        if truncated_prefix_len
+            .saturating_add(recent_bytes)
+            .saturating_add(formatted.len())
+            <= MAX_SUMMARY_TRANSCRIPT_BYTES
+        {
+            recent_bytes += formatted.len();
+            recent_rev.push(formatted);
+        } else {
+            all_fit_if_untruncated = false;
+            break;
         }
-        if !push_within_budget(&mut out, "\n") {
-            return out;
+    }
+
+    if all_fit_if_untruncated
+        && HEADER
+            .len()
+            .saturating_add(first.len())
+            .saturating_add(recent_bytes)
+            <= MAX_SUMMARY_TRANSCRIPT_BYTES
+    {
+        out.push_str(&first);
+        for chunk in recent_rev.iter().rev() {
+            out.push_str(chunk);
+        }
+        return out;
+    }
+
+    out.push_str(&first[..capped_first_len]);
+    out.push_str(TRUNC_MARKER);
+
+    if recent_rev.is_empty() {
+        let last = format_message_for_summary(&messages[messages.len() - 1]);
+        let rem = MAX_SUMMARY_TRANSCRIPT_BYTES.saturating_sub(out.len());
+        if rem > 0 {
+            let start = last.ceil_char_boundary(last.len().saturating_sub(rem));
+            out.push_str(&last[start..]);
+        }
+    } else {
+        for chunk in recent_rev.iter().rev() {
+            out.push_str(chunk);
         }
     }
     out
 }
 
-fn push_within_budget(out: &mut String, chunk: &str) -> bool {
-    const TRUNC_MARKER: &str = "\n...[transcript truncated]\n";
-    if out.len().saturating_add(chunk.len()) <= MAX_SUMMARY_TRANSCRIPT_BYTES {
-        out.push_str(chunk);
-        return true;
+fn format_message_for_summary(msg: &Message) -> String {
+    let role = match msg.role {
+        Role::User => "USER",
+        Role::Assistant => "ASSISTANT",
+    };
+    let mut out = format!("{role}:\n");
+    for block in &msg.content {
+        match block {
+            ContentBlock::Text { text } => {
+                let preview = truncate_utf8(text, MAX_SUMMARY_TEXT_BYTES);
+                out.push_str(&preview);
+                out.push('\n');
+            }
+            ContentBlock::Thinking { .. } => continue,
+            ContentBlock::ToolUse {
+                name, input_json, ..
+            } => {
+                let preview = truncate_utf8(input_json, MAX_SUMMARY_TOOL_INPUT_BYTES);
+                out.push_str(&format!("[tool_use {name}] {preview}\n"));
+            }
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                let preview = truncate_utf8(content, MAX_SUMMARY_TOOL_RESULT_BYTES);
+                let tag = if *is_error { "tool_err" } else { "tool_ok" };
+                out.push_str(&format!("[{tag}] {preview}\n"));
+            }
+        }
     }
-    let remaining = MAX_SUMMARY_TRANSCRIPT_BYTES.saturating_sub(out.len());
-    if remaining > 0 {
-        let cut = chunk.floor_char_boundary(remaining);
-        out.push_str(&chunk[..cut]);
-    }
-    out.push_str(TRUNC_MARKER);
-    false
+    out.push('\n');
+    out
 }
 
 fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
@@ -302,6 +371,40 @@ mod tests {
         let transcript = format_transcript_for_summary(&msgs);
         assert!(transcript.contains("...[truncated]"));
         assert!(transcript.contains("...[transcript truncated]"));
-        assert!(transcript.len() <= MAX_SUMMARY_TRANSCRIPT_BYTES + 64);
+        assert!(transcript.len() <= MAX_SUMMARY_TRANSCRIPT_BYTES + 128);
+    }
+
+    #[test]
+    fn format_transcript_preserves_initial_goal_and_most_recent_turns_within_budget() {
+        let mut msgs = vec![
+            Message::user_text("INITIAL_GOAL_MARKER: refactor session storage"),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "Acknowledged.".into(),
+            }]),
+        ];
+        for i in 0..30 {
+            msgs.push(Message::user_text(format!(
+                "middle turn {i} {}",
+                "filler ".repeat(300)
+            )));
+            msgs.push(Message::assistant(vec![ContentBlock::Text {
+                text: format!("middle reply {i} {}", "detail ".repeat(300)),
+            }]));
+        }
+        msgs.push(Message::user_text(
+            "RECENT_DECISION_MARKER: keep append-only JSONL",
+        ));
+        msgs.push(Message::assistant(vec![ContentBlock::Text {
+            text: "RECENT_FILE_MARKER: modified crates/oops-agent/src/session.rs".into(),
+        }]));
+
+        let transcript = format_transcript_for_summary(&msgs);
+        assert!(transcript.contains("INITIAL_GOAL_MARKER"));
+        assert!(
+            transcript.contains("RECENT_DECISION_MARKER")
+                && transcript.contains("RECENT_FILE_MARKER"),
+            "recent pre-split turns were dropped from compaction transcript:\n{transcript}"
+        );
+        assert!(transcript.len() <= MAX_SUMMARY_TRANSCRIPT_BYTES + 128);
     }
 }
