@@ -4,15 +4,15 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use oops_proto::{
-    ApprovalDecision, Command, ContentBlock, DEFAULT_KEEP_RECENT_TOKENS, Event, Message, OopsError,
-    PermissionMode, ResolvedProviderConfig, Role, StopReason, ThinkingConfig, TokenUsage,
-    ToolCallId, TurnId,
+    ApprovalDecision, Command, ContentBlock, Event, Message, OopsError, PermissionMode, Role,
+    StopReason, ThinkingConfig, TokenUsage, ToolCallId, TurnId,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::compact::summarize_messages;
+use crate::config::{DEFAULT_KEEP_RECENT_TOKENS, ResolvedProviderConfig};
 use crate::instructions::load_workspace_instructions;
 use crate::llm::{CompletionRequest, DEFAULT_SYSTEM_PROMPT, LlmProvider};
 use crate::permission::{PermissionOutcome, PermissionPolicy, PermissionRequest};
@@ -1303,9 +1303,10 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use oops_proto::{ApprovalPreview, DEFAULT_CONTEXT_WINDOW, ToolSpec};
+    use oops_proto::{ApprovalPreview, ToolSpec};
 
     use super::*;
+    use crate::config::DEFAULT_CONTEXT_WINDOW;
     use crate::llm::{BoxFuture, CompletionResponse};
     use crate::session::SessionStore;
     use crate::tools::Tool;

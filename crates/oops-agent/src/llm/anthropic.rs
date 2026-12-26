@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 
 use oops_proto::{
-    ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, SecretString,
-    StopReason, TokenUsage, ToolCallId, ToolSpec,
+    ContentBlock, Event, Message, OopsError, Role, SecretString, StopReason, TokenUsage,
+    ToolCallId, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::config::ResolvedProviderConfig;
 
 use crate::llm::http::{SseFrameHandler, SseTransport, TransportAuth, validate_tool_input_json};
 use crate::llm::sse::SseFrame;
@@ -16,13 +18,13 @@ use crate::llm::{BoxFuture, CompletionRequest, CompletionResponse, LlmProvider, 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_EXTRA_HEADERS: &[(&str, &str)] = &[("anthropic-version", ANTHROPIC_VERSION)];
 
-pub struct AnthropicClient {
+pub(crate) struct AnthropicClient {
     transport: SseTransport,
     model: String,
 }
 
 impl AnthropicClient {
-    pub fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
+    pub(crate) fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
         Ok(Self {
             transport: SseTransport::new(
                 config,

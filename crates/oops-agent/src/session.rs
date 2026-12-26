@@ -146,7 +146,7 @@ impl SessionStore {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompactionResult {
+pub(crate) struct CompactionResult {
     pub entry_id: Option<EntryId>,
     pub kept_messages: usize,
 }
@@ -201,17 +201,17 @@ impl SessionTimeline {
         &self.messages
     }
 
-    pub fn record_input_tokens(&mut self, input_tokens: u64) {
+    pub(crate) fn record_input_tokens(&mut self, input_tokens: u64) {
         if input_tokens > 0 {
             self.last_input_tokens = input_tokens;
         }
     }
 
-    pub fn should_auto_compact(&self, context_window: u64) -> bool {
+    pub(crate) fn should_auto_compact(&self, context_window: u64) -> bool {
         should_auto_compact(&self.messages, self.last_input_tokens, context_window)
     }
 
-    pub fn select_compaction_split(&self, keep_recent_tokens: u64) -> Option<usize> {
+    pub(crate) fn select_compaction_split(&self, keep_recent_tokens: u64) -> Option<usize> {
         select_compaction_split(&self.messages, keep_recent_tokens)
     }
 
@@ -307,15 +307,19 @@ impl SessionTimeline {
         }
     }
 
-    /// 追加单条消息并 `flush` 落盘。
-    pub fn append_message(&mut self, message: Message) -> Result<Option<EntryId>, OopsError> {
+    /// 追加单条消息并 `flush` 落盘（仅供内部单测直接构造多轮历史，生产路径必须走成对落盘与角色闭合接口）。
+    #[cfg(test)]
+    pub(crate) fn append_message(
+        &mut self,
+        message: Message,
+    ) -> Result<Option<EntryId>, OopsError> {
         let entry_id = self.persist_message(&message)?;
         self.push(message, entry_id.clone());
         Ok(entry_id)
     }
 
     /// 先落盘 `Compaction` 节点并 `flush`，再重建对齐的活跃历史。
-    pub fn commit_compaction(
+    pub(crate) fn commit_compaction(
         &mut self,
         split: usize,
         summary: &str,
@@ -346,7 +350,9 @@ impl SessionTimeline {
         })
     }
 
-    pub fn list_tree(&self) -> Result<(SessionId, Option<EntryId>, Vec<BranchNode>), OopsError> {
+    pub(crate) fn list_tree(
+        &self,
+    ) -> Result<(SessionId, Option<EntryId>, Vec<BranchNode>), OopsError> {
         let Some(j) = self.journal.as_ref() else {
             return Err(OopsError::Config("session persistence is disabled".into()));
         };
@@ -355,7 +361,7 @@ impl SessionTimeline {
     }
 
     /// 切换活动分支头指针到 `target`，重算活跃消息与 token 估算，后续追加将从该节点分叉。
-    pub fn checkout(&mut self, target: &EntryId) -> Result<usize, OopsError> {
+    pub(crate) fn checkout(&mut self, target: &EntryId) -> Result<usize, OopsError> {
         let Some(j) = self.journal.as_mut() else {
             return Err(OopsError::Config("session persistence is disabled".into()));
         };

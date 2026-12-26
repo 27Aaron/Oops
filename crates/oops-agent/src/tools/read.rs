@@ -12,7 +12,7 @@ const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8192;
 
-pub struct ReadTool;
+pub(crate) struct ReadTool;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

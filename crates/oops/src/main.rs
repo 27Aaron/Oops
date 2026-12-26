@@ -153,7 +153,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 .map_err(|err| err.to_string())?
         } else {
             store
-                .create(&workspace, &resolved.model)
+                .create(&workspace, resolved.model())
                 .map_err(|err| err.to_string())?
         };
     }
@@ -162,7 +162,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
         Some(Commands::Run { prompt, json }) => run_once(provider, session_cfg, prompt, json).await,
         Some(Commands::Repl) => run_repl(provider, session_cfg).await,
         Some(Commands::Serve) => serve::run_serve(provider, session_cfg).await,
-        None => tui::run_tui(provider, session_cfg, resolved.model).await,
+        None => tui::run_tui(provider, session_cfg, resolved.model().to_owned()).await,
     }
 }
 
@@ -1033,35 +1033,32 @@ mod tests {
             }
         });
 
-        let cfg = oops_proto::ResolvedProviderConfig {
-            profile_name: None,
-            provider: ProviderKind::OpenAiChat,
-            base_url: format!("http://{addr}"),
-            model: "mock-model".into(),
-            max_tokens: 1024,
-            context_window: 200_000,
-            thinking: None,
-            api_key: SecretString::new("sk-mock"),
-            max_turns: 8,
-            max_retries: 0,
-        };
+        let cfg = oops_agent::ResolvedProviderConfig::from_overrides(&ConfigOverrides {
+            provider: Some(ProviderKind::OpenAiChat),
+            base_url: Some(format!("http://{addr}")),
+            model: Some("mock-model".into()),
+            max_tokens: Some(1024),
+            api_key: Some(SecretString::new("sk-mock")),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_max_retries(0);
         build_provider(&cfg).unwrap()
     }
 
     fn make_session_config(workspace: WorkspaceRoot, mode: PermissionMode) -> SessionConfig {
-        let cfg = oops_proto::ResolvedProviderConfig {
-            profile_name: None,
-            provider: ProviderKind::OpenAiChat,
-            base_url: "http://127.0.0.1:1".into(),
-            model: "mock-model".into(),
-            max_tokens: 1024,
-            context_window: 200_000,
-            thinking: None,
-            api_key: SecretString::new("sk-mock"),
-            max_turns: 8,
-            max_retries: 0,
-        };
+        let cfg = oops_agent::ResolvedProviderConfig::from_overrides(&ConfigOverrides {
+            provider: Some(ProviderKind::OpenAiChat),
+            base_url: Some("http://127.0.0.1:1".into()),
+            model: Some("mock-model".into()),
+            max_tokens: Some(1024),
+            api_key: Some(SecretString::new("sk-mock")),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_max_retries(0);
         let mut session_cfg = SessionConfig::from_provider_config(&cfg, workspace);
+        session_cfg.max_turns = 8;
         session_cfg.permission_mode = mode;
         session_cfg
     }

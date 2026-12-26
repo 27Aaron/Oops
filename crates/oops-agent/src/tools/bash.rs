@@ -24,7 +24,7 @@ const DRAIN_GRACE_AFTER_KILL: Duration = Duration::from_millis(200);
 const DRAIN_ABORT_GRACE: Duration = Duration::from_millis(50);
 const KILL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub struct BashTool;
+pub(crate) struct BashTool;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

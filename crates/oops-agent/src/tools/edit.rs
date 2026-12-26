@@ -13,7 +13,7 @@ use crate::workspace::WorkspaceRoot;
 const MAX_DIFF_BYTES: usize = 32 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
-pub struct EditTool;
+pub(crate) struct EditTool;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -2,13 +2,14 @@ use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use oops_proto::{Event, OopsError, ResolvedProviderConfig, SecretString};
+use oops_proto::{Event, OopsError, SecretString};
 use reqwest::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::ResolvedProviderConfig;
 use crate::llm::redact_secret;
 use crate::llm::sse::{SseFrame, SseParser};
 

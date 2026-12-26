@@ -3,12 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use oops_proto::{
-    AppConfig, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS,
-    ModelProfile, OopsError, ProviderKind, ResolvedProviderConfig, SecretString, ThinkingConfig,
-};
+use oops_proto::{OopsError, ProviderKind, SecretString, ThinkingConfig};
 use serde::Deserialize;
 
+pub const DEFAULT_MAX_TOKENS: u32 = 8192;
+pub const DEFAULT_MAX_TURNS: usize = 50;
+pub const DEFAULT_MAX_RETRIES: usize = 3;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
 
@@ -23,10 +25,70 @@ pub struct ConfigOverrides {
     pub thinking_budget: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PartialThinkingConfig {
-    budget_tokens: u32,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProviderConfig {
+    pub(crate) profile_name: Option<String>,
+    pub(crate) provider: ProviderKind,
+    pub(crate) base_url: String,
+    pub(crate) model: String,
+    pub(crate) max_tokens: u32,
+    pub(crate) context_window: u64,
+    pub(crate) thinking: Option<ThinkingConfig>,
+    pub(crate) api_key: SecretString,
+    pub(crate) max_turns: usize,
+    pub(crate) max_retries: usize,
+}
+
+impl ResolvedProviderConfig {
+    /// 仅从显式 `ConfigOverrides` 解析并校验配置（不读取磁盘配置文件或宿主环境变量）。
+    pub fn from_overrides(overrides: &ConfigOverrides) -> Result<Self, OopsError> {
+        load_provider_config_from(None, None, overrides, |_| None)
+    }
+
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    pub fn profile_name(&self) -> Option<&str> {
+        self.profile_name.as_deref()
+    }
+
+    pub fn provider(&self) -> ProviderKind {
+        self.provider
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn max_tokens(&self) -> u32 {
+        self.max_tokens
+    }
+
+    pub fn context_window(&self) -> u64 {
+        self.context_window
+    }
+
+    pub fn thinking(&self) -> Option<ThinkingConfig> {
+        self.thinking
+    }
+
+    pub fn api_key(&self) -> &SecretString {
+        &self.api_key
+    }
+
+    pub fn max_turns(&self) -> usize {
+        self.max_turns
+    }
+
+    pub fn max_retries(&self) -> usize {
+        self.max_retries
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -37,7 +99,18 @@ struct PartialModelProfile {
     model: Option<String>,
     max_tokens: Option<u32>,
     context_window: Option<u64>,
-    thinking: Option<PartialThinkingConfig>,
+    thinking: Option<ThinkingConfig>,
+    api_key_env: Option<String>,
+    api_key: Option<SecretString>,
+}
+
+struct MergedProfile {
+    provider: ProviderKind,
+    base_url: Option<String>,
+    model: String,
+    max_tokens: u32,
+    context_window: u64,
+    thinking: Option<ThinkingConfig>,
     api_key_env: Option<String>,
     api_key: Option<SecretString>,
 }
@@ -70,7 +143,7 @@ impl PartialModelProfile {
         }
     }
 
-    fn finalize(self, name: &str) -> Result<ModelProfile, OopsError> {
+    fn finalize(self, name: &str) -> Result<MergedProfile, OopsError> {
         let model = self
             .model
             .as_deref()
@@ -78,15 +151,13 @@ impl PartialModelProfile {
             .ok_or_else(|| {
                 OopsError::Config(format!("profile `{name}` is missing required `model`"))
             })?;
-        Ok(ModelProfile {
+        Ok(MergedProfile {
             provider: self.provider.unwrap_or_default(),
             base_url: self.base_url.as_deref().and_then(trim_non_empty),
             model,
             max_tokens: self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             context_window: self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
-            thinking: self.thinking.map(|t| ThinkingConfig {
-                budget_tokens: t.budget_tokens,
-            }),
+            thinking: self.thinking,
             api_key_env: self.api_key_env.as_deref().and_then(trim_non_empty),
             api_key: self.api_key.as_ref().and_then(trim_secret_non_empty),
         })
@@ -101,6 +172,13 @@ struct PartialAppConfig {
     max_retries: Option<usize>,
     #[serde(default)]
     profiles: BTreeMap<String, PartialModelProfile>,
+}
+
+struct MergedConfig {
+    default_profile: Option<String>,
+    max_turns: usize,
+    max_retries: usize,
+    profiles: BTreeMap<String, MergedProfile>,
 }
 
 impl PartialAppConfig {
@@ -119,13 +197,13 @@ impl PartialAppConfig {
         }
     }
 
-    fn finalize(self) -> Result<AppConfig, OopsError> {
+    fn finalize(self) -> Result<MergedConfig, OopsError> {
         let mut profiles = BTreeMap::new();
         for (name, partial) in self.profiles {
             let profile = partial.finalize(&name)?;
             profiles.insert(name, profile);
         }
-        Ok(AppConfig {
+        Ok(MergedConfig {
             default_profile: self.default_profile.as_deref().and_then(trim_non_empty),
             max_turns: self.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
             max_retries: self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
@@ -290,9 +368,9 @@ where
 }
 
 fn select_profile(
-    config: &AppConfig,
+    config: &MergedConfig,
     requested: Option<String>,
-) -> Result<(Option<String>, Option<&ModelProfile>), OopsError> {
+) -> Result<(Option<String>, Option<&MergedProfile>), OopsError> {
     if let Some(name) = requested {
         let profile = config
             .profiles
@@ -321,7 +399,7 @@ fn select_profile(
 
 fn resolve_api_key(
     overrides: &ConfigOverrides,
-    profile: Option<&ModelProfile>,
+    profile: Option<&MergedProfile>,
     provider: ProviderKind,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<SecretString, OopsError> {
@@ -473,7 +551,6 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use oops_proto::secret::REDACTED;
-    use oops_proto::{DEFAULT_MAX_RETRIES, DEFAULT_MAX_TURNS};
 
     use super::*;
 

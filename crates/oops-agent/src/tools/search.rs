@@ -19,8 +19,8 @@ const MAX_GREP_BYTES: usize = 32 * 1024;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 4096;
 
-pub struct GlobTool;
-pub struct GrepTool;
+pub(crate) struct GlobTool;
+pub(crate) struct GrepTool;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

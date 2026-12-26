@@ -17,7 +17,7 @@ const MAX_SUMMARY_TOOL_INPUT_BYTES: usize = 1_000;
 const MAX_SUMMARY_TOOL_RESULT_BYTES: usize = 1_000;
 const MAX_SUMMARY_TRANSCRIPT_BYTES: usize = 32_000;
 
-pub fn estimate_message_tokens(msg: &Message) -> u64 {
+pub(crate) fn estimate_message_tokens(msg: &Message) -> u64 {
     let weighted_bytes: usize = msg
         .content
         .iter()
@@ -40,12 +40,12 @@ fn weighted_byte_len(text: &str) -> usize {
     text.len().saturating_add(non_ascii)
 }
 
-pub fn estimate_messages_tokens(messages: &[Message]) -> u64 {
+pub(crate) fn estimate_messages_tokens(messages: &[Message]) -> u64 {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
 /// 上下文达到窗口 80% 时返回 `true`。
-pub fn should_auto_compact(
+pub(crate) fn should_auto_compact(
     messages: &[Message],
     last_input_tokens: u64,
     context_window: u64,
@@ -59,7 +59,10 @@ pub fn should_auto_compact(
 }
 
 /// 保留末尾约 `keep_recent_tokens` 原文，切分点仅落在非 `ToolResult` 的 `User` 边界。
-pub fn select_compaction_split(messages: &[Message], keep_recent_tokens: u64) -> Option<usize> {
+pub(crate) fn select_compaction_split(
+    messages: &[Message],
+    keep_recent_tokens: u64,
+) -> Option<usize> {
     if messages.len() < 2 {
         return None;
     }
@@ -91,7 +94,7 @@ pub fn select_compaction_split(messages: &[Message], keep_recent_tokens: u64) ->
     Some(split_idx)
 }
 
-pub fn build_compacted_history(summary: &str, kept_tail: Vec<Message>) -> Vec<Message> {
+pub(crate) fn build_compacted_history(summary: &str, kept_tail: Vec<Message>) -> Vec<Message> {
     let mut out = Vec::with_capacity(kept_tail.len() + 2);
     out.push(Message::user_text(format!(
         "[compacted conversation summary]\n{}",
@@ -107,7 +110,7 @@ pub fn build_compacted_history(summary: &str, kept_tail: Vec<Message>) -> Vec<Me
     out
 }
 
-pub async fn summarize_messages(
+pub(crate) async fn summarize_messages(
     provider: &Arc<dyn LlmProvider>,
     messages: &[Message],
     cancel: CancellationToken,

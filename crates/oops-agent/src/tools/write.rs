@@ -12,7 +12,7 @@ use crate::tools::{
 };
 use crate::workspace::WorkspaceRoot;
 
-pub struct WriteTool;
+pub(crate) struct WriteTool;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

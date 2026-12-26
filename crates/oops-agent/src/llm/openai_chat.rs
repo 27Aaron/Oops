@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 
 use oops_proto::{
-    ContentBlock, Event, Message, OopsError, ResolvedProviderConfig, Role, SecretString,
-    StopReason, TokenUsage, ToolCallId, ToolSpec,
+    ContentBlock, Event, Message, OopsError, Role, SecretString, StopReason, TokenUsage,
+    ToolCallId, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::config::ResolvedProviderConfig;
 
 use crate::llm::http::{
     MAX_ERROR_BODY_BYTES, SseFrameHandler, SseTransport, TransportAuth, classify_error_code,
@@ -19,13 +21,13 @@ use crate::llm::{
     redact_secret,
 };
 
-pub struct OpenAiChatClient {
+pub(crate) struct OpenAiChatClient {
     transport: SseTransport,
     model: String,
 }
 
 impl OpenAiChatClient {
-    pub fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
+    pub(crate) fn from_config(config: &ResolvedProviderConfig) -> Result<Self, OopsError> {
         Ok(Self {
             transport: SseTransport::new(config, "chat/completions", TransportAuth::Bearer)?,
             model: config.model.clone(),

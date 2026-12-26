@@ -6,21 +6,21 @@ use crate::tools::{ToolCapability, ToolInspection, ToolRegistry, truncate_generi
 use crate::workspace::WorkspaceRoot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PermissionRequest {
+pub(crate) struct PermissionRequest {
     pub tool_use_id: ToolCallId,
     pub tool_name: String,
     pub input_json: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PermissionOutcome {
+pub(crate) enum PermissionOutcome {
     Allow,
     Deny(String),
     NeedApproval(ApprovalPreview),
 }
 
 #[derive(Debug, Clone)]
-pub struct PermissionPolicy {
+pub(crate) struct PermissionPolicy {
     mode: PermissionMode,
     workspace: WorkspaceRoot,
     tools: ToolRegistry,
@@ -28,7 +28,7 @@ pub struct PermissionPolicy {
 }
 
 impl PermissionPolicy {
-    pub fn new(mode: PermissionMode, workspace: WorkspaceRoot, tools: ToolRegistry) -> Self {
+    pub(crate) fn new(mode: PermissionMode, workspace: WorkspaceRoot, tools: ToolRegistry) -> Self {
         Self {
             mode,
             workspace,
@@ -37,11 +37,7 @@ impl PermissionPolicy {
         }
     }
 
-    pub fn mode(&self) -> PermissionMode {
-        self.mode
-    }
-
-    pub fn set_mode(&mut self, mode: PermissionMode) {
+    pub(crate) fn set_mode(&mut self, mode: PermissionMode) {
         if mode_rank(mode) < mode_rank(self.mode) || mode == PermissionMode::Default {
             self.session_allowed.clear();
         }
@@ -49,14 +45,14 @@ impl PermissionPolicy {
     }
 
     /// 记录当前会话内放行的工具；仅允许对非 `Restricted`（如 `FileEdit`）工具授予会话级放行。
-    pub fn allow_for_session(&mut self, tool_name: &str) {
+    pub(crate) fn allow_for_session(&mut self, tool_name: &str) {
         if self.tools.capability(tool_name) != ToolCapability::FileEdit {
             return;
         }
         self.session_allowed.insert(tool_name.to_owned());
     }
 
-    pub fn evaluate(&self, request: &PermissionRequest) -> PermissionOutcome {
+    pub(crate) fn evaluate(&self, request: &PermissionRequest) -> PermissionOutcome {
         let tool = self.tools.get(&request.tool_name);
         let capability = tool.map_or(ToolCapability::Restricted, |t| t.capability());
         if capability == ToolCapability::ReadOnly {
@@ -107,7 +103,7 @@ impl PermissionPolicy {
     }
 
     /// 异步评估权限，将阻塞文件读取与 diff 计算放到 blocking 线程池执行。
-    pub async fn evaluate_async(&self, request: &PermissionRequest) -> PermissionOutcome {
+    pub(crate) async fn evaluate_async(&self, request: &PermissionRequest) -> PermissionOutcome {
         if self.tools.is_read_only(&request.tool_name) {
             return PermissionOutcome::Allow;
         }

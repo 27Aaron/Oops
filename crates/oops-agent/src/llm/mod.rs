@@ -1,7 +1,7 @@
-pub mod anthropic;
+mod anthropic;
 mod http;
-pub mod openai_chat;
-pub mod openai_responses;
+mod openai_chat;
+mod openai_responses;
 mod sse;
 
 use std::future::Future;
@@ -10,15 +10,16 @@ use std::sync::Arc;
 
 use oops_proto::secret::REDACTED;
 use oops_proto::{
-    Event, Message, OopsError, ProviderKind, ResolvedProviderConfig, SecretString, StopReason,
-    ThinkingConfig, TokenUsage, ToolSpec,
+    Event, Message, OopsError, ProviderKind, SecretString, StopReason, ThinkingConfig, TokenUsage,
+    ToolSpec,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub use anthropic::AnthropicClient;
-pub use openai_chat::OpenAiChatClient;
-pub use openai_responses::OpenAiResponsesClient;
+use crate::config::ResolvedProviderConfig;
+use anthropic::AnthropicClient;
+use openai_chat::OpenAiChatClient;
+use openai_responses::OpenAiResponsesClient;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are oops, a concise and precise coding assistant operating inside a local workspace.
