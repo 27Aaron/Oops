@@ -39,18 +39,30 @@ impl CtrlCListener {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SlashCommand {
+    Help,
     Exit,
     Clear,
     Compact,
     Tree,
     Fork(EntryId),
     Mode(PermissionMode),
+    ToggleThinking,
+    ToggleTools,
+    Steer(String),
     Error(String),
 }
 
-pub(crate) fn parse_slash_command(trimmed: &str, allow_clear: bool) -> Option<SlashCommand> {
+pub(crate) fn parse_slash_command(trimmed: &str, tui_mode: bool) -> Option<SlashCommand> {
     let mut parts = trimmed.split_whitespace();
-    match parts.next()? {
+    let head = parts.next()?;
+    match head {
+        "/help" => {
+            if parts.next().is_some() {
+                Some(SlashCommand::Error("usage: /help".into()))
+            } else {
+                Some(SlashCommand::Help)
+            }
+        }
         "/exit" | "/quit" => {
             if parts.next().is_some() {
                 Some(SlashCommand::Error("usage: /exit".into()))
@@ -58,11 +70,50 @@ pub(crate) fn parse_slash_command(trimmed: &str, allow_clear: bool) -> Option<Sl
                 Some(SlashCommand::Exit)
             }
         }
-        "/clear" if allow_clear => {
-            if parts.next().is_some() {
+        "/clear" => {
+            if !tui_mode {
+                Some(SlashCommand::Error(
+                    "`/clear` is only available in TUI".into(),
+                ))
+            } else if parts.next().is_some() {
                 Some(SlashCommand::Error("usage: /clear".into()))
             } else {
                 Some(SlashCommand::Clear)
+            }
+        }
+        "/thinking" => {
+            if !tui_mode {
+                Some(SlashCommand::Error(
+                    "`/thinking` is only available in TUI".into(),
+                ))
+            } else if parts.next().is_some() {
+                Some(SlashCommand::Error("usage: /thinking".into()))
+            } else {
+                Some(SlashCommand::ToggleThinking)
+            }
+        }
+        "/tools" => {
+            if !tui_mode {
+                Some(SlashCommand::Error(
+                    "`/tools` is only available in TUI".into(),
+                ))
+            } else if parts.next().is_some() {
+                Some(SlashCommand::Error("usage: /tools".into()))
+            } else {
+                Some(SlashCommand::ToggleTools)
+            }
+        }
+        "/steer" => {
+            if !tui_mode {
+                return Some(SlashCommand::Error(
+                    "`/steer` is only available in TUI".into(),
+                ));
+            }
+            let body = trimmed.strip_prefix("/steer").unwrap_or("").trim();
+            if body.is_empty() {
+                Some(SlashCommand::Error("usage: /steer <message>".into()))
+            } else {
+                Some(SlashCommand::Steer(body.to_owned()))
             }
         }
         "/compact" => {
@@ -95,8 +146,23 @@ pub(crate) fn parse_slash_command(trimmed: &str, allow_clear: bool) -> Option<Sl
                 "usage: /mode <default|auto-edit|yolo>".into(),
             )),
         },
+        other if looks_like_slash_command(other) => Some(SlashCommand::Error(format!(
+            "unknown command `{other}` (type /help for available commands)"
+        ))),
         _ => None,
     }
+}
+
+/// 区分误拼斜杠命令（如 `/hlep`）与 Unix 路径（如 `/Users/aaron/foo.rs`），防止前者误发给模型。
+fn looks_like_slash_command(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('/') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains('/')
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 pub(crate) fn format_tree_node(node: &BranchNode) -> String {
@@ -217,6 +283,10 @@ mod tests {
     #[test]
     fn parses_shared_slash_commands_and_rejects_extra_args() {
         assert_eq!(
+            parse_slash_command("/help", false),
+            Some(SlashCommand::Help)
+        );
+        assert_eq!(
             parse_slash_command("/exit", false),
             Some(SlashCommand::Exit)
         );
@@ -228,7 +298,10 @@ mod tests {
             parse_slash_command("/quit extra", true),
             Some(SlashCommand::Error("usage: /exit".into()))
         );
-        assert_eq!(parse_slash_command("/clear", false), None);
+        assert!(matches!(
+            parse_slash_command("/clear", false),
+            Some(SlashCommand::Error(_))
+        ));
         assert_eq!(
             parse_slash_command("/clear", true),
             Some(SlashCommand::Clear)
@@ -237,6 +310,22 @@ mod tests {
             parse_slash_command("/clear extra", true),
             Some(SlashCommand::Error("usage: /clear".into()))
         );
+        assert_eq!(
+            parse_slash_command("/thinking", true),
+            Some(SlashCommand::ToggleThinking)
+        );
+        assert_eq!(
+            parse_slash_command("/tools", true),
+            Some(SlashCommand::ToggleTools)
+        );
+        assert_eq!(
+            parse_slash_command("/steer focus on tests", true),
+            Some(SlashCommand::Steer("focus on tests".into()))
+        );
+        assert!(matches!(
+            parse_slash_command("/steer", true),
+            Some(SlashCommand::Error(_))
+        ));
         assert_eq!(
             parse_slash_command("/compact", false),
             Some(SlashCommand::Compact)
@@ -265,6 +354,12 @@ mod tests {
             parse_slash_command("/mode", false),
             Some(SlashCommand::Error(_))
         ));
+        assert!(matches!(
+            parse_slash_command("/unknown", true),
+            Some(SlashCommand::Error(msg)) if msg.contains("unknown command")
+        ));
+        // Unix 绝对路径不应被误拦截为未知斜杠命令。
+        assert_eq!(parse_slash_command("/Users/aaron/file.rs", true), None);
         assert_eq!(parse_slash_command("hello world", true), None);
     }
 

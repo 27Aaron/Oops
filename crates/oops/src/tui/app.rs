@@ -2,24 +2,26 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oops_proto::{
-    ApprovalDecision, ApprovalPreview, Command, ContentBlock, Event, Message, PermissionMode, Role,
+    ApprovalPreview, BranchNode, Command, ContentBlock, Event, Message, PermissionMode, Role,
     SessionId, StopReason, TodoItem, TokenUsage, ToolCallId,
 };
-
 use ratatui::text::Line;
 
-use crate::interactive::{
-    SlashCommand, format_tree_node, parse_slash_command, sanitize_paste_text,
-    sanitize_terminal_text,
-};
+use crate::interactive::{sanitize_paste_text, sanitize_terminal_text};
+use crate::tui::editor::InputEditor;
 use crate::tui::history::InputHistory;
+use crate::tui::slash::SlashPalette;
 
-/// 审批弹窗弹出后的防误触窗口，避免运行中输入按键误授权。
+/// 审批卡片弹出后的防误触窗口，避免运行中输入按键误授权。
 pub const APPROVAL_KEY_GUARD: Duration = Duration::from_millis(250);
-const MAX_PASTE_BYTES: usize = 64 * 1024;
-const MAX_TOOL_OUTPUT_PREVIEW_LINES: usize = 6;
+/// 空闲态双击 Ctrl+C 退出的确认窗口。
+pub const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
+const TOAST_DURATION: Duration = Duration::from_secs(3);
+const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+const MAX_STORED_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
+const MAX_STORED_TOOL_OUTPUT_LINES: usize = 200;
+const MAX_DENY_REASON_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
@@ -27,9 +29,18 @@ pub enum UiAction {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolRunState {
+    Preparing,
+    Running,
+    Done,
+    Error,
+}
+
 #[derive(Debug, Clone)]
 pub enum TranscriptItem {
     User(String),
+    Steer(String),
     Assistant {
         text: String,
         thinking: String,
@@ -39,7 +50,7 @@ pub enum TranscriptItem {
         name: String,
         input_json: String,
         output: Option<String>,
-        is_error: bool,
+        state: ToolRunState,
     },
     Notice {
         text: String,
@@ -47,13 +58,137 @@ pub enum TranscriptItem {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnActivity {
+    Idle,
+    Thinking,
+    Generating,
+    PreparingTool,
+    RunningTool,
+    Compacting,
+    Cancelling,
+}
+
+impl TurnActivity {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Thinking => "thinking",
+            Self::Generating => "generating",
+            Self::PreparingTool => "preparing tool",
+            Self::RunningTool => "running tool",
+            Self::Compacting => "compacting context",
+            Self::Cancelling => "cancelling",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAction {
+    AllowOnce,
+    AllowSession,
+    Deny,
+    DenyWithReason,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingApproval {
     pub tool_use_id: ToolCallId,
     pub tool_name: String,
     pub preview: ApprovalPreview,
-    pub scroll: u16,
+    pub scroll: usize,
     pub received_at: Instant,
+    pub selected: ApprovalAction,
+    pub reason_mode: bool,
+    pub reason_input: String,
+    pub reason_cursor: usize,
+    pub hint: Option<String>,
+}
+
+impl PendingApproval {
+    fn new(tool_use_id: ToolCallId, tool_name: String, preview: ApprovalPreview) -> Self {
+        Self {
+            tool_use_id,
+            tool_name,
+            preview,
+            scroll: 0,
+            received_at: Instant::now(),
+            selected: ApprovalAction::AllowOnce,
+            reason_mode: false,
+            reason_input: String::new(),
+            reason_cursor: 0,
+            hint: None,
+        }
+    }
+
+    /// 仅文件编辑 Diff 预览支持会话级免批，避免对 `bash` 等受限工具误导展示该选项。
+    pub fn supports_session_allow(&self) -> bool {
+        matches!(self.preview, ApprovalPreview::Diff { .. })
+    }
+
+    pub fn available_actions(&self) -> Vec<ApprovalAction> {
+        let mut actions = vec![ApprovalAction::AllowOnce];
+        if self.supports_session_allow() {
+            actions.push(ApprovalAction::AllowSession);
+        }
+        actions.push(ApprovalAction::Deny);
+        actions.push(ApprovalAction::DenyWithReason);
+        actions
+    }
+
+    pub(crate) fn cycle_action(&mut self, delta: isize) {
+        let actions = self.available_actions();
+        let idx = actions
+            .iter()
+            .position(|&a| a == self.selected)
+            .unwrap_or(0);
+        let next = (idx as isize + delta).rem_euclid(actions.len() as isize) as usize;
+        self.selected = actions[next];
+        self.hint = None;
+    }
+
+    pub(crate) fn insert_reason_char(&mut self, ch: char) {
+        if self.reason_input.len().saturating_add(ch.len_utf8()) > MAX_DENY_REASON_BYTES {
+            return;
+        }
+        self.reason_cursor = self.reason_cursor.min(self.reason_input.len());
+        self.reason_input.insert(self.reason_cursor, ch);
+        self.reason_cursor += ch.len_utf8();
+    }
+
+    pub(crate) fn insert_reason_paste(&mut self, raw: &str) {
+        let clean = sanitize_paste_text(raw).replace('\n', " ");
+        let remaining = MAX_DENY_REASON_BYTES.saturating_sub(self.reason_input.len());
+        let cut = clean.floor_char_boundary(remaining);
+        let piece = &clean[..cut];
+        if piece.is_empty() {
+            return;
+        }
+        self.reason_cursor = self.reason_cursor.min(self.reason_input.len());
+        self.reason_input.insert_str(self.reason_cursor, piece);
+        self.reason_cursor += piece.len();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TreePickerState {
+    pub nodes: Vec<BranchNode>,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ActiveOverlay {
+    None,
+    Help,
+    TreePicker(TreePickerState),
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub text: String,
+    pub is_error: bool,
+    pub expires_at: Instant,
 }
 
 #[derive(Default)]
@@ -61,6 +196,7 @@ pub(crate) struct TranscriptRenderCache {
     pub(crate) width: usize,
     pub(crate) no_color: bool,
     pub(crate) show_thinking: bool,
+    pub(crate) expand_tools: bool,
     pub(crate) entries: Vec<Option<Vec<Line<'static>>>>,
 }
 
@@ -68,23 +204,34 @@ pub struct App {
     pub model: String,
     pub workspace_display: String,
     pub session_id: Option<SessionId>,
+    pub context_window: u64,
     pub permission_mode: PermissionMode,
     pub usage: TokenUsage,
+    pub last_step_input_tokens: u64,
     pub busy: bool,
     pub in_turn: bool,
     pub compacting: bool,
     pub cancel_requested: bool,
+    pub activity: TurnActivity,
+    pub turn_started_at: Option<Instant>,
     pub show_thinking: bool,
+    pub expand_tools: bool,
     pub no_color: bool,
     pub spinner_tick: usize,
     pub transcript: Vec<TranscriptItem>,
     pub todos: Vec<TodoItem>,
-    pub scroll_from_bottom: u16,
-    pub input: String,
-    pub cursor: usize,
-    pub history: InputHistory,
+    pub queued_follow_ups: VecDeque<String>,
+    pub scroll_from_bottom: usize,
+    pub(crate) last_rendered_rows: usize,
+    pub(crate) unseen_output: bool,
+    pub(crate) editor: InputEditor,
+    pub(crate) slash_palette: SlashPalette,
     pub pending_approvals: VecDeque<PendingApproval>,
-    assistant_open: bool,
+    pub overlay: ActiveOverlay,
+    pub toast: Option<Toast>,
+    pub(crate) quit_armed_at: Option<Instant>,
+    pub(crate) pending_initial_turn: bool,
+    pub(crate) assistant_open: bool,
     pub(crate) render_cache: TranscriptRenderCache,
 }
 
@@ -107,22 +254,33 @@ impl App {
             model,
             workspace_display,
             session_id: None,
+            context_window: DEFAULT_CONTEXT_WINDOW,
             permission_mode,
             usage: TokenUsage::default(),
+            last_step_input_tokens: 0,
             busy: false,
             in_turn: false,
             compacting: false,
             cancel_requested: false,
+            activity: TurnActivity::Idle,
+            turn_started_at: None,
             show_thinking: false,
+            expand_tools: false,
             no_color: false,
             spinner_tick: 0,
             transcript: Vec::new(),
             todos: Vec::new(),
+            queued_follow_ups: VecDeque::new(),
             scroll_from_bottom: 0,
-            input: String::new(),
-            cursor: 0,
-            history: InputHistory::default(),
+            last_rendered_rows: 0,
+            unseen_output: false,
+            editor: InputEditor::default(),
+            slash_palette: SlashPalette::default(),
             pending_approvals: VecDeque::new(),
+            overlay: ActiveOverlay::None,
+            toast: None,
+            quit_armed_at: None,
+            pending_initial_turn: false,
             assistant_open: false,
             render_cache: TranscriptRenderCache::default(),
         };
@@ -130,17 +288,51 @@ impl App {
         app
     }
 
+    pub fn set_context_window(&mut self, context_window: u64) {
+        if context_window > 0 {
+            self.context_window = context_window;
+        }
+    }
+
+    pub fn input(&self) -> &str {
+        self.editor.as_str()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cursor(&self) -> usize {
+        self.editor.cursor
+    }
+
     pub fn set_history(&mut self, history: InputHistory) {
-        self.history = history;
+        self.editor.history = history;
     }
 
     pub fn take_history(&mut self) -> InputHistory {
-        std::mem::take(&mut self.history)
+        std::mem::take(&mut self.editor.history)
     }
 
-    fn clear_transcript(&mut self) {
+    pub fn current_approval(&self) -> Option<&PendingApproval> {
+        self.pending_approvals.front()
+    }
+
+    pub fn current_toast(&self, now: Instant) -> Option<&Toast> {
+        self.toast.as_ref().filter(|t| t.expires_at > now)
+    }
+
+    pub fn set_toast(&mut self, text: impl Into<String>, is_error: bool, now: Instant) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            is_error,
+            expires_at: now + TOAST_DURATION,
+        });
+    }
+
+    pub(crate) fn clear_transcript(&mut self) {
         self.transcript.clear();
         self.render_cache.entries.clear();
+        self.scroll_from_bottom = 0;
+        self.last_rendered_rows = 0;
+        self.unseen_output = false;
         self.assistant_open = false;
     }
 
@@ -150,24 +342,20 @@ impl App {
         }
     }
 
-    /// 审批弹窗打开期间忽略粘贴；其余状态净化控制字符并截断至 `MAX_PASTE_BYTES` 插入光标处。
-    pub fn handle_paste(&mut self, raw: &str) {
-        if !self.pending_approvals.is_empty() || raw.is_empty() {
-            return;
-        }
-        let sanitized = sanitize_paste_text(raw);
-        let cut = sanitized.floor_char_boundary(MAX_PASTE_BYTES);
-        let clean = &sanitized[..cut];
-        if clean.is_empty() {
-            return;
-        }
-        self.history.reset_navigation();
-        self.input.insert_str(self.cursor, clean);
-        self.cursor += clean.len();
+    pub fn scroll_transcript_up(&mut self, lines: usize) {
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(lines);
     }
 
-    pub fn current_approval(&self) -> Option<&PendingApproval> {
-        self.pending_approvals.front()
+    pub fn scroll_transcript_down(&mut self, lines: usize) {
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
+        if self.scroll_from_bottom == 0 {
+            self.unseen_output = false;
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_from_bottom = 0;
+        self.unseen_output = false;
     }
 
     fn hydrate_history(&mut self, history: &[Message]) {
@@ -215,7 +403,7 @@ impl App {
                                 name: name.clone(),
                                 input_json: input_json.clone(),
                                 output: None,
-                                is_error: false,
+                                state: ToolRunState::Done,
                             }),
                             _ => {}
                         }
@@ -237,18 +425,23 @@ impl App {
         output: String,
         is_error: bool,
     ) {
-        let preview_output = trim_tool_output_preview(&output);
+        let stored_output = bound_tool_output(&output);
+        let state = if is_error {
+            ToolRunState::Error
+        } else {
+            ToolRunState::Done
+        };
         if let Some(idx) = self.transcript.iter().rposition(
             |item| matches!(item, TranscriptItem::Tool { id: item_id, .. } if *item_id == id),
         ) {
             if let TranscriptItem::Tool {
                 output: slot,
-                is_error: err_slot,
+                state: state_slot,
                 ..
             } = &mut self.transcript[idx]
             {
-                *slot = Some(preview_output);
-                *err_slot = is_error;
+                *slot = Some(stored_output);
+                *state_slot = state;
             }
             self.invalidate_render_item(idx);
         } else {
@@ -257,19 +450,35 @@ impl App {
                 id,
                 name: fallback_name,
                 input_json: String::new(),
-                output: Some(preview_output),
-                is_error,
+                output: Some(stored_output),
+                state,
             });
         }
     }
 
-    pub fn on_tick(&mut self) {
+    /// 驱动忙碌动画并清理过期提示；返回是否有视觉状态变化需要重绘。
+    pub fn on_tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         if self.busy {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
+            changed = true;
         }
+        if let Some(toast) = &self.toast
+            && now >= toast.expires_at
+        {
+            self.toast = None;
+            changed = true;
+        }
+        if let Some(armed) = self.quit_armed_at
+            && now.saturating_duration_since(armed) >= QUIT_CONFIRM_WINDOW
+        {
+            self.quit_armed_at = None;
+        }
+        changed
     }
 
     pub fn apply_event(&mut self, event: Event) {
+        let now = Instant::now();
         match event {
             Event::SessionOpened { session_id } => {
                 self.session_id = Some(session_id);
@@ -279,12 +488,35 @@ impl App {
                 self.busy = true;
                 self.cancel_requested = false;
                 self.assistant_open = false;
+                self.activity = TurnActivity::Generating;
+                self.turn_started_at = Some(now);
+                if self.pending_initial_turn {
+                    self.pending_initial_turn = false;
+                } else if let Some(queued_prompt) = self.queued_follow_ups.pop_front() {
+                    self.transcript.push(TranscriptItem::User(queued_prompt));
+                }
             }
             Event::TextDelta { text } => {
+                self.activity = TurnActivity::Generating;
                 self.append_assistant_text(&text);
             }
             Event::ThinkingDelta { text } => {
+                self.activity = TurnActivity::Thinking;
                 self.append_assistant_thinking(&text);
+            }
+            Event::ToolCallStarted { id, name } => {
+                self.assistant_open = false;
+                self.activity = TurnActivity::PreparingTool;
+                self.transcript.push(TranscriptItem::Tool {
+                    id,
+                    name,
+                    input_json: String::new(),
+                    output: None,
+                    state: ToolRunState::Preparing,
+                });
+            }
+            Event::ToolCallDelta { .. } => {
+                self.activity = TurnActivity::PreparingTool;
             }
             Event::ToolCallCompleted {
                 id,
@@ -292,26 +524,42 @@ impl App {
                 input_json,
             } => {
                 self.assistant_open = false;
-                self.transcript.push(TranscriptItem::Tool {
-                    id,
-                    name,
-                    input_json,
-                    output: None,
-                    is_error: false,
-                });
+                self.activity = TurnActivity::RunningTool;
+                if let Some(idx) = self.transcript.iter().rposition(|item| {
+                    matches!(item, TranscriptItem::Tool { id: item_id, .. } if *item_id == id)
+                }) {
+                    if let TranscriptItem::Tool {
+                        name: name_slot,
+                        input_json: input_slot,
+                        state: state_slot,
+                        ..
+                    } = &mut self.transcript[idx]
+                    {
+                        *name_slot = name;
+                        *input_slot = input_json;
+                        *state_slot = ToolRunState::Running;
+                    }
+                    self.invalidate_render_item(idx);
+                } else {
+                    self.transcript.push(TranscriptItem::Tool {
+                        id,
+                        name,
+                        input_json,
+                        output: None,
+                        state: ToolRunState::Running,
+                    });
+                }
             }
             Event::ApprovalRequired {
                 tool_use_id,
                 tool_name,
                 preview,
             } => {
-                self.pending_approvals.push_back(PendingApproval {
+                self.pending_approvals.push_back(PendingApproval::new(
                     tool_use_id,
                     tool_name,
                     preview,
-                    scroll: 0,
-                    received_at: Instant::now(),
-                });
+                ));
             }
             Event::ToolExecutionCompleted {
                 id,
@@ -320,8 +568,14 @@ impl App {
                 is_error,
             } => {
                 self.record_tool_result(id, name, output, is_error);
+                if self.in_turn && !self.cancel_requested {
+                    self.activity = TurnActivity::Generating;
+                }
             }
             Event::UsageUpdated { usage } => {
+                if usage.input_tokens > 0 {
+                    self.last_step_input_tokens = usage.input_tokens;
+                }
                 self.usage = usage;
             }
             Event::RetryScheduled {
@@ -331,7 +585,7 @@ impl App {
                 reason,
             } => {
                 self.transcript.push(TranscriptItem::Notice {
-                    text: format!("retry {attempt}/{max_attempts} in {delay_ms}ms: {reason}"),
+                    text: format!("Retry {attempt}/{max_attempts} in {delay_ms}ms: {reason}"),
                     is_error: false,
                 });
             }
@@ -342,19 +596,23 @@ impl App {
                 self.compacting = false;
                 self.busy = false;
                 self.cancel_requested = false;
+                self.pending_initial_turn = false;
+                self.activity = TurnActivity::Idle;
+                self.turn_started_at = None;
                 self.assistant_open = false;
                 self.pending_approvals.clear();
                 if usage.input_tokens > 0 || usage.output_tokens > 0 {
                     self.usage = usage;
                 }
                 if stop_reason == StopReason::Cancelled {
+                    self.queued_follow_ups.clear();
                     self.transcript.push(TranscriptItem::Notice {
-                        text: "cancelled".into(),
+                        text: "Turn cancelled".into(),
                         is_error: false,
                     });
                 } else if stop_reason == StopReason::MaxTurns {
                     self.transcript.push(TranscriptItem::Notice {
-                        text: "stopped: max_turns limit reached".into(),
+                        text: "Stopped: max_turns limit reached".into(),
                         is_error: true,
                     });
                 }
@@ -364,37 +622,42 @@ impl App {
                     self.compacting = false;
                     self.busy = self.in_turn;
                     self.cancel_requested = false;
+                    if !self.in_turn {
+                        self.activity = TurnActivity::Idle;
+                        self.turn_started_at = None;
+                    }
                 }
                 self.transcript.push(TranscriptItem::Notice {
-                    text: format!("compacted context (kept {kept_messages} recent messages)"),
+                    text: format!("Compacted context (kept {kept_messages} recent messages)"),
                     is_error: false,
                 });
             }
-            Event::SessionTree { nodes, .. } => {
+            Event::SessionTree { head, nodes, .. } => {
                 if nodes.is_empty() {
-                    self.transcript.push(TranscriptItem::Notice {
-                        text: "session tree is empty".into(),
-                        is_error: false,
-                    });
+                    self.set_toast("Session tree is empty", false, now);
                 } else {
-                    for node in nodes {
-                        self.transcript.push(TranscriptItem::Notice {
-                            text: format_tree_node(&node),
-                            is_error: false,
-                        });
-                    }
+                    let selected = head
+                        .as_ref()
+                        .and_then(|h| nodes.iter().position(|n| &n.id == h))
+                        .or_else(|| nodes.iter().position(|n| n.is_head))
+                        .unwrap_or_else(|| nodes.len().saturating_sub(1));
+                    self.overlay = ActiveOverlay::TreePicker(TreePickerState {
+                        nodes,
+                        selected,
+                        scroll: 0,
+                    });
                 }
             }
             Event::BranchSwitched {
                 head,
                 message_count,
             } => {
+                self.overlay = ActiveOverlay::None;
                 self.clear_transcript();
                 self.todos.clear();
-                self.scroll_from_bottom = 0;
                 self.transcript.push(TranscriptItem::Notice {
                     text: format!(
-                        "switched branch to {head} ({message_count} messages; cleared previous branch view)"
+                        "Switched branch to {head} ({message_count} messages; previous view cleared)"
                     ),
                     is_error: false,
                 });
@@ -405,7 +668,7 @@ impl App {
             Event::Warning { message } => {
                 self.assistant_open = false;
                 self.transcript.push(TranscriptItem::Notice {
-                    text: format!("warning: {message}"),
+                    text: format!("Warning: {message}"),
                     is_error: false,
                 });
             }
@@ -414,305 +677,17 @@ impl App {
                 self.compacting = false;
                 self.busy = false;
                 self.cancel_requested = false;
+                self.pending_initial_turn = false;
+                self.activity = TurnActivity::Idle;
+                self.turn_started_at = None;
                 self.assistant_open = false;
                 self.pending_approvals.clear();
+                self.queued_follow_ups.clear();
                 self.transcript.push(TranscriptItem::Notice {
                     text: message,
                     is_error: code != oops_proto::ErrorCode::Cancelled,
                 });
             }
-            Event::ToolCallStarted { .. } | Event::ToolCallDelta { .. } => {}
-        }
-    }
-
-    pub fn handle_key(&mut self, key: KeyEvent) -> Vec<UiAction> {
-        self.handle_key_at(key, Instant::now())
-    }
-
-    pub fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Vec<UiAction> {
-        if !self.pending_approvals.is_empty() {
-            return self.handle_approval_key_at(key, now);
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('c') => {
-                    return self.handle_ctrl_c();
-                }
-                KeyCode::Char('t') => {
-                    self.show_thinking = !self.show_thinking;
-                    self.transcript.push(TranscriptItem::Notice {
-                        text: format!(
-                            "thinking display: {}",
-                            if self.show_thinking { "on" } else { "off" }
-                        ),
-                        is_error: false,
-                    });
-                    return Vec::new();
-                }
-                KeyCode::Char('u') => {
-                    self.input.clear();
-                    self.cursor = 0;
-                    self.history.reset_navigation();
-                    return Vec::new();
-                }
-                KeyCode::Char('j') => {
-                    self.insert_char('\n');
-                    return Vec::new();
-                }
-                _ => return Vec::new(),
-            }
-        }
-
-        match key.code {
-            KeyCode::Esc => {
-                if self.busy {
-                    return vec![UiAction::Send(Command::Cancel)];
-                }
-            }
-            KeyCode::BackTab => {
-                let next = self.permission_mode.next();
-                self.permission_mode = next;
-                self.transcript.push(TranscriptItem::Notice {
-                    text: format!("permission mode -> {next}"),
-                    is_error: false,
-                });
-                return vec![UiAction::Send(Command::SetPermissionMode { mode: next })];
-            }
-            KeyCode::PageUp => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(8);
-            }
-            KeyCode::PageDown => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(8);
-            }
-            KeyCode::Enter => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.insert_char('\n');
-                } else if key.modifiers.contains(KeyModifiers::ALT) {
-                    return self.submit_input(true);
-                } else {
-                    return self.submit_input(false);
-                }
-            }
-            KeyCode::Up => {
-                if !self.history.is_navigating() && self.move_cursor_vertical(-1) {
-                    return Vec::new();
-                }
-                if let Some(prev) = self.history.prev(&self.input) {
-                    self.input = prev;
-                    self.cursor = self.input.len();
-                }
-            }
-            KeyCode::Down => {
-                if !self.history.is_navigating() && self.move_cursor_vertical(1) {
-                    return Vec::new();
-                }
-                if let Some(next) = self.history.next() {
-                    self.input = next;
-                    self.cursor = self.input.len();
-                }
-            }
-            KeyCode::Backspace => self.delete_char_before(),
-            KeyCode::Delete => self.delete_char_at(),
-            KeyCode::Left => self.move_cursor_left(),
-            KeyCode::Right => self.move_cursor_right(),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.input.len(),
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => self.insert_char(c),
-            _ => {}
-        }
-
-        Vec::new()
-    }
-
-    fn handle_ctrl_c(&mut self) -> Vec<UiAction> {
-        if self.busy {
-            self.pending_approvals.clear();
-            if self.cancel_requested {
-                return vec![UiAction::Send(Command::Shutdown), UiAction::Quit];
-            }
-            self.cancel_requested = true;
-            self.transcript.push(TranscriptItem::Notice {
-                text: "cancelling... press Ctrl-C again to force quit".into(),
-                is_error: false,
-            });
-            return vec![UiAction::Send(Command::Cancel)];
-        }
-        vec![UiAction::Send(Command::Shutdown), UiAction::Quit]
-    }
-
-    fn handle_approval_key_at(&mut self, key: KeyEvent, now: Instant) -> Vec<UiAction> {
-        let Some(received_at) = self.pending_approvals.front().map(|m| m.received_at) else {
-            return Vec::new();
-        };
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if key.kind != KeyEventKind::Press {
-                return Vec::new();
-            }
-            return self.handle_ctrl_c();
-        }
-
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(modal) = self.pending_approvals.front_mut() {
-                    modal.scroll = modal.scroll.saturating_sub(1);
-                }
-                Vec::new()
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(modal) = self.pending_approvals.front_mut() {
-                    modal.scroll = modal.scroll.saturating_add(1);
-                }
-                Vec::new()
-            }
-            KeyCode::PageUp => {
-                if let Some(modal) = self.pending_approvals.front_mut() {
-                    modal.scroll = modal.scroll.saturating_sub(8);
-                }
-                Vec::new()
-            }
-            KeyCode::PageDown => {
-                if let Some(modal) = self.pending_approvals.front_mut() {
-                    modal.scroll = modal.scroll.saturating_add(8);
-                }
-                Vec::new()
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc
-                if key.kind == KeyEventKind::Press
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                if let Some(approval) = self.pending_approvals.pop_front() {
-                    vec![UiAction::Send(Command::ApproveTool {
-                        tool_use_id: approval.tool_use_id,
-                        decision: ApprovalDecision::Deny { reason: None },
-                    })]
-                } else {
-                    Vec::new()
-                }
-            }
-            KeyCode::Char('y') | KeyCode::Char('Y')
-                if key.kind == KeyEventKind::Press
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                if now.saturating_duration_since(received_at) < APPROVAL_KEY_GUARD {
-                    return Vec::new();
-                }
-                if let Some(approval) = self.pending_approvals.pop_front() {
-                    vec![UiAction::Send(Command::ApproveTool {
-                        tool_use_id: approval.tool_use_id,
-                        decision: ApprovalDecision::AllowOnce,
-                    })]
-                } else {
-                    Vec::new()
-                }
-            }
-            KeyCode::Char('A')
-                if key.kind == KeyEventKind::Press
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                if now.saturating_duration_since(received_at) < APPROVAL_KEY_GUARD {
-                    return Vec::new();
-                }
-                if let Some(approval) = self.pending_approvals.pop_front() {
-                    vec![UiAction::Send(Command::ApproveTool {
-                        tool_use_id: approval.tool_use_id,
-                        decision: ApprovalDecision::AllowSession,
-                    })]
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn submit_input(&mut self, as_follow_up: bool) -> Vec<UiAction> {
-        let text = self.input.trim().to_owned();
-        if text.is_empty() {
-            return Vec::new();
-        }
-        self.history.push(&text);
-        self.input.clear();
-        self.cursor = 0;
-        self.scroll_from_bottom = 0;
-
-        if let Some(slash) = parse_slash_command(&text, true) {
-            return match slash {
-                SlashCommand::Exit => vec![UiAction::Send(Command::Shutdown), UiAction::Quit],
-                SlashCommand::Clear => {
-                    self.clear_transcript();
-                    Vec::new()
-                }
-                SlashCommand::Mode(mode) => {
-                    self.permission_mode = mode;
-                    self.assistant_open = false;
-                    self.transcript.push(TranscriptItem::Notice {
-                        text: format!("permission mode -> {mode}"),
-                        is_error: false,
-                    });
-                    vec![UiAction::Send(Command::SetPermissionMode { mode })]
-                }
-                SlashCommand::Error(err) => {
-                    self.assistant_open = false;
-                    self.transcript.push(TranscriptItem::Notice {
-                        text: err,
-                        is_error: true,
-                    });
-                    Vec::new()
-                }
-                SlashCommand::Compact | SlashCommand::Tree | SlashCommand::Fork(_) if self.busy => {
-                    self.assistant_open = false;
-                    self.transcript.push(TranscriptItem::Notice {
-                        text: "wait for the active operation to finish (or press Esc to cancel)"
-                            .into(),
-                        is_error: true,
-                    });
-                    Vec::new()
-                }
-                SlashCommand::Compact => {
-                    self.busy = true;
-                    self.compacting = true;
-                    self.cancel_requested = false;
-                    self.assistant_open = false;
-                    self.transcript.push(TranscriptItem::Notice {
-                        text: "compacting context...".into(),
-                        is_error: false,
-                    });
-                    vec![UiAction::Send(Command::Compact)]
-                }
-                SlashCommand::Tree => vec![UiAction::Send(Command::Tree)],
-                SlashCommand::Fork(entry_id) => vec![UiAction::Send(Command::Fork { entry_id })],
-            };
-        }
-
-        if !self.busy {
-            self.assistant_open = false;
-            self.transcript.push(TranscriptItem::User(text.clone()));
-            self.busy = true;
-            self.cancel_requested = false;
-            return vec![UiAction::Send(Command::Prompt { text })];
-        }
-
-        self.assistant_open = false;
-        if as_follow_up {
-            self.transcript.push(TranscriptItem::Notice {
-                text: format!("[follow-up queued] {text}"),
-                is_error: false,
-            });
-            vec![UiAction::Send(Command::FollowUp { text })]
-        } else {
-            self.transcript.push(TranscriptItem::Notice {
-                text: format!("[steer] {text}"),
-                is_error: false,
-            });
-            vec![UiAction::Send(Command::Steer { text })]
         }
     }
 
@@ -747,98 +722,16 @@ impl App {
             });
         }
     }
-
-    fn insert_char(&mut self, c: char) {
-        self.history.reset_navigation();
-        self.input.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-    }
-
-    fn delete_char_before(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        self.history.reset_navigation();
-        let prev = self
-            .input
-            .floor_char_boundary(self.cursor.saturating_sub(1));
-        self.input.drain(prev..self.cursor);
-        self.cursor = prev;
-    }
-
-    fn delete_char_at(&mut self) {
-        if self.cursor >= self.input.len() {
-            return;
-        }
-        self.history.reset_navigation();
-        let next = self
-            .input
-            .ceil_char_boundary((self.cursor + 1).min(self.input.len()));
-        self.input.drain(self.cursor..next);
-    }
-
-    fn move_cursor_left(&mut self) {
-        if self.cursor > 0 {
-            self.cursor = self
-                .input
-                .floor_char_boundary(self.cursor.saturating_sub(1));
-        }
-    }
-
-    fn move_cursor_right(&mut self) {
-        if self.cursor < self.input.len() {
-            self.cursor = self
-                .input
-                .ceil_char_boundary((self.cursor + 1).min(self.input.len()));
-        }
-    }
-
-    /// 在多行输入草稿中按行上下移动光标；若已在首/末行则返回 `false` 以便回退到历史记录翻阅。
-    fn move_cursor_vertical(&mut self, dir: isize) -> bool {
-        if !self.input.contains('\n') {
-            return false;
-        }
-        let clamped = self.cursor.min(self.input.len());
-        let line_start = self.input[..clamped].rfind('\n').map_or(0, |idx| idx + 1);
-        let line_end = self.input[clamped..]
-            .find('\n')
-            .map_or(self.input.len(), |rel| clamped + rel);
-        let col_chars = self.input[line_start..clamped].chars().count();
-
-        let (target_start, target_end) = if dir < 0 {
-            if line_start == 0 {
-                return false;
-            }
-            let prev_end = line_start - 1;
-            let prev_start = self.input[..prev_end].rfind('\n').map_or(0, |idx| idx + 1);
-            (prev_start, prev_end)
-        } else {
-            if line_end >= self.input.len() {
-                return false;
-            }
-            let next_start = line_end + 1;
-            let next_end = self.input[next_start..]
-                .find('\n')
-                .map_or(self.input.len(), |rel| next_start + rel);
-            (next_start, next_end)
-        };
-
-        let target_line = &self.input[target_start..target_end];
-        let byte_offset = target_line
-            .char_indices()
-            .nth(col_chars)
-            .map_or(target_line.len(), |(off, _)| off);
-        self.cursor = target_start + byte_offset;
-        true
-    }
 }
 
-fn trim_tool_output_preview(raw: &str) -> String {
+fn bound_tool_output(raw: &str) -> String {
     let clean = sanitize_terminal_text(raw);
-    let mut lines = clean.lines();
-    let mut kept: Vec<&str> = lines.by_ref().take(MAX_TOOL_OUTPUT_PREVIEW_LINES).collect();
-    if lines.next().is_some() {
-        kept.push("...");
+    let cut = clean.floor_char_boundary(MAX_STORED_TOOL_OUTPUT_BYTES);
+    let bounded = &clean[..cut];
+    let mut lines = bounded.lines();
+    let mut kept: Vec<&str> = lines.by_ref().take(MAX_STORED_TOOL_OUTPUT_LINES).collect();
+    if lines.next().is_some() || cut < clean.len() {
+        kept.push("… [output truncated]");
     }
     kept.join("\n")
 }

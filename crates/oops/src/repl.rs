@@ -167,8 +167,18 @@ async fn run_repl_inner<R: AsyncBufRead + Unpin>(
 
         if let Some(slash) = parse_slash_command(trimmed, false) {
             match slash {
+                SlashCommand::Help => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Commands: /help, /mode <default|auto-edit|yolo>, /compact, /tree, /fork <entry_id>, /exit"
+                    );
+                    continue;
+                }
                 SlashCommand::Exit => break,
-                SlashCommand::Clear => continue,
+                SlashCommand::Clear
+                | SlashCommand::ToggleThinking
+                | SlashCommand::ToggleTools
+                | SlashCommand::Steer(_) => continue,
                 SlashCommand::Error(err) => {
                     let _ = writeln!(io::stderr(), "error: {err}");
                     continue;
