@@ -2,6 +2,7 @@ mod anthropic;
 mod http;
 mod openai_chat;
 mod openai_responses;
+mod retry_after;
 mod sse;
 
 use std::future::Future;
@@ -61,11 +62,50 @@ pub fn build_provider(config: &ResolvedProviderConfig) -> Result<Arc<dyn LlmProv
 }
 
 pub(crate) fn redact_secret(text: &str, secret: &SecretString) -> String {
+    let url_redacted = redact_url_userinfo(text);
     let raw = secret.expose();
     if raw.is_empty() {
-        return text.to_owned();
+        return url_redacted;
     }
-    text.replace(raw, REDACTED)
+    url_redacted.replace(raw, REDACTED)
+}
+
+/// 脱敏文本中形如 `scheme://user:pass@host` 的 URL 凭据片段，防止代理或端点报错泄露账号密码。
+pub(crate) fn redact_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let sep = cursor + rel_sep;
+        let authority_start = sep + 3;
+        out.push_str(&text[cursor..authority_start]);
+
+        let rest = &text[authority_start..];
+        let authority_end_rel = rest
+            .find(|c: char| {
+                matches!(c, '/' | '?' | '#' | ')' | ']' | '"' | '\'' | '<' | '>')
+                    || c.is_whitespace()
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end_rel];
+
+        if let Some(at_pos) = authority.rfind('@') {
+            if !authority[..at_pos].is_empty() {
+                out.push_str(REDACTED);
+                out.push('@');
+                out.push_str(&authority[at_pos + 1..]);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+
+        cursor = authority_start + authority_end_rel;
+    }
+
+    out.push_str(&text[cursor..]);
+    out
 }
 
 pub(crate) fn openai_reasoning_effort(thinking: ThinkingConfig) -> &'static str {

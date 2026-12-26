@@ -56,8 +56,8 @@ oops (二进制入口与四种薄前端)
 
 [`crates/oops-agent/src/llm/http.rs`](../crates/oops-agent/src/llm/http.rs) 统一收口三个协议适配器的网络生命周期：
 
-- **超时与错误体限额**：TCP/TLS 连接超时 `30s`，流式分块读取超时 `120s`，非 2xx 错误响应体最多读取 `8 KiB` 并经 `redact_secret` 脱敏。
-- **重试范围与退避**：对连接瞬断、请求超时、HTTP `408`、`429`、`529` 及 `5xx` 执行指数退避重试（基数 `500ms`，上限 `16s`，优先遵守响应头 `retry-after-ms` 或 `Retry-After`），每次等待前发出 `Event::RetryScheduled` 且全程响应 `CancellationToken`。
+- **超时、重定向与错误体限额**：TCP/TLS 连接超时 `30s`，TCP keepalive `30s`，流式分块读取超时 `120s`，显式禁用 HTTP 自动重定向（避免自定义认证头在 3xx 跳转时透传），非 2xx 错误响应体最多读取 `8 KiB` 并经 `redact_secret` 脱敏密钥与 URL 凭据。
+- **重试范围与退避**：对连接瞬断、请求超时、HTTP `408`、`429`、`529` 及 `5xx` 执行指数退避重试（基数 `500ms`，单次上限 `16s`，单轮总重试时间预算 `120s`，优先遵守 `retry-after-ms`、`Retry-After` 及 HTTP `429` 厂商限流 reset 头/JSON 提示），每次等待前发出 `Event::RetryScheduled` 且全程响应 `CancellationToken`。
 - **流式零重放**：响应状态码为 2xx 且通过 `text/event-stream` 校验进入 SSE 帧消费阶段后，一旦连接中断直接报错返回，**绝不重试**，避免前端收到重复的增量文本或重复触发工具调用。
 
 ## 标准扩展指南
